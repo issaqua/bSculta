@@ -1,0 +1,11 @@
+# Hadolint deviations, with rationale (also recorded in docs/toolchain.md):
+# - DL3006/DL3007: base image referenced by tag, not digest. (If a digest pin
+#   lands in the Dockerfile, remove these two lines.)
+# - DL3008: apt package versions unpinned. The reproducibility anchor is the
+#   checksum-pinned blood archive (fail-closed SHA-256 in the builder); Clang
+#   only needs to satisfy blood's documented ">= 16" contract, so exact point
+#   releases may drift within the Debian trixie suite.
+ignored:
+  - DL3006
+  - DL3007
+  - DL3008

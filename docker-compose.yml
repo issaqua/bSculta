@@ -1,0 +1,17 @@
+# Test harness: blood toolchain image with the bSculta repo mounted.
+# network_mode "none" enforces the no-network-at-runtime contract.
+name: bsculta
+
+services:
+  bsculta:
+    build:
+      context: .
+      args:
+        BLOOD_VERSION: "0.0.26"
+        BLOOD_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+    image: bsculta-toolchain:0.0.26
+    network_mode: "none"
+    working_dir: /work/bsculpta
+    volumes:
+      - .:/work/bsculpta
+    command: ["smoke-test.sh"]

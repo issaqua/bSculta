@@ -1,0 +1,11 @@
+# Minimal build context: the Dockerfile COPYs only scripts/ and tests/hello.blood.
+.git
+.gitignore
+.hadolint.yaml
+LICENSE
+Makefile
+README.md
+docker-compose.yml
+docs
+src
+tests/README.md

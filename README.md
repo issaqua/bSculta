@@ -1,7 +1,13 @@
 # bSculta
 
-A top-to-bottom rewrite of [Sculta](https://github.com/wrong-nebula/sculta) in the
-[blood](https://github.com/anomalyco/blood) language, as a real-world test of blood.
+A top-to-bottom rewrite of [Sculta](https://github.com/wrong-nebula/sculta) in
+the [blood](https://github.com/anomalyco/blood) programming language — a
+real-world test of blood, done by porting a complete application rather than
+toy examples.
+
+**This repository currently contains the toolchain container and the repo
+scaffold only.** No Sculta logic has been ported yet; the port lands module by
+module following the architecture analysis (see [docs/README.md](docs/README.md)).
 
 ## Documents
 
@@ -17,7 +23,59 @@ A top-to-bottom rewrite of [Sculta](https://github.com/wrong-nebula/sculta) in t
 
 Analysed sources: sculta @ `36d0cfe`, blood @ `c816a99`. Stamp: `domain-architect@estate/standards`.
 
-## Build / run
+## Pinned toolchain
 
-Planned inside the Docker test toolchain (see the kanban container task); build/run
-instructions land with the first scaffold work package (WP-00).
+| Field | Value |
+|---|---|
+| blood | 0.0.26 (release tag `v0.0.26`, tag commit `5e39bf1df33b6f948a10ad29dc8060682bf0233d`) |
+| archive SHA-256 | `48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6` |
+| runtime needs | Clang 16+, glibc 2.27+, x86-64-v3 (AVX2) CPU; no network at runtime |
+
+Details and re-verification commands: [docs/toolchain.md](docs/toolchain.md).
+The Dockerfile verifies the archive fail-closed against the release's
+SHA256SUMS.txt and the pinned SHA-256 build arg; a mismatch fails the build.
+
+## Quickstart
+
+```sh
+make image   # build the toolchain image (pinned blood 0.0.26)
+make run     # compile + run the hello-world smoke fixture inside the image, no network
+make test    # smoke test with this repo mounted (test harness container)
+make shell   # interactive shell with this repo mounted at /work/bsculpta
+```
+
+`make run` is the acceptance path: it compiles and executes `tests/hello.blood`
+(a byte-identical copy of blood's own verified example) inside the container
+and asserts the output. The runtime container has no network access
+(`--network none`).
+
+## Layout
+
+```
+Dockerfile          multi-stage: builder fetches+verifies the pinned blood archive; runtime is minimal
+.dockerignore       minimal build context
+docker-compose.yml  test harness: toolchain + repo mounted, network_mode none
+Makefile            image / build / run / test / shell / clean
+scripts/            entrypoint.sh (CI-friendly), smoke-test.sh
+src/                ported blood modules land here (port plan pending)
+tests/              hello.blood smoke fixture + provenance; module tests land here
+docs/               toolchain pin + architecture analysis, gap register, port plan (see Documents)
+```
+
+## Verification status
+
+- Toolchain pin proven host-side (download, `sha256sum -c` OK, extract,
+  `blood --version` offline): see [docs/toolchain.md](docs/toolchain.md).
+- `make image` + `make run` inside a container: pending execution on a docker
+  host — the authoring host had no container runtime. Tracked on task
+  t_033f4ff0; k3s daemonless-build route (kaniko/buildah pod -> internal
+  registry) proposed 2026-12-30.
+
+## Upstream
+
+- blood (toolchain source of truth): https://github.com/anomalyco/blood — MIT
+- Sculta (the application being ported): https://github.com/wrong-nebula/sculta
+- bSculta: https://github.com/issaqua/bSculta — MIT (see LICENSE)
+
+---
+scaffold stamped `shell-devops-engineer@task/t_033f4ff0`; README merge (scaffold + analysis Documents) stamped `rex@org`.

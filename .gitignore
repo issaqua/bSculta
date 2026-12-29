@@ -1,0 +1,11 @@
+# build artefacts
+out/
+*.o
+*.tmp
+
+# blood caches / stores
+.cache/
+
+# editor / OS noise
+.DS_Store
+__pycache__/
