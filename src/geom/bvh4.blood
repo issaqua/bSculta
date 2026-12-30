@@ -1,0 +1,2184 @@
+/// Stamp: worker@task/t_d5b1e45e/bvh4
+///
+/// bvh4.blood — port of sculta-core `bvh4.rs` (WP-03): cache-aligned 4-wide SoA AABB
+/// bounding volume hierarchy (`Bvh4` / `BvhNode4`), outward-rounded f32 node bounds,
+/// u32 indices, SIMD 4-child tests via `std.simd.f32x4` (G-08 disposition), explicit
+/// stacks/worklists instead of recursion for traversals (G-04 disposition; build
+/// recursion is depth <= log2(n), same as sculta).
+///
+/// sculta reference: crates/sculta-core/src/bvh4.rs @ 36d0cfe. `crate::simd`
+/// (F32x4/Mask32x4 shim) is NOT ported: mapped directly onto blood `std.simd.f32x4`
+/// (lane-wise `+ - * /` operators, `>=` -> `simd<bool, 4>`, `&` mask combine,
+/// `.bitmask() -> u32`, companion `min`/`max`/`select`).
+///
+/// Deviations recorded (port report):
+///  - D1 (G-03): sculta's callback visitor APIs (`impl FnMut`) become collector APIs:
+///    traversals return hit leaves/pairs/candidates in sculta's visit order instead of
+///    invoking callbacks. Visit ORDER and hit SETS are parity-critical and preserved;
+///    early-abort is exposed as an explicit leaf_budget parameter.
+///  - D2: `traverse_closest` returns the unpruned candidate index set (branch-and-bound
+///    with the caller's initial best; no callback tightening). The exact minimum over
+///    candidates equals sculta's final best_d2 (pruned set is a subset, bounds are
+///    conservative). Same for `traverse_closest_pair` (returns best-first entries
+///    (a_start, a_cnt, b_start, b_cnt, lb) pruned by the initial best) and
+///    `traverse_ray_ordered` (returns (start, cnt, lane-tmin) entries).
+///  - D3: parallel build paths (`build_parallel`, `build_parallel_f32`,
+///    `prep_split`/`build_pair_from_splits`, parallel self-overlap) collapse to the
+///    sequential construction sculta proves bit-identical (its own tests assert
+///    bit-identity); the CSG worker-pool `join`/`join4` barriers have no blood port yet.
+///    Thread-local build-item pools -> plain Vecs (allocation behaviour only).
+///  - D4: `select_nth_unstable_by` / NEON `item32_bounds` -> deterministic median-of-3
+///    quickselect (same contract: pivot at mid, partition invariants, full multiset
+///    preserved) and a scalar min/max scan (identical results). Rust's unstable
+///    selection leaves within-leaf arrangement unspecified anyway; blood is repeatable.
+///  - D5: `SmallVec` -> `Vec`; `#[repr(C, align(64))]` layout is not observable in
+///    blood (node semantics preserved); `Aabb`/`Vec3` come from src/core/math.blood.
+///  - D6: sculta `simd_pad_eps` fast path keeps its exact f64/Ulp arithmetic; SIMD
+///    `min`/`max` NaN-lane tie semantics follow std.simd (b wins) — bounds feeding
+///    them are guarded finite (f32_dist_safe), so no observable divergence.
+namespace bsculpta
+
+/// Sentinel child index marking an unused lane in `BvhNode4`.
+pub const EMPTY_CHILD: u32 = 0xffff_ffff
+
+/// Maximum leaf size stored inline in a parent `BvhNode4` lane.
+const MAX_LEAF_SIZE: u64 = 4
+
+/// Safe coordinate magnitude for f32 squared-distance and slab arithmetic.
+const F32_DIST_SAFE_LIMIT: f64 = 1.0e18
+
+// ============================================================================
+// Node (128-byte SoA equivalent: six [f32; 4] bounds + child/count lanes)
+// ============================================================================
+
+/// 4-wide Structure-of-Arrays BVH node. For lane `k`: `count[k] > 0` -> leaf slice
+/// `indices[child[k] .. child[k] + count[k]]`; `count[k] == 0 && child[k] != EMPTY_CHILD`
+/// -> internal child node `nodes[child[k]]`; `count[k] == 0 && child[k] == EMPTY_CHILD`
+/// -> empty lane.
+@derive(Copy, Eq) pub struct BvhNode4 {
+    pub min_x: [f32; 4],
+    pub max_x: [f32; 4],
+    pub min_y: [f32; 4],
+    pub max_y: [f32; 4],
+    pub min_z: [f32; 4],
+    pub max_z: [f32; 4],
+    pub child: [u32; 4],
+    pub count: [u32; 4],
+}
+
+pub fn BvhNode4.empty() -> BvhNode4 {
+    .{
+        min_x: [std.f32.INFINITY; 4],
+        max_x: [std.f32.NEG_INFINITY; 4],
+        min_y: [std.f32.INFINITY; 4],
+        max_y: [std.f32.NEG_INFINITY; 4],
+        min_z: [std.f32.INFINITY; 4],
+        max_z: [std.f32.NEG_INFINITY; 4],
+        child: [EMPTY_CHILD; 4],
+        count: [0; 4],
+    }
+}
+
+/// Outward-rounded store of `bb` into lane `lane` (min toward -inf, max toward +inf).
+pub fn BvhNode4.set_bounds(mut n: BvhNode4, lane: u64, bb: Aabb) {
+    n.min_x[lane] = f64_to_f32_down(bb.min.x)
+    n.max_x[lane] = f64_to_f32_up(bb.max.x)
+    n.min_y[lane] = f64_to_f32_down(bb.min.y)
+    n.max_y[lane] = f64_to_f32_up(bb.max.y)
+    n.min_z[lane] = f64_to_f32_down(bb.min.z)
+    n.max_z[lane] = f64_to_f32_up(bb.max.z)
+}
+
+// ============================================================================
+// Outward rounding + ULP padding
+// ============================================================================
+
+/// Round toward positive infinity, preserving exactly representable values.
+pub fn f64_to_f32_up(v: f64) -> f32 {
+    let f: f32 = v.to_f32()
+    let bits: u32 = f.to_bits()
+    // Only use the adjacent value when the cast undershot. That rules out NaN,
+    // +infinity and -0 (a negative input rounded to -0 already rounded up).
+    let neg: bool = (bits & std.f32.SIGN) != 0
+    let next: u32 = if neg { std.u32.wrapping_sub(bits, 1) } else { std.u32.wrapping_add(bits, 1) }
+    let out_bits: u32 = if f.to_f64() < v { next } else { bits }
+    return std.f32.from_bits(out_bits)
+}
+
+/// Round toward negative infinity, preserving exactly representable values.
+pub fn f64_to_f32_down(v: f64) -> f32 {
+    -f64_to_f32_up(-v)
+}
+
+/// IEEE-754 f32 bit pattern of the least float strictly greater than the value at
+/// `bits`; preserves +-inf/NaN, maps +-0.0 to 0x0000_0001.
+pub fn f32_next_up_bits(bits: u32) -> u32 {
+    let abs: u32 = bits & 0x7fff_ffff
+    if abs == 0 {
+        return 1
+    }
+    if abs >= 0x7f80_0000 {
+        return bits
+    }
+    if bits.to_i32() < 0 { std.u32.wrapping_sub(bits, 1) } else { std.u32.wrapping_add(bits, 1) }
+}
+
+/// Conservatively round `x + eps_up` toward +inf in f32 for non-negative `eps_up`.
+pub fn f32_pad_up(x: f32, eps_up: f32) -> f32 {
+    if eps_up == 0.0f32 {
+        return x
+    }
+    std.f32.from_bits(f32_next_up_bits((x + eps_up).to_bits()))
+}
+
+/// Conservatively round `x - eps_up` toward -inf in f32 for non-negative `eps_up`.
+pub fn f32_pad_down(x: f32, eps_up: f32) -> f32 {
+    -f32_pad_up(-x, eps_up)
+}
+
+// ============================================================================
+// f32-safety guards + order-preserving key bijections
+// ============================================================================
+
+priv fn coords_fit_f32(v: Vec3) -> bool {
+    v.x.abs() <= F32_DIST_SAFE_LIMIT && v.y.abs() <= F32_DIST_SAFE_LIMIT && v.z.abs() <= F32_DIST_SAFE_LIMIT
+}
+
+priv fn aabb_fits_f32(bb: Aabb) -> bool {
+    Aabb.is_valid(bb) && coords_fit_f32(bb.min) && coords_fit_f32(bb.max)
+}
+
+priv fn centroid_fits_f32(c: Vec3) -> bool {
+    c.x.abs().max(c.y.abs()).max(c.z.abs()) <= 1e30
+}
+
+/// Order-preserving bijection from IEEE-754 f32 (`f32::total_cmp`) to unsigned u32.
+pub fn f32_to_ord_u32(v: f32) -> u32 {
+    let bits: u32 = v.to_bits()
+    let mask: u32 = (bits.to_i32() >> 31).to_u32() | 0x8000_0000
+    bits ^ mask
+}
+
+pub fn ord_u32_to_f32(k: u32) -> f32 {
+    let nk: u32 = k ^ 0xffff_ffff
+    let mask: u32 = (nk.to_i32() >> 31).to_u32() | 0x8000_0000
+    std.f32.from_bits(k ^ mask)
+}
+
+/// Inverse of mesh.blood `f64_ord_u64` (total_cmp order key).
+pub fn ord_u64_to_f64(k: u64) -> f64 {
+    let nk: u64 = k ^ 0xffff_ffff_ffff_ffff
+    let mask: u64 = (nk.to_i64() >> 63).to_u64() | (1 << 63)
+    std.f64.from_bits(k ^ mask)
+}
+
+// ============================================================================
+// Build items + node stack
+// ============================================================================
+
+@derive(Copy) pub struct BuildItem {
+    pub k: [u64; 3],
+    pub idx: u32,
+}
+
+@derive(Copy) pub struct BuildItem32 {
+    pub k: [u32; 3],
+    pub idx: u32,
+}
+
+/// Each internal level quarters the primitive count; u32 indices cap depth at 16,
+/// leaving up to three siblings pending — a 48-slot fixed stack suffices (sculta).
+pub struct NodeStack {
+    pub nodes: [u32; 48],
+    pub len: u64,
+}
+
+pub fn NodeStack.root() -> NodeStack {
+    .{ nodes: [0; 48], len: 1 }
+}
+
+pub fn NodeStack.push(mut s: NodeStack, node: u32) {
+    s.nodes[s.len] = node
+    s.len = s.len + 1
+}
+
+/// With no leaves, check for empty children only in selected lanes; push in ascending
+/// lane order to preserve depth-first visit order. Returns true when handled (internal).
+pub fn NodeStack.push_internal_children(mut s: NodeStack, node: BvhNode4, mask: u64) -> bool {
+    let all_zero: bool = node.count[0] == 0 && node.count[1] == 0 && node.count[2] == 0 && node.count[3] == 0
+    if !all_zero {
+        return false
+    }
+    for lane in 0..4 {
+        if (mask & (1 << lane)) != 0 && node.child[lane] != EMPTY_CHILD {
+            NodeStack.push(mut s, node.child[lane])
+        }
+    }
+    return true
+}
+
+pub fn NodeStack.pop(mut s: NodeStack) -> Option<u32> {
+    if s.len == 0 {
+        return .None
+    }
+    s.len = s.len - 1
+    return .Some(s.nodes[s.len])
+}
+
+// ============================================================================
+// Bvh4
+// ============================================================================
+
+/// Flat 4-wide SoA Bounding Volume Hierarchy over indexed primitives.
+pub struct Bvh4 {
+    pub nodes: Vec<BvhNode4>,
+    pub indices: Vec<u32>,
+    pub root_aabb: Aabb,
+    pub f32_dist_safe: bool,
+}
+
+pub fn Bvh4.empty() -> Bvh4 {
+    .{ nodes: Vec.new(), indices: Vec.new(), root_aabb: Aabb.empty(), f32_dist_safe: true }
+}
+
+pub fn Bvh4.is_empty(b: Bvh4) -> bool {
+    b.nodes.len() == 0
+}
+
+/// Override `root_aabb` (partial classification BVHs whose root box spans the solid).
+pub fn Bvh4.with_root_aabb(mut b: Bvh4, full_bounds: Aabb) -> Bvh4 {
+    if b.nodes.len() > 0 {
+        b.f32_dist_safe = b.f32_dist_safe && aabb_fits_f32(full_bounds)
+        b.root_aabb = full_bounds
+    }
+    return b.clone()
+}
+
+// ============================================================================
+// Build (D1: aabb_of/center_key_of callbacks -> upfront aabbs/ckeys slices)
+// ============================================================================
+
+/// Build a 4-wide Bvh4 over `len` primitives. `ckeys[i]` may be any positive scalar
+/// multiple of the centroid (e.g. `v0 + v1 + v2` or `min + max`).
+pub fn Bvh4.build(aabbs: Vec<Aabb>, ckeys: Vec<Vec3>) -> Bvh4 {
+    let len: u64 = aabbs.len()
+    if len == 0 {
+        return Bvh4.empty()
+    }
+    let asl: [Aabb] = aabbs.view_linear()
+    let nodes: Vec<BvhNode4> = Vec.new()
+    if len <= MAX_LEAF_SIZE {
+        let indices: Vec<u32> = Vec.new()
+        for i in 0..len {
+            indices.push(i.to_u32())
+        }
+        let node: BvhNode4 = BvhNode4.empty()
+        let union_bb: Aabb = Aabb.empty()
+        for lane in 0..len {
+            node.child[lane] = lane.to_u32()
+            node.count[lane] = 1
+            let bb: Aabb = aabbs[lane]
+            BvhNode4.set_bounds(mut node, lane, bb)
+            union_bb.min = Vec3.min(union_bb.min, bb.min)
+            union_bb.max = Vec3.max(union_bb.max, bb.max)
+        }
+        nodes.push(node)
+        let f32_dist_safe: bool = aabb_fits_f32(union_bb)
+        return .{ nodes: nodes, indices: indices, root_aabb: union_bb, f32_dist_safe: f32_dist_safe }
+    }
+    let items: Vec<BuildItem> = Vec.new()
+    for i in 0..len {
+        let c: Vec3 = ckeys[i]
+        let it: BuildItem = BuildItem { k: [f64_ord_u64(c.x), f64_ord_u64(c.y), f64_ord_u64(c.z)], idx: i.to_u32() }
+        items.push(it)
+    }
+    let (_, root_aabb): (u32, Aabb) = build_rec(mut nodes, mut items, 0, len, asl)
+    let indices: Vec<u32> = Vec.new()
+    for i in 0..len {
+        indices.push(items[i].idx)
+    }
+    let f32_dist_safe: bool = aabb_fits_f32(root_aabb)
+    return .{ nodes: nodes, indices: indices, root_aabb: root_aabb, f32_dist_safe: f32_dist_safe }
+}
+
+/// Recursive 4-lane build over item window `[lo, hi)`; appends nodes, returns
+/// (node_idx, union bounds). `build_rec` is only entered with `count > 4`.
+priv fn build_rec(mut nodes: Vec<BvhNode4>, mut items: Vec<BuildItem>, lo: u64, hi: u64, aabbs: [Aabb]) -> (u32, Aabb) {
+    let node_idx: u32 = nodes.len().to_u32()
+    nodes.push(BvhNode4.empty())
+    let count: u64 = hi - lo
+    let mid: u64 = partition_2way(mut items, lo, hi)
+    let lm: u64 = partition_2way(mut items, lo, mid)
+    let rm: u64 = partition_2way(mut items, mid, hi)
+    let ends: [u64; 4] = [lm, mid, rm, hi]
+    let node: BvhNode4 = BvhNode4.empty()
+    let union_bb: Aabb = Aabb.empty()
+    let lo_lane: u64 = lo
+    for lane in 0..4 {
+        let hi_lane: u64 = ends[lane]
+        let len: u64 = hi_lane - lo_lane
+        let child_bb: Aabb = Aabb.empty()
+        if len <= MAX_LEAF_SIZE {
+            node.child[lane] = lo_lane.to_u32()
+            node.count[lane] = len.to_u32()
+            child_bb = range_aabb(items, lo_lane, hi_lane, aabbs)
+        } else {
+            let (c_idx, c_bb): (u32, Aabb) = build_rec(mut nodes, mut items, lo_lane, hi_lane, aabbs)
+            node.child[lane] = c_idx
+            node.count[lane] = 0
+            child_bb = c_bb
+        }
+        lo_lane = hi_lane
+        BvhNode4.set_bounds(mut node, lane, child_bb)
+        union_bb.min = Vec3.min(union_bb.min, child_bb.min)
+        union_bb.max = Vec3.max(union_bb.max, child_bb.max)
+    }
+    nodes[node_idx.to_u64()] = node
+    return (node_idx, union_bb)
+}
+
+/// Union AABB of item window `[lo, hi)` (sculta `range_aabb`).
+priv fn range_aabb(items: Vec<BuildItem>, lo: u64, hi: u64, aabbs: [Aabb]) -> Aabb {
+    let bb: Aabb = Aabb.empty()
+    for i in lo..hi {
+        let tbb: Aabb = aabbs[items[i].idx.to_u64()]
+        bb.min = Vec3.min(bb.min, tbb.min)
+        bb.max = Vec3.max(bb.max, tbb.max)
+    }
+    return bb
+}
+
+/// Per-axis [min, max] of the f64 order keys in window `[lo, hi)` (sculta scalar path).
+priv fn item_bounds64(items: Vec<BuildItem>, lo: u64, hi: u64) -> [u64; 6] {
+    let first: BuildItem = items[lo]
+    let mn: [u64; 3] = [first.k[0], first.k[1], first.k[2]]
+    let mx: [u64; 3] = [first.k[0], first.k[1], first.k[2]]
+    for i in (lo + 1)..hi {
+        let k: [u64; 3] = items[i].k
+        for a in 0..3 {
+            if k[a] < mn[a] { mn[a] = k[a] }
+            if k[a] > mx[a] { mx[a] = k[a] }
+        }
+    }
+    return [mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]]
+}
+
+/// Strict total order on (k[axis], idx) — idx breaks every tie (sculta `less`).
+priv fn item_less64(a: BuildItem, b: BuildItem, axis: u64) -> bool {
+    a.k[axis] < b.k[axis] || (a.k[axis] == b.k[axis] && a.idx < b.idx)
+}
+
+priv fn item_swap64(mut items: Vec<BuildItem>, i: u64, j: u64) {
+    let t: BuildItem = items[i]
+    items[i] = items[j]
+    items[j] = t
+}
+
+priv fn item_cswap64(mut items: Vec<BuildItem>, a: u64, b: u64, axis: u64) {
+    if item_less64(items[b], items[a], axis) {
+        item_swap64(mut items, a, b)
+    }
+}
+
+/// Deterministic median-of-3 + Lomuto quickselect placing the mid-th key at `mid`
+/// (D4: same contract as `select_nth_unstable_by`; windows <= 8 fully insertion-sorted).
+priv fn select_window64(mut items: Vec<BuildItem>, lo0: u64, hi0: u64, mid: u64, axis: u64) {
+    let lo: u64 = lo0
+    let hi: u64 = hi0
+    while hi - lo > 8 {
+        let last: u64 = hi - 1
+        let m: u64 = lo + (hi - lo) / 2
+        item_cswap64(mut items, lo, m, axis)
+        item_cswap64(mut items, m, last, axis)
+        item_cswap64(mut items, lo, m, axis)
+        let pivot: BuildItem = items[m]
+        item_swap64(mut items, m, last)
+        let i: u64 = lo
+        for j in lo..last {
+            if item_less64(items[j], pivot, axis) {
+                item_swap64(mut items, i, j)
+                i = i + 1
+            }
+        }
+        item_swap64(mut items, i, last)
+        if mid < i {
+            hi = i
+        } else {
+            if mid > i {
+                lo = i + 1
+            } else {
+                return
+            }
+        }
+    }
+    insertion_sort_window64(mut items, lo, hi, axis)
+}
+
+priv fn insertion_sort_window64(mut items: Vec<BuildItem>, lo: u64, hi: u64, axis: u64) {
+    for i in (lo + 1)..hi {
+        let j: u64 = i
+        while j > lo && item_less64(items[j], items[j - 1], axis) {
+            item_swap64(mut items, j, j - 1)
+            j = j - 1
+        }
+    }
+}
+
+/// Widest-extent axis selection + 2-way partition of window `[lo, hi)`; returns mid.
+pub fn partition_2way(mut items: Vec<BuildItem>, lo: u64, hi: u64) -> u64 {
+    let bnds: [u64; 6] = item_bounds64(items, lo, hi)
+    let ex: f64 = ord_u64_to_f64(bnds[3]) - ord_u64_to_f64(bnds[0])
+    let ey: f64 = ord_u64_to_f64(bnds[4]) - ord_u64_to_f64(bnds[1])
+    let ez: f64 = ord_u64_to_f64(bnds[5]) - ord_u64_to_f64(bnds[2])
+    let axis: u64 = if ex >= ey && ex >= ez { 0 } else { if ey >= ez { 1 } else { 2 } }
+    let mid: u64 = lo + (hi - lo) / 2
+    select_window64(mut items, lo, hi, mid, axis)
+    return mid
+}
+
+// ============================================================================
+// f32-key build (build_f32) — compact 16-byte keys for order-independent queries
+// ============================================================================
+
+/// Build using compact f32 centroid keys, falling back to exact f64 keys when any
+/// centroid exceeds 1e30 or is non-finite (pre-checked; identical output to sculta's
+/// mid-loop bail-out).
+pub fn Bvh4.build_f32(aabbs: Vec<Aabb>, ckeys: Vec<Vec3>) -> Bvh4 {
+    let len: u64 = aabbs.len()
+    if len <= MAX_LEAF_SIZE {
+        return Bvh4.build(aabbs, ckeys)
+    }
+    let asl: [Aabb] = aabbs.view_linear()
+    for i in 0..len {
+        if !centroid_fits_f32(ckeys[i]) {
+            return Bvh4.build(aabbs, ckeys)
+        }
+    }
+    let items: Vec<BuildItem32> = Vec.new()
+    for i in 0..len {
+        let c: Vec3 = ckeys[i]
+        let it: BuildItem32 = BuildItem32 {
+            k: [f32_to_ord_u32(c.x.to_f32()), f32_to_ord_u32(c.y.to_f32()), f32_to_ord_u32(c.z.to_f32())],
+            idx: i.to_u32(),
+        }
+        items.push(it)
+    }
+    let nodes: Vec<BvhNode4> = Vec.new()
+    let (_, root_aabb): (u32, Aabb) = build_rec32(mut nodes, mut items, 0, len, asl)
+    let indices: Vec<u32> = Vec.new()
+    for i in 0..len {
+        indices.push(items[i].idx)
+    }
+    let f32_dist_safe: bool = aabb_fits_f32(root_aabb)
+    return .{ nodes: nodes, indices: indices, root_aabb: root_aabb, f32_dist_safe: f32_dist_safe }
+}
+
+/// Scalar min/max scan of the 3 key axes (sculta's NEON path is an optimisation only).
+pub fn item32_bounds(items: Vec<BuildItem32>, lo: u64, hi: u64) -> ([u32; 3], [u32; 3]) {
+    let first: BuildItem32 = items[lo]
+    let mn: [u32; 3] = first.k
+    let mx: [u32; 3] = first.k
+    for i in (lo + 1)..hi {
+        let k: [u32; 3] = items[i].k
+        for a in 0..3 {
+            if k[a] < mn[a] { mn[a] = k[a] }
+            if k[a] > mx[a] { mx[a] = k[a] }
+        }
+    }
+    return (mn, mx)
+}
+
+/// Composite strict-total-order key: (k[axis], idx) packed into u64 (sculta `key`).
+priv fn item_key32(it: BuildItem32, axis: u64) -> u64 {
+    return (it.k[axis].to_u64() << 32) | it.idx.to_u64()
+}
+
+priv fn item_less32(a: BuildItem32, b: BuildItem32, axis: u64) -> bool {
+    return item_key32(a, axis) < item_key32(b, axis)
+}
+
+priv fn item_swap32(mut items: Vec<BuildItem32>, i: u64, j: u64) {
+    let t: BuildItem32 = items[i]
+    items[i] = items[j]
+    items[j] = t
+}
+
+priv fn item_cswap32(mut items: Vec<BuildItem32>, a: u64, b: u64, axis: u64) {
+    if item_less32(items[b], items[a], axis) {
+        item_swap32(mut items, a, b)
+    }
+}
+
+priv fn select_window32(mut items: Vec<BuildItem32>, lo0: u64, hi0: u64, mid: u64, axis: u64) {
+    let lo: u64 = lo0
+    let hi: u64 = hi0
+    while hi - lo > 8 {
+        let last: u64 = hi - 1
+        let m: u64 = lo + (hi - lo) / 2
+        item_cswap32(mut items, lo, m, axis)
+        item_cswap32(mut items, m, last, axis)
+        item_cswap32(mut items, lo, m, axis)
+        let pivot: u64 = item_key32(items[m], axis)
+        item_swap32(mut items, m, last)
+        let i: u64 = lo
+        for j in lo..last {
+            if item_key32(items[j], axis) < pivot {
+                item_swap32(mut items, i, j)
+                i = i + 1
+            }
+        }
+        item_swap32(mut items, i, last)
+        if mid < i {
+            hi = i
+        } else {
+            if mid > i {
+                lo = i + 1
+            } else {
+                return
+            }
+        }
+    }
+    insertion_sort_window32(mut items, lo, hi, axis)
+}
+
+priv fn insertion_sort_window32(mut items: Vec<BuildItem32>, lo: u64, hi: u64, axis: u64) {
+    for i in (lo + 1)..hi {
+        let j: u64 = i
+        while j > lo && item_less32(items[j], items[j - 1], axis) {
+            item_swap32(mut items, j, j - 1)
+            j = j - 1
+        }
+    }
+}
+
+pub fn partition_2way32(mut items: Vec<BuildItem32>, lo: u64, hi: u64) -> u64 {
+    let (mn, mx): ([u32; 3], [u32; 3]) = item32_bounds(items, lo, hi)
+    let ex: f32 = ord_u32_to_f32(mx[0]) - ord_u32_to_f32(mn[0])
+    let ey: f32 = ord_u32_to_f32(mx[1]) - ord_u32_to_f32(mn[1])
+    let ez: f32 = ord_u32_to_f32(mx[2]) - ord_u32_to_f32(mn[2])
+    let axis: u64 = if ex >= ey && ex >= ez { 0 } else { if ey >= ez { 1 } else { 2 } }
+    let mid: u64 = lo + (hi - lo) / 2
+    select_window32(mut items, lo, hi, mid, axis)
+    return mid
+}
+
+priv fn build_rec32(mut nodes: Vec<BvhNode4>, mut items: Vec<BuildItem32>, lo: u64, hi: u64, aabbs: [Aabb]) -> (u32, Aabb) {
+    let node_idx: u32 = nodes.len().to_u32()
+    nodes.push(BvhNode4.empty())
+    let count: u64 = hi - lo
+    let mid: u64 = partition_2way32(mut items, lo, hi)
+    let lm: u64 = partition_2way32(mut items, lo, mid)
+    let rm: u64 = partition_2way32(mut items, mid, hi)
+    let ends: [u64; 4] = [lm, mid, rm, hi]
+    let node: BvhNode4 = BvhNode4.empty()
+    let union_bb: Aabb = Aabb.empty()
+    let lo_lane: u64 = lo
+    for lane in 0..4 {
+        let hi_lane: u64 = ends[lane]
+        let len: u64 = hi_lane - lo_lane
+        let child_bb: Aabb = Aabb.empty()
+        if len <= MAX_LEAF_SIZE {
+            node.child[lane] = lo_lane.to_u32()
+            node.count[lane] = len.to_u32()
+            child_bb = range_aabb32(items, lo_lane, hi_lane, aabbs)
+        } else {
+            let (c_idx, c_bb): (u32, Aabb) = build_rec32(mut nodes, mut items, lo_lane, hi_lane, aabbs)
+            node.child[lane] = c_idx
+            node.count[lane] = 0
+            child_bb = c_bb
+        }
+        lo_lane = hi_lane
+        BvhNode4.set_bounds(mut node, lane, child_bb)
+        union_bb.min = Vec3.min(union_bb.min, child_bb.min)
+        union_bb.max = Vec3.max(union_bb.max, child_bb.max)
+    }
+    nodes[node_idx.to_u64()] = node
+    return (node_idx, union_bb)
+}
+
+priv fn range_aabb32(items: Vec<BuildItem32>, lo: u64, hi: u64, aabbs: [Aabb]) -> Aabb {
+    let bb: Aabb = Aabb.empty()
+    for i in lo..hi {
+        let tbb: Aabb = aabbs[items[i].idx.to_u64()]
+        bb.min = Vec3.min(bb.min, tbb.min)
+        bb.max = Vec3.max(bb.max, tbb.max)
+    }
+    return bb
+}
+
+// ============================================================================
+// Parallel-shaped builds (D3: sequential; sculta guarantees bit-identity)
+// ============================================================================
+
+/// One root lane built into a standalone node vector (optionally prefixed with an
+/// empty root slot at index 0 for lane 0).
+priv fn build_root_lane(mut nodes: Vec<BvhNode4>, mut items: Vec<BuildItem>, lo: u64, hi: u64, reserve_root: bool, aabbs: [Aabb]) -> (u32, u32, Aabb) {
+    if reserve_root {
+        nodes.push(BvhNode4.empty())
+    }
+    let len: u64 = hi - lo
+    if len <= MAX_LEAF_SIZE {
+        return (lo.to_u32(), len.to_u32(), range_aabb(items, lo, hi, aabbs))
+    }
+    let (c_idx, c_bb): (u32, Aabb) = build_rec(mut nodes, mut items, lo, hi, aabbs)
+    return (c_idx, 0, c_bb)
+}
+
+priv fn build_root_lane32(mut nodes: Vec<BvhNode4>, mut items: Vec<BuildItem32>, lo: u64, hi: u64, reserve_root: bool, aabbs: [Aabb]) -> (u32, u32, Aabb) {
+    if reserve_root {
+        nodes.push(BvhNode4.empty())
+    }
+    let len: u64 = hi - lo
+    if len <= MAX_LEAF_SIZE {
+        return (lo.to_u32(), len.to_u32(), range_aabb32(items, lo, hi, aabbs))
+    }
+    let (c_idx, c_bb): (u32, Aabb) = build_rec32(mut nodes, mut items, lo, hi, aabbs)
+    return (c_idx, 0, c_bb)
+}
+
+/// Assemble root + offset-shifted lane node vectors into a Bvh4.
+priv fn finish_parallel_root(mut nodes: Vec<BvhNode4>, n1: Vec<BvhNode4>, n2: Vec<BvhNode4>, n3: Vec<BvhNode4>, lanes: [(u32, u32, Aabb); 4], move indices: Vec<u32>) -> Bvh4 {
+    let off1: u32 = nodes.len().to_u32()
+    let off2: u32 = off1 + n1.len().to_u32()
+    let off3: u32 = off2 + n2.len().to_u32()
+    let offs: [u32; 4] = [0, off1, off2, off3]
+    let root: BvhNode4 = BvhNode4.empty()
+    let root_aabb: Aabb = Aabb.empty()
+    for lane in 0..4 {
+        let (child, cnt, bb): (u32, u32, Aabb) = lanes[lane]
+        root.child[lane] = if cnt == 0 && child != EMPTY_CHILD { child + offs[lane] } else { child }
+        root.count[lane] = cnt
+        BvhNode4.set_bounds(mut root, lane, bb)
+        root_aabb.min = Vec3.min(root_aabb.min, bb.min)
+        root_aabb.max = Vec3.max(root_aabb.max, bb.max)
+    }
+    nodes[0] = root
+    shift_append(mut nodes, n1, off1)
+    shift_append(mut nodes, n2, off2)
+    shift_append(mut nodes, n3, off3)
+    let f32_dist_safe: bool = aabb_fits_f32(root_aabb)
+    let out: Bvh4 = .{ nodes: nodes, indices: indices, root_aabb: root_aabb, f32_dist_safe: f32_dist_safe }
+    nodes = Vec.new()
+    return out
+}
+
+priv fn shift_append(mut nodes: Vec<BvhNode4>, src: Vec<BvhNode4>, off: u32) {
+    for i in 0..src.len() {
+        let n: BvhNode4 = src[i]
+        for k in 0..4 {
+            if n.count[k] == 0 && n.child[k] != EMPTY_CHILD {
+                n.child[k] = n.child[k] + off
+            }
+        }
+        nodes.push(n)
+    }
+}
+
+/// Like `Bvh4.build`, splitting the 4 root lanes like sculta's worker-pool build
+/// (sequentially — output bit-identical, D3).
+pub fn Bvh4.build_parallel(aabbs: Vec<Aabb>, ckeys: Vec<Vec3>) -> Bvh4 {
+    let len: u64 = aabbs.len()
+    if len < 1024 {
+        return Bvh4.build(aabbs, ckeys)
+    }
+    let asl: [Aabb] = aabbs.view_linear()
+    let items: Vec<BuildItem> = Vec.new()
+    for i in 0..len {
+        let c: Vec3 = ckeys[i]
+        let it: BuildItem = BuildItem { k: [f64_ord_u64(c.x), f64_ord_u64(c.y), f64_ord_u64(c.z)], idx: i.to_u32() }
+        items.push(it)
+    }
+    let mid: u64 = partition_2way(mut items, 0, len)
+    let lm: u64 = partition_2way(mut items, 0, mid)
+    let rm: u64 = partition_2way(mut items, mid, len)
+    let n0: Vec<BvhNode4> = Vec.new()
+    let n1: Vec<BvhNode4> = Vec.new()
+    let n2: Vec<BvhNode4> = Vec.new()
+    let n3: Vec<BvhNode4> = Vec.new()
+    let l0: (u32, u32, Aabb) = build_root_lane(mut n0, mut items, 0, lm, true, asl)
+    let l1: (u32, u32, Aabb) = build_root_lane(mut n1, mut items, lm, mid, false, asl)
+    let l2: (u32, u32, Aabb) = build_root_lane(mut n2, mut items, mid, rm, false, asl)
+    let l3: (u32, u32, Aabb) = build_root_lane(mut n3, mut items, rm, len, false, asl)
+    let indices: Vec<u32> = Vec.new()
+    for i in 0..len {
+        indices.push(items[i].idx)
+    }
+    return finish_parallel_root(mut n0, n1, n2, n3, [l0, l1, l2, l3], move indices)
+}
+
+/// Parallel-shaped `build_f32` (D3: sequential; bit-identical).
+pub fn Bvh4.build_parallel_f32(aabbs: Vec<Aabb>, ckeys: Vec<Vec3>) -> Bvh4 {
+    let len: u64 = aabbs.len()
+    if len < 1024 {
+        return Bvh4.build_f32(aabbs, ckeys)
+    }
+    let asl: [Aabb] = aabbs.view_linear()
+    for i in 0..len {
+        if !centroid_fits_f32(ckeys[i]) {
+            return Bvh4.build_parallel(aabbs, ckeys)
+        }
+    }
+    let items: Vec<BuildItem32> = Vec.new()
+    for i in 0..len {
+        let c: Vec3 = ckeys[i]
+        let it: BuildItem32 = BuildItem32 {
+            k: [f32_to_ord_u32(c.x.to_f32()), f32_to_ord_u32(c.y.to_f32()), f32_to_ord_u32(c.z.to_f32())],
+            idx: i.to_u32(),
+        }
+        items.push(it)
+    }
+    let mid: u64 = partition_2way32(mut items, 0, len)
+    let lm: u64 = partition_2way32(mut items, 0, mid)
+    let rm: u64 = partition_2way32(mut items, mid, len)
+    let n0: Vec<BvhNode4> = Vec.new()
+    let n1: Vec<BvhNode4> = Vec.new()
+    let n2: Vec<BvhNode4> = Vec.new()
+    let n3: Vec<BvhNode4> = Vec.new()
+    let l0: (u32, u32, Aabb) = build_root_lane32(mut n0, mut items, 0, lm, true, asl)
+    let l1: (u32, u32, Aabb) = build_root_lane32(mut n1, mut items, lm, mid, false, asl)
+    let l2: (u32, u32, Aabb) = build_root_lane32(mut n2, mut items, mid, rm, false, asl)
+    let l3: (u32, u32, Aabb) = build_root_lane32(mut n3, mut items, rm, len, false, asl)
+    let indices: Vec<u32> = Vec.new()
+    for i in 0..len {
+        indices.push(items[i].idx)
+    }
+    return finish_parallel_root(mut n0, n1, n2, n3, [l0, l1, l2, l3], move indices)
+}
+
+/// Pre-split root partition state for overlapping two Bvh4 builds (D3: sequential).
+pub struct BvhSplitPrep {
+    pub items: Vec<BuildItem>,
+    pub mid: u64,
+}
+
+/// Top-level 2-way split; `None` when `len <= MAX_LEAF_SIZE`.
+pub fn Bvh4.prep_split(ckeys: Vec<Vec3>) -> Option<BvhSplitPrep> {
+    let len: u64 = ckeys.len()
+    if len <= MAX_LEAF_SIZE {
+        return .None
+    }
+    let items: Vec<BuildItem> = Vec.new()
+    for i in 0..len {
+        let c: Vec3 = ckeys[i]
+        let it: BuildItem = BuildItem { k: [f64_ord_u64(c.x), f64_ord_u64(c.y), f64_ord_u64(c.z)], idx: i.to_u32() }
+        items.push(it)
+    }
+    let mid: u64 = partition_2way(mut items, 0, len)
+    return .Some(BvhSplitPrep { items: items, mid: mid })
+}
+
+/// One half (2 root lanes) of a BvhSplitPrep into a contiguous node vector.
+priv fn build_lane(mut nodes: Vec<BvhNode4>, mut items: Vec<BuildItem>, lo: u64, hi: u64, aabbs: [Aabb]) -> (u32, u32, Aabb) {
+    let len: u64 = hi - lo
+    if len <= MAX_LEAF_SIZE {
+        return (lo.to_u32(), len.to_u32(), range_aabb(items, lo, hi, aabbs))
+    }
+    let (c_idx, c_bb): (u32, Aabb) = build_rec(mut nodes, mut items, lo, hi, aabbs)
+    return (c_idx, 0, c_bb)
+}
+
+priv fn build_half_lanes(mut nodes: Vec<BvhNode4>, mut items: Vec<BuildItem>, lo: u64, hi: u64, aabbs: [Aabb]) -> [(u32, u32, Aabb); 2] {
+    let m: u64 = partition_2way(mut items, lo, hi)
+    let l0: (u32, u32, Aabb) = build_lane(mut nodes, mut items, lo, m, aabbs)
+    let l1: (u32, u32, Aabb) = build_lane(mut nodes, mut items, m, hi, aabbs)
+    return [l0, l1]
+}
+
+/// Assemble two half-lane builds, bit-identical to `Bvh4.build` (D3: sequential).
+priv fn finish_two_halves(mut left_nodes: Vec<BvhNode4>, left_lanes: [(u32, u32, Aabb); 2], right_nodes: Vec<BvhNode4>, right_lanes: [(u32, u32, Aabb); 2], items: Vec<BuildItem>) -> Bvh4 {
+    let off: u32 = left_nodes.len().to_u32()
+    let offs: [u32; 4] = [0, 0, off, off]
+    let lanes: [(u32, u32, Aabb); 4] = [left_lanes[0], left_lanes[1], right_lanes[0], right_lanes[1]]
+    let root: BvhNode4 = BvhNode4.empty()
+    let root_aabb: Aabb = Aabb.empty()
+    for lane in 0..4 {
+        let (child, cnt, bb): (u32, u32, Aabb) = lanes[lane]
+        root.child[lane] = if cnt == 0 && child != EMPTY_CHILD { child + offs[lane] } else { child }
+        root.count[lane] = cnt
+        BvhNode4.set_bounds(mut root, lane, bb)
+        root_aabb.min = Vec3.min(root_aabb.min, bb.min)
+        root_aabb.max = Vec3.max(root_aabb.max, bb.max)
+    }
+    left_nodes[0] = root
+    shift_append(mut left_nodes, right_nodes, off)
+    let indices: Vec<u32> = Vec.new()
+    for i in 0..items.len() {
+        indices.push(items[i].idx)
+    }
+    let f32_dist_safe: bool = aabb_fits_f32(root_aabb)
+    let out: Bvh4 = .{ nodes: left_nodes, indices: indices, root_aabb: root_aabb, f32_dist_safe: f32_dist_safe }
+    left_nodes = Vec.new()
+    return out
+}
+
+/// Build two independent Bvh4 trees from pre-splits, bit-identical to `Bvh4.build`.
+pub fn Bvh4.build_pair_from_splits(mut prep_a: BvhSplitPrep, aabbs_a: Vec<Aabb>, mut prep_b: BvhSplitPrep, aabbs_b: Vec<Aabb>) -> (Bvh4, Bvh4) {
+    let asl_a: [Aabb] = aabbs_a.view_linear()
+    let asl_b: [Aabb] = aabbs_b.view_linear()
+    let mid_a: u64 = prep_a.mid
+    let len_a: u64 = prep_a.items.len()
+    let mid_b: u64 = prep_b.mid
+    let len_b: u64 = prep_b.items.len()
+    let nodes_al: Vec<BvhNode4> = Vec.new()
+    nodes_al.push(BvhNode4.empty())
+    let lanes_al: [(u32, u32, Aabb); 2] = build_half_lanes(mut nodes_al, mut prep_a.items, 0, mid_a, asl_a)
+    let nodes_ar: Vec<BvhNode4> = Vec.new()
+    let lanes_ar: [(u32, u32, Aabb); 2] = build_half_lanes(mut nodes_ar, mut prep_a.items, mid_a, len_a, asl_a)
+    let bvh_a: Bvh4 = finish_two_halves(mut nodes_al, lanes_al, nodes_ar, lanes_ar, prep_a.items)
+    let nodes_bl: Vec<BvhNode4> = Vec.new()
+    nodes_bl.push(BvhNode4.empty())
+    let lanes_bl: [(u32, u32, Aabb); 2] = build_half_lanes(mut nodes_bl, mut prep_b.items, 0, mid_b, asl_b)
+    let nodes_br: Vec<BvhNode4> = Vec.new()
+    let lanes_br: [(u32, u32, Aabb); 2] = build_half_lanes(mut nodes_br, mut prep_b.items, mid_b, len_b, asl_b)
+    let bvh_b: Bvh4 = finish_two_halves(mut nodes_bl, lanes_bl, nodes_br, lanes_br, prep_b.items)
+    return (bvh_a, bvh_b)
+}
+
+// ============================================================================
+// SIMD bounds helpers (std.simd.f32x4 — G-08)
+// ============================================================================
+
+priv fn load_node_bounds(node: BvhNode4) -> [simd<f32, 4>; 6] {
+    return [
+        std.simd.f32x4.load_slice(node.min_x, 0),
+        std.simd.f32x4.load_slice(node.max_x, 0),
+        std.simd.f32x4.load_slice(node.min_y, 0),
+        std.simd.f32x4.load_slice(node.max_y, 0),
+        std.simd.f32x4.load_slice(node.min_z, 0),
+        std.simd.f32x4.load_slice(node.max_z, 0),
+    ]
+}
+
+priv fn pad_node_bounds(b: [simd<f32, 4>; 6], eps_v: simd<f32, 4>) -> [simd<f32, 4>; 6] {
+    return [b[0] - eps_v, b[1] + eps_v, b[2] - eps_v, b[3] + eps_v, b[4] - eps_v, b[5] + eps_v]
+}
+
+priv fn splat_lane(node: BvhNode4, lane: u64) -> [simd<f32, 4>; 6] {
+    return [
+        std.simd.f32x4.splat(node.min_x[lane]),
+        std.simd.f32x4.splat(node.max_x[lane]),
+        std.simd.f32x4.splat(node.min_y[lane]),
+        std.simd.f32x4.splat(node.max_y[lane]),
+        std.simd.f32x4.splat(node.min_z[lane]),
+        std.simd.f32x4.splat(node.max_z[lane]),
+    ]
+}
+
+priv fn padded_lane_fast(node: BvhNode4, lane: u64, eps_safe: f32) -> [simd<f32, 4>; 6] {
+    return [
+        std.simd.f32x4.splat(node.min_x[lane] - eps_safe),
+        std.simd.f32x4.splat(node.max_x[lane] + eps_safe),
+        std.simd.f32x4.splat(node.min_y[lane] - eps_safe),
+        std.simd.f32x4.splat(node.max_y[lane] + eps_safe),
+        std.simd.f32x4.splat(node.min_z[lane] - eps_safe),
+        std.simd.f32x4.splat(node.max_z[lane] + eps_safe),
+    ]
+}
+
+priv fn padded_lane(node: BvhNode4, lane: u64, eps_up: f32) -> [simd<f32, 4>; 6] {
+    return [
+        std.simd.f32x4.splat(f32_pad_down(node.min_x[lane], eps_up)),
+        std.simd.f32x4.splat(f32_pad_up(node.max_x[lane], eps_up)),
+        std.simd.f32x4.splat(f32_pad_down(node.min_y[lane], eps_up)),
+        std.simd.f32x4.splat(f32_pad_up(node.max_y[lane], eps_up)),
+        std.simd.f32x4.splat(f32_pad_down(node.min_z[lane], eps_up)),
+        std.simd.f32x4.splat(f32_pad_up(node.max_z[lane], eps_up)),
+    ]
+}
+
+priv fn bounds_overlap_mask(b: [simd<f32, 4>; 6], q: [simd<f32, 4>; 6]) -> u64 {
+    let m: simd<bool, 4> = (b[1] >= q[0]) & (q[1] >= b[0]) & (b[3] >= q[2]) & (q[3] >= b[2]) & (b[5] >= q[4]) & (q[5] >= b[4])
+    return m.bitmask().to_u64()
+}
+
+// ============================================================================
+// AABB overlap query (D1: collector)
+// ============================================================================
+
+/// Collect candidate primitive indices whose leaf lane AABB overlaps `query` padded
+/// by `eps` (sculta `query_aabb` == `for_each_aabb_overlap` + extend), in visit order.
+pub fn Bvh4.query_aabb(b: Bvh4, query: Aabb, eps: f64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    if b.nodes.len() == 0 || !Aabb.is_valid(query) || eps.is_nan() {
+        return out
+    }
+    let qmin: Vec3 = Vec3.sub(query.min, Vec3.splat(eps))
+    let qmax: Vec3 = Vec3.add(query.max, Vec3.splat(eps))
+    if qmin.x > qmax.x || qmin.y > qmax.y || qmin.z > qmax.z {
+        return out
+    }
+    let rb: Aabb = b.root_aabb
+    if rb.max.x < qmin.x || rb.min.x > qmax.x || rb.max.y < qmin.y || rb.min.y > qmax.y || rb.max.z < qmin.z || rb.min.z > qmax.z {
+        return out
+    }
+    let qmin_x: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(qmin.x))
+    let qmax_x: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(qmax.x))
+    let qmin_y: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(qmin.y))
+    let qmax_y: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(qmax.y))
+    let qmin_z: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(qmin.z))
+    let qmax_z: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(qmax.z))
+    let stack: NodeStack = NodeStack.root()
+    loop {
+        let top: Option<u32> = NodeStack.pop(mut stack)
+        match top {
+            .Some(ni) => {
+                let node: BvhNode4 = b.nodes[ni.to_u64()]
+                let hit: simd<bool, 4> = (std.simd.f32x4.load_slice(node.max_x, 0) >= qmin_x) & (qmax_x >= std.simd.f32x4.load_slice(node.min_x, 0)) & (std.simd.f32x4.load_slice(node.max_y, 0) >= qmin_y) & (qmax_y >= std.simd.f32x4.load_slice(node.min_y, 0)) & (std.simd.f32x4.load_slice(node.max_z, 0) >= qmin_z) & (qmax_z >= std.simd.f32x4.load_slice(node.min_z, 0))
+                let mask: u64 = hit.bitmask().to_u64()
+                if mask == 0 || NodeStack.push_internal_children(mut stack, node, mask) {
+                    continue
+                }
+                while mask != 0 {
+                    let lane: u64 = std.u64.trailing_zeros(mask)
+                    mask = mask & (mask - 1)
+                    let c: u32 = node.child[lane]
+                    if c == EMPTY_CHILD {
+                        continue
+                    }
+                    let cnt: u32 = node.count[lane]
+                    if cnt > 0 {
+                        let s: u64 = c.to_u64()
+                        for v in b.indices[s..s + cnt.to_u64()] {
+                            out.push(v)
+                        }
+                    } else {
+                        NodeStack.push(mut stack, c)
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    return out
+}
+
+// ============================================================================
+// Self-overlap (D1: collectors; D3: budgeted/parallel variants sequential)
+// ============================================================================
+
+/// Pair sink threaded through the overlap walks (budget + early-abort state).
+pub struct OverlapSink {
+    pub out: Vec<(u32, u32)>,
+    pub used: u64,
+    pub over: bool,
+}
+
+/// Emit one pair; false aborts the walk (sculta `visit_pair` returns false / budget).
+priv fn so_emit(mut sink: OverlapSink, i: u32, j: u32, pair_budget: u64) -> bool {
+    sink.used = sink.used + 1
+    if sink.used > pair_budget {
+        sink.over = true
+        return false
+    }
+    sink.out.push((i, j))
+    return true
+}
+
+/// Conservative f32 padding `eps_safe` with `x + eps_safe >= x + eps` for every finite
+/// node bound; `None` when bounds exceed 1e30 or eps is too large (falls back to the
+/// exact ULP-stepped padding path).
+pub fn Bvh4.simd_pad_eps(b: Bvh4, eps: f64) -> Option<f32> {
+    if !b.f32_dist_safe || eps > 1e30 {
+        return .None
+    }
+    let rb: Aabb = b.root_aabb
+    let max_abs: f64 = rb.min.x.abs().max(rb.min.y.abs()).max(rb.min.z.abs()).max(rb.max.x.abs()).max(rb.max.y.abs()).max(rb.max.z.abs())
+    if !max_abs.is_finite() || max_abs > 1e30 {
+        return .None
+    }
+    let bound: f64 = max_abs + eps
+    let ulp_margin: f64 = 2.0 * bound * std.f32.EPSILON.to_f64() + std.f32.MIN_POSITIVE.to_f64() * 2.0
+    let eps_safe: f32 = f64_to_f32_up(eps + ulp_margin)
+    if eps_safe.is_finite() {
+        return .Some(eps_safe)
+    }
+    return .None
+}
+
+/// Every unordered pair (i, j) of distinct primitives whose leaf lane AABBs overlap
+/// when padded by `eps`, without duplicates (sculta `for_each_self_overlap`).
+pub fn Bvh4.self_overlap_pairs(b: Bvh4, eps: f64) -> Vec<(u32, u32)> {
+    let sink: OverlapSink = OverlapSink { out: Vec.new(), used: 0, over: false }
+    let pairs: Vec<(u32, u32)> = b.self_overlap_pairs_budgeted(eps, std.u64.MAX).0
+    return pairs
+}
+
+/// Budgeted self-overlap (sculta `for_each_self_overlap_budgeted`; D3: the parallel
+/// variant collapses here too). Returns (pairs, budget_exceeded).
+pub fn Bvh4.self_overlap_pairs_budgeted(b: Bvh4, eps: f64, pair_budget: u64) -> (Vec<(u32, u32)>, bool) {
+    let sink: OverlapSink = OverlapSink { out: Vec.new(), used: 0, over: false }
+    if b.nodes.len() == 0 || eps.is_nan() || eps < 0.0 || !Aabb.is_valid(b.root_aabb) {
+        return (sink.out, false)
+    }
+    let pad: Option<f32> = b.simd_pad_eps(eps)
+    match pad {
+        .Some(eps_safe) => {
+            so_walk_fast(b, 0, eps_safe, mut sink, pair_budget)
+        }
+        .None => {
+            let eps_up: f32 = f64_to_f32_up(eps)
+            so_walk_exact(b, 0, eps_up, mut sink, pair_budget)
+        }
+    }
+    return (sink.out, sink.over)
+}
+
+/// Fast-path walk from node `ni` (SIMD splatted padding).
+priv fn so_walk_fast(b: Bvh4, ni: u32, eps_safe: f32, mut sink: OverlapSink, pair_budget: u64) -> bool {
+    let node: BvhNode4 = b.nodes[ni.to_u64()]
+    // Precompute all 3 cross-lane overlap masks while `nb_pad` is live.
+    let nb: [simd<f32, 4>; 6] = load_node_bounds(node)
+    let nb_pad: [simd<f32, 4>; 6] = pad_node_bounds(nb, std.simd.f32x4.splat(eps_safe))
+    let cross: [u64; 4] = [0, 0, 0, 0]
+    for a in 0..4 {
+        if node.child[a] != EMPTY_CHILD {
+            let qa_raw: [simd<f32, 4>; 6] = splat_lane(node, a)
+            cross[a] = bounds_overlap_mask(nb_pad, qa_raw) & (15 << (a + 1))
+        }
+    }
+    for a in 0..4 {
+        let ca: u32 = node.child[a]
+        if ca == EMPTY_CHILD {
+            continue
+        }
+        let cnt_a: u32 = node.count[a]
+        if cnt_a > 0 {
+            let s: u64 = ca.to_u64()
+            let e: u64 = s + cnt_a.to_u64()
+            for i in s..e {
+                for j in (i + 1)..e {
+                    if !so_emit(mut sink, b.indices[i], b.indices[j], pair_budget) {
+                        return false
+                    }
+                }
+            }
+        } else if !so_walk_fast(b, ca, eps_safe, mut sink, pair_budget) {
+            return false
+        }
+        if a == 3 {
+            break
+        }
+        let mask: u64 = cross[a]
+        while mask != 0 {
+            let bb_lane: u64 = std.u64.trailing_zeros(mask)
+            mask = mask & (mask - 1)
+            let cb: u32 = node.child[bb_lane]
+            if cb == EMPTY_CHILD {
+                continue
+            }
+            let cnt_b: u32 = node.count[bb_lane]
+            if !dispatch_pair_fast(b, node, a, ca, cnt_a, node, bb_lane, cb, cnt_b, eps_safe, mut sink, pair_budget) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/// Exact-ULP walk from node `ni` (fallback when `simd_pad_eps` is None).
+priv fn so_walk_exact(b: Bvh4, ni: u32, eps_up: f32, mut sink: OverlapSink, pair_budget: u64) -> bool {
+    let node: BvhNode4 = b.nodes[ni.to_u64()]
+    let nb: [simd<f32, 4>; 6] = load_node_bounds(node)
+    for a in 0..4 {
+        let ca: u32 = node.child[a]
+        if ca == EMPTY_CHILD {
+            continue
+        }
+        let cnt_a: u32 = node.count[a]
+        if cnt_a > 0 {
+            let s: u64 = ca.to_u64()
+            let e: u64 = s + cnt_a.to_u64()
+            for i in s..e {
+                for j in (i + 1)..e {
+                    if !so_emit(mut sink, b.indices[i], b.indices[j], pair_budget) {
+                        return false
+                    }
+                }
+            }
+        } else if !so_walk_exact(b, ca, eps_up, mut sink, pair_budget) {
+            return false
+        }
+        if a == 3 {
+            break
+        }
+        let qa: [simd<f32, 4>; 6] = padded_lane(node, a, eps_up)
+        let mask: u64 = bounds_overlap_mask(nb, qa) & (15 << (a + 1))
+        while mask != 0 {
+            let bb_lane: u64 = std.u64.trailing_zeros(mask)
+            mask = mask & (mask - 1)
+            let cb: u32 = node.child[bb_lane]
+            if cb == EMPTY_CHILD {
+                continue
+            }
+            let cnt_b: u32 = node.count[bb_lane]
+            if !dispatch_pair_exact(b, ca, cnt_a, qa, node, bb_lane, cb, cnt_b, eps_up, mut sink, pair_budget) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+priv fn dispatch_pair_fast(b: Bvh4, node_a: BvhNode4, lane_a: u64, ca: u32, cnt_a: u32, node_b: BvhNode4, lane_b: u64, cb: u32, cnt_b: u32, eps_safe: f32, mut sink: OverlapSink, pair_budget: u64) -> bool {
+    if cnt_a > 0 && cnt_b > 0 {
+        let sa: u64 = ca.to_u64()
+        let ea: u64 = sa + cnt_a.to_u64()
+        let sb: u64 = cb.to_u64()
+        let eb: u64 = sb + cnt_b.to_u64()
+        for i in sa..ea {
+            for j in sb..eb {
+                if !so_emit(mut sink, b.indices[i], b.indices[j], pair_budget) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    if cnt_a > 0 {
+        let qa: [simd<f32, 4>; 6] = padded_lane_fast(node_a, lane_a, eps_safe)
+        return leaf_vs_node_fast(b, ca, cnt_a, qa, cb, mut sink, pair_budget)
+    }
+    if cnt_b > 0 {
+        let qb: [simd<f32, 4>; 6] = padded_lane_fast(node_b, lane_b, eps_safe)
+        return leaf_vs_node_fast(b, cb, cnt_b, qb, ca, mut sink, pair_budget)
+    }
+    return pair_overlap_nodes_fast(b, ca, cb, eps_safe, mut sink, pair_budget)
+}
+
+priv fn dispatch_pair_exact(b: Bvh4, ca: u32, cnt_a: u32, qa: [simd<f32, 4>; 6], node_b: BvhNode4, lane_b: u64, cb: u32, cnt_b: u32, eps_up: f32, mut sink: OverlapSink, pair_budget: u64) -> bool {
+    if cnt_a > 0 && cnt_b > 0 {
+        let sa: u64 = ca.to_u64()
+        let ea: u64 = sa + cnt_a.to_u64()
+        let sb: u64 = cb.to_u64()
+        let eb: u64 = sb + cnt_b.to_u64()
+        for i in sa..ea {
+            for j in sb..eb {
+                if !so_emit(mut sink, b.indices[i], b.indices[j], pair_budget) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    if cnt_a > 0 {
+        return leaf_vs_node_fast(b, ca, cnt_a, qa, cb, mut sink, pair_budget)
+    }
+    if cnt_b > 0 {
+        let qb: [simd<f32, 4>; 6] = padded_lane(node_b, lane_b, eps_up)
+        return leaf_vs_node_fast(b, cb, cnt_b, qb, ca, mut sink, pair_budget)
+    }
+    return pair_overlap_nodes_exact(b, ca, cb, eps_up, mut sink, pair_budget)
+}
+
+/// Leaf slice `[s, s + cnt)` vs node `nb` under padded query bounds `q`.
+priv fn leaf_vs_node_fast(b: Bvh4, s0: u32, cnt0: u32, q: [simd<f32, 4>; 6], nb: u32, mut sink: OverlapSink, pair_budget: u64) -> bool {
+    let stack: NodeStack = NodeStack.root()
+    stack.nodes[0] = nb
+    stack.len = 1
+    loop {
+        let top: Option<u32> = NodeStack.pop(mut stack)
+        match top {
+            .Some(ni) => {
+                let node: BvhNode4 = b.nodes[ni.to_u64()]
+                let mask: u64 = bounds_overlap_mask(load_node_bounds(node), q)
+                if mask == 0 || NodeStack.push_internal_children(mut stack, node, mask) {
+                    continue
+                }
+                while mask != 0 {
+                    let bb_lane: u64 = std.u64.trailing_zeros(mask)
+                    mask = mask & (mask - 1)
+                    let cb: u32 = node.child[bb_lane]
+                    if cb == EMPTY_CHILD {
+                        continue
+                    }
+                    let cnt_b: u32 = node.count[bb_lane]
+                    if cnt_b > 0 {
+                        let sb: u64 = cb.to_u64()
+                        let eb: u64 = sb + cnt_b.to_u64()
+                        let sa: u64 = s0.to_u64()
+                        let ea: u64 = sa + cnt0.to_u64()
+                        for i in sa..ea {
+                            for j in sb..eb {
+                                if !so_emit(mut sink, b.indices[i], b.indices[j], pair_budget) {
+                                    return false
+                                }
+                            }
+                        }
+                    } else {
+                        NodeStack.push(mut stack, cb)
+                    }
+                }
+            }
+            .None => break
+        }
+    }
+    return true
+}
+
+priv fn pair_overlap_nodes_fast(b: Bvh4, na: u32, nb: u32, eps_safe: f32, mut sink: OverlapSink, pair_budget: u64) -> bool {
+    let node_a: BvhNode4 = b.nodes[na.to_u64()]
+    let node_b: BvhNode4 = b.nodes[nb.to_u64()]
+    // Compute all four 4-bit overlap masks up front.
+    let bb_pad: [simd<f32, 4>; 6] = pad_node_bounds(load_node_bounds(node_b), std.simd.f32x4.splat(eps_safe))
+    let masks: [u64; 4] = [0, 0, 0, 0]
+    for a in 0..4 {
+        if node_a.child[a] != EMPTY_CHILD {
+            let qa_raw: [simd<f32, 4>; 6] = splat_lane(node_a, a)
+            masks[a] = bounds_overlap_mask(bb_pad, qa_raw)
+        }
+    }
+    for a in 0..4 {
+        let mask: u64 = masks[a]
+        if mask == 0 {
+            continue
+        }
+        let ca: u32 = node_a.child[a]
+        let cnt_a: u32 = node_a.count[a]
+        while mask != 0 {
+            let bb_lane: u64 = std.u64.trailing_zeros(mask)
+            mask = mask & (mask - 1)
+            let cb: u32 = node_b.child[bb_lane]
+            if cb == EMPTY_CHILD {
+                continue
+            }
+            let cnt_b: u32 = node_b.count[bb_lane]
+            if !dispatch_pair_fast(b, node_a, a, ca, cnt_a, node_b, bb_lane, cb, cnt_b, eps_safe, mut sink, pair_budget) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+priv fn pair_overlap_nodes_exact(b: Bvh4, na: u32, nb: u32, eps_up: f32, mut sink: OverlapSink, pair_budget: u64) -> bool {
+    let node_a: BvhNode4 = b.nodes[na.to_u64()]
+    let node_b: BvhNode4 = b.nodes[nb.to_u64()]
+    let bb: [simd<f32, 4>; 6] = load_node_bounds(node_b)
+    for a in 0..4 {
+        let ca: u32 = node_a.child[a]
+        if ca == EMPTY_CHILD {
+            continue
+        }
+        let cnt_a: u32 = node_a.count[a]
+        let qa: [simd<f32, 4>; 6] = padded_lane(node_a, a, eps_up)
+        let mask: u64 = bounds_overlap_mask(bb, qa)
+        while mask != 0 {
+            let bb_lane: u64 = std.u64.trailing_zeros(mask)
+            mask = mask & (mask - 1)
+            let cb: u32 = node_b.child[bb_lane]
+            if cb == EMPTY_CHILD {
+                continue
+            }
+            let cnt_b: u32 = node_b.count[bb_lane]
+            if !dispatch_pair_exact(b, ca, cnt_a, qa, node_b, bb_lane, cb, cnt_b, eps_up, mut sink, pair_budget) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/// Exact-ULP self-overlap pairs from node `ni` (test 17 parity golden entry point).
+pub fn Bvh4.self_overlap_node_pairs(b: Bvh4, ni: u32, eps_up: f32) -> Vec<(u32, u32)> {
+    let sink: OverlapSink = OverlapSink { out: Vec.new(), used: 0, over: false }
+    so_walk_exact(b, ni, eps_up, mut sink, std.u64.MAX)
+    return sink.out
+}
+
+/// Fast-path (SIMD padded) self-overlap pairs from node `ni` (test 17 golden).
+pub fn Bvh4.self_overlap_node_fast_pairs(b: Bvh4, ni: u32, eps_safe: f32) -> Vec<(u32, u32)> {
+    let sink: OverlapSink = OverlapSink { out: Vec.new(), used: 0, over: false }
+    so_walk_fast(b, ni, eps_safe, mut sink, std.u64.MAX)
+    return sink.out
+}
+
+// ============================================================================
+// Leaf-pair self-overlap (walks the BVH against itself; #823 parity)
+// ============================================================================
+
+@derive(Copy) pub struct LaneBox {
+    pub min_x: f32,
+    pub max_x: f32,
+    pub min_y: f32,
+    pub max_y: f32,
+    pub min_z: f32,
+    pub max_z: f32,
+    pub child: u32,
+    pub count: u32,
+}
+
+priv enum OverlapTask {
+    Same { ni: u32 },
+    Pair { a: LaneBox, b: LaneBox },
+}
+
+priv fn load_lane(node: BvhNode4, lane: u64) -> LaneBox {
+    .{
+        min_x: node.min_x[lane],
+        max_x: node.max_x[lane],
+        min_y: node.min_y[lane],
+        max_y: node.max_y[lane],
+        min_z: node.min_z[lane],
+        max_z: node.max_z[lane],
+        child: node.child[lane],
+        count: node.count[lane],
+    }
+}
+
+priv fn lane_overlap_mask(a: LaneBox, node_b: BvhNode4, eps: f64) -> u64 {
+    let qmin_x: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(a.min_x.to_f64() - eps))
+    let qmax_x: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(a.max_x.to_f64() + eps))
+    let qmin_y: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(a.min_y.to_f64() - eps))
+    let qmax_y: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(a.max_y.to_f64() + eps))
+    let qmin_z: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(a.min_z.to_f64() - eps))
+    let qmax_z: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(a.max_z.to_f64() + eps))
+    let m: simd<bool, 4> = (std.simd.f32x4.load_slice(node_b.max_x, 0) >= qmin_x) & (qmax_x >= std.simd.f32x4.load_slice(node_b.min_x, 0)) & (std.simd.f32x4.load_slice(node_b.max_y, 0) >= qmin_y) & (qmax_y >= std.simd.f32x4.load_slice(node_b.min_y, 0)) & (std.simd.f32x4.load_slice(node_b.max_z, 0) >= qmin_z) & (qmax_z >= std.simd.f32x4.load_slice(node_b.min_z, 0))
+    return m.bitmask().to_u64()
+}
+
+/// Every unordered pair of overlapping leaf slices (padded by `eps`) visited exactly
+/// once; entries are (leaf_a, leaf_b, same_leaf), in sculta's visit order (D1).
+pub fn Bvh4.self_overlap_leaf_pairs(b: Bvh4, eps: f64) -> Vec<(Vec<u32>, Vec<u32>, bool)> {
+    let out: Vec<(Vec<u32>, Vec<u32>, bool)> = Vec.new()
+    if b.nodes.len() == 0 || eps.is_nan() {
+        return out
+    }
+    let stack: Vec<OverlapTask> = Vec.new()
+    stack.push(OverlapTask.Same { ni: 0 })
+    while stack.len() > 0 {
+        let task: OverlapTask = Vec.pop(mut stack) ?? OverlapTask.Same { ni: 0 }
+        match task {
+            OverlapTask.Same { ni } => {
+                let node: BvhNode4 = b.nodes[ni.to_u64()]
+                for a in 0..4 {
+                    if node.child[a] == EMPTY_CHILD {
+                        continue
+                    }
+                    let la: LaneBox = load_lane(node, a)
+                    if la.count > 0 {
+                        let s: u64 = la.child.to_u64()
+                        let e: u64 = s + la.count.to_u64()
+                        let sa: Vec<u32> = Vec.new()
+                        for v in b.indices[s..e] {
+                            sa.push(v)
+                        }
+                        let sb: Vec<u32> = Vec.new()
+                        for v in b.indices[s..e] {
+                            sb.push(v)
+                        }
+                        out.push((sa, sb, true))
+                    } else {
+                        stack.push(OverlapTask.Same { ni: la.child })
+                    }
+                    let low_mask: u64 = (1 << (a + 1)) - 1
+                    let mask: u64 = lane_overlap_mask(la, node, eps) & (low_mask ^ 0xffff_ffff_ffff_ffff)
+                    while mask != 0 {
+                        let bb_lane: u64 = std.u64.trailing_zeros(mask)
+                        mask = mask & (mask - 1)
+                        if node.child[bb_lane] != EMPTY_CHILD {
+                            stack.push(OverlapTask.Pair { a: la, b: load_lane(node, bb_lane) })
+                        }
+                    }
+                }
+            }
+            OverlapTask.Pair { a, b: lb } => {
+                if a.count > 0 && lb.count > 0 {
+                    let sa: u64 = a.child.to_u64()
+                    let ea: u64 = sa + a.count.to_u64()
+                    let sb: u64 = lb.child.to_u64()
+                    let eb: u64 = sb + lb.count.to_u64()
+                    let va: Vec<u32> = Vec.new()
+                    for v in b.indices[sa..ea] {
+                        va.push(v)
+                    }
+                    let vb: Vec<u32> = Vec.new()
+                    for v in b.indices[sb..eb] {
+                        vb.push(v)
+                    }
+                    out.push((va, vb, false))
+                } else if a.count > 0 {
+                    let nb: BvhNode4 = b.nodes[lb.child.to_u64()]
+                    let mask: u64 = lane_overlap_mask(a, nb, eps)
+                    while mask != 0 {
+                        let j: u64 = std.u64.trailing_zeros(mask)
+                        mask = mask & (mask - 1)
+                        if nb.child[j] != EMPTY_CHILD {
+                            stack.push(OverlapTask.Pair { a: a, b: load_lane(nb, j) })
+                        }
+                    }
+                } else if lb.count > 0 {
+                    let na: BvhNode4 = b.nodes[a.child.to_u64()]
+                    let mask: u64 = lane_overlap_mask(lb, na, eps)
+                    while mask != 0 {
+                        let i: u64 = std.u64.trailing_zeros(mask)
+                        mask = mask & (mask - 1)
+                        if na.child[i] != EMPTY_CHILD {
+                            stack.push(OverlapTask.Pair { a: load_lane(na, i), b: lb })
+                        }
+                    }
+                } else {
+                    let na: BvhNode4 = b.nodes[a.child.to_u64()]
+                    let nb: BvhNode4 = b.nodes[lb.child.to_u64()]
+                    for i in 0..4 {
+                        if na.child[i] == EMPTY_CHILD {
+                            continue
+                        }
+                        let la: LaneBox = load_lane(na, i)
+                        let mask: u64 = lane_overlap_mask(la, nb, eps)
+                        while mask != 0 {
+                            let j: u64 = std.u64.trailing_zeros(mask)
+                            mask = mask & (mask - 1)
+                            if nb.child[j] != EMPTY_CHILD {
+                                stack.push(OverlapTask.Pair { a: la, b: load_lane(nb, j) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+// ============================================================================
+// Ray traversals (D1: collector + explicit leaf budget; D2: ordered variants)
+// ============================================================================
+
+/// Positive-octant ray (`inv_dir > 0` on all 3 axes) with pre-shifted origin bounds
+/// `p_lo = p + pad`, `p_hi = p - pad`. Returns (hit indices in visit order, completed)
+/// where `completed == false` iff the leaf budget aborted the walk early.
+pub fn Bvh4.traverse_pos_ray(b: Bvh4, p_lo: Vec3, p_hi: Vec3, inv_dir: Vec3, leaf_budget: u64) -> (Vec<u32>, bool) {
+    let out: Vec<u32> = Vec.new()
+    if b.nodes.len() == 0 {
+        return (out, true)
+    }
+    let stack: NodeStack = NodeStack.root()
+    let n_leaves: u64 = 0
+    let aborted: bool = false
+    if !b.f32_dist_safe || !coords_fit_f32(p_lo) || !coords_fit_f32(p_hi) {
+        ray_walk_all_leaves(b, mut stack, mut out, mut n_leaves, leaf_budget, mut aborted)
+        return (out, !aborted)
+    }
+    let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let p_lo_x: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(p_lo.x))
+    let p_lo_y: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(p_lo.y))
+    let p_lo_z: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(p_lo.z))
+    let p_hi_x: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(p_hi.x))
+    let p_hi_y: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(p_hi.y))
+    let p_hi_z: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(p_hi.z))
+    let inv_dx_lo: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(inv_dir.x * (1.0 - 2.0e-6)))
+    let inv_dy_lo: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(inv_dir.y * (1.0 - 2.0e-6)))
+    let inv_dz_lo: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(inv_dir.z * (1.0 - 2.0e-6)))
+    let inv_dx_hi: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(inv_dir.x * (1.0 + 2.0e-6)))
+    let inv_dy_hi: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(inv_dir.y * (1.0 + 2.0e-6)))
+    let inv_dz_hi: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(inv_dir.z * (1.0 + 2.0e-6)))
+    loop {
+        let top: Option<u32> = NodeStack.pop(mut stack)
+        match top {
+            .Some(ni) => {
+                let node: BvhNode4 = b.nodes[ni.to_u64()]
+                let tx0: simd<f32, 4> = (std.simd.f32x4.load_slice(node.min_x, 0) - p_lo_x) * inv_dx_lo
+                let ty0: simd<f32, 4> = (std.simd.f32x4.load_slice(node.min_y, 0) - p_lo_y) * inv_dy_lo
+                let tz0: simd<f32, 4> = (std.simd.f32x4.load_slice(node.min_z, 0) - p_lo_z) * inv_dz_lo
+                let tx1: simd<f32, 4> = (std.simd.f32x4.load_slice(node.max_x, 0) - p_hi_x) * inv_dx_hi
+                let ty1: simd<f32, 4> = (std.simd.f32x4.load_slice(node.max_y, 0) - p_hi_y) * inv_dy_hi
+                let tz1: simd<f32, 4> = (std.simd.f32x4.load_slice(node.max_z, 0) - p_hi_z) * inv_dz_hi
+                let tmin: simd<f32, 4> = tx0.max(ty0).max(tz0).max(zero)
+                let tmax: simd<f32, 4> = tx1.min(ty1).min(tz1)
+                let mask: u64 = (tmax >= tmin).bitmask().to_u64()
+                if mask == 0 || NodeStack.push_internal_children(mut stack, node, mask) {
+                    continue
+                }
+                for lane in 0..4 {
+                    if (mask & (1 << lane)) == 0 {
+                        continue
+                    }
+                    let c: u32 = node.child[lane]
+                    if c == EMPTY_CHILD {
+                        continue
+                    }
+                    let cnt: u32 = node.count[lane]
+                    if cnt > 0 {
+                        let s: u64 = c.to_u64()
+                        for v in b.indices[s..s + cnt.to_u64()] {
+                            out.push(v)
+                        }
+                        n_leaves = n_leaves + 1
+                        if n_leaves >= leaf_budget {
+                            aborted = true
+                            break
+                        }
+                    } else {
+                        NodeStack.push(mut stack, c)
+                    }
+                }
+                if aborted {
+                    break
+                }
+            }
+            .None => break
+        }
+    }
+    return (out, !aborted)
+}
+
+/// As `traverse_pos_ray` with precomputed outward-rounded inverse-direction bounds.
+pub fn Bvh4.traverse_pos_ray_inv32(b: Bvh4, p_lo: Vec3, p_hi: Vec3, inv_lo: [f32; 3], inv_hi: [f32; 3], leaf_budget: u64) -> (Vec<u32>, bool) {
+    let out: Vec<u32> = Vec.new()
+    if b.nodes.len() == 0 {
+        return (out, true)
+    }
+    let stack: NodeStack = NodeStack.root()
+    let n_leaves: u64 = 0
+    let aborted: bool = false
+    if !b.f32_dist_safe || !coords_fit_f32(p_lo) || !coords_fit_f32(p_hi) {
+        ray_walk_all_leaves(b, mut stack, mut out, mut n_leaves, leaf_budget, mut aborted)
+        return (out, !aborted)
+    }
+    let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let p_lo_x: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(p_lo.x))
+    let p_lo_y: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(p_lo.y))
+    let p_lo_z: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(p_lo.z))
+    let p_hi_x: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(p_hi.x))
+    let p_hi_y: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(p_hi.y))
+    let p_hi_z: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(p_hi.z))
+    let inv_dx_lo: simd<f32, 4> = std.simd.f32x4.splat(inv_lo[0])
+    let inv_dy_lo: simd<f32, 4> = std.simd.f32x4.splat(inv_lo[1])
+    let inv_dz_lo: simd<f32, 4> = std.simd.f32x4.splat(inv_lo[2])
+    let inv_dx_hi: simd<f32, 4> = std.simd.f32x4.splat(inv_hi[0])
+    let inv_dy_hi: simd<f32, 4> = std.simd.f32x4.splat(inv_hi[1])
+    let inv_dz_hi: simd<f32, 4> = std.simd.f32x4.splat(inv_hi[2])
+    loop {
+        let top: Option<u32> = NodeStack.pop(mut stack)
+        match top {
+            .Some(ni) => {
+                let node: BvhNode4 = b.nodes[ni.to_u64()]
+                let tx0: simd<f32, 4> = (std.simd.f32x4.load_slice(node.min_x, 0) - p_lo_x) * inv_dx_lo
+                let ty0: simd<f32, 4> = (std.simd.f32x4.load_slice(node.min_y, 0) - p_lo_y) * inv_dy_lo
+                let tz0: simd<f32, 4> = (std.simd.f32x4.load_slice(node.min_z, 0) - p_lo_z) * inv_dz_lo
+                let tx1: simd<f32, 4> = (std.simd.f32x4.load_slice(node.max_x, 0) - p_hi_x) * inv_dx_hi
+                let ty1: simd<f32, 4> = (std.simd.f32x4.load_slice(node.max_y, 0) - p_hi_y) * inv_dy_hi
+                let tz1: simd<f32, 4> = (std.simd.f32x4.load_slice(node.max_z, 0) - p_hi_z) * inv_dz_hi
+                let tmin: simd<f32, 4> = tx0.max(ty0).max(tz0).max(zero)
+                let tmax: simd<f32, 4> = tx1.min(ty1).min(tz1)
+                let mask: u64 = (tmax >= tmin).bitmask().to_u64()
+                if mask == 0 || NodeStack.push_internal_children(mut stack, node, mask) {
+                    continue
+                }
+                for lane in 0..4 {
+                    if (mask & (1 << lane)) == 0 {
+                        continue
+                    }
+                    let c: u32 = node.child[lane]
+                    if c == EMPTY_CHILD {
+                        continue
+                    }
+                    let cnt: u32 = node.count[lane]
+                    if cnt > 0 {
+                        let s: u64 = c.to_u64()
+                        for v in b.indices[s..s + cnt.to_u64()] {
+                            out.push(v)
+                        }
+                        n_leaves = n_leaves + 1
+                        if n_leaves >= leaf_budget {
+                            aborted = true
+                            break
+                        }
+                    } else {
+                        NodeStack.push(mut stack, c)
+                    }
+                }
+                if aborted {
+                    break
+                }
+            }
+            .None => break
+        }
+    }
+    return (out, !aborted)
+}
+
+/// Visit-everything fallback walk (non-f32-safe coordinates / padding).
+priv fn ray_walk_all_leaves(b: Bvh4, mut stack: NodeStack, mut out: Vec<u32>, mut n_leaves: u64, leaf_budget: u64, mut aborted: bool) {
+    loop {
+        let top: Option<u32> = NodeStack.pop(mut stack)
+        match top {
+            .Some(ni) => {
+                let node: BvhNode4 = b.nodes[ni.to_u64()]
+                for lane in 0..4 {
+                    let c: u32 = node.child[lane]
+                    if c == EMPTY_CHILD {
+                        continue
+                    }
+                    let cnt: u32 = node.count[lane]
+                    if cnt > 0 {
+                        let s: u64 = c.to_u64()
+                        for v in b.indices[s..s + cnt.to_u64()] {
+                            out.push(v)
+                        }
+                        n_leaves = n_leaves + 1
+                        if n_leaves >= leaf_budget {
+                            aborted = true
+                            break
+                        }
+                    } else {
+                        NodeStack.push(mut stack, c)
+                    }
+                }
+                if aborted {
+                    break
+                }
+            }
+            .None => break
+        }
+    }
+}
+
+/// Axis-aligned ray from `origin` along +axis (`positive`) or -axis, transverse padding
+/// `pad`; returns (hit indices, completed).
+pub fn Bvh4.traverse_axis_ray(b: Bvh4, origin: Vec3, axis: u64, positive: bool, pad: f64, leaf_budget: u64) -> (Vec<u32>, bool) {
+    let out: Vec<u32> = Vec.new()
+    if b.nodes.len() == 0 || pad.is_nan() {
+        return (out, true)
+    }
+    let rb: Aabb = b.root_aabb
+    let root_hit: bool = false
+    if axis == 0 {
+        root_hit = origin.y >= rb.min.y - pad && origin.y <= rb.max.y + pad && origin.z >= rb.min.z - pad && origin.z <= rb.max.z + pad && (if positive { rb.max.x >= origin.x - pad } else { rb.min.x <= origin.x + pad })
+    } else if axis == 1 {
+        root_hit = origin.x >= rb.min.x - pad && origin.x <= rb.max.x + pad && origin.z >= rb.min.z - pad && origin.z <= rb.max.z + pad && (if positive { rb.max.y >= origin.y - pad } else { rb.min.y <= origin.y + pad })
+    } else {
+        root_hit = origin.x >= rb.min.x - pad && origin.x <= rb.max.x + pad && origin.y >= rb.min.y - pad && origin.y <= rb.max.y + pad && (if positive { rb.max.z >= origin.z - pad } else { rb.min.z <= origin.z + pad })
+    }
+    if !root_hit {
+        return (out, true)
+    }
+    let stack: NodeStack = NodeStack.root()
+    let n_leaves: u64 = 0
+    let aborted: bool = false
+    if !b.f32_dist_safe || !coords_fit_f32(origin) || !pad.is_finite() || pad.abs() > F32_DIST_SAFE_LIMIT {
+        stack.nodes[0] = 0
+        stack.len = 1
+        ray_walk_all_leaves(b, mut stack, mut out, mut n_leaves, leaf_budget, mut aborted)
+        return (out, !aborted)
+    }
+    let ox_lo: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(origin.x - pad))
+    let ox_hi: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(origin.x + pad))
+    let oy_lo: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(origin.y - pad))
+    let oy_hi: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(origin.y + pad))
+    let oz_lo: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(origin.z - pad))
+    let oz_hi: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(origin.z + pad))
+    stack.nodes[0] = 0
+    stack.len = 1
+    loop {
+        let top: Option<u32> = NodeStack.pop(mut stack)
+        match top {
+            .Some(ni) => {
+                let node: BvhNode4 = b.nodes[ni.to_u64()]
+                let hit: simd<bool, 4> = std.simd.boolx4.splat(true)
+                if axis == 0 {
+                    if positive {
+                        hit = (std.simd.f32x4.load_slice(node.max_x, 0) >= ox_lo) & (std.simd.f32x4.load_slice(node.max_y, 0) >= oy_lo) & (oy_hi >= std.simd.f32x4.load_slice(node.min_y, 0)) & (std.simd.f32x4.load_slice(node.max_z, 0) >= oz_lo) & (oz_hi >= std.simd.f32x4.load_slice(node.min_z, 0))
+                    } else {
+                        hit = (ox_hi >= std.simd.f32x4.load_slice(node.min_x, 0)) & (std.simd.f32x4.load_slice(node.max_y, 0) >= oy_lo) & (oy_hi >= std.simd.f32x4.load_slice(node.min_y, 0)) & (std.simd.f32x4.load_slice(node.max_z, 0) >= oz_lo) & (oz_hi >= std.simd.f32x4.load_slice(node.min_z, 0))
+                    }
+                } else if axis == 1 {
+                    if positive {
+                        hit = (std.simd.f32x4.load_slice(node.max_y, 0) >= oy_lo) & (std.simd.f32x4.load_slice(node.max_x, 0) >= ox_lo) & (ox_hi >= std.simd.f32x4.load_slice(node.min_x, 0)) & (std.simd.f32x4.load_slice(node.max_z, 0) >= oz_lo) & (oz_hi >= std.simd.f32x4.load_slice(node.min_z, 0))
+                    } else {
+                        hit = (oy_hi >= std.simd.f32x4.load_slice(node.min_y, 0)) & (std.simd.f32x4.load_slice(node.max_x, 0) >= ox_lo) & (ox_hi >= std.simd.f32x4.load_slice(node.min_x, 0)) & (std.simd.f32x4.load_slice(node.max_z, 0) >= oz_lo) & (oz_hi >= std.simd.f32x4.load_slice(node.min_z, 0))
+                    }
+                } else {
+                    if positive {
+                        hit = (std.simd.f32x4.load_slice(node.max_z, 0) >= oz_lo) & (std.simd.f32x4.load_slice(node.max_x, 0) >= ox_lo) & (ox_hi >= std.simd.f32x4.load_slice(node.min_x, 0)) & (std.simd.f32x4.load_slice(node.max_y, 0) >= oy_lo) & (oy_hi >= std.simd.f32x4.load_slice(node.min_y, 0))
+                    } else {
+                        hit = (oz_hi >= std.simd.f32x4.load_slice(node.min_z, 0)) & (std.simd.f32x4.load_slice(node.max_x, 0) >= ox_lo) & (ox_hi >= std.simd.f32x4.load_slice(node.min_x, 0)) & (std.simd.f32x4.load_slice(node.max_y, 0) >= oy_lo) & (oy_hi >= std.simd.f32x4.load_slice(node.min_y, 0))
+                    }
+                }
+                let mask: u64 = hit.bitmask().to_u64()
+                while mask != 0 {
+                    let lane: u64 = std.u64.trailing_zeros(mask)
+                    mask = mask & (mask - 1)
+                    let c: u32 = node.child[lane]
+                    if c == EMPTY_CHILD {
+                        continue
+                    }
+                    let cnt: u32 = node.count[lane]
+                    if cnt > 0 {
+                        let s: u64 = c.to_u64()
+                        for v in b.indices[s..s + cnt.to_u64()] {
+                            out.push(v)
+                        }
+                        n_leaves = n_leaves + 1
+                        if n_leaves >= leaf_budget {
+                            aborted = true
+                            break
+                        }
+                    } else {
+                        NodeStack.push(mut stack, c)
+                    }
+                }
+                if aborted {
+                    break
+                }
+            }
+            .None => break
+        }
+    }
+    return (out, !aborted)
+}
+
+/// Squared AABB-AABB distance (sculta `aabb_dist_sq_f64`).
+priv fn aabb_dist_sq_f64(a: Aabb, b: Aabb) -> f64 {
+    let dx: f64 = (a.min.x - b.max.x).max(b.min.x - a.max.x).max(0.0)
+    let dy: f64 = (a.min.y - b.max.y).max(b.min.y - a.max.y).max(0.0)
+    let dz: f64 = (a.min.z - b.max.z).max(b.min.z - a.max.z).max(0.0)
+    return dx * dx + dy * dy + dz * dz
+}
+
+/// Branch-and-bound closest-distance traversal. D2: returns the unpruned candidate
+/// primitive indices (visit order); the caller's exact minimum over them equals
+/// sculta's final `best_d2`. `allow_equal` selects the `>` vs `>=` pruning rule.
+pub fn Bvh4.traverse_closest(b: Bvh4, query: Aabb, allow_equal: bool, best_init: f64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    if b.nodes.len() == 0 || !Aabb.is_valid(query) {
+        return out
+    }
+    let root_d2: f64 = aabb_dist_sq_f64(query, b.root_aabb)
+    let root_pruned: bool = if allow_equal { root_d2 > best_init } else { root_d2 >= best_init }
+    if root_pruned {
+        return out
+    }
+    let use_simd: bool = b.f32_dist_safe && aabb_fits_f32(query)
+    let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    // Scale down by 1 - 8*eps_f32 so (d2_f32 as f64) is a strict lower bound.
+    let lb_scale: simd<f32, 4> = std.simd.f32x4.splat(1.0f32 - 8.0f32 * std.f32.EPSILON)
+    let qmin_x: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(query.min.x))
+    let qmax_x: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(query.max.x))
+    let qmin_y: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(query.min.y))
+    let qmax_y: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(query.max.y))
+    let qmin_z: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_down(query.min.z))
+    let qmax_z: simd<f32, 4> = std.simd.f32x4.splat(f64_to_f32_up(query.max.z))
+    let stack: Vec<(u32, f64)> = Vec.new()
+    stack.push((0, root_d2))
+    while stack.len() > 0 {
+        let (ni, node_d2): (u32, f64) = Vec.pop(mut stack) ?? (0, 0.0)
+        let node_pruned: bool = if allow_equal { node_d2 > best_init } else { node_d2 >= best_init }
+        if node_pruned {
+            continue
+        }
+        let node: BvhNode4 = b.nodes[ni.to_u64()]
+        let d2_lanes: [f64; 4] = [0.0f64, 0.0, 0.0, 0.0]
+        if use_simd {
+            let dx: simd<f32, 4> = (std.simd.f32x4.load_slice(node.min_x, 0) - qmax_x).max(qmin_x - std.simd.f32x4.load_slice(node.max_x, 0)).max(zero)
+            let dy: simd<f32, 4> = (std.simd.f32x4.load_slice(node.min_y, 0) - qmax_y).max(qmin_y - std.simd.f32x4.load_slice(node.max_y, 0)).max(zero)
+            let dz: simd<f32, 4> = (std.simd.f32x4.load_slice(node.min_z, 0) - qmax_z).max(qmin_z - std.simd.f32x4.load_slice(node.max_z, 0)).max(zero)
+            let d2v: simd<f32, 4> = (dx * dx + dy * dy + dz * dz) * lb_scale
+            let d2a: [f32; 4] = d2v.to_array()
+            d2_lanes = [d2a[0].to_f64(), d2a[1].to_f64(), d2a[2].to_f64(), d2a[3].to_f64()]
+        }
+        let internal: Vec<(u32, f64)> = Vec.new()
+        for lane in 0..4 {
+            let c: u32 = node.child[lane]
+            if c == EMPTY_CHILD {
+                continue
+            }
+            let lane_pruned: bool = if allow_equal { d2_lanes[lane] > best_init } else { d2_lanes[lane] >= best_init }
+            if lane_pruned {
+                continue
+            }
+            let cnt: u32 = node.count[lane]
+            if cnt > 0 {
+                let s: u64 = c.to_u64()
+                for v in b.indices[s..s + cnt.to_u64()] {
+                    out.push(v)
+                }
+            } else {
+                internal.push((c, d2_lanes[lane]))
+            }
+        }
+        // Farthest internal children first so the closest pops next.
+        sort_farthest_first(mut internal)
+        for e in internal {
+            let (c, lb): (u32, f64) = e
+            let keep: bool = if allow_equal { lb <= best_init } else { lb < best_init }
+            if keep {
+                stack.push((c, lb))
+            }
+        }
+    }
+    return out
+}
+
+/// Stable sort of up to four (child, lower-bound) entries, largest bound first.
+priv fn sort_farthest_first(mut entries: Vec<(u32, f64)>) {
+    for end in 1..entries.len() {
+        let i: u64 = end
+        while i > 0 && f64_ord_u64(entries[i - 1].1) < f64_ord_u64(entries[i].1) {
+            let t: (u32, f64) = entries[i - 1]
+            entries[i - 1] = entries[i]
+            entries[i] = t
+            i = i - 1
+        }
+    }
+}
+
+/// Dual-tree branch-and-bound closest-pair traversal (D2: returns best-first entries
+/// (a_start, a_cnt, b_start, b_cnt, lb) pruned by `best_init`; caller evaluates exact
+/// pair distances and re-prunes in order).
+pub fn Bvh4.traverse_closest_pair(b: Bvh4, other: Bvh4, best_init: f64) -> Vec<(u32, u32, u32, u32, f64)> {
+    let out: Vec<(u32, u32, u32, u32, f64)> = Vec.new()
+    if b.nodes.len() == 0 || other.nodes.len() == 0 {
+        return out
+    }
+    let root_lb: f64 = aabb_dist_sq_f64(b.root_aabb, other.root_aabb)
+    if root_lb >= best_init {
+        return out
+    }
+    let max_node: u64 = (std.u32.MAX >> 2).to_u64()
+    let use_simd: bool = b.f32_dist_safe && other.f32_dist_safe && aabb_fits_f32(b.root_aabb) && aabb_fits_f32(other.root_aabb) && b.nodes.len() < max_node && other.nodes.len() < max_node
+    let lb_scale: simd<f32, 4> = std.simd.f32x4.splat(1.0f32 - 8.0f32 * std.f32.EPSILON)
+    let root_a32: [f32; 6] = aabb_to_f32_outward(b.root_aabb)
+    let root_b32: [f32; 6] = aabb_to_f32_outward(other.root_aabb)
+    // Min-heap on lb (pop nearest lower bound first; ties arbitrary, as Rust's heap).
+    let heap: Vec<PairEntry> = Vec.new()
+    let seed_lb: f64 = if use_simd { root_lb } else { 0.0 }
+    let seed: PairEntry = PairEntry { lb: seed_lb, a: 0, b: 0, pa: std.u32.MAX, pb: std.u32.MAX }
+    heap_push(mut heap, seed)
+    while heap.len() > 0 {
+        let e_opt: Option<PairEntry> = heap_pop(mut heap)
+        match e_opt {
+            .None => break
+            .Some(e) => {
+                if e.lb >= best_init {
+                    break
+                }
+                let ca: u32 = (e.a >> 32).to_u32()
+                let cb: u32 = (e.b >> 32).to_u32()
+                let ia: u32 = e.a.to_u32()
+                let ib: u32 = e.b.to_u32()
+                if ca > 0 && cb > 0 {
+                    out.push((ia, ca, ib, cb, e.lb))
+                    continue
+                }
+                let expand_a: bool = false
+                if cb > 0 {
+                    expand_a = true
+                } else if ca > 0 {
+                    expand_a = false
+                } else {
+                    let bba: [f32; 6] = get_bb32(b, e.pa, root_a32)
+                    let bbb: [f32; 6] = get_bb32(other, e.pb, root_b32)
+                    expand_a = bb_ext32(bba) >= bb_ext32(bbb)
+                }
+                if expand_a {
+                    let node: BvhNode4 = b.nodes[ia.to_u64()]
+                    let bbb: [f32; 6] = get_bb32(other, e.pb, root_b32)
+                    let lbs: [f64; 4] = lanes_lb(node, bbb, use_simd, lb_scale)
+                    let p_base: u32 = ia << 2
+                    for lane in 0..4 {
+                        let c: u32 = node.child[lane]
+                        if c == EMPTY_CHILD || lbs[lane] >= best_init {
+                            continue
+                        }
+                        let cnt: u32 = node.count[lane]
+                        let ne: PairEntry = PairEntry { lb: lbs[lane], a: pack_ref(c, cnt), b: e.b, pa: p_base | lane.to_u32(), pb: e.pb }
+                        heap_push(mut heap, ne)
+                    }
+                } else {
+                    let node: BvhNode4 = other.nodes[ib.to_u64()]
+                    let bba: [f32; 6] = get_bb32(b, e.pa, root_a32)
+                    let lbs: [f64; 4] = lanes_lb(node, bba, use_simd, lb_scale)
+                    let p_base: u32 = ib << 2
+                    for lane in 0..4 {
+                        let c: u32 = node.child[lane]
+                        if c == EMPTY_CHILD || lbs[lane] >= best_init {
+                            continue
+                        }
+                        let cnt: u32 = node.count[lane]
+                        let ne: PairEntry = PairEntry { lb: lbs[lane], a: e.a, b: pack_ref(c, cnt), pa: e.pa, pb: p_base | lane.to_u32() }
+                        heap_push(mut heap, ne)
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+@derive(Copy) pub struct PairEntry {
+    pub lb: f64,
+    pub a: u64,
+    pub b: u64,
+    pub pa: u32,
+    pub pb: u32,
+}
+
+/// Ref4 packed into u64: Node(idx) high 32 bits == 0; Leaf(start, cnt) cnt > 0 high.
+priv fn pack_ref(c: u32, cnt: u32) -> u64 {
+    return c.to_u64() | (cnt.to_u64() << 32)
+}
+
+priv fn aabb_to_f32_outward(bb: Aabb) -> [f32; 6] {
+    return [
+        f64_to_f32_down(bb.min.x),
+        f64_to_f32_down(bb.min.y),
+        f64_to_f32_down(bb.min.z),
+        f64_to_f32_up(bb.max.x),
+        f64_to_f32_up(bb.max.y),
+        f64_to_f32_up(bb.max.z),
+    ]
+}
+
+priv fn get_bb32(bvh: Bvh4, pref: u32, root32: [f32; 6]) -> [f32; 6] {
+    if pref == std.u32.MAX {
+        return root32
+    }
+    let node: BvhNode4 = bvh.nodes[(pref >> 2).to_u64()]
+    let lane: u64 = (pref & 3).to_u64()
+    return [node.min_x[lane], node.min_y[lane], node.min_z[lane], node.max_x[lane], node.max_y[lane], node.max_z[lane]]
+}
+
+priv fn bb_ext32(b: [f32; 6]) -> f32 {
+    return (b[3] - b[0]) + (b[4] - b[1]) + (b[5] - b[2])
+}
+
+priv fn lanes_lb(node: BvhNode4, obb: [f32; 6], use_simd: bool, lb_scale: simd<f32, 4>) -> [f64; 4] {
+    if !use_simd {
+        return [0.0f64, 0.0, 0.0, 0.0]
+    }
+    let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+    let qmin_x: simd<f32, 4> = std.simd.f32x4.splat(obb[0])
+    let qmin_y: simd<f32, 4> = std.simd.f32x4.splat(obb[1])
+    let qmin_z: simd<f32, 4> = std.simd.f32x4.splat(obb[2])
+    let qmax_x: simd<f32, 4> = std.simd.f32x4.splat(obb[3])
+    let qmax_y: simd<f32, 4> = std.simd.f32x4.splat(obb[4])
+    let qmax_z: simd<f32, 4> = std.simd.f32x4.splat(obb[5])
+    let dx: simd<f32, 4> = (std.simd.f32x4.load_slice(node.min_x, 0) - qmax_x).max(qmin_x - std.simd.f32x4.load_slice(node.max_x, 0)).max(zero)
+    let dy: simd<f32, 4> = (std.simd.f32x4.load_slice(node.min_y, 0) - qmax_y).max(qmin_y - std.simd.f32x4.load_slice(node.max_y, 0)).max(zero)
+    let dz: simd<f32, 4> = (std.simd.f32x4.load_slice(node.min_z, 0) - qmax_z).max(qmin_z - std.simd.f32x4.load_slice(node.max_z, 0)).max(zero)
+    let d2a: [f32; 4] = ((dx * dx + dy * dy + dz * dz) * lb_scale).to_array()
+    return [d2a[0].to_f64(), d2a[1].to_f64(), d2a[2].to_f64(), d2a[3].to_f64()]
+}
+
+priv fn heap_push(mut h: Vec<PairEntry>, e: PairEntry) {
+    h.push(e)
+    let i: u64 = h.len() - 1
+    while i > 0 {
+        let parent: u64 = (i - 1) / 2
+        if h[i].lb < h[parent].lb {
+            let t: PairEntry = h[i]
+            h[i] = h[parent]
+            h[parent] = t
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut h: Vec<PairEntry>) -> Option<PairEntry> {
+    if h.len() == 0 {
+        return .None
+    }
+    let top: PairEntry = h[0]
+    let last: PairEntry = h[h.len() - 1]
+    h[0] = last
+    let n: u64 = h.len() - 1
+    let i: u64 = 0
+    loop {
+        let l: u64 = 2 * i + 1
+        let r: u64 = 2 * i + 2
+        let m: u64 = i
+        if l < n && h[l].lb < h[m].lb {
+            m = l
+        }
+        if r < n && h[r].lb < h[m].lb {
+            m = r
+        }
+        if m == i {
+            break
+        }
+        let t: PairEntry = h[m]
+        h[m] = h[i]
+        h[i] = t
+        i = m
+    }
+    // shrink: rebuild without the last element
+    let shrunk: Vec<PairEntry> = Vec.new()
+    for k in 0..n {
+        shrunk.push(h[k])
+    }
+    h = shrunk
+    return .Some(top)
+}
+
+/// Nearest-hit ordered ray traversal for arbitrary normalized `dir` and padding.
+/// D2: returns (start, cnt, lane-tmin) entries in visit order, pruned by `best_t`;
+/// the caller computes exact hits and tightens in order.
+pub fn Bvh4.traverse_ray_ordered(b: Bvh4, origin: Vec3, dir: Vec3, pad: f64, best_t: f64) -> Vec<(u32, u32, f64)> {
+    let out: Vec<(u32, u32, f64)> = Vec.new()
+    if b.nodes.len() == 0 {
+        return out
+    }
+    let root_tmin: Option<f64> = ray_aabb_tmin_f64(origin, dir, b.root_aabb, best_t, pad)
+    match root_tmin {
+        .None => return out
+        .Some(root_t) => {
+            let use_simd: bool = b.f32_dist_safe && coords_fit_f32(origin) && pad.is_finite() && pad.abs() <= F32_DIST_SAFE_LIMIT
+            let zero: simd<f32, 4> = std.simd.f32x4.splat(0.0f32)
+            let all_true: simd<bool, 4> = zero >= zero
+            let axes: [RayAxisPrep; 3] = [RayAxisPrep.new(origin.x, dir.x, pad), RayAxisPrep.new(origin.y, dir.y, pad), RayAxisPrep.new(origin.z, dir.z, pad)]
+            let stack: Vec<(u32, f64)> = Vec.new()
+            stack.push((0, root_t))
+            while stack.len() > 0 {
+                let (ni, node_tmin): (u32, f64) = Vec.pop(mut stack) ?? (0, 0.0)
+                if node_tmin > best_t {
+                    continue
+                }
+                let node: BvhNode4 = b.nodes[ni.to_u64()]
+                if !use_simd {
+                    for lane in 0..4 {
+                        let c: u32 = node.child[lane]
+                        if c == EMPTY_CHILD {
+                            continue
+                        }
+                        let cnt: u32 = node.count[lane]
+                        if cnt > 0 {
+                            let s: u64 = c.to_u64()
+                            out.push((s.to_u32(), cnt, 0.0))
+                        } else {
+                            stack.push((c, 0.0))
+                        }
+                    }
+                    continue
+                }
+                let best_f32: simd<f32, 4> = if best_t >= std.f32.MAX.to_f64() { std.simd.f32x4.splat(std.f32.INFINITY) } else { std.simd.f32x4.splat(f64_to_f32_up(best_t)) }
+                let tmin: simd<f32, 4> = zero
+                let tmax: simd<f32, 4> = best_f32
+                let ok_mask: simd<bool, 4> = all_true
+                let mins: [[f32; 4]; 3] = [node.min_x, node.min_y, node.min_z]
+                let maxs: [[f32; 4]; 3] = [node.max_x, node.max_y, node.max_z]
+                for axis in 0..3 {
+                    let bmin: simd<f32, 4> = std.simd.f32x4.load_slice(mins[axis], 0)
+                    let bmax: simd<f32, 4> = std.simd.f32x4.load_slice(maxs[axis], 0)
+                    match axes[axis] {
+                        RayAxisPrep.Planar { o_lo, o_hi } => {
+                            ok_mask = ok_mask & (bmax >= o_lo) & (o_hi >= bmin)
+                        }
+                        RayAxisPrep.Pos { o_near, o_far, inv_lo, inv_hi } => {
+                            let t0: simd<f32, 4> = (bmin - o_near).max(zero) * inv_lo
+                            let t1: simd<f32, 4> = (bmax - o_far) * inv_hi
+                            tmin = tmin.max(t0)
+                            tmax = tmax.min(t1)
+                        }
+                        RayAxisPrep.Neg { o_near, o_far, inv_lo, inv_hi } => {
+                            let t0: simd<f32, 4> = (o_near - bmax).max(zero) * inv_lo
+                            let t1: simd<f32, 4> = (o_far - bmin) * inv_hi
+                            tmin = tmin.max(t0)
+                            tmax = tmax.min(t1)
+                        }
+                    }
+                }
+                let hit: simd<bool, 4> = ok_mask & (tmax >= tmin) & (best_f32 >= tmin)
+                let mask: u64 = hit.bitmask().to_u64()
+                if mask == 0 {
+                    continue
+                }
+                let tmin_lanes: [f32; 4] = tmin.to_array()
+                let internal: Vec<(u32, f64)> = Vec.new()
+                while mask != 0 {
+                    let lane: u64 = std.u64.trailing_zeros(mask)
+                    mask = mask & (mask - 1)
+                    let c: u32 = node.child[lane]
+                    if c == EMPTY_CHILD {
+                        continue
+                    }
+                    let lb: f64 = tmin_lanes[lane].to_f64()
+                    if lb > best_t {
+                        continue
+                    }
+                    let cnt: u32 = node.count[lane]
+                    if cnt > 0 {
+                        let s: u64 = c.to_u64()
+                        out.push((s.to_u32(), cnt, lb))
+                    } else {
+                        internal.push((c, lb))
+                    }
+                }
+                sort_farthest_first(mut internal)
+                for e in internal {
+                    let (c, lb): (u32, f64) = e
+                    if lb <= best_t {
+                        stack.push((c, lb))
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+pub enum RayAxisPrep {
+    Planar { o_lo: simd<f32, 4>, o_hi: simd<f32, 4> },
+    Pos { o_near: simd<f32, 4>, o_far: simd<f32, 4>, inv_lo: simd<f32, 4>, inv_hi: simd<f32, 4> },
+    Neg { o_near: simd<f32, 4>, o_far: simd<f32, 4>, inv_lo: simd<f32, 4>, inv_hi: simd<f32, 4> },
+}
+
+pub fn RayAxisPrep.new(o: f64, d: f64, pad: f64) -> RayAxisPrep {
+    if d.abs() < 1e-15 {
+        return .Planar { o_lo: std.simd.f32x4.splat(f64_to_f32_down(o - pad)), o_hi: std.simd.f32x4.splat(f64_to_f32_up(o + pad)) }
+    }
+    if d > 0.0 {
+        let inv: f64 = 1.0 / d
+        return .Pos {
+            o_near: std.simd.f32x4.splat(f64_to_f32_up(o + pad)),
+            o_far: std.simd.f32x4.splat(f64_to_f32_down(o - pad)),
+            inv_lo: std.simd.f32x4.splat(f64_to_f32_down(inv * (1.0 - 2.0e-6))),
+            inv_hi: std.simd.f32x4.splat(f64_to_f32_up(inv * (1.0 + 2.0e-6))),
+        }
+    }
+    let neg_inv: f64 = 1.0 / (-d)
+    return .Neg {
+        o_near: std.simd.f32x4.splat(f64_to_f32_down(o - pad)),
+        o_far: std.simd.f32x4.splat(f64_to_f32_up(o + pad)),
+        inv_lo: std.simd.f32x4.splat(f64_to_f32_down(neg_inv * (1.0 - 2.0e-6))),
+        inv_hi: std.simd.f32x4.splat(f64_to_f32_up(neg_inv * (1.0 + 2.0e-6))),
+    }
+}
+
+priv fn ray_aabb_tmin_f64(origin: Vec3, dir: Vec3, bb: Aabb, best_t: f64, pad: f64) -> Option<f64> {
+    let tmin: f64 = 0.0f64
+    let tmax: f64 = best_t
+    let os: [f64; 3] = [origin.x, origin.y, origin.z]
+    let ds: [f64; 3] = [dir.x, dir.y, dir.z]
+    let bmin: [f64; 3] = [bb.min.x, bb.min.y, bb.min.z]
+    let bmax: [f64; 3] = [bb.max.x, bb.max.y, bb.max.z]
+    for ax in 0..3 {
+        let o: f64 = os[ax]
+        let d: f64 = ds[ax]
+        if d.abs() < 1e-15 {
+            if o < bmin[ax] - pad || o > bmax[ax] + pad {
+                return .None
+            }
+        } else {
+            let inv: f64 = 1.0 / d
+            let t0: f64 = (bmin[ax] - pad - o) * inv
+            let t1: f64 = (bmax[ax] + pad - o) * inv
+            if t0 > t1 {
+                let tmp: f64 = t0
+                t0 = t1
+                t1 = tmp
+            }
+            tmin = tmin.max(t0)
+            tmax = tmax.min(t1)
+            if tmin > tmax {
+                return .None
+            }
+        }
+    }
+    if tmin <= best_t {
+        return .Some(tmin)
+    }
+    return .None
+}

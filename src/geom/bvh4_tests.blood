@@ -1,0 +1,1025 @@
+/// Stamp: worker@task/t_d5b1e45e/bvh4
+///
+/// bvh4_tests.blood — ports of sculta-core `bvh4.rs` `mod tests` (19 tests @ 36d0cfe)
+/// plus two added goldens (fixture-mesh build/query/ray parity via the mesh.blood API,
+/// and repeated-build determinism). Callback visitors (D1) become collector returns;
+/// `select_nth_unstable_by` references become partition-contract checks (D4).
+namespace bsculpta
+
+// -- PRNG helpers (sculta test-module generators) --
+
+/// xorshift64 step -> (new seed, f64 in [-5, 5)).
+priv fn bvh_xs(seed: u64) -> (u64, f64) {
+    let s1: u64 = seed ^ (seed << 13)
+    let s2: u64 = s1 ^ (s1 >> 7)
+    let s3: u64 = s2 ^ (s2 << 17)
+    let f: f64 = (s3.to_f64() / std.u64.MAX.to_f64()) * 10.0 - 5.0
+    return (s3, f)
+}
+
+/// Knuth LCG step.
+priv fn bvh_lcg(seed: u64) -> u64 {
+    std.u64.wrapping_add(std.u64.wrapping_mul(seed, 6364136223846793005), 1442695040888963407)
+}
+
+/// LCG step -> f64 in [-2, 2) (tests 17/19 generator).
+priv fn bvh_lcg_f4(seed: u64) -> (u64, f64) {
+    let ns: u64 = bvh_lcg(seed)
+    let f: f64 = (ns.to_f64() / std.u64.MAX.to_f64()) * 4.0 - 2.0
+    return (ns, f)
+}
+
+/// Independent brute-force squared AABB distance (test 8 reference).
+priv fn bvh_dist_sq(a: Aabb, b: Aabb) -> f64 {
+    let dx: f64 = (a.min.x - b.max.x).max(b.min.x - a.max.x).max(0.0)
+    let dy: f64 = (a.min.y - b.max.y).max(b.min.y - a.max.y).max(0.0)
+    let dz: f64 = (a.min.z - b.max.z).max(b.min.z - a.max.z).max(0.0)
+    return dx * dx + dy * dy + dz * dz
+}
+
+/// Centroid key `(min + max) * 0.5` (sculta test convention).
+priv fn bvh_centroid(bb: Aabb) -> Vec3 {
+    return Vec3.scale(Vec3.add(bb.min, bb.max), 0.5)
+}
+
+/// Normalize + sort emitted overlap pairs (dedup/superset checks).
+priv fn bvh_norm_sort(pairs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.new()
+    for p in pairs {
+        let (i, j): (u32, u32) = p
+        let np: (u32, u32) = if i < j { (i, j) } else { (j, i) }
+        out.push(np)
+    }
+    out.sort()
+    return out
+}
+
+/// Copy of `boxes[0..n]` into a fresh Vec (build takes ownership).
+priv fn bvh_take(bs: Vec<Aabb>, n: u64) -> Vec<Aabb> {
+    let out: Vec<Aabb> = Vec.new()
+    for i in 0..n {
+        out.push(bs[i])
+    }
+    return out
+}
+
+/// Copy of `ckeys[0..n]` into a fresh Vec.
+priv fn bvh_take_c(cs: Vec<Vec3>, n: u64) -> Vec<Vec3> {
+    let out: Vec<Vec3> = Vec.new()
+    for i in 0..n {
+        out.push(cs[i])
+    }
+    return out
+}
+
+// ============================================================================
+// Ported sculta tests
+// ============================================================================
+
+test "bvh4: outward rounding is tight at float boundaries" {
+    let floats: [f32; 6] = [0.0f32, -0.0, std.f32.MAX, std.f32.MIN, std.f32.INFINITY, std.f32.NEG_INFINITY]
+    for fi in 0..6 {
+        let f: f32 = floats[fi]
+        assert f64_to_f32_down(f.to_f64()).to_bits() == f.to_bits()
+        assert f64_to_f32_up(f.to_f64()).to_bits() == f.to_bits()
+    }
+    let cases: [(f64, f32, f32); 3] = [
+        (1e-300, 0.0, std.f32.from_bits(1)),
+        (1.0 + std.f64.EPSILON, 1.0, 1.0 + std.f32.EPSILON),
+        (1e60, std.f32.MAX, std.f32.INFINITY),
+    ]
+    for ci in 0..3 {
+        let v: f64 = cases[ci].0
+        let lo: f32 = cases[ci].1
+        let hi: f32 = cases[ci].2
+        assert f64_to_f32_down(v).to_bits() == lo.to_bits()
+        assert f64_to_f32_up(v).to_bits() == hi.to_bits()
+        assert f64_to_f32_down(-v).to_bits() == (-hi).to_bits()
+        assert f64_to_f32_up(-v).to_bits() == (-lo).to_bits()
+    }
+}
+
+test "bvh4: overlap and ray preserve leaf order for every internal hit mask" {
+    let bb: Aabb = Aabb { min: V3_ZERO, max: Vec3.splat(1.0) }
+    let boxes: Vec<Aabb> = Vec.filled(64, bb)
+    let ckeys: Vec<Vec3> = Vec.filled(64, V3_ZERO)
+    let bvh: Bvh4 = Bvh4.build(boxes, ckeys)
+    assert bvh.nodes[0].count == [0u32; 4]
+    let dir: Vec3 = Vec3.splat(1.0)
+    let ndir: Vec3 = Vec3.neg(dir)
+    for mask in 0..16 {
+        for lane in 0..4 {
+            let nx: f32 = if (mask & (1 << lane)) != 0 { 0.0f32 } else { 2.0f32 }
+            let n0: BvhNode4 = bvh.nodes[0]
+            n0.min_x[lane] = nx
+            n0.max_x[lane] = nx + 1.0
+            bvh.nodes[0] = n0
+        }
+        let hits: Vec<u32> = Bvh4.query_aabb(bvh, bb, 0.0)
+        let exp: Vec<u32> = bvh_chunk_rev(bvh, mask)
+        assert hits == exp
+        // ray parity (full budget)
+        let (ray_hits, completed): (Vec<u32>, bool) = Bvh4.traverse_pos_ray(bvh, ndir, ndir, dir, std.u64.MAX)
+        assert completed
+        assert ray_hits == exp
+        // early-exit after the first leaf
+        let (early, ec): (Vec<u32>, bool) = Bvh4.traverse_pos_ray(bvh, ndir, ndir, dir, 1)
+        assert ec == (exp.len() == 0)
+        let want: u64 = if 4 < exp.len() { 4 } else { exp.len() }
+        let pre: Vec<u32> = bvh_prefix(exp, want)
+        assert early == pre
+    }
+    // Even if the bounds hit, an empty child must never be pushed.
+    let n0: BvhNode4 = bvh.nodes[0]
+    n0.child[2] = EMPTY_CHILD
+    bvh.nodes[0] = n0
+    let hits2: Vec<u32> = Bvh4.query_aabb(bvh, bb, 0.0)
+    let e2: Vec<u32> = Vec.new()
+    for v in bvh.indices[48..64] {
+        e2.push(v)
+    }
+    for v in bvh.indices[16..32] {
+        e2.push(v)
+    }
+    for v in bvh.indices[0..16] {
+        e2.push(v)
+    }
+    assert hits2 == e2
+    let (rh, rc): (Vec<u32>, bool) = Bvh4.traverse_pos_ray(bvh, ndir, ndir, dir, std.u64.MAX)
+    assert rc
+    assert rh == hits2
+}
+
+/// Expected hits for `mask`: 16-index lane chunks in descending lane order.
+priv fn bvh_chunk_rev(bvh: Bvh4, mask: u64) -> Vec<u32> {
+    let acc: Vec<u32> = Vec.new()
+    for li in 0..4 {
+        let lane: u64 = (3 - li)
+        if (mask & (1 << lane)) != 0 {
+            let s: u64 = lane * 16
+            for v in bvh.indices[s..s + 16] {
+                acc.push(v)
+            }
+        }
+    }
+    return acc
+}
+
+/// First `n` elements of `xs`.
+priv fn bvh_prefix(xs: Vec<u32>, n: u64) -> Vec<u32> {
+    let acc: Vec<u32> = Vec.new()
+    for v in xs[0..n] {
+        acc.push(v)
+    }
+    return acc
+}
+
+test "bvh4: ray resumes pending sibling after single child descent" {
+    let bb: Aabb = Aabb { min: V3_ZERO, max: Vec3.splat(1.0) }
+    let boxes: Vec<Aabb> = Vec.filled(256, bb)
+    let ckeys: Vec<Vec3> = Vec.filled(256, V3_ZERO)
+    let bvh: Bvh4 = Bvh4.build(boxes, ckeys)
+    // Visit root lane 3 first, leaving lane 0 pending.
+    let first: u64 = bvh.nodes[0].child[3].to_u64()
+    let pending: u64 = bvh.nodes[0].child[0].to_u64()
+    let masks: [(u64, u64); 3] = [(0, 9), (first, 4), (pending, 2)]
+    for mi in 0..3 {
+        let node: u64 = masks[mi].0
+        let mask: u64 = masks[mi].1
+        for lane in 0..4 {
+            if (mask & (1 << lane)) == 0 {
+                let n: BvhNode4 = bvh.nodes[node]
+                n.min_x[lane] = 2.0f32
+                n.max_x[lane] = 3.0f32
+                bvh.nodes[node] = n
+            }
+        }
+    }
+    let dir: Vec3 = Vec3.splat(1.0)
+    let ndir: Vec3 = Vec3.neg(dir)
+    let exp: Vec<u32> = bvh_concat2(bvh)
+    let limits: [u64; 3] = [4, 5, 9]
+    for li in 0..3 {
+        let limit: u64 = limits[li]
+        let (visited, completed): (Vec<u32>, bool) = Bvh4.traverse_pos_ray(bvh, ndir, ndir, dir, limit)
+        assert completed == (limit > 8)
+        let want: u64 = if limit * 4 < exp.len() { limit * 4 } else { exp.len() }
+        let prefix: Vec<u32> = bvh_prefix(exp, want)
+        assert visited == prefix
+    }
+}
+
+/// [indices[224..240], indices[16..32]] concatenated.
+priv fn bvh_concat2(bvh: Bvh4) -> Vec<u32> {
+    let a: Vec<u32> = Vec.new()
+    for v in bvh.indices[224..240] {
+        a.push(v)
+    }
+    for v in bvh.indices[16..32] {
+        a.push(v)
+    }
+    return a
+}
+
+test "bvh4: mixed ray lanes preserve leaf order and early exit" {
+    let dir: Vec3 = Vec3.splat(1.0)
+    let bb: Aabb = Aabb { min: V3_ZERO, max: dir }
+    let boxes: Vec<Aabb> = Vec.filled(64, bb)
+    let ckeys: Vec<Vec3> = Vec.filled(64, V3_ZERO)
+    let bvh: Bvh4 = Bvh4.build(boxes, ckeys)
+    // Replace two subtrees with their first leaf (4 indices each).
+    for lane in 0..4 {
+        if lane == 0 || lane == 2 {
+            let n: BvhNode4 = bvh.nodes[0]
+            n.child[lane] = (lane * 16).to_u32()
+            n.count[lane] = 4
+            bvh.nodes[0] = n
+        }
+    }
+    let ndir: Vec3 = Vec3.neg(dir)
+    let order: [u64; 4] = [0, 2, 3, 1]
+    for mask in 0..16 {
+        for lane in 0..4 {
+            let nx: f32 = if (mask & (1 << lane)) != 0 { 0.0f32 } else { 2.0f32 }
+            let n0: BvhNode4 = bvh.nodes[0]
+            n0.min_x[lane] = nx
+            n0.max_x[lane] = nx + 1.0
+            bvh.nodes[0] = n0
+        }
+        let exp: Vec<u32> = bvh_mixed_expected(bvh, mask, order)
+        let nleaves: u64 = bvh_mixed_nleaves(mask, order)
+        for limit in 1..nleaves + 2 {
+            let (a, comp): (Vec<u32>, bool) = Bvh4.traverse_pos_ray(bvh, ndir, ndir, dir, limit)
+            let want: u64 = if limit * 4 < exp.len() { limit * 4 } else { exp.len() }
+            let prefix: Vec<u32> = bvh_prefix(exp, want)
+            assert a == prefix
+            assert comp == (nleaves < limit)
+        }
+    }
+}
+
+priv fn bvh_mixed_expected(bvh: Bvh4, mask: u64, order: [u64; 4]) -> Vec<u32> {
+    let a: Vec<u32> = Vec.new()
+    for li in 0..4 {
+        let lane: u64 = order[li]
+        if (mask & (1 << lane)) != 0 {
+            let start: u64 = lane * 16
+            let len: u64 = if lane % 2 == 0 { 4 } else { 16 }
+            for v in bvh.indices[start..start + len] {
+                a.push(v)
+            }
+        }
+    }
+    return a
+}
+
+priv fn bvh_mixed_nleaves(mask: u64, order: [u64; 4]) -> u64 {
+    let total: u64 = 0
+    for li in 0..4 {
+        let lane: u64 = order[li]
+        if (mask & (1 << lane)) != 0 {
+            if lane % 2 == 0 {
+                total = total + 1
+            } else {
+                total = total + 4
+            }
+        }
+    }
+    return total
+}
+
+test "bvh4: median on each axis orders signed zero then primitive index" {
+    let values: [f64; 8] = [-0.0f64, 0.0, 1.0, -0.0, -1.0, 0.0, -0.0, 0.0]
+    for axis in 0..3 {
+        let centers: Vec<Vec3> = Vec.new()
+        for vi in 0..8 {
+            let coords: [f64; 3] = [0.0f64, 0.0, 0.0]
+            let cs: [f64; 3] = bvh_set_axis(coords, axis, values[vi])
+            centers.push(Vec3.from_array(cs))
+        }
+        let items: Vec<BuildItem> = Vec.new()
+        for ii in 0..8 {
+            let idx: u32 = (7 - ii).to_u32()
+            let c: Vec3 = centers[idx.to_u64()]
+            let it: BuildItem = BuildItem { k: [f64_ord_u64(c.x), f64_ord_u64(c.y), f64_ord_u64(c.z)], idx: idx }
+            items.push(it)
+        }
+        let mid: u64 = partition_2way(mut items, 0, 8)
+        assert mid == 4
+        let indices: Vec<u32> = Vec.new()
+        for i in 0..8 {
+            indices.push(items[i].idx)
+        }
+        // Index 1 wins the tie among positive zeros even with reversed input.
+        assert indices[4] == 1
+        let left: Vec<u32> = Vec.new()
+        for i in 0..mid {
+            left.push(indices[i])
+        }
+        left.sort()
+        assert left[0] == 0 && left[1] == 3 && left[2] == 4 && left[3] == 6
+    }
+}
+
+priv fn bvh_set_axis(coords: [f64; 3], axis: u64, v: f64) -> [f64; 3] {
+    let out: [f64; 3] = coords
+    out[axis] = v
+    return out
+}
+
+test "bvh4: tied centers visit each primitive once even when every lane hits" {
+    let bb: Aabb = Aabb { min: V3_ZERO, max: Vec3.splat(1.0) }
+    let dir: Vec3 = Vec3.splat(1.0)
+    let ndir: Vec3 = Vec3.neg(dir)
+    let lens: [u64; 12] = [0, 1, 2, 3, 4, 5, 8, 12, 16, 17, 65, 4097]
+    for li in 0..12 {
+        let n: u64 = lens[li]
+        let boxes: Vec<Aabb> = Vec.filled(n, bb)
+        let ckeys: Vec<Vec3> = Vec.filled(n, V3_ZERO)
+        let bvh: Bvh4 = Bvh4.build(boxes, ckeys)
+        assert bvh.indices.len() == n
+        let hits: Vec<u32> = Bvh4.query_aabb(bvh, bb, 0.0)
+        let (ray_hits, rc): (Vec<u32>, bool) = Bvh4.traverse_pos_ray(bvh, ndir, ndir, dir, std.u64.MAX)
+        assert rc
+        assert hits == ray_hits
+        let sorted: Vec<u32> = hits
+        sorted.sort()
+        assert sorted.len() == n
+        for i in 0..n {
+            assert sorted[i] == i.to_u32()
+        }
+    }
+}
+
+test "bvh4: outward f32 rounding encloses exact f64 across scales" {
+    let samples: [f64; 14] = [
+        0.0f64, -0.0, 1.0e-300, -1.0e-300, 1.0e-45, -1.0e-45, 1.0 / 3.0, -1.0 / 3.0,
+        std.f64.PI, -std.f64.PI, 1.0e20, -1.0e20, 1.0e60, -1.0e60,
+    ]
+    for vi in 0..14 {
+        let v: f64 = samples[vi]
+        let lo: f64 = f64_to_f32_down(v).to_f64()
+        let hi: f64 = f64_to_f32_up(v).to_f64()
+        assert lo <= v
+        assert hi >= v
+    }
+}
+
+test "bvh4: bvh4 overlap and closest match brute force" {
+    let boxes: Vec<Aabb> = Vec.new()
+    for i in 0..97 {
+        let x: f64 = ((i * 37) % 29).to_f64() * 0.5 - 7.0
+        let y: f64 = ((i * 53) % 31).to_f64() * 0.5 - 7.5
+        let z: f64 = ((i * 71) % 23).to_f64() * 0.5 - 5.5
+        let bb: Aabb = Aabb { min: Vec3.new(x, y, z), max: Vec3.new(x + 0.45, y + 0.35, z + 0.55) }
+        boxes.push(bb)
+    }
+    let ckeys: Vec<Vec3> = Vec.new()
+    for i in 0..97 {
+        ckeys.push(Vec3.add(boxes[i].min, boxes[i].max))
+    }
+    let bvh: Bvh4 = Bvh4.build(boxes, ckeys)
+    let q: Aabb = Aabb { min: Vec3.new(-2.1, -1.8, -3.0), max: Vec3.new(3.2, 2.4, 1.7) }
+    let cands: Vec<u32> = Bvh4.query_aabb(bvh, q, 1e-4)
+    for i in 0..97 {
+        if Aabb.overlaps(boxes[i], q, 1e-4) {
+            let found: bool = false
+            for c in cands {
+                if c == i.to_u32() {
+                    found = true
+                }
+            }
+            assert found
+        }
+    }
+    let probe: Aabb = Aabb { min: Vec3.new(4.123, -3.456, 2.789), max: Vec3.new(4.123, -3.456, 2.789) }
+    let exact_best: f64 = std.f64.INFINITY
+    for i in 0..97 {
+        let d: f64 = bvh_dist_sq(probe, boxes[i])
+        if d < exact_best {
+            exact_best = d
+        }
+    }
+    let cands2: Vec<u32> = Bvh4.traverse_closest(bvh, probe, false, std.f64.INFINITY)
+    let bvh_best: f64 = std.f64.INFINITY
+    for c in cands2 {
+        let d: f64 = bvh_dist_sq(probe, boxes[c.to_u64()])
+        if d < bvh_best {
+            bvh_best = d
+        }
+    }
+    assert (bvh_best - exact_best).abs() <= 1e-12
+}
+
+test "bvh4: f64 ord key matches total_cmp order" {
+    let vals: [f64; 16] = [
+        std.f64.from_bits(0xffff_ffff_ffff_ffff),
+        std.f64.from_bits(0xfff8_0000_0000_0000),
+        std.f64.NEG_INFINITY,
+        -1e300,
+        -1.0,
+        std.f64.from_bits(0x8010_0000_0000_0000),
+        std.f64.from_bits(0x8000_0000_0000_0001),
+        -0.0,
+        0.0,
+        std.f64.from_bits(1),
+        std.f64.MIN_POSITIVE,
+        1.0,
+        1e300,
+        std.f64.INFINITY,
+        std.f64.NAN,
+        std.f64.from_bits(0x7fff_ffff_ffff_ffff),
+    ]
+    for i in 0..16 {
+        assert ord_u64_to_f64(f64_ord_u64(vals[i])).to_bits() == vals[i].to_bits()
+        for j in 0..16 {
+            if i < j {
+                assert f64_ord_u64(vals[i]) < f64_ord_u64(vals[j])
+            }
+        }
+    }
+}
+
+test "bvh4: self overlap matches brute force with no duplicates" {
+    let seed: u64 = 0x1234_5678_9abc_def0
+    let boxes: Vec<Aabb> = Vec.new()
+    for i in 0..180 {
+        let (s1, x): (u64, f64) = bvh_xs(seed)
+        let (s2, y): (u64, f64) = bvh_xs(s1)
+        let (s3, z): (u64, f64) = bvh_xs(s2)
+        let (s4, rf): (u64, f64) = bvh_xs(s3)
+        seed = s4
+        let r: f64 = 0.25 + (rf + 5.0) * 0.04
+        let bb: Aabb = Aabb { min: Vec3.new(x - r, y - r, z - r), max: Vec3.new(x + r, y + r, z + r) }
+        boxes.push(bb)
+    }
+    let ckeys: Vec<Vec3> = Vec.new()
+    for i in 0..180 {
+        ckeys.push(bvh_centroid(boxes[i]))
+    }
+    let bvh: Bvh4 = Bvh4.build(boxes, ckeys)
+    let eps: f64 = 1e-3
+    let pairs: Vec<(u32, u32)> = Bvh4.self_overlap_pairs(bvh, eps)
+    let norm: Vec<(u32, u32)> = bvh_norm_sort(pairs)
+    for p in norm {
+        let (i, j): (u32, u32) = p
+        assert i != j
+    }
+    for i in 1..norm.len() {
+        assert norm[i - 1] != norm[i]
+    }
+    let bfv: Vec<(u32, u32)> = bvh_brute_pairs(boxes, eps)
+    let pi: u64 = 0
+    let bi: u64 = 0
+    while bi < bfv.len() {
+        while pi < norm.len() && norm[pi] < bfv[bi] {
+            pi = pi + 1
+        }
+        assert pi < norm.len() && norm[pi] == bfv[bi]
+        bi = bi + 1
+    }
+}
+
+priv fn bvh_brute_pairs(boxes: Vec<Aabb>, eps: f64) -> Vec<(u32, u32)> {
+    let a: Vec<(u32, u32)> = Vec.new()
+    for i in 0..boxes.len() {
+        for j in (i + 1)..boxes.len() {
+            if Aabb.overlaps(boxes[i], boxes[j], eps) {
+                a.push((i.to_u32(), j.to_u32()))
+            }
+        }
+    }
+    a.sort()
+    return a
+}
+
+test "bvh4: f32 next up bits and pad are conservative" {
+    assert f32_next_up_bits(0x0000_0000) == 0x0000_0001
+    assert f32_next_up_bits(0x8000_0000) == 0x0000_0001
+    assert f32_next_up_bits(0x8000_0001) == 0x8000_0000
+    assert f32_next_up_bits(0x7f7f_ffff) == 0x7f80_0000
+    assert f32_next_up_bits(0x7f80_0000) == 0x7f80_0000
+    assert f32_next_up_bits(0xff80_0000) == 0xff80_0000
+    assert f32_next_up_bits(0x7fc0_1234) == 0x7fc0_1234
+    assert f32_next_up_bits(0xffc0_1234) == 0xffc0_1234
+    let samples: [f32; 12] = [
+        0.0f32, -0.0, 1.0, -1.0, 1e-30, -1e-30, 1e10, -1e10,
+        std.f32.MIN_POSITIVE, std.f32.from_bits(0x8080_0000), std.f32.MAX, std.f32.MIN,
+    ]
+    let epsilons: [f64; 5] = [0.0f64, 1e-45, 1e-12, 1e-7, 0.25]
+    for si in 0..12 {
+        for ei in 0..5 {
+            let x: f32 = samples[si]
+            let eps: f64 = epsilons[ei]
+            let eu: f32 = f64_to_f32_up(eps)
+            let up: f32 = f32_pad_up(x, eu)
+            let dn: f32 = f32_pad_down(x, eu)
+            assert up.to_f64() >= x.to_f64() + eps
+            assert dn.to_f64() <= x.to_f64() - eps
+        }
+    }
+    assert f32_pad_up(std.f32.NEG_INFINITY, 1e-3) == std.f32.NEG_INFINITY
+    assert f32_pad_down(std.f32.INFINITY, 1e-3) == std.f32.INFINITY
+}
+
+test "bvh4: build handles small and exact leaf counts" {
+    for ni in 0..10 {
+        let n: u64 = ni
+        let boxes: Vec<Aabb> = Vec.new()
+        for i in 0..n {
+            let bb: Aabb = Aabb { min: Vec3.new(i.to_f64(), 0.0, 0.0), max: Vec3.new(i.to_f64() + 0.5, 1.0, 1.0) }
+            boxes.push(bb)
+        }
+        let ckeys: Vec<Vec3> = Vec.new()
+        for i in 0..n {
+            ckeys.push(bvh_centroid(boxes[i]))
+        }
+        let bvh: Bvh4 = Bvh4.build(boxes, ckeys)
+        assert bvh.indices.len() == n
+        let hits: Vec<u32> = Bvh4.query_aabb(bvh, bvh.root_aabb, 0.0)
+        let sorted: Vec<u32> = hits
+        sorted.sort()
+        assert sorted.len() == n
+        for i in 0..n {
+            assert sorted[i] == i.to_u32()
+        }
+    }
+}
+
+test "bvh4: build parallel and self overlap parallel match sequential" {
+    let seed: u64 = 0x517c_c1b7_2722_0a95
+    let boxes: Vec<Aabb> = Vec.new()
+    for i in 0..1600 {
+        let n1: u64 = bvh_lcg(seed)
+        let n2: u64 = bvh_lcg(n1)
+        let n3: u64 = bvh_lcg(n2)
+        let n4: u64 = bvh_lcg(n3)
+        seed = n4
+        let f1: f64 = (n1 >> 33).to_f64() / 2147483648.0 * 10.0 - 5.0
+        let f2: f64 = (n2 >> 33).to_f64() / 2147483648.0 * 10.0 - 5.0
+        let f3: f64 = (n3 >> 33).to_f64() / 2147483648.0 * 10.0 - 5.0
+        let f4: f64 = (n4 >> 33).to_f64() / 2147483648.0 * 10.0 - 5.0
+        let r: f64 = 0.2 + (f4 + 5.0) * 0.02
+        let bb: Aabb = Aabb { min: Vec3.new(f1 - r, f2 - r, f3 - r), max: Vec3.new(f1 + r, f2 + r, f3 + r) }
+        boxes.push(bb)
+    }
+    let ckeys: Vec<Vec3> = Vec.new()
+    for i in 0..1600 {
+        ckeys.push(bvh_centroid(boxes[i]))
+    }
+    let ns: [u64; 3] = [1023, 1024, 1600]
+    for ni in 0..3 {
+        let nn: u64 = ns[ni]
+        let sub: Vec<Aabb> = bvh_take(boxes, nn)
+        let subc: Vec<Vec3> = bvh_take_c(ckeys, nn)
+        let seq: Bvh4 = Bvh4.build(sub, subc)
+        let par: Bvh4 = Bvh4.build_parallel(sub, subc)
+        assert seq.indices == par.indices
+        assert seq.nodes.len() == par.nodes.len()
+        assert seq.root_aabb == par.root_aabb
+        for i in 0..seq.nodes.len() {
+            assert seq.nodes[i] == par.nodes[i]
+        }
+    }
+    let seq: Bvh4 = Bvh4.build(boxes, ckeys)
+    let par: Bvh4 = Bvh4.build_parallel(boxes, ckeys)
+    let eps: f64 = 1e-3
+    let sp: Vec<(u32, u32)> = bvh_norm_sort(Bvh4.self_overlap_pairs(seq, eps))
+    let pp: Vec<(u32, u32)> = bvh_norm_sort(Bvh4.self_overlap_pairs(par, eps))
+    assert sp == pp
+}
+
+test "bvh4: partition 2way small large and tied keys respect select contract" {
+    let seed: u64 = 0x517c_c1b7_2722_0a95
+    let ns: [u64; 10] = [2, 3, 4, 5, 6, 7, 8, 15, 64, 513]
+    for ni in 0..10 {
+        let nn: u64 = ns[ni]
+        for ties in 0..2 {
+            let items: Vec<BuildItem> = Vec.new()
+            for i in 0..nn {
+                let n1: u64 = bvh_lcg(seed)
+                let n2: u64 = bvh_lcg(n1)
+                let n3: u64 = bvh_lcg(n2)
+                seed = n3
+                let x: f64 = if ties == 1 { (n1 % 4).to_f64() - 2.0 } else { (n1 >> 11).to_f64() * 1e-12 }
+                let y: f64 = (n2 >> 11).to_f64() * 1e-13
+                let z: f64 = (n3 >> 11).to_f64() * 1e-14
+                let it: BuildItem = BuildItem { k: [f64_ord_u64(x), f64_ord_u64(y), f64_ord_u64(z)], idx: i.to_u32() }
+                items.push(it)
+            }
+            let mn: [u64; 3] = [items[0].k[0], items[0].k[1], items[0].k[2]]
+            let mx: [u64; 3] = [items[0].k[0], items[0].k[1], items[0].k[2]]
+            for i in 1..nn {
+                for a in 0..3 {
+                    if items[i].k[a] < mn[a] {
+                        mn[a] = items[i].k[a]
+                    }
+                    if items[i].k[a] > mx[a] {
+                        mx[a] = items[i].k[a]
+                    }
+                }
+            }
+            let ex: f64 = ord_u64_to_f64(mx[0]) - ord_u64_to_f64(mn[0])
+            let ey: f64 = ord_u64_to_f64(mx[1]) - ord_u64_to_f64(mn[1])
+            let ez: f64 = ord_u64_to_f64(mx[2]) - ord_u64_to_f64(mn[2])
+            let axis: u64 = if ex >= ey && ex >= ez { 0 } else { if ey >= ez { 1 } else { 2 } }
+            let mid: u64 = partition_2way(mut items, 0, nn)
+            assert mid == nn / 2
+            // sculta asserts lexicographic (k[axis], idx) tuple order vs the pivot.
+            let piv_k: u64 = items[mid].k[axis]
+            let piv_i: u32 = items[mid].idx
+            for i in 0..mid {
+                let k: u64 = items[i].k[axis]
+                let ix: u32 = items[i].idx
+                assert k < piv_k || (k == piv_k && ix <= piv_i)
+            }
+            for i in (mid + 1)..nn {
+                let k: u64 = items[i].k[axis]
+                let ix: u32 = items[i].idx
+                assert k > piv_k || (k == piv_k && ix >= piv_i)
+            }
+        }
+    }
+}
+
+test "bvh4: partition 2way32 networks and quickselect respect select contract" {
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    let ns: [u64; 18] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 31, 32, 63, 64, 65, 129, 513]
+    for ni in 0..18 {
+        let nn: u64 = ns[ni]
+        for ties in 0..2 {
+            let items: Vec<BuildItem32> = Vec.new()
+            for i in 0..nn {
+                let n1: u64 = bvh_lcg(seed)
+                let n2: u64 = bvh_lcg(n1)
+                let n3: u64 = bvh_lcg(n2)
+                seed = n3
+                let x: f32 = if ties == 1 { (n1 % 3).to_f32() - 1.0 } else { (n1 >> 40).to_f32() * 1e-4 - 500.0 }
+                let y: f32 = (n2 >> 40).to_f32() * 1e-5
+                let z: f32 = (n3 >> 40).to_f32() * 1e-6
+                let it: BuildItem32 = BuildItem32 { k: [f32_to_ord_u32(x), f32_to_ord_u32(y), f32_to_ord_u32(z)], idx: i.to_u32() }
+                items.push(it)
+            }
+            let (emn, emx): ([u32; 3], [u32; 3]) = item32_bounds(items, 0, nn)
+            let exp_min: [u32; 3] = [items[0].k[0], items[0].k[1], items[0].k[2]]
+            let exp_max: [u32; 3] = [items[0].k[0], items[0].k[1], items[0].k[2]]
+            for i in 1..nn {
+                for a in 0..3 {
+                    if items[i].k[a] < exp_min[a] {
+                        exp_min[a] = items[i].k[a]
+                    }
+                    if items[i].k[a] > exp_max[a] {
+                        exp_max[a] = items[i].k[a]
+                    }
+                }
+            }
+            assert emn == exp_min && emx == exp_max
+            let ex: f32 = ord_u32_to_f32(emx[0]) - ord_u32_to_f32(emn[0])
+            let ey: f32 = ord_u32_to_f32(emx[1]) - ord_u32_to_f32(emn[1])
+            let ez: f32 = ord_u32_to_f32(emx[2]) - ord_u32_to_f32(emn[2])
+            let axis: u64 = if ex >= ey && ex >= ez { 0 } else { if ey >= ez { 1 } else { 2 } }
+            let mid: u64 = partition_2way32(mut items, 0, nn)
+            assert mid == nn / 2
+            let piv: u64 = (items[mid].k[axis].to_u64() << 32) | items[mid].idx.to_u64()
+            for i in 0..mid {
+                let key: u64 = (items[i].k[axis].to_u64() << 32) | items[i].idx.to_u64()
+                assert key <= piv
+            }
+            for i in (mid + 1)..nn {
+                let key: u64 = (items[i].k[axis].to_u64() << 32) | items[i].idx.to_u64()
+                assert key >= piv
+            }
+            let ids: Vec<u32> = Vec.new()
+            for i in 0..nn {
+                ids.push(items[i].idx)
+            }
+            ids.sort()
+            for i in 0..nn {
+                assert ids[i] == i.to_u32()
+            }
+        }
+    }
+}
+
+test "bvh4: f32 ord roundtrip and build parallel f32 match sequential" {
+    let vals: [f32; 13] = [
+        std.f32.NEG_INFINITY,
+        -1e30,
+        -1.0,
+        std.f32.from_bits(0x8080_0000),
+        std.f32.from_bits(0x8000_0001),
+        -0.0,
+        0.0,
+        std.f32.from_bits(1),
+        std.f32.MIN_POSITIVE,
+        1.0,
+        1e30,
+        std.f32.INFINITY,
+        std.f32.NAN,
+    ]
+    for i in 0..13 {
+        assert ord_u32_to_f32(f32_to_ord_u32(vals[i])).to_bits() == vals[i].to_bits()
+        for j in 0..13 {
+            if i < j {
+                assert f32_to_ord_u32(vals[i]) < f32_to_ord_u32(vals[j])
+            }
+        }
+    }
+    let seed: u64 = 0xfeed_face_cafe_beef
+    let boxes: Vec<Aabb> = Vec.new()
+    for i in 0..1200 {
+        let (s1, x): (u64, f64) = bvh_xs(seed)
+        let (s2, y): (u64, f64) = bvh_xs(s1)
+        let (s3, z): (u64, f64) = bvh_xs(s2)
+        seed = s3
+        let bb: Aabb = Aabb { min: Vec3.new(x - 0.1, y - 0.1, z - 0.1), max: Vec3.new(x + 0.1, y + 0.1, z + 0.1) }
+        boxes.push(bb)
+    }
+    let ckeys: Vec<Vec3> = Vec.new()
+    for i in 0..1200 {
+        ckeys.push(bvh_centroid(boxes[i]))
+    }
+    let seq: Bvh4 = Bvh4.build_f32(boxes, ckeys)
+    let par: Bvh4 = Bvh4.build_parallel_f32(boxes, ckeys)
+    assert seq.indices == par.indices
+    assert seq.nodes.len() == par.nodes.len()
+    // Fallback path (> 1e30) also stays bit-identical between sequential and parallel.
+    let ckeys_big: Vec<Vec3> = Vec.new()
+    for i in 0..1200 {
+        ckeys_big.push(Vec3.new(i.to_f64() * 1e31, 0.0, 0.0))
+    }
+    let big_seq: Bvh4 = Bvh4.build_f32(boxes, ckeys_big)
+    let big_par: Bvh4 = Bvh4.build_parallel_f32(boxes, ckeys_big)
+    assert big_seq.indices == big_par.indices
+    // Pair build from splits is bit-identical to sequential `Bvh4.build`.
+    let boxes_b: Vec<Aabb> = Vec.new()
+    let ckeys_b: Vec<Vec3> = Vec.new()
+    for i in 0..1200 {
+        boxes_b.push(boxes[1199 - i])
+        ckeys_b.push(ckeys[1199 - i])
+    }
+    let exp_a: Bvh4 = Bvh4.build(boxes, ckeys)
+    let exp_b: Bvh4 = Bvh4.build(boxes_b, ckeys_b)
+    let sp_a_o: Option<BvhSplitPrep> = Bvh4.prep_split(ckeys)
+    let sp_b_o: Option<BvhSplitPrep> = Bvh4.prep_split(ckeys_b)
+    assert sp_a_o is .Some(_)
+    assert sp_b_o is .Some(_)
+    let sp_a: BvhSplitPrep = match sp_a_o { .Some(p) => p, .None => BvhSplitPrep { items: Vec.new(), mid: 0 } }
+    let sp_b: BvhSplitPrep = match sp_b_o { .Some(p) => p, .None => BvhSplitPrep { items: Vec.new(), mid: 0 } }
+    let (got_a, got_b): (Bvh4, Bvh4) = Bvh4.build_pair_from_splits(mut sp_a, boxes, mut sp_b, boxes_b)
+    assert got_a.indices == exp_a.indices
+    assert got_b.indices == exp_b.indices
+    assert got_a.nodes.len() == exp_a.nodes.len()
+    assert got_b.nodes.len() == exp_b.nodes.len()
+    for i in 0..got_a.nodes.len() {
+        assert got_a.nodes[i] == exp_a.nodes[i]
+    }
+}
+
+test "bvh4: simd pad eps fast self overlap covers every exact pair and fallback" {
+    let seed: u64 = 0x1357_9bdf_2468_ace0
+    let boxes: Vec<Aabb> = Vec.new()
+    for i in 0..220 {
+        let (s1, x): (u64, f64) = bvh_lcg_f4(seed)
+        let (s2, y): (u64, f64) = bvh_lcg_f4(s1)
+        let (s3, z): (u64, f64) = bvh_lcg_f4(s2)
+        seed = s3
+        let r: f64 = 0.08
+        let bb: Aabb = Aabb { min: Vec3.new(x - r, y - r, z - r), max: Vec3.new(x + r, y + r, z + r) }
+        boxes.push(bb)
+    }
+    let ckeys: Vec<Vec3> = Vec.new()
+    for i in 0..220 {
+        ckeys.push(bvh_centroid(boxes[i]))
+    }
+    let bvh: Bvh4 = Bvh4.build(boxes, ckeys)
+    let eps: f64 = 2e-6
+    let eps_o: Option<f32> = bvh.simd_pad_eps(eps)
+    assert eps_o is .Some(_)
+    let eps_safe: f32 = match eps_o { .Some(v) => v, .None => 0.0 }
+    let fast: Vec<(u32, u32)> = bvh_norm_sort(Bvh4.self_overlap_node_fast_pairs(bvh, 0, eps_safe))
+    let exact: Vec<(u32, u32)> = bvh_norm_sort(Bvh4.self_overlap_node_pairs(bvh, 0, f64_to_f32_up(eps)))
+    for i in 1..fast.len() {
+        assert fast[i - 1] != fast[i]
+    }
+    // Every exact overlapping pair must be visited by the conservative SIMD fast path.
+    let fi: u64 = 0
+    for ei in 0..exact.len() {
+        let e: (u32, u32) = exact[ei]
+        while fi < fast.len() && fast[fi] < e {
+            fi = fi + 1
+        }
+        assert fi < fast.len() && fast[fi] == e
+    }
+    // Huge coordinates (>1e30) must cleanly fall back to `None`.
+    let big: Vec<Aabb> = Vec.new()
+    let b1: Aabb = Aabb { min: Vec3.splat(1e31), max: Vec3.splat(1e31 + 1.0) }
+    let b2: Aabb = Aabb { min: Vec3.splat(1e31 + 0.5), max: Vec3.splat(1e31 + 1.5) }
+    big.push(b1)
+    big.push(b2)
+    let big_keys: Vec<Vec3> = Vec.new()
+    big_keys.push(b1.min)
+    big_keys.push(b2.min)
+    let big_bvh: Bvh4 = Bvh4.build(big, big_keys)
+    assert Bvh4.simd_pad_eps(big_bvh, eps) is .None
+}
+
+test "bvh4: item32 bounds matches scalar across lengths and extremes" {
+    let seed: u64 = 0xfeed_face_cafe_beef
+    let lens: [u64; 7] = [1, 2, 3, 4, 5, 17, 64]
+    for li in 0..7 {
+        let len: u64 = lens[li]
+        let items: Vec<BuildItem32> = Vec.new()
+        for i in 0..len {
+            let n1: u64 = bvh_lcg(seed)
+            let n2: u64 = bvh_lcg(n1)
+            let n3: u64 = bvh_lcg(n2)
+            seed = n3
+            let it: BuildItem32 = BuildItem32 { k: [(n1 >> 32).to_u32(), (n2 >> 32).to_u32(), (n3 >> 32).to_u32()], idx: i.to_u32() }
+            items.push(it)
+        }
+        if len >= 2 {
+            let z0: BuildItem32 = BuildItem32 { k: [0, items[0].k[1], items[0].k[2]], idx: items[0].idx }
+            items[0] = z0
+            let itl: BuildItem32 = items[len - 1]
+            let zl: BuildItem32 = BuildItem32 { k: [itl.k[0], itl.k[1], std.u32.MAX], idx: itl.idx }
+            items[len - 1] = zl
+        }
+        let exp_min: [u32; 3] = [items[0].k[0], items[0].k[1], items[0].k[2]]
+        let exp_max: [u32; 3] = [items[0].k[0], items[0].k[1], items[0].k[2]]
+        for i in 1..len {
+            for a in 0..3 {
+                if items[i].k[a] < exp_min[a] {
+                    exp_min[a] = items[i].k[a]
+                }
+                if items[i].k[a] > exp_max[a] {
+                    exp_max[a] = items[i].k[a]
+                }
+            }
+        }
+        let (gn, gx): ([u32; 3], [u32; 3]) = item32_bounds(items, 0, len)
+        assert gn == exp_min && gx == exp_max
+    }
+}
+
+test "bvh4: traverse pos ray inv32 matches traverse pos ray exact" {
+    let seed: u64 = 0x309e_3779_b97f_4a7c
+    let boxes: Vec<Aabb> = Vec.new()
+    for i in 0..180 {
+        let (s1, x): (u64, f64) = bvh_lcg_f4(seed)
+        let (s2, y): (u64, f64) = bvh_lcg_f4(s1)
+        let (s3, z): (u64, f64) = bvh_lcg_f4(s2)
+        seed = s3
+        let bb: Aabb = Aabb { min: Vec3.new(x - 0.15, y - 0.15, z - 0.15), max: Vec3.new(x + 0.15, y + 0.15, z + 0.15) }
+        boxes.push(bb)
+    }
+    let ckeys: Vec<Vec3> = Vec.new()
+    for i in 0..180 {
+        ckeys.push(bvh_centroid(boxes[i]))
+    }
+    let bvh: Bvh4 = Bvh4.build(boxes, ckeys)
+    let inv_dir: Vec3 = Vec3.new(1.0 / 0.7310552815, 1.0 / 0.5178911243, 1.0 / 0.4442371891)
+    let inv_lo: [f32; 3] = [
+        f64_to_f32_down(inv_dir.x * (1.0 - 2.0e-6)),
+        f64_to_f32_down(inv_dir.y * (1.0 - 2.0e-6)),
+        f64_to_f32_down(inv_dir.z * (1.0 - 2.0e-6)),
+    ]
+    let inv_hi: [f32; 3] = [
+        f64_to_f32_up(inv_dir.x * (1.0 + 2.0e-6)),
+        f64_to_f32_up(inv_dir.y * (1.0 + 2.0e-6)),
+        f64_to_f32_up(inv_dir.z * (1.0 + 2.0e-6)),
+    ]
+    let probes: [Vec3; 4] = [
+        Vec3.new(-1.5, -1.2, -0.8),
+        Vec3.new(0.0, 0.0, 0.0),
+        Vec3.new(1.1, -0.3, 0.4),
+        Vec3.new(1e20, 0.0, 0.0), // triggers non-f32 fallback
+    ]
+    for pi in 0..4 {
+        let p: Vec3 = probes[pi]
+        let p_lo: Vec3 = Vec3.add(p, Vec3.splat(1e-4))
+        let p_hi: Vec3 = Vec3.sub(p, Vec3.splat(1e-4))
+        let (a, ac): (Vec<u32>, bool) = Bvh4.traverse_pos_ray(bvh, p_lo, p_hi, inv_dir, std.u64.MAX)
+        let (b, bc): (Vec<u32>, bool) = Bvh4.traverse_pos_ray_inv32(bvh, p_lo, p_hi, inv_lo, inv_hi, std.u64.MAX)
+        assert ac && bc
+        assert a == b
+    }
+}
+
+// ============================================================================
+// Added goldens (port plan WP-03: fixture-mesh parity + determinism)
+// ============================================================================
+
+test "bvh4: fixture box mesh build query and ray parity" {
+    let m0: PolyMesh = PolyMesh.new()
+    let (v0, m1): (u64, PolyMesh) = PolyMesh.add_vert(m0, Vec3.new(-0.5, -0.5, -0.5))
+    let (v1, m2): (u64, PolyMesh) = PolyMesh.add_vert(m1, Vec3.new(0.5, -0.5, -0.5))
+    let (v2, m3): (u64, PolyMesh) = PolyMesh.add_vert(m2, Vec3.new(0.5, 0.5, -0.5))
+    let (v3, m4): (u64, PolyMesh) = PolyMesh.add_vert(m3, Vec3.new(-0.5, 0.5, -0.5))
+    let (v4, m5): (u64, PolyMesh) = PolyMesh.add_vert(m4, Vec3.new(-0.5, -0.5, 0.5))
+    let (v5, m6): (u64, PolyMesh) = PolyMesh.add_vert(m5, Vec3.new(0.5, -0.5, 0.5))
+    let (v6, m7): (u64, PolyMesh) = PolyMesh.add_vert(m6, Vec3.new(0.5, 0.5, 0.5))
+    let (v7, m8): (u64, PolyMesh) = PolyMesh.add_vert(m7, Vec3.new(-0.5, 0.5, 0.5))
+    let (_, m9): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m8, [v4, v5, v6, v7], 1, Tag.from("top"), .None)
+    let (_, m10): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m9, [v0, v3, v2, v1], 1, Tag.from("bottom"), .None)
+    let (_, m11): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m10, [v0, v1, v5, v4], 1, Tag.from("front"), .None)
+    let (_, m12): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m11, [v2, v3, v7, v6], 1, Tag.from("back"), .None)
+    let (_, m13): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m12, [v0, v4, v7, v3], 1, Tag.from("left"), .None)
+    let (_, m14): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m13, [v1, v2, v6, v5], 1, Tag.from("right"), .None)
+    let m: PolyMesh = m14
+    let aabbs: Vec<Aabb> = Vec.new()
+    let ckeys: Vec<Vec3> = Vec.new()
+    for fi in 0..m.faces.len() {
+        let fv: Vec<u64> = m.faces[fi].verts
+        let cur: Aabb = bvh_face_aabb(m, fv)
+        aabbs.push(cur)
+        ckeys.push(bvh_centroid(cur))
+    }
+    let bvh: Bvh4 = Bvh4.build(aabbs, ckeys)
+    assert bvh.indices.len() == 6
+    assert bvh.nodes.len() == 1
+    let whole: Aabb = Aabb { min: Vec3.new(-0.5, -0.5, -0.5), max: Vec3.new(0.5, 0.5, 0.5) }
+    let hits: Vec<u32> = Bvh4.query_aabb(bvh, whole, 0.0)
+    let sorted: Vec<u32> = hits
+    sorted.sort()
+    assert sorted.len() == 6
+    for i in 0..6 {
+        assert sorted[i] == i.to_u32()
+    }
+    // +x axis ray from (-5, 0, 0), pad 0: only the left/right face slabs contain it.
+    let origin: Vec3 = Vec3.new(-5.0, 0.0, 0.0)
+    let (ray, rc): (Vec<u32>, bool) = Bvh4.traverse_axis_ray(bvh, origin, 0, true, 0.0, std.u64.MAX)
+    assert rc
+    let bfv: Vec<u32> = bvh_axis_brute(aabbs, origin)
+    // sculta's visit_leaf caller filters each primitive's own slab; the blood
+    // collector returns raw leaf slices (D1), so apply the same filter here.
+    let rs: Vec<u32> = bvh_axis_filter(aabbs, ray, origin)
+    rs.sort()
+    assert rs == bfv
+    assert rs.len() == 2
+}
+
+priv fn bvh_face_aabb(m: PolyMesh, fv: Vec<u64>) -> Aabb {
+    let bb: Aabb = Aabb.empty()
+    for k in 0..fv.len() {
+        let p: Vec3 = m.verts[fv[k]]
+        bb.min = Vec3.min(bb.min, p)
+        bb.max = Vec3.max(bb.max, p)
+    }
+    return bb
+}
+
+priv fn bvh_axis_brute(aabbs: Vec<Aabb>, origin: Vec3) -> Vec<u32> {
+    let a: Vec<u32> = Vec.new()
+    for fi in 0..aabbs.len() {
+        let bb: Aabb = aabbs[fi]
+        let hit: bool = origin.y >= bb.min.y && origin.y <= bb.max.y && origin.z >= bb.min.z && origin.z <= bb.max.z && bb.max.x >= origin.x
+        if hit {
+            a.push(fi.to_u32())
+        }
+    }
+    return a
+}
+
+/// Per-primitive slab filter for collected axis-ray leaf hits (+x axis, pad 0);
+/// mirrors sculta cnc_dfm's visit_leaf per-triangle test.
+priv fn bvh_axis_filter(aabbs: Vec<Aabb>, hits: Vec<u32>, origin: Vec3) -> Vec<u32> {
+    let a: Vec<u32> = Vec.new()
+    for v in hits {
+        let bb: Aabb = aabbs[v.to_u64()]
+        let hit: bool = origin.y >= bb.min.y && origin.y <= bb.max.y && origin.z >= bb.min.z && origin.z <= bb.max.z && bb.max.x >= origin.x
+        if hit {
+            a.push(v)
+        }
+    }
+    return a
+}
+
+test "bvh4: build is deterministic across repeated runs" {
+    let seed: u64 = 0x243f_6a88_85a3_08d3
+    let boxes: Vec<Aabb> = Vec.new()
+    for i in 0..200 {
+        let (s1, x): (u64, f64) = bvh_xs(seed)
+        let (s2, y): (u64, f64) = bvh_xs(s1)
+        let (s3, z): (u64, f64) = bvh_xs(s2)
+        let (s4, rf): (u64, f64) = bvh_xs(s3)
+        seed = s4
+        let r: f64 = 0.3 + (rf + 5.0) * 0.04
+        let bb: Aabb = Aabb { min: Vec3.new(x - r, y - r, z - r), max: Vec3.new(x + r, y + r, z + r) }
+        boxes.push(bb)
+    }
+    let ckeys: Vec<Vec3> = Vec.new()
+    for i in 0..200 {
+        ckeys.push(bvh_centroid(boxes[i]))
+    }
+    let b1: Bvh4 = Bvh4.build(boxes, ckeys)
+    let b2: Bvh4 = Bvh4.build(boxes, ckeys)
+    assert b1.indices == b2.indices
+    assert b1.nodes.len() == b2.nodes.len()
+    assert b1.root_aabb == b2.root_aabb
+    for i in 0..b1.nodes.len() {
+        assert b1.nodes[i] == b2.nodes[i]
+    }
+    let q: Aabb = Aabb { min: Vec3.new(-1.0, -1.0, -1.0), max: Vec3.new(1.0, 1.0, 1.0) }
+    assert Bvh4.query_aabb(b1, q, 1e-4) == Bvh4.query_aabb(b2, q, 1e-4)
+}
