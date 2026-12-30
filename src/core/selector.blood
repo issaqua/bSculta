@@ -1,0 +1,592 @@
+/// Stamp: worker@task/t_d5b1e45e/selector
+///
+/// selector.blood — port of sculta-core `selector.rs` (WP-02).
+///
+/// Sculta reference: crates/sculta-core/src/selector.rs @ 36d0cfe.
+/// Depends on crate::math (Vec3/Aabb -> math.blood) and crate::mesh
+/// (PolyMesh/Face/Tag/edge_key -> mesh.blood).
+///
+/// G-02 disposition: enum-based predicates ported as blood enums with
+/// free-function methods (`fn T.method(receiver, ...)`); `Box<T>` children
+/// recurse directly (blood enums recurse; cells are headerless, uniquely owned).
+///
+/// serde disposition (recorded choice): sculta derives Serialize/Deserialize on
+/// both enums, but no selector is EVER serialized in sculta-core or sculta-lang —
+/// selectors travel as function arguments (ops.rs, scene.rs, mesh.rs, compact.rs,
+/// pipeline.rs), and the only struct field holding one (ops.rs `VColorParams`)
+/// derives Debug/Clone only. So the port keeps plain data enums with no
+/// encode/decode; mesh.blood's std.json pattern applies only where sculta really
+/// round-trips JSON. If a future WP needs selector serialization, add explicit
+/// std.json encode/decode then.
+///
+/// Deviations (recorded in the port report):
+///  - `axis: char` -> `axis: u8` (ASCII codepoint; blood has no char type).
+///    `to_ascii_lowercase()` -> `std.text.ascii_lower(byte)`; 'x'=120, 'y'=121, 'z'=122.
+///  - `usize` -> `u64`; `u32::MAX` -> `0xffff_ffffu32`; `fi as u32` -> `fi.to_u32()`.
+///  - `Result<T, String>` -> `T fails { SelErr }` (declared error type carrying the
+///    same message text, mirroring mesh.blood's MeshErr).
+///  - Rust ParseFloatError text -> fixed "invalid float literal" context string.
+///  - `.acos().to_degrees()` -> `std.f64.acos(x) * (180.0 / std.f64.PI)`; Rust
+///    `to_degrees` is exactly `rad * (180 / PI)`; `to_radians()` -> `deg * (PI / 180)`
+///    as in math.blood.
+///  - Edge bucket sort: sculta insertion-sorts buckets <=16 and `sort_unstable`
+///    otherwise; blood uses one `sort_by` with the same `(v, fi)` total order —
+///    identical output order.
+///  - f64 interpolation inside the slope-range error message may format
+///    differently from Rust's Display (error text only; results unaffected).
+///  - `Vec::with_capacity(4)` faces buffer -> fresh `Vec` per edge group (same contents).
+/// Stamp: worker@task/t_d5b1e45e/selector
+namespace bsculpta
+
+// ============================================================================
+// Errors and helpers
+// ============================================================================
+
+/// Sculta's `Result<T, String>` error channel for selector parsing (message parity).
+pub struct SelErr {
+    pub msg: str,
+}
+
+/// Scale-invariant bounding-box tolerance along one axis (sculta `axis_tol`).
+/// Keeps selection consistent across `units("m")` and `units("mm")` scenes without
+/// swallowing small ledges or steps near `bmin`/`bmax`.
+priv fn axis_tol(axis_span: f64, max_extent: f64) -> f64 {
+    return (axis_span * 1e-5).max(max_extent * 1e-9).max(1e-12)
+}
+
+/// Lexicographic `(v, fi)` order for edge buckets (Rust tuple Ord).
+priv fn edge_pair_cmp(a: (u32, u32), b: (u32, u32)) -> std.Ordering {
+    let o: std.Ordering = std.Ord.cmp(a.0, b.0)
+    if o != std.Ordering.Equal {
+        return o
+    }
+    return std.Ord.cmp(a.1, b.1)
+}
+
+/// Rust `str::parse::<f64>()` with sculta's error text mapped onto SelErr.
+priv fn sel_f64(s: str, ctx: str) -> f64 fails { SelErr } {
+    try { std.num.parse_f64(s)? } catch {
+        std.Malformed { .. } => fail SelErr { msg: ctx.clone() },
+    }
+}
+
+/// Rust `str::split_once(',')` with sculta's error text mapped onto SelErr.
+priv fn sel_pair(s: str, ctx: str) -> std.text.Pair fails { SelErr } {
+    try { std.text.split_once(s, ",")? } catch {
+        std.NotFound { .. } => fail SelErr { msg: ctx.clone() },
+    }
+}
+
+// ============================================================================
+// FaceSelector
+// ============================================================================
+
+/// Persistent semantic & geometric face selector (sculta `FaceSelector`).
+@derive(Eq)
+pub enum FaceSelector {
+    All,
+    Top,
+    Bottom,
+    Front,
+    Back,
+    Left,
+    Right,
+    Sides,
+    Normal { dir: Vec3, tol_deg: f64 },
+    /// Select faces whose angle from `+Z` (`acos(n.z)`) lies in `[min_deg, max_deg]`.
+    Slope { min_deg: f64, max_deg: f64 },
+    Tag(str),
+    Op(u32),
+    MaxZ,
+    MinZ,
+    MaxX,
+    MinX,
+    MaxY,
+    MinY,
+    CoordGt { axis: u8, val: f64 },
+    CoordLt { axis: u8, val: f64 },
+    And(FaceSelector, FaceSelector),
+    Or(FaceSelector, FaceSelector),
+    Not(FaceSelector),
+}
+
+pub fn FaceSelector.parse_simple(s: str) -> FaceSelector fails { SelErr } {
+    let t: str = std.text.trim(s)
+    let dl: str = std.text.lower(t)
+    if dl == "all" || dl == "*" {
+        return FaceSelector.All
+    }
+    if dl == "top" || dl == "+z" {
+        return FaceSelector.Top
+    }
+    if dl == "bottom" || dl == "bot" || dl == "-z" {
+        return FaceSelector.Bottom
+    }
+    if dl == "front" || dl == "-y" {
+        return FaceSelector.Front
+    }
+    if dl == "back" || dl == "+y" {
+        return FaceSelector.Back
+    }
+    if dl == "left" || dl == "-x" {
+        return FaceSelector.Left
+    }
+    if dl == "right" || dl == "+x" {
+        return FaceSelector.Right
+    }
+    if dl == "sides" || dl == "side" {
+        return FaceSelector.Sides
+    }
+    if dl == "max_z" {
+        return FaceSelector.MaxZ
+    }
+    if dl == "min_z" {
+        return FaceSelector.MinZ
+    }
+    if dl == "max_x" {
+        return FaceSelector.MaxX
+    }
+    if dl == "min_x" {
+        return FaceSelector.MinX
+    }
+    if dl == "max_y" {
+        return FaceSelector.MaxY
+    }
+    if dl == "min_y" {
+        return FaceSelector.MinY
+    }
+    if std.text.starts_with(t, "tag:") {
+        return FaceSelector.Tag(t[4..t.len()].clone())
+    }
+    let al: str = std.text.ascii_lower_str(t)
+    if std.text.starts_with(al, "z>") {
+        let v: f64 = sel_f64(std.text.trim(al[2..al.len()]), "invalid float literal")?
+        return FaceSelector.CoordGt { axis: 122u8, val: v }
+    }
+    if std.text.starts_with(al, "z<") {
+        let v: f64 = sel_f64(std.text.trim(al[2..al.len()]), "invalid float literal")?
+        return FaceSelector.CoordLt { axis: 122u8, val: v }
+    }
+    if std.text.starts_with(al, "x>") {
+        let v: f64 = sel_f64(std.text.trim(al[2..al.len()]), "invalid float literal")?
+        return FaceSelector.CoordGt { axis: 120u8, val: v }
+    }
+    if std.text.starts_with(al, "x<") {
+        let v: f64 = sel_f64(std.text.trim(al[2..al.len()]), "invalid float literal")?
+        return FaceSelector.CoordLt { axis: 120u8, val: v }
+    }
+    if std.text.starts_with(al, "y>") {
+        let v: f64 = sel_f64(std.text.trim(al[2..al.len()]), "invalid float literal")?
+        return FaceSelector.CoordGt { axis: 121u8, val: v }
+    }
+    if std.text.starts_with(al, "y<") {
+        let v: f64 = sel_f64(std.text.trim(al[2..al.len()]), "invalid float literal")?
+        return FaceSelector.CoordLt { axis: 121u8, val: v }
+    }
+    if std.text.starts_with(al, "slope(") && std.text.ends_with(al, ")") {
+        let inner: str = al[6..al.len() - 1].clone()
+        let parts: Vec<str> = std.text.split(inner, ",")
+        if parts.len() != 2 {
+            fail SelErr { msg: "slope selector expects slope(min_deg, max_deg), got '$t'" }
+        }
+        let mn: f64 = sel_f64(std.text.trim(parts[0]), "invalid slope min_deg in '$t'")?
+        let mx: f64 = sel_f64(std.text.trim(parts[1]), "invalid slope max_deg in '$t'")?
+        if !mn.is_finite() || !mx.is_finite() || mn < 0.0 || mx > 180.0 || mn > mx {
+            fail SelErr { msg: "slope(min_deg, max_deg) requires 0 <= min_deg <= max_deg <= 180 (got $mn, $mx)" }
+        }
+        return FaceSelector.Slope { min_deg: mn, max_deg: mx }
+    }
+    // Fallback: treat bare identifier as a semantic tag (original case, trimmed).
+    return FaceSelector.Tag(t.clone())
+}
+
+pub fn FaceSelector.select(fs: FaceSelector, m: PolyMesh) -> Vec<u64> {
+    let bb: Aabb = PolyMesh.aabb(m)
+    let bmin: Vec3 = bb.min
+    let bmax: Vec3 = bb.max
+    let out: Vec<u64> = Vec.new()
+    for fi in 0..m.faces.len() {
+        if fs.matches(m, fi, bmin, bmax) {
+            out.push(fi)
+        }
+    }
+    return out
+}
+
+fn FaceSelector.matches(fs: FaceSelector, m: PolyMesh, fi: u64, bmin: Vec3, bmax: Vec3) -> bool {
+    let ext: Vec3 = Vec3.sub(bmax, bmin)
+    let max_extent: f64 = ext.x.abs().max(ext.y.abs()).max(ext.z.abs())
+    return match fs {
+        FaceSelector.All => true,
+        FaceSelector.Top => PolyMesh.face_normal(m, fi).z > 0.7,
+        FaceSelector.Bottom => PolyMesh.face_normal(m, fi).z < -0.7,
+        FaceSelector.Front => PolyMesh.face_normal(m, fi).y < -0.7,
+        FaceSelector.Back => PolyMesh.face_normal(m, fi).y > 0.7,
+        FaceSelector.Left => PolyMesh.face_normal(m, fi).x < -0.7,
+        FaceSelector.Right => PolyMesh.face_normal(m, fi).x > 0.7,
+        FaceSelector.Sides => PolyMesh.face_normal(m, fi).z.abs() < 0.3,
+        FaceSelector.Normal { dir, tol_deg } => {
+            let n: Vec3 = PolyMesh.face_normal(m, fi)
+            let d: Vec3 = Vec3.normalized(dir)
+            Vec3.dot(n, d) >= (tol_deg * (std.f64.PI / 180.0)).cos()
+        }
+        FaceSelector.Slope { min_deg, max_deg } => {
+            let n: Vec3 = PolyMesh.face_normal(m, fi)
+            if Vec3.len_sq(n) <= 1e-18 {
+                false
+            } else {
+                let deg: f64 = std.f64.acos(n.z.clamp(-1.0, 1.0)) * (180.0 / std.f64.PI)
+                deg >= min_deg - 1e-9 && deg <= max_deg + 1e-9
+            }
+        }
+        FaceSelector.Tag(t) => Face.has_tag(m.faces[fi], t),
+        FaceSelector.Op(id) => m.faces[fi].op_id == id,
+        FaceSelector.MaxZ => (PolyMesh.face_centroid(m, fi).z - bmax.z).abs() < axis_tol(ext.z.abs(), max_extent),
+        FaceSelector.MinZ => (PolyMesh.face_centroid(m, fi).z - bmin.z).abs() < axis_tol(ext.z.abs(), max_extent),
+        FaceSelector.MaxX => (PolyMesh.face_centroid(m, fi).x - bmax.x).abs() < axis_tol(ext.x.abs(), max_extent),
+        FaceSelector.MinX => (PolyMesh.face_centroid(m, fi).x - bmin.x).abs() < axis_tol(ext.x.abs(), max_extent),
+        FaceSelector.MaxY => (PolyMesh.face_centroid(m, fi).y - bmax.y).abs() < axis_tol(ext.y.abs(), max_extent),
+        FaceSelector.MinY => (PolyMesh.face_centroid(m, fi).y - bmin.y).abs() < axis_tol(ext.y.abs(), max_extent),
+        FaceSelector.CoordGt { axis, val } => {
+            let c: Vec3 = PolyMesh.face_centroid(m, fi)
+            let a: u8 = std.text.ascii_lower(axis)
+            if a == 120u8 {
+                c.x > val
+            } else if a == 121u8 {
+                c.y > val
+            } else {
+                c.z > val
+            }
+        }
+        FaceSelector.CoordLt { axis, val } => {
+            let c: Vec3 = PolyMesh.face_centroid(m, fi)
+            let a: u8 = std.text.ascii_lower(axis)
+            if a == 120u8 {
+                c.x < val
+            } else if a == 121u8 {
+                c.y < val
+            } else {
+                c.z < val
+            }
+        }
+        FaceSelector.And(a, b) => a.matches(m, fi, bmin, bmax) && b.matches(m, fi, bmin, bmax),
+        FaceSelector.Or(a, b) => a.matches(m, fi, bmin, bmax) || b.matches(m, fi, bmin, bmax),
+        FaceSelector.Not(a) => !a.matches(m, fi, bmin, bmax),
+    }
+}
+
+// ============================================================================
+// EdgeSelector
+// ============================================================================
+
+/// Persistent edge selector (sculta `EdgeSelector`).
+@derive(Eq)
+pub enum EdgeSelector {
+    All,
+    Vertical,
+    Horizontal,
+    TopRim,
+    BottomRim,
+    OuterRim,
+    Sharp { min_deg: f64 },
+    /// Edges along the intersection seam introduced by the most recent modeling/boolean operation.
+    Seam,
+    Boundary,
+    OnFaces(FaceSelector),
+    Between(FaceSelector, FaceSelector),
+    And(EdgeSelector, EdgeSelector),
+    Or(EdgeSelector, EdgeSelector),
+    Not(EdgeSelector),
+}
+
+pub fn EdgeSelector.parse_simple(s: str) -> EdgeSelector fails { SelErr } {
+    let t: str = std.text.trim(s)
+    let dl: str = std.text.lower(t)
+    if dl == "all" || dl == "*" {
+        return EdgeSelector.All
+    }
+    if dl == "vertical" || dl == "vert" {
+        return EdgeSelector.Vertical
+    }
+    if dl == "horizontal" || dl == "horiz" {
+        return EdgeSelector.Horizontal
+    }
+    if dl == "top_rim" || dl == "top" || dl == "top_edges" {
+        return EdgeSelector.TopRim
+    }
+    if dl == "bottom_rim" || dl == "bottom" || dl == "bot_rim" {
+        return EdgeSelector.BottomRim
+    }
+    if dl == "outer_rim" || dl == "rim" || dl == "rims" || dl == "top_and_bottom" {
+        return EdgeSelector.OuterRim
+    }
+    if dl == "sharp" {
+        return EdgeSelector.Sharp { min_deg: 35.0 }
+    }
+    if dl == "seam" || dl == "cut_rim" || dl == "boolean_seam" || dl == "last_op" {
+        return EdgeSelector.Seam
+    }
+    if dl == "boundary" {
+        return EdgeSelector.Boundary
+    }
+    if std.text.starts_with(t, "sharp:") {
+        let v: f64 = sel_f64(t[6..t.len()], "invalid float literal")?
+        return EdgeSelector.Sharp { min_deg: v }
+    }
+    if std.text.starts_with(t, "dihedral>") {
+        let v: f64 = sel_f64(t[9..t.len()], "invalid float literal")?
+        return EdgeSelector.Sharp { min_deg: v }
+    }
+    if std.text.starts_with(t, "between:") {
+        let pr: std.text.Pair = sel_pair(t[8..t.len()], "between selector requires two face selectors 'between:a,b', got '$t'")?
+        let fa: FaceSelector = FaceSelector.parse_simple(pr.before)?
+        let fb: FaceSelector = FaceSelector.parse_simple(pr.after)?
+        return EdgeSelector.Between(fa, fb)
+    }
+    if std.text.starts_with(t, "between(") && std.text.ends_with(t, ")") {
+        let inner: str = t[8..t.len() - 1].clone()
+        let pr: std.text.Pair = sel_pair(inner, "between selector requires two face selectors 'between(a,b)', got '$t'")?
+        let fa: FaceSelector = FaceSelector.parse_simple(pr.before)?
+        let fb: FaceSelector = FaceSelector.parse_simple(pr.after)?
+        return EdgeSelector.Between(fa, fb)
+    }
+    if std.text.starts_with(t, "on:") {
+        let fs: FaceSelector = FaceSelector.parse_simple(t[3..t.len()])?
+        return EdgeSelector.OnFaces(fs)
+    }
+    if std.text.starts_with(t, "on(") && std.text.ends_with(t, ")") {
+        let inner: str = t[3..t.len() - 1].clone()
+        let fs: FaceSelector = FaceSelector.parse_simple(inner)?
+        return EdgeSelector.OnFaces(fs)
+    }
+    fail SelErr { msg: "unknown edge selector '$t' (valid: all, vertical, horizontal, top_rim, bottom_rim, outer_rim, sharp, sharp:<deg>, seam, between:<a>,<b>, on:<face>, boundary)" }
+}
+
+fn EdgeSelector.needs_normals(es: EdgeSelector) -> bool {
+    return match es {
+        EdgeSelector.Boundary => false,
+        EdgeSelector.All => true,
+        EdgeSelector.Horizontal => true,
+        EdgeSelector.Vertical => true,
+        EdgeSelector.TopRim => true,
+        EdgeSelector.BottomRim => true,
+        EdgeSelector.OuterRim => true,
+        EdgeSelector.Sharp { .. } => true,
+        EdgeSelector.Seam => true,
+        EdgeSelector.OnFaces(_) => true,
+        EdgeSelector.Between(_, _) => true,
+        EdgeSelector.And(a, b) => a.needs_normals() || b.needs_normals(),
+        EdgeSelector.Or(a, b) => a.needs_normals() || b.needs_normals(),
+        EdgeSelector.Not(a) => a.needs_normals(),
+    }
+}
+
+pub fn EdgeSelector.select(es: EdgeSelector, m: PolyMesh) -> Vec<(u64, u64)> {
+    let nv: u64 = m.verts.len()
+    if nv == 0 || m.faces.len() == 0 {
+        return Vec.new()
+    }
+    let bb: Aabb = PolyMesh.aabb(m)
+    let bmin: Vec3 = bb.min
+    let bmax: Vec3 = bb.max
+    let ext: Vec3 = Vec3.sub(bb.max, bb.min)
+    let max_extent: f64 = ext.x.abs().max(ext.y.abs()).max(ext.z.abs())
+    let eps: f64 = axis_tol(ext.z.abs(), max_extent)
+    let seam_op: Option<u32> = if m.faces.len() >= 2 {
+        let min_op: u32 = 0xffff_ffffu32
+        let max_op: u32 = 0u32
+        for f in m.faces {
+            if f.op_id < min_op {
+                min_op = f.op_id
+            }
+            if f.op_id > max_op {
+                max_op = f.op_id
+            }
+        }
+        if min_op < max_op {
+            .Some(max_op)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let face_normals: Vec<Vec3> = Vec.new()
+    if es.needs_normals() {
+        for fi in 0..m.faces.len() {
+            face_normals.push(PolyMesh.face_normal(m, fi))
+        }
+    }
+
+    // O(V + E) counting-bucket edge grouping in ascending `(u, v)` order (zero HashMaps).
+    let counts: Vec<u32> = Vec.filled(nv, 0)
+    let total_he: u64 = 0
+    for f in m.faces {
+        let n: u64 = f.verts.len()
+        for i in 0..n {
+            let a: u64 = f.verts[i]
+            let b: u64 = if i + 1 < n { f.verts[i + 1] } else { f.verts[0] }
+            if a != b {
+                let u: u64 = if a < b { a } else { b }
+                counts[u] = counts[u] + 1
+                total_he = total_he + 1
+            }
+        }
+    }
+    let fill: Vec<u32> = Vec.filled(nv, 0)
+    let acc: u32 = 0
+    for u in 0..nv {
+        fill[u] = acc
+        acc = acc + counts[u]
+    }
+    let grouped: Vec<(u32, u32)> = Vec.filled(total_he, (0u32, 0u32))
+    for fi in 0..m.faces.len() {
+        let n: u64 = m.faces[fi].verts.len()
+        let fi32: u32 = fi.to_u32()
+        for i in 0..n {
+            let a: u64 = m.faces[fi].verts[i]
+            let b: u64 = if i + 1 < n { m.faces[fi].verts[i + 1] } else { m.faces[fi].verts[0] }
+            if a != b {
+                let uv: (u64, u64) = edge_key(a, b)
+                let pos: u64 = fill[uv.0].to_u64()
+                fill[uv.0] = (pos + 1).to_u32()
+                grouped[pos] = (uv.1.to_u32(), fi32)
+            }
+        }
+    }
+
+    let out: Vec<(u64, u64)> = Vec.new()
+    let start: u64 = 0
+    for u in 0..nv {
+        let end: u64 = fill[u].to_u64()
+        let bucket: Vec<(u32, u32)> = Vec.new()
+        for p in start..end {
+            bucket.push(grouped[p])
+        }
+        start = end
+        if bucket.len() == 0 {
+            continue
+        }
+        // Insertion sort <=16 / sort_unstable above in sculta; one sort_by gives the
+        // same (v, fi) total order (recorded deviation).
+        bucket.sort_by(|a: (u32, u32), b: (u32, u32)| -> std.Ordering { edge_pair_cmp(a, b) })
+        let i: u64 = 0
+        let len: u64 = bucket.len()
+        while i < len {
+            let v: u64 = bucket[i].0.to_u64()
+            let faces_buf: Vec<u64> = Vec.new()
+            faces_buf.push(bucket[i].1.to_u64())
+            let j: u64 = i + 1
+            while j < len && bucket[j].0.to_u64() == v {
+                faces_buf.push(bucket[j].1.to_u64())
+                j = j + 1
+            }
+            if es.matches(m, face_normals, u, v, faces_buf, bmin, bmax, eps, seam_op) {
+                out.push((u, v))
+            }
+            i = j
+        }
+    }
+    return out
+}
+
+fn EdgeSelector.dihedral_ge_deg(face_normals: Vec<Vec3>, f0: u64, f1: u64, min_deg: f64) -> bool {
+    let dot: f64 = Vec3.dot(face_normals[f0], face_normals[f1]).clamp(-1.0, 1.0)
+    let cos_t: f64 = (min_deg * (std.f64.PI / 180.0)).cos()
+    if dot > cos_t + 1e-12 {
+        return false
+    }
+    if dot < cos_t - 1e-12 {
+        return true
+    }
+    return std.f64.acos(dot) * (180.0 / std.f64.PI) >= min_deg
+}
+
+fn EdgeSelector.matches(
+    es: EdgeSelector,
+    m: PolyMesh,
+    face_normals: Vec<Vec3>,
+    u: u64,
+    v: u64,
+    faces: Vec<u64>,
+    bmin: Vec3,
+    bmax: Vec3,
+    eps: f64,
+    seam_op: Option<u32>,
+) -> bool {
+    let pu: Vec3 = m.verts[u]
+    let pv: Vec3 = m.verts[v]
+    let d: Vec3 = Vec3.sub(pv, pu)
+    let len_sq: f64 = Vec3.len_sq(d)
+    if len_sq < 1e-24 {
+        return false
+    }
+    return match es {
+        EdgeSelector.All => faces.len() != 2 || EdgeSelector.dihedral_ge_deg(face_normals, faces[0], faces[1], 2.0),
+        EdgeSelector.Vertical => {
+            let len: f64 = len_sq.sqrt()
+            if d.z.abs() <= 0.7 * len {
+                false
+            } else if faces.len() == 2 {
+                EdgeSelector.dihedral_ge_deg(face_normals, faces[0], faces[1], 20.0)
+            } else {
+                true
+            }
+        }
+        EdgeSelector.Horizontal => d.z.abs() < 0.2 * len_sq.sqrt()
+            && (faces.len() != 2 || EdgeSelector.dihedral_ge_deg(face_normals, faces[0], faces[1], 2.0)),
+        EdgeSelector.TopRim => (pu.z - bmax.z).abs() < eps
+            && (pv.z - bmax.z).abs() < eps
+            && (faces.len() != 2 || EdgeSelector.dihedral_ge_deg(face_normals, faces[0], faces[1], 2.0)),
+        EdgeSelector.BottomRim => (pu.z - bmin.z).abs() < eps
+            && (pv.z - bmin.z).abs() < eps
+            && (faces.len() != 2 || EdgeSelector.dihedral_ge_deg(face_normals, faces[0], faces[1], 2.0)),
+        EdgeSelector.OuterRim => ((pu.z - bmax.z).abs() < eps && (pv.z - bmax.z).abs() < eps
+            || (pu.z - bmin.z).abs() < eps && (pv.z - bmin.z).abs() < eps)
+            && (faces.len() != 2 || EdgeSelector.dihedral_ge_deg(face_normals, faces[0], faces[1], 2.0)),
+        EdgeSelector.Sharp { min_deg } => {
+            if faces.len() == 2 {
+                EdgeSelector.dihedral_ge_deg(face_normals, faces[0], faces[1], min_deg)
+            } else {
+                false
+            }
+        }
+        EdgeSelector.Seam => {
+            if faces.len() != 2 {
+                false
+            } else if seam_op is .Some(mop) {
+                let f0_is_new: bool = m.faces[faces[0]].op_id == mop
+                let f1_is_new: bool = m.faces[faces[1]].op_id == mop
+                f0_is_new != f1_is_new && EdgeSelector.dihedral_ge_deg(face_normals, faces[0], faces[1], 2.0)
+            } else {
+                false
+            }
+        }
+        EdgeSelector.Boundary => faces.len() == 1,
+        EdgeSelector.OnFaces(fsel) => {
+            let any: bool = false
+            for fi in faces {
+                if fsel.matches(m, fi, bmin, bmax) {
+                    any = true
+                }
+            }
+            any && (faces.len() != 2 || EdgeSelector.dihedral_ge_deg(face_normals, faces[0], faces[1], 2.0))
+        }
+        EdgeSelector.Between(fa, fb) => {
+            if faces.len() != 2 {
+                false
+            } else {
+                let f0: u64 = faces[0]
+                let f1: u64 = faces[1]
+                let paired: bool = (fa.matches(m, f0, bmin, bmax) && fb.matches(m, f1, bmin, bmax))
+                    || (fa.matches(m, f1, bmin, bmax) && fb.matches(m, f0, bmin, bmax))
+                paired && EdgeSelector.dihedral_ge_deg(face_normals, f0, f1, 2.0)
+            }
+        }
+        EdgeSelector.And(a, b) => a.matches(m, face_normals, u, v, faces, bmin, bmax, eps, seam_op)
+            && b.matches(m, face_normals, u, v, faces, bmin, bmax, eps, seam_op),
+        EdgeSelector.Or(a, b) => a.matches(m, face_normals, u, v, faces, bmin, bmax, eps, seam_op)
+            || b.matches(m, face_normals, u, v, faces, bmin, bmax, eps, seam_op),
+        EdgeSelector.Not(a) => !a.matches(m, face_normals, u, v, faces, bmin, bmax, eps, seam_op),
+    }
+}

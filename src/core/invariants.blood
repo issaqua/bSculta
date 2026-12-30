@@ -1,0 +1,1133 @@
+/// WP-02 port of sculta-core `invariants.rs` (mesh-invariant layer only):
+/// `MeshInvariants` compute (sort-based, zero-HashMap single pass), `summary_line`,
+/// `is_valid_solid`, `has_negligible_volume`, `compactness`, `check_manifold_closure`,
+/// `compute_for_blueprint` + `DisplayVolume` formatting helpers.
+/// The lint layer (LintSeverity/LintProfile/LintOptions/LintFinding/LintReport,
+/// critique_text/full_text, intent-aware lint_part) is WP-07 — NOT ported; no
+/// WP-02-scope function references it (verified against the `use` list).
+/// Deviations (all behaviour-preserving, see worker report):
+///  - sculta's certified fast path, triangle-packed path and thread-local DSU scratch
+///    are performance variants; this single general bucketed path reproduces their
+///    observable outputs (sculta's own tests assert the variants agree).
+///  - `push_display_volume*` fast integer path omitted; exact `std.text` formatters used.
+///  - Rust `{:.2e}` layout (no `+`, unpadded exponent) rebuilt from a mantissa/exponent
+///    loop; `std.text.push_f64_sci` is C/Python `e±dd` style.
+/// Stamp: worker@task/t_d5b1e45e/invariants
+namespace bsculpta
+
+/// Smallest `volume / surface_area^1.5` a solid may have (sculta `MIN_COMPACTNESS`).
+pub const MIN_COMPACTNESS: f64 = 1e-9
+
+/// sculta `MeshInvariants` (serde derives omitted; counts are u64; `tags` is the
+/// sorted `tag_histogram` vector standing in for the BTreeMap).
+pub struct MeshInvariants {
+    pub verts: u64,
+    pub edges: u64,
+    pub faces: u64,
+    pub tris: u64,
+    pub euler: i64,
+    pub genus: i64,
+    pub watertight: bool,
+    pub consistent_winding: bool,
+    pub non_manifold_edges: u64,
+    pub non_manifold_verts: u64,
+    pub boundary_edges: u64,
+    pub degenerate_faces: u64,
+    pub nan_verts: u64,
+    pub components: u64,
+    pub signed_volume: f64,
+    pub volume: f64,
+    pub surface_area: f64,
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+    pub size: [f64; 3],
+    pub tags: Vec<(str, u64)>,
+}
+
+/// Compact output of `MeshInvariants.compute_for_blueprint` (sculta `BlueprintMeshData`).
+pub struct BlueprintMeshData {
+    pub size: Vec3,
+    pub volume: f64,
+    pub genus: i64,
+    pub watertight: bool,
+    pub face_normals: Vec<Vec3>,
+    pub feature_edges: Vec<(u64, u64)>,
+    pub smooth_edges: Vec<(u64, u64, u64, u64)>,
+}
+
+// ============================================================================
+// Union-Find + bucket helpers (sculta dsu_find/dsu_union/dsu_root_count/bucket_starts)
+// ============================================================================
+
+/// Union-Find root with path compression (sculta `dsu_find`, u64 indices).
+priv fn dsu_find(mut parent: Vec<u64>, x0: u64) -> u64 {
+    let x: u64 = x0;
+    while parent[x] != x {
+        let gp: u64 = parent[parent[x]];
+        parent[x] = gp;
+        x = gp;
+    }
+    return x;
+}
+
+priv fn dsu_union(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra: u64 = dsu_find(mut parent, a);
+    let rb: u64 = dsu_find(mut parent, b);
+    if ra != rb {
+        parent[rb] = ra;
+    }
+}
+
+/// A root always points to itself, even before path compression (sculta `dsu_root_count`).
+priv fn dsu_root_count(parent: Vec<u64>) -> u64 {
+    let count: u64 = 0;
+    for i in 0..parent.len() {
+        if parent[i] == i {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+/// Convert bucket sizes to write cursors; returns the total (sculta `bucket_starts`).
+priv fn bucket_starts(mut counts: Vec<u64>) -> u64 {
+    let total: u64 = 0;
+    for i in 0..counts.len() {
+        let size: u64 = counts[i];
+        counts[i] = total;
+        total = total + size;
+    }
+    return total;
+}
+
+/// Lexicographic (hi, fi, dir) ordering for packed half-edge buckets (sculta
+/// `sort_unstable` on `(u32, u32, i8)`; ties are observation-irrelevant).
+priv fn he_cmp(a: (u64, u64, i32), b: (u64, u64, i32)) -> std.Ordering {
+    if a.0 != b.0 {
+        return std.Ord.cmp(a.0, b.0);
+    }
+    if a.1 != b.1 {
+        return std.Ord.cmp(a.1, b.1);
+    }
+    return std.Ord.cmp(a.2, b.2);
+}
+
+/// Ordering for blueprint half-edges by (v, f, dir) inside a `u` bucket.
+priv fn he4_cmp(a: (u64, u64, u64, i32), b: (u64, u64, u64, i32)) -> std.Ordering {
+    if a.1 != b.1 {
+        return std.Ord.cmp(a.1, b.1);
+    }
+    if a.2 != b.2 {
+        return std.Ord.cmp(a.2, b.2);
+    }
+    return std.Ord.cmp(a.3, b.3);
+}
+
+// ============================================================================
+// DisplayVolume formatting (sculta `DisplayVolume` + push_display_volume*)
+// ============================================================================
+
+/// Rust `{:.2e}` layout: `d.ddde±d` — no `+`, unpadded exponent. std.text sci is
+/// C/Python `e±dd`, so the mantissa/exponent are built directly (decimals fixed at 2;
+/// the 9.995 guard renormalises a mantissa that rounds to 10.00).
+priv fn push_f64_sci_rust(mut s: str, x: f64) {
+    let neg: bool = (x.to_bits() >> 63) != 0;
+    let mant: f64 = x.abs();
+    let exp: i64 = 0;
+    while mant >= 10.0 {
+        mant = mant / 10.0;
+        exp = exp + 1;
+    }
+    while mant < 1.0 {
+        mant = mant * 10.0;
+        exp = exp - 1;
+    }
+    if mant >= 9.995 {
+        mant = mant / 10.0;
+        exp = exp + 1;
+    }
+    if neg {
+        s.push("-");
+    }
+    std.text.push_f64_ties_even(mut s, mant, 2);
+    s.push("e");
+    if exp < 0 {
+        s.push("-");
+        std.text.push_u64(mut s, (0 - exp).to_u64());
+    } else {
+        std.text.push_u64(mut s, exp.to_u64());
+    }
+}
+
+/// Appends `DisplayVolume(value)` bytes (`{}` / `{:+}` forms) — sculta
+/// `push_display_volume` / `push_display_volume_signed` without the fast integer
+/// path (the exact `std.text` formatters produce identical bytes).
+priv fn push_display_volume_impl(mut s: str, value: f64, sign_plus: bool) {
+    let neg: bool = (value.to_bits() >> 63) != 0;
+    if sign_plus && !neg {
+        s.push("+");
+    }
+    let av: f64 = value.abs();
+    if value != 0.0 && av < 0.001 {
+        push_f64_sci_rust(mut s, value);
+    } else if value != 0.0 && av < 0.01 {
+        std.text.push_f64_ties_even(mut s, value, 5);
+    } else {
+        std.text.push_f64_ties_even(mut s, value, 3);
+    }
+}
+
+priv fn push_display_volume(mut s: str, value: f64) {
+    push_display_volume_impl(mut s, value, false);
+}
+
+priv fn push_display_volume_signed(mut s: str, value: f64) {
+    push_display_volume_impl(mut s, value, true);
+}
+
+/// Rust `{:.2}` fixed precision (ties-to-even) — sculta `export::push_fixed2_str`
+/// (export.rs is not ported yet; the formatter is inlined here).
+priv fn push_fixed2(mut s: str, x: f64) {
+    std.text.push_f64_ties_even(mut s, x, 2);
+}
+
+// ============================================================================
+// MeshInvariants compute — one general sort/bucket path (sculta compute_impl)
+// ============================================================================
+
+/// Sort-based, zero-HashMap invariant computation with Union-Find component
+/// counting (sculta `compute_impl` general path; the certified and triangle-packed
+/// variants are performance-only and produce identical fields).
+priv fn compute_full(m: PolyMesh) -> MeshInvariants {
+    let verts: u64 = m.verts.len();
+    let faces: u64 = m.faces.len();
+    let nan_verts: u64 = 0;
+    let bb: Aabb = Aabb.empty();
+    for vi in 0..verts {
+        let v: Vec3 = m.verts[vi];
+        if !v.is_finite() {
+            nan_verts = nan_verts + 1;
+        }
+        Aabb.include(mut bb, v);
+    }
+
+    let vol_origin: Vec3 = if Aabb.is_valid(bb) && Aabb.center(bb).is_finite() {
+        Aabb.center(bb)
+    } else {
+        V3_ZERO
+    };
+
+    let bucket_start: Vec<u64> = Vec.filled(verts + 1, 0);
+    let degenerate_faces: u64 = 0;
+    let topo_invalid_faces: u64 = 0;
+    let consistent_winding: bool = true;
+    let tris: u64 = 0;
+    let vol6: f64 = 0.0;
+    let surface_area: f64 = 0.0;
+
+    for fi in 0..faces {
+        let fv: Vec<u64> = m.faces[fi].verts;
+        let n: u64 = fv.len();
+        if n == 3 {
+            let i0: u64 = fv[0];
+            let i1: u64 = fv[1];
+            let i2: u64 = fv[2];
+            if i0 >= verts || i1 >= verts || i2 >= verts {
+                degenerate_faces = degenerate_faces + 1;
+                topo_invalid_faces = topo_invalid_faces + 1;
+                consistent_winding = false;
+                continue;
+            }
+            tris = tris + 1;
+            let v0: Vec3 = m.verts[i0];
+            let v1: Vec3 = m.verts[i1];
+            let v2: Vec3 = m.verts[i2];
+            let area_vec: Vec3 = v1.sub(v0).cross(v2.sub(v0));
+            vol6 = vol6 + v0.sub(vol_origin).dot(area_vec);
+            let f_area: f64 = 0.5 * area_vec.len();
+            surface_area = surface_area + f_area;
+            if f_area < 1e-12 {
+                degenerate_faces = degenerate_faces + 1;
+            }
+        } else if n == 4 {
+            let i0: u64 = fv[0];
+            let i1: u64 = fv[1];
+            let i2: u64 = fv[2];
+            let i3: u64 = fv[3];
+            if i0 >= verts || i1 >= verts || i2 >= verts || i3 >= verts {
+                degenerate_faces = degenerate_faces + 1;
+                topo_invalid_faces = topo_invalid_faces + 1;
+                consistent_winding = false;
+                continue;
+            }
+            tris = tris + 2;
+            let v0: Vec3 = m.verts[i0];
+            let v1: Vec3 = m.verts[i1];
+            let v2: Vec3 = m.verts[i2];
+            let v3: Vec3 = m.verts[i3];
+            let e1: Vec3 = v1.sub(v0);
+            let e2: Vec3 = v2.sub(v0);
+            let e3: Vec3 = v3.sub(v0);
+            let c012: Vec3 = e1.cross(e2);
+            let c023: Vec3 = e2.cross(e3);
+            let area_vec: Vec3 = c012.add(c023);
+            let area_sq: f64 = area_vec.len_sq();
+            let margin: f64 = 1e-9 * area_sq;
+            let c012_dot: f64 = c012.dot(area_vec);
+            let c023_dot: f64 = area_sq - c012_dot;
+            let c130: Vec3 = e1.cross(e3);
+            let c130_dot: f64 = c130.dot(area_vec);
+            let c123_dot: f64 = area_sq - c130_dot;
+            if area_sq > 1e-24 && c012_dot > margin && c023_dot > margin && c123_dot > margin && c130_dot > margin {
+                if e2.len_sq() <= e1.sub(e3).len_sq() {
+                    vol6 = vol6 + v0.sub(vol_origin).dot(area_vec);
+                } else {
+                    vol6 = vol6 + v1.sub(vol_origin).dot(area_vec);
+                }
+            } else {
+                for tri in PolyMesh.triangulate_face(m, fi) {
+                    let pa: Vec3 = m.verts[tri[0]].sub(vol_origin);
+                    let pb: Vec3 = m.verts[tri[1]].sub(vol_origin);
+                    let pc: Vec3 = m.verts[tri[2]].sub(vol_origin);
+                    vol6 = vol6 + pa.dot(pb.cross(pc));
+                }
+            }
+            let f_area: f64 = 0.5 * area_sq.sqrt();
+            surface_area = surface_area + f_area;
+            if f_area < 1e-12 {
+                degenerate_faces = degenerate_faces + 1;
+            }
+        } else {
+            let oob: bool = false;
+            for k in 0..n {
+                if fv[k] >= verts {
+                    oob = true;
+                }
+            }
+            if oob {
+                degenerate_faces = degenerate_faces + 1;
+                topo_invalid_faces = topo_invalid_faces + 1;
+                consistent_winding = false;
+                continue;
+            }
+            if n >= 3 {
+                tris = tris + n - 2;
+                let v0: Vec3 = m.verts[fv[0]];
+                let area_vec: Vec3 = V3_ZERO;
+                let prev_e: Vec3 = m.verts[fv[1]].sub(v0);
+                for vi in fv[2..n] {
+                    let next_e: Vec3 = m.verts[vi].sub(v0);
+                    area_vec = area_vec.add(prev_e.cross(next_e));
+                    prev_e = next_e;
+                }
+                let area_sq: f64 = area_vec.len_sq();
+                // Planar n-gons have identical signed volume under every triangulation.
+                let is_planar: bool = area_sq > 1e-24;
+                if is_planar {
+                    for vi in fv[1..n] {
+                        let e: Vec3 = m.verts[vi].sub(v0);
+                        let d: f64 = e.dot(area_vec);
+                        if !(d == 0.0 || d * d <= 1e-24 * area_sq * e.len_sq()) {
+                            is_planar = false;
+                        }
+                    }
+                }
+                if is_planar {
+                    vol6 = vol6 + v0.sub(vol_origin).dot(area_vec);
+                } else {
+                    for tri in PolyMesh.triangulate_face(m, fi) {
+                        let a: Vec3 = m.verts[tri[0]].sub(vol_origin);
+                        let b: Vec3 = m.verts[tri[1]].sub(vol_origin);
+                        let c: Vec3 = m.verts[tri[2]].sub(vol_origin);
+                        vol6 = vol6 + a.dot(b.cross(c));
+                    }
+                }
+                let f_area: f64 = 0.5 * area_sq.sqrt();
+                surface_area = surface_area + f_area;
+                if f_area < 1e-12 {
+                    degenerate_faces = degenerate_faces + 1;
+                }
+            } else {
+                degenerate_faces = degenerate_faces + 1;
+                topo_invalid_faces = topo_invalid_faces + 1;
+            }
+        }
+        // Common tail: half-edge bucket counts + topology validity.
+        let face_edges: u64 = 0;
+        for i in 0..n {
+            let u: u64 = fv[i];
+            let v: u64 = fv[(i + 1) % n];
+            if u == v {
+                continue;
+            }
+            face_edges = face_edges + 1;
+            let lo: u64 = if u < v { u } else { v };
+            bucket_start[lo + 1] = bucket_start[lo + 1] + 1;
+        }
+        if n >= 3 && face_edges < 3 {
+            topo_invalid_faces = topo_invalid_faces + 1;
+        }
+    }
+
+    // Prefix-sum cursors, then scatter (hi, fi, dir) entries into `lo` buckets.
+    for k in 0..verts {
+        bucket_start[k + 1] = bucket_start[k + 1] + bucket_start[k];
+    }
+    let total_he: u64 = bucket_start[verts];
+    let grouped: Vec<(u64, u64, i32)> = Vec.filled(total_he, (0, 0, 0));
+    let fill: Vec<u64> = Vec.new();
+    for k in 0..verts {
+        fill.push(bucket_start[k]);
+    }
+    let corner_count: Vec<u64> = Vec.filled(verts, 0);
+    for fi in 0..faces {
+        let fv: Vec<u64> = m.faces[fi].verts;
+        let n: u64 = fv.len();
+        let oob: bool = false;
+        for k in 0..n {
+            if fv[k] >= verts {
+                oob = true;
+            }
+        }
+        if oob {
+            continue;
+        }
+        let face_edges: u64 = 0;
+        for i in 0..n {
+            let u: u64 = fv[i];
+            let v: u64 = fv[(i + 1) % n];
+            if u == v {
+                continue;
+            }
+            face_edges = face_edges + 1;
+            let lo: u64 = if u < v { u } else { v };
+            let hi: u64 = if u < v { v } else { u };
+            let dir: i32 = if u < v { 1 } else { -1 };
+            let slot: u64 = fill[lo];
+            fill[lo] = fill[lo] + 1;
+            grouped[slot] = (hi, fi, dir);
+        }
+        if n >= 3 && face_edges >= 3 {
+            if face_edges == n {
+                for k in 0..n {
+                    corner_count[fv[k]] = corner_count[fv[k]] + 1;
+                }
+            } else {
+                for i in 0..n {
+                    if fv[i] != fv[(i + 1) % n] {
+                        corner_count[fv[i]] = corner_count[fv[i]] + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort each bucket, then walk runs of equal `hi` (one undirected edge each).
+    for k in 0..verts {
+        let s: u64 = bucket_start[k];
+        let e: u64 = bucket_start[k + 1];
+        if e > s {
+            let bucket: Vec<(u64, u64, i32)> = Vec.new();
+            for idx in s..e {
+                bucket.push(grouped[idx]);
+            }
+            bucket.sort_by(|a: (u64, u64, i32), b: (u64, u64, i32)| -> std.Ordering { he_cmp(a, b) });
+            for idx in s..e {
+                grouped[idx] = bucket[idx - s];
+            }
+        }
+    }
+    let parent: Vec<u64> = Vec.new();
+    for fi in 0..faces {
+        parent.push(fi);
+    }
+    let edges: u64 = 0;
+    let boundary_edges: u64 = 0;
+    let non_manifold_edges: u64 = 0;
+    for k in 0..verts {
+        let s: u64 = bucket_start[k];
+        let e: u64 = bucket_start[k + 1];
+        if s == e {
+            continue;
+        }
+        let i: u64 = s;
+        while i < e {
+            let hi0: u64 = grouped[i].0;
+            let f0: u64 = grouped[i].1;
+            let j: u64 = i + 1;
+            let dir_sum: i32 = grouped[i].2;
+            let intra_face_self_pair: bool = false;
+            while j < e && grouped[j].0 == hi0 {
+                dir_sum = dir_sum + grouped[j].2;
+                if grouped[j].1 == f0 {
+                    intra_face_self_pair = true;
+                }
+                dsu_union(mut parent, f0, grouped[j].1);
+                j = j + 1;
+            }
+            edges = edges + 1;
+            let run: u64 = j - i;
+            if intra_face_self_pair {
+                non_manifold_edges = non_manifold_edges + 1;
+                consistent_winding = false;
+            } else if run == 1 {
+                boundary_edges = boundary_edges + 1;
+            } else if run == 2 {
+                if dir_sum != 0 {
+                    consistent_winding = false;
+                }
+            } else {
+                non_manifold_edges = non_manifold_edges + 1;
+                consistent_winding = false;
+            }
+            i = j;
+        }
+    }
+
+    // O(V + F) flat-array vertex-star (link) manifoldness check.
+    let non_manifold_verts: u64 = 0;
+    let cursor: Vec<u64> = corner_count;
+    let total: u64 = bucket_starts(mut cursor);
+    let corners: Vec<(u64, u64)> = Vec.filled(total, (0, 0));
+    for fi in 0..faces {
+        let fv: Vec<u64> = m.faces[fi].verts;
+        let n: u64 = fv.len();
+        if n < 3 {
+            continue;
+        }
+        let oob: bool = false;
+        for k in 0..n {
+            if fv[k] >= verts {
+                oob = true;
+            }
+        }
+        if oob {
+            continue;
+        }
+        let has_consec_dup: bool = false;
+        for k in 0..n {
+            if fv[k] == fv[(k + 1) % n] {
+                has_consec_dup = true;
+            }
+        }
+        if !has_consec_dup {
+            for k in 0..n {
+                let prev: u64 = fv[if k == 0 { n - 1 } else { k - 1 }];
+                let v: u64 = fv[k];
+                let next: u64 = fv[if k + 1 == n { 0 } else { k + 1 }];
+                let pos: u64 = cursor[v];
+                cursor[v] = cursor[v] + 1;
+                corners[pos] = (prev, next);
+            }
+        } else {
+            let dedup_buf: Vec<u64> = Vec.new();
+            for k in 0..n {
+                if fv[k] != fv[(k + 1) % n] {
+                    dedup_buf.push(fv[k]);
+                }
+            }
+            let dn: u64 = dedup_buf.len();
+            if dn >= 3 {
+                for k in 0..dn {
+                    let prev: u64 = dedup_buf[if k == 0 { dn - 1 } else { k - 1 }];
+                    let v: u64 = dedup_buf[k];
+                    let next: u64 = dedup_buf[if k + 1 == dn { 0 } else { k + 1 }];
+                    let pos: u64 = cursor[v];
+                    cursor[v] = cursor[v] + 1;
+                    corners[pos] = (prev, next);
+                }
+            }
+        }
+    }
+    let first_corner: Vec<u64> = Vec.filled(verts, 0);
+    let v_parent: Vec<u64> = Vec.new();
+    let end: u64 = 0;
+    for vi in 0..verts {
+        let start: u64 = end;
+        end = cursor[vi];
+        let deg: u64 = end - start;
+        if deg <= 1 {
+            continue;
+        }
+        if deg == 2 {
+            let a0: u64 = corners[start].0;
+            let b0: u64 = corners[start].1;
+            let a1: u64 = corners[start + 1].0;
+            let b1: u64 = corners[start + 1].1;
+            if a0 != a1 && a0 != b1 && b0 != a1 && b0 != b1 {
+                non_manifold_verts = non_manifold_verts + 1;
+            }
+            continue;
+        }
+        v_parent = Vec.new();
+        for ci in 0..deg {
+            v_parent.push(ci);
+        }
+        for ci in 0..deg {
+            let a: u64 = corners[start + ci].0;
+            let b: u64 = corners[start + ci].1;
+            for nbr in [a, b] {
+                let first: u64 = first_corner[nbr];
+                if first <= start {
+                    first_corner[nbr] = start + ci + 1;
+                } else {
+                    dsu_union(mut v_parent, first - start - 1, ci);
+                }
+            }
+        }
+        let r0: u64 = dsu_find(mut v_parent, 0);
+        let split: bool = false;
+        for ci in 1..deg {
+            if dsu_find(mut v_parent, ci) != r0 {
+                split = true;
+            }
+        }
+        if split {
+            non_manifold_verts = non_manifold_verts + 1;
+        }
+    }
+    let components: u64 = dsu_root_count(parent);
+
+    let euler: i64 = verts.to_i64() - edges.to_i64() + faces.to_i64();
+    let signed_volume: f64 = vol6 / 6.0;
+    let watertight: bool = faces > 0
+        && topo_invalid_faces == 0
+        && boundary_edges == 0
+        && non_manifold_edges == 0
+        && non_manifold_verts == 0
+        && nan_verts == 0
+        && consistent_winding;
+    let genus: i64 = if watertight {
+        let g: i64 = (2 * components.to_i64() - euler) / 2;
+        if g > 0 { g } else { 0 }
+    } else {
+        0
+    };
+    let bmin: [f64; 3] = if Aabb.is_valid(bb) { Vec3.to_array(bb.min) } else { [0.0f64, 0.0, 0.0] };
+    let bmax: [f64; 3] = if Aabb.is_valid(bb) { Vec3.to_array(bb.max) } else { [0.0f64, 0.0, 0.0] };
+    let sz: [f64; 3] = if Aabb.is_valid(bb) { Vec3.to_array(Aabb.size(bb)) } else { [0.0f64, 0.0, 0.0] };
+    let tags: Vec<(str, u64)> = PolyMesh.tag_histogram(m);
+    return MeshInvariants {
+        verts: verts,
+        edges: edges,
+        faces: faces,
+        tris: tris,
+        euler: euler,
+        genus: genus,
+        watertight: watertight,
+        consistent_winding: consistent_winding,
+        non_manifold_edges: non_manifold_edges,
+        non_manifold_verts: non_manifold_verts,
+        boundary_edges: boundary_edges,
+        degenerate_faces: degenerate_faces,
+        nan_verts: nan_verts,
+        components: components,
+        signed_volume: signed_volume,
+        volume: signed_volume.abs(),
+        surface_area: surface_area,
+        bbox_min: bmin,
+        bbox_max: bmax,
+        size: sz,
+        tags: tags,
+    };
+}
+
+/// sculta `MeshInvariants::compute`.
+pub fn MeshInvariants.compute(m: PolyMesh) -> MeshInvariants {
+    return compute_full(m);
+}
+
+/// sculta `compute_known`: the manifold certificate selects a fast path in sculta;
+/// observable outputs are identical, so both delegate to the single general path.
+pub fn MeshInvariants.compute_known(m: PolyMesh, _manifold_certified: bool) -> MeshInvariants {
+    return compute_full(m);
+}
+
+/// sculta `check_manifold_closure`: the `(watertight, boundary, non-manifold)` triple
+/// — identical to `compute`'s by construction (sculta's shortcut paths are
+/// performance-only; the triple equals the full pass on every input).
+pub fn MeshInvariants.check_manifold_closure(m: PolyMesh) -> (bool, u64, u64) {
+    let inv: MeshInvariants = compute_full(m);
+    return (inv.watertight, inv.boundary_edges, inv.non_manifold_edges);
+}
+
+// ============================================================================
+// Solidity + summary (sculta compactness / has_negligible_volume / is_valid_solid /
+// summary_line / push_summary_line)
+// ============================================================================
+
+/// `volume / surface_area^1.5`: unitless and scale-invariant (sculta `compactness`).
+pub fn MeshInvariants.compactness(inv: MeshInvariants) -> f64 {
+    return inv.signed_volume / (inv.surface_area * inv.surface_area.sqrt());
+}
+
+/// True for a part with negligible solid volume: empty, inverted, or a sheet
+/// thinner than `MIN_COMPACTNESS` (sculta `has_negligible_volume`).
+pub fn MeshInvariants.has_negligible_volume(inv: MeshInvariants) -> bool {
+    let c: f64 = MeshInvariants.compactness(inv);
+    return !(inv.signed_volume.is_finite()
+        && inv.surface_area.is_finite()
+        && inv.surface_area > 0.0
+        && c.is_finite()
+        && c > MIN_COMPACTNESS);
+}
+
+/// sculta `is_valid_solid`: watertight, consistently wound, manifold, no NaN verts,
+/// non-negligible volume.
+pub fn MeshInvariants.is_valid_solid(inv: MeshInvariants) -> bool {
+    return inv.watertight
+        && inv.consistent_winding
+        && inv.non_manifold_edges == 0
+        && inv.non_manifold_verts == 0
+        && inv.nan_verts == 0
+        && !MeshInvariants.has_negligible_volume(inv);
+}
+
+/// sculta `summary_line`: the single-line blueprint summary for `name`.
+pub fn MeshInvariants.summary_line(inv: MeshInvariants, name: str) -> str {
+    let s: str = "";
+    MeshInvariants.push_summary_line(inv, mut s, name);
+    return s;
+}
+
+/// sculta `push_summary_line` (export.rs `push_usize_str`/`push_fixed2_str` inlined
+/// via std.text; tag list is the sorted histogram, first 8 entries — BTreeMap order).
+pub fn MeshInvariants.push_summary_line(inv: MeshInvariants, mut s: str, name: str) {
+    let ok: bool = inv.watertight && inv.consistent_winding;
+    s.push("- ");
+    s.push(name);
+    s.push(": V=");
+    std.text.push_u64(mut s, inv.verts);
+    s.push(" F=");
+    std.text.push_u64(mut s, inv.faces);
+    if ok {
+        s.push(" WT=ok NM=");
+    } else {
+        s.push(" WT=BAD NM=");
+    }
+    std.text.push_u64(mut s, inv.non_manifold_edges);
+    s.push(" B=");
+    std.text.push_u64(mut s, inv.boundary_edges);
+    // `NM` and `B` are always shown; on a bad line, also the other reasons.
+    if !ok {
+        if inv.non_manifold_verts > 0 {
+            s.push(" NMV=");
+            std.text.push_u64(mut s, inv.non_manifold_verts);
+        }
+        if !inv.consistent_winding {
+            s.push(" CW=BAD");
+        }
+        if inv.nan_verts > 0 {
+            s.push(" NaN=");
+            std.text.push_u64(mut s, inv.nan_verts);
+        }
+    }
+    s.push(" g=");
+    if inv.genus >= 0 {
+        std.text.push_u64(mut s, inv.genus.to_u64());
+    } else {
+        std.text.push_i64(mut s, inv.genus);
+    }
+    s.push(" vol=");
+    push_display_volume(mut s, inv.volume);
+    s.push(" bbox=[");
+    push_fixed2(mut s, inv.bbox_min[0]);
+    s.push(",");
+    push_fixed2(mut s, inv.bbox_min[1]);
+    s.push(",");
+    push_fixed2(mut s, inv.bbox_min[2]);
+    s.push("]..[");
+    push_fixed2(mut s, inv.bbox_max[0]);
+    s.push(",");
+    push_fixed2(mut s, inv.bbox_max[1]);
+    s.push(",");
+    push_fixed2(mut s, inv.bbox_max[2]);
+    s.push("] size=[");
+    push_fixed2(mut s, inv.size[0]);
+    s.push(",");
+    push_fixed2(mut s, inv.size[1]);
+    s.push(",");
+    push_fixed2(mut s, inv.size[2]);
+    s.push("]");
+    if inv.tags.len() > 0 {
+        s.push("\n  tags:");
+        let tmax: u64 = if inv.tags.len() < 8 { inv.tags.len() } else { 8 };
+        for t in 0..tmax {
+            s.push(" ");
+            s.push(inv.tags[t].0);
+            s.push("(");
+            std.text.push_u64(mut s, inv.tags[t].1);
+            s.push(")");
+        }
+    }
+}
+
+// ============================================================================
+// Blueprint single pass (sculta compute_for_blueprint)
+// ============================================================================
+
+/// Single-pass blueprint summary + feature/smooth edge extraction (sculta
+/// `compute_for_blueprint`): same `(size, volume, genus, watertight)` as `compute`
+/// while extracting `face_normals`, `feature_edges`, `smooth_edges` in ascending
+/// `(u, v)` order with one edge-grouping pass and no tag histogram.
+pub fn MeshInvariants.compute_for_blueprint(m: PolyMesh, cos_thresh: f64) -> BlueprintMeshData {
+    let verts: u64 = m.verts.len();
+    let faces: u64 = m.faces.len();
+    let nan_verts: u64 = 0;
+    let bb: Aabb = Aabb.empty();
+    for vi in 0..verts {
+        let v: Vec3 = m.verts[vi];
+        if !v.is_finite() {
+            nan_verts = nan_verts + 1;
+        }
+        Aabb.include(mut bb, v);
+    }
+    let sz: Vec3 = if Aabb.is_valid(bb) { Aabb.size(bb) } else { V3_ZERO };
+    let vol_origin: Vec3 = if Aabb.is_valid(bb) && Aabb.center(bb).is_finite() {
+        Aabb.center(bb)
+    } else {
+        V3_ZERO
+    };
+
+    let face_normals: Vec<Vec3> = Vec.new();
+    let half_edges: Vec<(u64, u64, u64, i32)> = Vec.new();
+    let corner_count: Vec<u64> = Vec.filled(verts, 0);
+    let topo_invalid_faces: u64 = 0;
+    let consistent_winding: bool = true;
+    let vol6: f64 = 0.0;
+
+    for fi in 0..faces {
+        face_normals.push(PolyMesh.face_normal(m, fi));
+        let fv: Vec<u64> = m.faces[fi].verts;
+        let n: u64 = fv.len();
+        let oob: bool = false;
+        for k in 0..n {
+            if fv[k] >= verts {
+                oob = true;
+            }
+        }
+        if oob {
+            topo_invalid_faces = topo_invalid_faces + 1;
+            consistent_winding = false;
+            continue;
+        }
+        if n == 3 {
+            let v0: Vec3 = m.verts[fv[0]];
+            let v1: Vec3 = m.verts[fv[1]];
+            let v2: Vec3 = m.verts[fv[2]];
+            let area_vec: Vec3 = v1.sub(v0).cross(v2.sub(v0));
+            vol6 = vol6 + v0.sub(vol_origin).dot(area_vec);
+        } else if n == 4 {
+            let v0: Vec3 = m.verts[fv[0]];
+            let v1: Vec3 = m.verts[fv[1]];
+            let v2: Vec3 = m.verts[fv[2]];
+            let v3: Vec3 = m.verts[fv[3]];
+            let e1: Vec3 = v1.sub(v0);
+            let e2: Vec3 = v2.sub(v0);
+            let e3: Vec3 = v3.sub(v0);
+            let c012: Vec3 = e1.cross(e2);
+            let c023: Vec3 = e2.cross(e3);
+            let area_vec: Vec3 = c012.add(c023);
+            let area_sq: f64 = area_vec.len_sq();
+            let margin: f64 = 1e-9 * area_sq;
+            let c012_dot: f64 = c012.dot(area_vec);
+            let c023_dot: f64 = area_sq - c012_dot;
+            let c130: Vec3 = e1.cross(e3);
+            let c130_dot: f64 = c130.dot(area_vec);
+            let c123_dot: f64 = area_sq - c130_dot;
+            if area_sq > 1e-24 && c012_dot > margin && c023_dot > margin && c123_dot > margin && c130_dot > margin {
+                if e2.len_sq() <= e1.sub(e3).len_sq() {
+                    vol6 = vol6 + v0.sub(vol_origin).dot(area_vec);
+                } else {
+                    vol6 = vol6 + v1.sub(vol_origin).dot(area_vec);
+                }
+            } else {
+                for tri in PolyMesh.triangulate_face(m, fi) {
+                    let a: Vec3 = m.verts[tri[0]].sub(vol_origin);
+                    let b: Vec3 = m.verts[tri[1]].sub(vol_origin);
+                    let c: Vec3 = m.verts[tri[2]].sub(vol_origin);
+                    vol6 = vol6 + a.dot(b.cross(c));
+                }
+            }
+        } else if n >= 5 {
+            let v0: Vec3 = m.verts[fv[0]];
+            let area_vec: Vec3 = V3_ZERO;
+            for k in 1..(n - 1) {
+                let e1: Vec3 = m.verts[fv[k]].sub(v0);
+                let e2: Vec3 = m.verts[fv[k + 1]].sub(v0);
+                area_vec = area_vec.add(e1.cross(e2));
+            }
+            let area_sq: f64 = area_vec.len_sq();
+            let is_planar: bool = area_sq > 1e-24;
+            if is_planar {
+                for vi in fv[1..n] {
+                    let e: Vec3 = m.verts[vi].sub(v0);
+                    let d: f64 = e.dot(area_vec);
+                    if d * d > 1e-24 * area_sq * e.len_sq() {
+                        is_planar = false;
+                    }
+                }
+            }
+            if is_planar {
+                vol6 = vol6 + v0.sub(vol_origin).dot(area_vec);
+            } else {
+                for tri in PolyMesh.triangulate_face(m, fi) {
+                    let a: Vec3 = m.verts[tri[0]].sub(vol_origin);
+                    let b: Vec3 = m.verts[tri[1]].sub(vol_origin);
+                    let c: Vec3 = m.verts[tri[2]].sub(vol_origin);
+                    vol6 = vol6 + a.dot(b.cross(c));
+                }
+            }
+        } else {
+            topo_invalid_faces = topo_invalid_faces + 1;
+        }
+        let face_edges: u64 = 0;
+        for i in 0..n {
+            let u: u64 = fv[i];
+            let v: u64 = if i + 1 < n { fv[i + 1] } else { fv[0] };
+            if u == v {
+                continue;
+            }
+            face_edges = face_edges + 1;
+            if u < v {
+                half_edges.push((u, v, fi, 1));
+            } else {
+                half_edges.push((v, u, fi, -1));
+            }
+        }
+        if n >= 3 {
+            if face_edges < 3 {
+                topo_invalid_faces = topo_invalid_faces + 1;
+            } else if face_edges == n {
+                for k in 0..n {
+                    corner_count[fv[k]] = corner_count[fv[k]] + 1;
+                }
+            } else {
+                for i in 0..n {
+                    let next: u64 = if i + 1 < n { fv[i + 1] } else { fv[0] };
+                    if fv[i] != next {
+                        corner_count[fv[i]] = corner_count[fv[i]] + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Bucket half-edges by `u`, sort each by (v, f, dir), walk (u, v) runs.
+    let fill: Vec<u64> = Vec.filled(verts, 0);
+    for he in half_edges {
+        fill[he.0] = fill[he.0] + 1;
+    }
+    bucket_starts(mut fill);
+    let grouped: Vec<(u64, u64, u64, i32)> = Vec.filled(half_edges.len(), (0, 0, 0, 0));
+    for he in half_edges {
+        let slot: u64 = fill[he.0];
+        grouped[slot] = he;
+        fill[he.0] = fill[he.0] + 1;
+    }
+    // After the scatter, `fill[k]` is the END cursor of bucket k (sculta walks
+    // `for end in fill` with a running start).
+    let start: u64 = 0;
+    for k in 0..verts {
+        let e: u64 = fill[k];
+        if e > start {
+            let bucket: Vec<(u64, u64, u64, i32)> = Vec.new();
+            for idx in start..e {
+                bucket.push(grouped[idx]);
+            }
+            bucket.sort_by(|a: (u64, u64, u64, i32), b: (u64, u64, u64, i32)| -> std.Ordering { he4_cmp(a, b) });
+            for idx in start..e {
+                grouped[idx] = bucket[idx - start];
+            }
+        }
+        start = e;
+    }
+
+    let parent: Vec<u64> = Vec.new();
+    for fi in 0..faces {
+        parent.push(fi);
+    }
+    let edges: u64 = 0;
+    let boundary_edges: u64 = 0;
+    let non_manifold_edges: u64 = 0;
+    let feature_edges: Vec<(u64, u64)> = Vec.new();
+    let smooth_edges: Vec<(u64, u64, u64, u64)> = Vec.new();
+    let i: u64 = 0;
+    let mcount: u64 = grouped.len();
+    while i < mcount {
+        let u: u64 = grouped[i].0;
+        let v: u64 = grouped[i].1;
+        let f0: u64 = grouped[i].2;
+        let j: u64 = i + 1;
+        let dir_sum: i32 = grouped[i].3;
+        let intra_face_self_pair: bool = false;
+        while j < mcount && grouped[j].0 == u && grouped[j].1 == v {
+            dir_sum = dir_sum + grouped[j].3;
+            if grouped[j].2 == f0 {
+                intra_face_self_pair = true;
+            }
+            dsu_union(mut parent, f0, grouped[j].2);
+            j = j + 1;
+        }
+        edges = edges + 1;
+        let run: u64 = j - i;
+        if run == 2 {
+            let f1: u64 = grouped[i + 1].2;
+            if face_normals[f0].dot(face_normals[f1]) < cos_thresh {
+                feature_edges.push((u, v));
+            } else {
+                smooth_edges.push((u, v, f0, f1));
+            }
+        } else {
+            feature_edges.push((u, v));
+        }
+        if intra_face_self_pair {
+            non_manifold_edges = non_manifold_edges + 1;
+            consistent_winding = false;
+        } else if run == 1 {
+            boundary_edges = boundary_edges + 1;
+        } else if run == 2 {
+            if dir_sum != 0 {
+                consistent_winding = false;
+            }
+        } else {
+            non_manifold_edges = non_manifold_edges + 1;
+            consistent_winding = false;
+        }
+        i = j;
+    }
+
+    // Vertex-star manifoldness (skipped when certified — the certificate implies
+    // pinch-free fans; sculta gates this on `!mesh.manifold_certified()`).
+    let edge_ok: bool = faces > 0
+        && topo_invalid_faces == 0
+        && boundary_edges == 0
+        && non_manifold_edges == 0
+        && nan_verts == 0
+        && consistent_winding;
+    let has_nm_vert: bool = false;
+    if edge_ok && !PolyMesh.manifold_certified(m) {
+        let cursor: Vec<u64> = corner_count;
+        let total: u64 = bucket_starts(mut cursor);
+        let corners: Vec<(u64, u64)> = Vec.filled(total, (0, 0));
+        for fi in 0..faces {
+            let fv: Vec<u64> = m.faces[fi].verts;
+            let n: u64 = fv.len();
+            if n < 3 {
+                continue;
+            }
+            let oob: bool = false;
+            for k in 0..n {
+                if fv[k] >= verts {
+                    oob = true;
+                }
+            }
+            if oob {
+                continue;
+            }
+            let has_consec_dup: bool = false;
+            for k in 0..n {
+                if fv[k] == fv[(k + 1) % n] {
+                    has_consec_dup = true;
+                }
+            }
+            if !has_consec_dup {
+                for k in 0..n {
+                    let prev: u64 = fv[if k == 0 { n - 1 } else { k - 1 }];
+                    let v: u64 = fv[k];
+                    let next: u64 = fv[if k + 1 == n { 0 } else { k + 1 }];
+                    let pos: u64 = cursor[v];
+                    cursor[v] = cursor[v] + 1;
+                    corners[pos] = (prev, next);
+                }
+            } else {
+                let dedup_buf: Vec<u64> = Vec.new();
+                for k in 0..n {
+                    if fv[k] != fv[(k + 1) % n] {
+                        dedup_buf.push(fv[k]);
+                    }
+                }
+                let dn: u64 = dedup_buf.len();
+                if dn >= 3 {
+                    for k in 0..dn {
+                        let prev: u64 = dedup_buf[if k == 0 { dn - 1 } else { k - 1 }];
+                        let v: u64 = dedup_buf[k];
+                        let next: u64 = dedup_buf[if k + 1 == dn { 0 } else { k + 1 }];
+                        let pos: u64 = cursor[v];
+                        cursor[v] = cursor[v] + 1;
+                        corners[pos] = (prev, next);
+                    }
+                }
+            }
+        }
+        let first_corner: Vec<u64> = Vec.filled(verts, 0);
+        let v_parent: Vec<u64> = Vec.new();
+        let end: u64 = 0;
+        for vi in 0..verts {
+            let start: u64 = end;
+            end = cursor[vi];
+            let deg: u64 = end - start;
+            if deg <= 1 {
+                continue;
+            }
+            if deg == 2 {
+                let a0: u64 = corners[start].0;
+                let b0: u64 = corners[start].1;
+                let a1: u64 = corners[start + 1].0;
+                let b1: u64 = corners[start + 1].1;
+                if a0 != a1 && a0 != b1 && b0 != a1 && b0 != b1 {
+                    has_nm_vert = true;
+                    break;
+                }
+                continue;
+            }
+            v_parent = Vec.new();
+            for ci in 0..deg {
+                v_parent.push(ci);
+            }
+            for ci in 0..deg {
+                let a: u64 = corners[start + ci].0;
+                let b: u64 = corners[start + ci].1;
+                for nbr in [a, b] {
+                    let first: u64 = first_corner[nbr];
+                    if first <= start {
+                        first_corner[nbr] = start + ci + 1;
+                    } else {
+                        dsu_union(mut v_parent, first - start - 1, ci);
+                    }
+                }
+            }
+            let r0: u64 = dsu_find(mut v_parent, 0);
+            let split: bool = false;
+            for ci in 1..deg {
+                if dsu_find(mut v_parent, ci) != r0 {
+                    split = true;
+                }
+            }
+            if split {
+                has_nm_vert = true;
+                break;
+            }
+        }
+    }
+
+    let watertight: bool = edge_ok && !has_nm_vert;
+    let genus: i64 = if watertight {
+        let euler: i64 = verts.to_i64() - edges.to_i64() + faces.to_i64();
+        let components: u64 = dsu_root_count(parent);
+        let g: i64 = (2 * components.to_i64() - euler) / 2;
+        if g > 0 { g } else { 0 }
+    } else {
+        0
+    };
+    let volume: f64 = (vol6 / 6.0).abs();
+    return BlueprintMeshData {
+        size: sz,
+        volume: volume,
+        genus: genus,
+        watertight: watertight,
+        face_normals: face_normals,
+        feature_edges: feature_edges,
+        smooth_edges: smooth_edges,
+    };
+}

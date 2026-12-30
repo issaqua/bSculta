@@ -1,0 +1,350 @@
+/// WP-02 acceptance: scene.rs transaction/undo/checkpoint/history/revision/observation
+/// ports (BH-TX-01/02, BH-GEOM-06 collapse/diff), sorted parts iteration, JSON codec
+/// round-trip, and the reachable sculta #[cfg(test)] fixtures (rollback, scalars, asset
+/// cap, consumed operands, group paths, instance_set_with_node, op_mark).
+/// Unreachable sculta asserts (size_of compactness, strict-solid rollback errors,
+/// instance/render/preview behaviour) are deferred with their modules — see scene.blood
+/// stub list and the port report.
+/// Stamp: worker@task/t_d5b1e45e/scene
+namespace bsculpta
+
+// ============================================================================
+// Fixture helpers (mirror sculta primitives::make_box; renamed to avoid the
+// mesh_tests.blood priv fixtures in the same namespace)
+// ============================================================================
+
+priv fn st_box_raw(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
+    if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
+        return PolyMesh.new();
+    }
+    let hx: f64 = sx * 0.5;
+    let hy: f64 = sy * 0.5;
+    let hz: f64 = sz * 0.5;
+    let m0: PolyMesh = PolyMesh.new();
+    let (v0, m1): (u64, PolyMesh) = PolyMesh.add_vert(m0, Vec3.new(-hx, -hy, -hz));
+    let (v1, m2): (u64, PolyMesh) = PolyMesh.add_vert(m1, Vec3.new(hx, -hy, -hz));
+    let (v2, m3): (u64, PolyMesh) = PolyMesh.add_vert(m2, Vec3.new(hx, hy, -hz));
+    let (v3, m4): (u64, PolyMesh) = PolyMesh.add_vert(m3, Vec3.new(-hx, hy, -hz));
+    let (v4, m5): (u64, PolyMesh) = PolyMesh.add_vert(m4, Vec3.new(-hx, -hy, hz));
+    let (v5, m6): (u64, PolyMesh) = PolyMesh.add_vert(m5, Vec3.new(hx, -hy, hz));
+    let (v6, m7): (u64, PolyMesh) = PolyMesh.add_vert(m6, Vec3.new(hx, hy, hz));
+    let (v7, m8): (u64, PolyMesh) = PolyMesh.add_vert(m7, Vec3.new(-hx, hy, hz));
+    let (s_top, m9): (u32, PolyMesh) = PolyMesh.add_surface(m8, AnalyticSurface.plane(Vec3.new(0.0, 0.0, hz), V3_Z));
+    let (s_bot, m10): (u32, PolyMesh) = PolyMesh.add_surface(m9, AnalyticSurface.plane(Vec3.new(0.0, 0.0, -hz), V3_Z.neg()));
+    let (s_front, m11): (u32, PolyMesh) = PolyMesh.add_surface(m10, AnalyticSurface.plane(Vec3.new(0.0, -hy, 0.0), V3_Y.neg()));
+    let (s_back, m12): (u32, PolyMesh) = PolyMesh.add_surface(m11, AnalyticSurface.plane(Vec3.new(0.0, hy, 0.0), V3_Y));
+    let (s_left, m13): (u32, PolyMesh) = PolyMesh.add_surface(m12, AnalyticSurface.plane(Vec3.new(-hx, 0.0, 0.0), V3_X.neg()));
+    let (s_right, m14): (u32, PolyMesh) = PolyMesh.add_surface(m13, AnalyticSurface.plane(Vec3.new(hx, 0.0, 0.0), V3_X));
+    let (_, m15): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m14, [v4, v5, v6, v7], op_id, Tag.from("top"), .Some(SurfaceRef.new(s_top, true)));
+    let (_, m16): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m15, [v0, v3, v2, v1], op_id, Tag.from("bottom"), .Some(SurfaceRef.new(s_bot, true)));
+    let (_, m17): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m16, [v0, v1, v5, v4], op_id, Tag.from("front"), .Some(SurfaceRef.new(s_front, true)));
+    let (_, m18): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m17, [v2, v3, v7, v6], op_id, Tag.from("back"), .Some(SurfaceRef.new(s_back, true)));
+    let (_, m19): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m18, [v3, v0, v4, v7], op_id, Tag.from("left"), .Some(SurfaceRef.new(s_left, true)));
+    let (_, m20): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m19, [v1, v2, v6, v5], op_id, Tag.from("right"), .Some(SurfaceRef.new(s_right, true)));
+    return m20;
+}
+
+priv fn st_box(op_id: u32) -> PolyMesh {
+    let raw: PolyMesh = st_box_raw(1.0, 1.0, 1.0, op_id);
+    if raw.faces.len() == 0 {
+        return raw;
+    }
+    return PolyMesh.add_certificates(raw, true, true);
+}
+
+/// Hand-built invariants for test_insert_raw_part (validation lives in the sibling
+/// invariants.blood, which this worker must not depend on): a healthy solid.
+priv fn st_inv(vol: f64, faces: u64) -> SceneInv {
+    let out: SceneInv = SceneInv.blank();
+    out.verts = 8;
+    out.faces = faces;
+    out.tris = faces * 2;
+    out.euler = 2;
+    out.watertight = true;
+    out.consistent_winding = true;
+    out.components = 1;
+    out.signed_volume = vol;
+    out.volume = vol;
+    out.surface_area = 6.0;
+    return out;
+}
+
+// ============================================================================
+// BH-TX-01/02: transactions, undo frames
+// ============================================================================
+
+test "scene: BH-TX-01 transaction abort restores encoded state byte-identically" {
+    let s: Scene = Scene.new()
+    Scene.test_insert_raw_part(mut s, "a", st_box(1), st_inv(1.0, 10), (true, false))
+    Scene.set_scalar(mut s, "w", 3.5)
+    Scene.push_note(mut s, "note-1")
+    Scene.checkpoint(mut s, "c1")
+    let before: str = Scene.encode_json(s)
+    let tx: SceneTransaction = Scene.begin_transaction(s)
+    Scene.test_insert_raw_part(mut s, "b", st_box(2), st_inv(2.0, 12), (true, false))
+    Scene.set_scalar(mut s, "w", 9.0)
+    Scene.push_note(mut s, "note-2")
+    Scene.push_warning(mut s, "warn")
+    Scene.abort_transaction(mut s, tx)
+    assert Scene.encode_json(s) == before
+}
+
+test "scene: BH-TX-02 commit is one eval one undo frame and undo restores parts" {
+    let s: Scene = Scene.new()
+    Scene.test_insert_raw_part(mut s, "a", st_box(1), st_inv(1.0, 10), (true, false))
+    let tx: SceneTransaction = Scene.begin_transaction(s)
+    Scene.test_insert_raw_part(mut s, "b", st_box(2), st_inv(2.0, 12), (true, false))
+    Scene.commit_transaction(mut s, tx)
+    assert s.history.undo_stack.len() == 1
+    assert s.revision == 2
+    Scene.undo(mut s)?
+    assert Scene.part_names(s) == ["a"]
+    assert s.revision == 3
+    assert s.history.undo_stack.len() == 0
+    let tx2: SceneTransaction = Scene.begin_transaction(s)
+    Scene.test_insert_raw_part(mut s, "c", st_box(3), st_inv(3.0, 14), (true, false))
+    Scene.commit_transaction(mut s, tx2)
+    assert s.history.undo_stack.len() == 1
+}
+
+// ============================================================================
+// History caps: checkpoints 64 FIFO by saved_seq, undo stack 64 FIFO
+// ============================================================================
+
+test "scene: checkpoint cap evicts by saved_seq not alphabetical key" {
+    let s: Scene = Scene.new()
+    Scene.checkpoint(mut s, "b")
+    Scene.checkpoint(mut s, "a")
+    for i in 0..62 {
+        let nm: str = "f$i"
+        Scene.checkpoint(mut s, nm)
+    }
+    assert s.history.snapshots.len() == 64
+    Scene.checkpoint(mut s, "extra")
+    assert s.history.snapshots.len() == 64
+    assert !std.Map.contains(s.history.snapshots, "b")
+    assert std.Map.contains(s.history.snapshots, "a")
+    assert std.Map.contains(s.history.snapshots, "extra")
+    let tag: str = Scene.latest_checkpoint_tag(s).unwrap_or("")
+    assert tag == "extra"
+}
+
+test "scene: undo stack caps at 64 FIFO" {
+    let s: Scene = Scene.new()
+    for i in 0..70 {
+        Scene.push_undo(mut s)
+    }
+    assert s.history.undo_stack.len() == 64
+}
+
+// ============================================================================
+// Revision discipline (#472-style render/export freshness) + sync_status
+// ============================================================================
+
+test "scene: revision discipline and sync_status strings" {
+    let s: Scene = Scene.new()
+    assert s.revision == 0
+    Scene.set_unit(mut s, UNIT_DEFAULT)
+    assert s.revision == 0
+    assert s.history.undo_stack.len() == 0
+    Scene.set_unit(mut s, .Millimeter)
+    assert s.revision == 1
+    assert s.history.undo_stack.len() == 1
+    assert Scene.is_stale_since_render(s) == false
+    Scene.mark_rendered(mut s)
+    assert Scene.last_rendered_revision(s).unwrap_or(0) == 1
+    assert Scene.is_stale_since_render(s) == false
+    Scene.test_insert_raw_part(mut s, "a", st_box(1), st_inv(1.0, 10), (true, false))
+    assert Scene.is_stale_since_render(s) == true
+    assert Scene.is_stale_since_export(s) == false
+    let sy: Option<str> = Scene.sync_status(s, false)
+    let txt: str = sy.unwrap_or("")
+    assert scene_str_contains(txt, "sync: rev=r2 render=r1(stale) export=none")
+    let s2: Scene = Scene.new()
+    let sy2: Option<str> = Scene.sync_status(s2, true)
+    let none_ok: bool = match sy2 { .None => true, .Some(_) => false }
+    assert none_ok
+}
+
+// ============================================================================
+// Parts ordered map: sorted iteration, insertion-order part_order
+// ============================================================================
+
+test "scene: parts enumerate sorted while part_order keeps insertion order" {
+    let s: Scene = Scene.new()
+    Scene.test_insert_raw_part(mut s, "c", st_box(3), st_inv(3.0, 14), (true, false))
+    Scene.test_insert_raw_part(mut s, "a", st_box(1), st_inv(1.0, 10), (true, false))
+    Scene.test_insert_raw_part(mut s, "b", st_box(2), st_inv(2.0, 12), (true, false))
+    assert Scene.part_names(s) == ["a", "b", "c"]
+    assert s.part_order == ["c", "a", "b"]
+    assert Scene.last_part_name(s).unwrap_or("") == "b"
+    let im: Map<str, SceneInv> = Scene.invariants_map(s)
+    assert im.len() == 3
+    let inv_b: SceneInv = Scene.get_invariants(s, "b")?
+    assert inv_b.verts == 8
+}
+
+// ============================================================================
+// serde: explicit JSON codec round-trip (byte-stable)
+// ============================================================================
+
+test "scene: JSON round-trip is byte-stable" {
+    let s: Scene = Scene.new()
+    Scene.test_insert_raw_part(mut s, "a", st_box(1), st_inv(1.0, 10), (true, false))
+    Scene.set_scalar(mut s, "w", 3.5)
+    Scene.push_note(mut s, "n1")
+    Scene.checkpoint(mut s, "c1")
+    let e1: str = Scene.encode_json(s)
+    let s2: Scene = Scene.decode_json(e1)?
+    let e2: str = Scene.encode_json(s2)
+    assert e1 == e2
+    assert Scene.part_names(s2) == ["a"]
+    assert Scene.get_scalar(s2, "w").unwrap_or(0.0) == 3.5
+}
+
+// ============================================================================
+// Observation channel (BH-GEOM-06: diff + unchanged(N) collapse + removals)
+// ============================================================================
+
+test "scene: observation diff unchanged collapse and removal" {
+    let s: Scene = Scene.new()
+    Scene.test_insert_raw_part(mut s, "a", st_box(1), st_inv(1.0, 10), (true, false))
+    Scene.test_insert_raw_part(mut s, "b", st_box(2), st_inv(1.0, 10), (true, false))
+    Scene.test_insert_raw_part(mut s, "c", st_box(3), st_inv(1.0, 10), (true, false))
+    let (o1, s1): (SceneObservation, Scene) = Scene.observe(mut s, 1.5, .None)?
+    assert o1.ok
+    assert o1.warnings.len() == 0
+    assert scene_str_contains(o1.text, "OK [1.50ms] parts=3")
+    assert !scene_str_contains(o1.text, "diff:")
+    Scene.test_insert_raw_part(mut s1, "b", st_box(2), st_inv(2.0, 10), (true, false))
+    let (o2, s2): (SceneObservation, Scene) = Scene.observe(mut s1, 1.0, .Some(o1.parts.clone()))?
+    assert scene_str_contains(o2.diff, "b: vol +1.000 -> 2.000 | F +0")
+    assert scene_str_contains(o2.text, "unchanged(2): a, c (all WT=ok)")
+    assert scene_str_contains(o2.text, "- b: V=")
+    assert !scene_str_contains(o2.text, "- a: V=")
+    Scene.remove_part(mut s2, "c")?
+    let (o3, s3): (SceneObservation, Scene) = Scene.observe(mut s2, 1.0, .Some(o2.parts.clone()))?
+    assert scene_str_contains(o3.diff, "-c")
+}
+
+test "scene: observe_part prints the part summary line" {
+    let s: Scene = Scene.new()
+    Scene.test_insert_raw_part(mut s, "a", st_box(1), st_inv(1.0, 10), (true, false))
+    let txt: str = Scene.observe_part(s, "a")?
+    assert scene_str_contains(txt, "- a: V=8 F=10 WT=ok NM=0 B=0")
+}
+
+// ============================================================================
+// Rollback / checkpoints (sculta rollback_tests positive paths)
+// ============================================================================
+
+test "scene: rollback restores the checkpoint and pushes an undo frame" {
+    let s: Scene = Scene.new()
+    Scene.test_insert_raw_part(mut s, "a", st_box(1), st_inv(1.0, 10), (true, false))
+    Scene.checkpoint(mut s, "c1")
+    Scene.test_insert_raw_part(mut s, "b", st_box(2), st_inv(2.0, 12), (true, false))
+    Scene.rollback(mut s, "c1")?
+    assert Scene.part_names(s) == ["a"]
+    assert s.history.undo_stack.len() == 1
+    assert s.revision == 3
+}
+
+test "scene: rollback_latest picks the max saved_seq checkpoint" {
+    let s: Scene = Scene.new()
+    Scene.test_insert_raw_part(mut s, "a", st_box(1), st_inv(1.0, 10), (true, false))
+    Scene.checkpoint(mut s, "early")
+    Scene.test_insert_raw_part(mut s, "b", st_box(2), st_inv(2.0, 12), (true, false))
+    Scene.checkpoint(mut s, "late")
+    let tag: str = Scene.rollback_latest(mut s)?
+    assert tag == "late"
+    assert Scene.part_names(s) == ["a", "b"]
+}
+
+test "scene: scalars participate in checkpoints and rollback" {
+    let s: Scene = Scene.new()
+    Scene.set_scalar(mut s, "w", 1.0)
+    Scene.checkpoint(mut s, "c1")
+    Scene.set_scalar(mut s, "w", 2.0)
+    Scene.rollback(mut s, "c1")?
+    assert Scene.get_scalar(s, "w").unwrap_or(0.0) == 1.0
+}
+
+// ============================================================================
+// Assets cap, consumed operands, groups, instance_set_with_node, op_mark
+// ============================================================================
+
+test "scene: asset cap evicts the smallest sorted key" {
+    let s: Scene = Scene.new()
+    for i in 0..32 {
+        let nm: str = "a$i"
+        Scene.insert_asset(mut s, nm, Vec.new())
+    }
+    assert s.assets.len() == 32
+    Scene.insert_asset(mut s, "a32", Vec.new())
+    assert s.assets.len() == 32
+    assert !std.Map.contains(s.assets, "a0")
+    assert std.Map.contains(s.assets, "a32")
+}
+
+test "scene: consumed operands mark unmark and list" {
+    let s: Scene = Scene.new()
+    Scene.test_insert_raw_part(mut s, "a", st_box(1), st_inv(1.0, 10), (true, false))
+    Scene.test_insert_raw_part(mut s, "b", st_box(2), st_inv(2.0, 12), (true, false))
+    Scene.mark_consumed_operand(mut s, "a")
+    assert Scene.is_consumed_operand(s, "a")
+    assert Scene.consumed_helper_names(s) == ["a"]
+    Scene.mark_consumed_operand(mut s, "b")
+    assert Scene.consumed_helper_names(s) == ["a", "b"]
+    Scene.unmark_consumed_operand(mut s, "a")
+    assert !Scene.is_consumed_operand(s, "a")
+    assert Scene.consumed_helper_names(s) == ["b"]
+}
+
+test "scene: group path normalizes and pivot set removes" {
+    let s: Scene = Scene.new()
+    assert Scene.group_path(" a / b//c ") == "a/b/c"
+    Scene.test_insert_raw_part(mut s, "p1", st_box(1), st_inv(1.0, 10), (true, false))
+    Scene.set_part_group(mut s, "p1", "top/left")?
+    assert Scene.part_group(s, "p1").unwrap_or("") == "top/left"
+    Scene.set_group_pivot(mut s, "top", .Point([1.0, 2.0, 3.0]))?
+    assert std.Map.contains(s.meta.group_pivots, "top")
+    Scene.set_group_pivot(mut s, "top", .Origin)?
+    assert !std.Map.contains(s.meta.group_pivots, "top")
+}
+
+test "scene: instance_set_with_node parses set_index names" {
+    let s: Scene = Scene.new()
+    let insts: Vec<SceneInstance> = Vec.new()
+    insts.push(SceneInstance { name: "g_0", mesh: PolyMesh.new(), trs: SceneTrs.identity(), group: .None })
+    insts.push(SceneInstance { name: "g_1", mesh: PolyMesh.new(), trs: SceneTrs.identity(), group: .None })
+    std.Map.insert(mut s.instances, "g", insts)
+    assert Scene.instance_set_with_node(s, "g_0").unwrap_or("") == "g"
+    assert Scene.instance_set_with_node(s, "g_1").unwrap_or("") == "g"
+    let miss1: str = Scene.instance_set_with_node(s, "g_9").unwrap_or("MISS")
+    assert miss1 == "MISS"
+    let miss2: str = Scene.instance_set_with_node(s, "g").unwrap_or("MISS")
+    assert miss2 == "MISS"
+}
+
+test "scene: take_notes and take_warnings drain and clear" {
+    let s: Scene = Scene.new()
+    Scene.push_note(mut s, "n1")
+    Scene.push_warning(mut s, "w1")
+    let notes: Vec<str> = Scene.take_notes(mut s)
+    assert notes == ["n1"]
+    assert s.query_notes.len() == 0
+    let warns: Vec<str> = Scene.take_warnings(mut s)
+    assert warns == ["w1"]
+    assert s.eval_warnings.len() == 0
+}
+
+test "scene: next_op counts and op_mark snapshots notes warnings" {
+    let s: Scene = Scene.new()
+    assert Scene.next_op(mut s) == 1
+    assert Scene.next_op(mut s) == 2
+    Scene.push_note(mut s, "n")
+    Scene.push_warning(mut s, "w")
+    let m: SceneOpMark = Scene.op_mark(s)
+    assert m.notes == 1
+    assert m.warnings == 1
+}

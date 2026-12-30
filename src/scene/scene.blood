@@ -1,0 +1,3705 @@
+/// Stamp: worker@task/t_d5b1e45e/scene
+///
+/// scene.blood — port of sculta-core `scene.rs` (+ `scene/preview.rs`) WP-02 scope:
+/// scene storage, transactions, history 64-cap FIFO (eviction by saved_seq),
+/// revision discipline, Observation channel, parts ordered map, snapshot/Cow sharing.
+///
+/// Sculta reference: crates/sculta-core/src/scene.rs @ 36d0cfe (5164 lines) + scene/preview.rs (523).
+/// Depends on crate::math (Vec3/Aabb), crate::units (Unit), crate::mesh (PolyMesh/Pivot/Cert128/
+/// DecalAnchor/Tag/AnalyticSurface/SurfaceRef) — all green in src/core/.
+///
+/// Deviations recorded in the port report:
+///  - Arc<PolyMesh> sharing -> owned PolyMesh values; snapshots deep-clone (O(1) CoW becomes
+///    O(n) clone; observable behaviour identical, cost differs). Arc::ptr_eq fast paths
+///    (observe Map variant, part_certificates_for_arc, part_checks_for_arc) are not expressible;
+///    the observe Map fast path collapses to value comparison (byte-identical output), the
+///    other two are loud stubs.
+///  - Cow<'_, PolyMesh> views (mesh_view/scene_mesh_view) -> owned PolyMesh clones.
+///  - OnceLock lazy caches (PartChecks) -> Option fields + lazy getters returning the
+///    mutated entry (blood has no interior mutability); observe() returns the updated Scene.
+///  - BTreeMap/BTreeSet -> std.Map (insertion order) with SORTED key iteration produced
+///    explicitly everywhere sculta iterates sorted (port rule 20); consumed_operands is a
+///    sorted deduped Vec<str> (BTreeSet parity).
+///  - with_transaction/with_transaction_observe take closures: G-03 (capturing closures
+///    cannot be stored/passed) — NOT DEFINED; callers use begin/commit/abort directly.
+///  - usize -> u64; u32 op_counter -> u64; &Path/&str -> str; &str returns -> owned str.
+///  - MeshInvariants -> SceneInv placeholder (invariants.blood lands from sibling WP-02);
+///    OverlapCheck -> SceneOverlapCheck placeholder (boolean.blood WP-03);
+///    Trs -> SceneTrs placeholder (instancing.blood WP-07); ExportSettings shape ported
+///    from export_opts.rs (pivot + smooth_deg). All clearly commented at definition.
+///  - Mesh float formatting: sculta's integer fast paths (push_usize_str / push_fixed2_str /
+///    push_display_volume) are byte-identical to Rust {:.2}/{:.3}/{:.5} away from exact ties;
+///    this port uses std.text.push_f64_ties_even (exact-value, ties-to-even = Rust fmt) for
+///    fixed2/display-volume and push_f64_sci for the {:.2e}/{:.3e} branches (half-away vs
+///    exact-tie difference only for |v| < 0.001 volumes / exact binary ties — noted).
+///  - glb_cache/preview_cache/op_cache fields omitted (their modules are unported; every
+///    function that touched them is a loud stub that never routes scene state through them).
+///  - max_faces_per_part default 200000 copied from import.rs DEFAULT_MAX_IMPORT_FACES
+///    (the env-override path lives in import.rs, WP-05).
+/// Stamp: worker@task/t_d5b1e45e/scene
+namespace bsculpta
+
+// ============================================================================
+// Errors and constants
+// ============================================================================
+
+/// Sculta's `SceneError` (thiserror variants + display text). Stubs for unported
+/// modules fail with `SceneError.OpFailed { msg: "<fn>: TODO(WP-xx) <module> not ported" }`.
+pub enum SceneError {
+    UnknownPart { name: str, existing: str },
+    UnknownCheckpoint { name: str, avail: str },
+    NoCheckpoints,
+    NothingToUndo,
+    EmptyScene,
+    OpFailed { msg: str },
+    InvariantViolation { part: str, reason: str },
+}
+
+/// Sculta-exact display text for each SceneError variant (thiserror `#[error(...)]`).
+pub fn SceneError.message(e: SceneError) -> str {
+    return match e {
+        SceneError.UnknownPart { name, existing } => "unknown part '$name' (existing parts: $existing)",
+        SceneError.UnknownCheckpoint { name, avail } => "unknown checkpoint '$name'$avail",
+        SceneError.NoCheckpoints => "no checkpoints saved (save one with tx checkpoint, or use undo)",
+        SceneError.NothingToUndo => "nothing to undo",
+        SceneError.EmptyScene => "scene has no parts to export",
+        SceneError.OpFailed { msg } => "operation failed: $msg",
+        SceneError.InvariantViolation { part, reason } => "invariant violation on '$part': $reason (auto-rolled back)",
+    };
+}
+
+/// What to do about overlapping shells (sculta `OVERLAP_HINT`).
+pub const SCENE_OVERLAP_HINT: str =
+    "Split the shells into separate parts or use union=true with mirror, array or radial.";
+
+/// boolean.rs `BOOLEAN_APPROXIMATE_CODE` (value copied; module lands WP-03).
+pub const SCENE_BOOLEAN_APPROXIMATE_CODE: str = "SCULTA_BOOLEAN_APPROXIMATE";
+
+/// Undo stack and checkpoint caps (sculta: 64).
+pub const SCENE_HISTORY_CAP: u64 = 64;
+
+/// In-memory asset cap (sculta: 32 assets, evict first BTreeMap key = smallest sorted).
+pub const SCENE_ASSET_CAP: u64 = 32;
+
+/// import.rs `DEFAULT_MAX_IMPORT_FACES` (env override path is import.rs, WP-05).
+pub const SCENE_DEFAULT_MAX_FACES: u64 = 200000;
+
+/// Sentinel for "never rendered/exported" (Rust `u64::MAX`).
+pub const SCENE_REV_NEVER: u64 = 18446744073709551615;
+
+/// Max scene statements (sculta `max_statements: 4_096`).
+pub const SCENE_MAX_STATEMENTS: u64 = 4096;
+
+/// Total order helper for names (std.text.cmp is the str Ord).
+priv fn scene_name_lt(a: str, b: str) -> bool {
+    return std.text.cmp(a, b) == std.Ordering.Less;
+}
+
+priv fn scene_str_contains(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay;
+    let nb: [u8] = needle;
+    if nb.len() == 0 {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let i: u64 = 0;
+    while i + nb.len() <= hb.len() {
+        let j: u64 = 0;
+        let ok: bool = true;
+        while j < nb.len() {
+            if hb[i + j] != nb[j] {
+                ok = false;
+            }
+            j += 1;
+        }
+        if ok {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Rust `usize::from_str` parity for instance-set suffixes: digits only, empty -> None,
+/// overflow -> None (Rust parse also rejects '-'/'+' and non-ASCII; leading zeros are OK).
+priv fn scene_parse_usize(s: str) -> Option<u64> {
+    let sb: [u8] = s;
+    if sb.len() == 0 {
+        return .None;
+    }
+    let acc: u64 = 0;
+    let i: u64 = 0;
+    while i < sb.len() {
+        let c: u8 = sb[i];
+        if c < 48 || c > 57 {
+            return .None;
+        }
+        let d: u64 = (c - 48).to_u64();
+        if acc > 1844674407370955161 {
+            return .None;
+        }
+        acc = acc * 10 + d;
+        i += 1;
+    }
+    return .Some(acc);
+}
+
+// ============================================================================
+// Placeholder types for unported modules (owner integration pass replaces these)
+// ============================================================================
+
+/// PLACEHOLDER for boolean.rs `OverlapCheck` (boolean.blood, WP-03). Same variant names.
+@derive(Copy, Eq)
+pub enum SceneOverlapCheck {
+    Clear,
+    Overlap,
+    Unverified,
+}
+
+/// PLACEHOLDER for invariants.rs `MeshInvariants` (invariants.blood, sibling WP-02).
+/// Field names/types mirror sculta exactly; computation is stubbed until the sibling lands.
+@derive(Eq)
+pub struct SceneInv {
+    pub verts: u64,
+    pub edges: u64,
+    pub faces: u64,
+    pub tris: u64,
+    pub euler: i64,
+    pub genus: i64,
+    pub watertight: bool,
+    pub consistent_winding: bool,
+    pub non_manifold_edges: u64,
+    pub non_manifold_verts: u64,
+    pub boundary_edges: u64,
+    pub degenerate_faces: u64,
+    pub nan_verts: u64,
+    pub components: u64,
+    pub signed_volume: f64,
+    pub volume: f64,
+    pub surface_area: f64,
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+    pub size: [f64; 3],
+    pub tags: Map<str, u64>,
+}
+
+/// PLACEHOLDER for instancing.rs `Trs` (instancing.blood, WP-07). Shape from scene.rs usage
+/// (translation/rotation/scale); `transform_mesh`/`apply_point`/`transform_aabb` are unported.
+@derive(Copy, Eq)
+pub struct SceneTrs {
+    pub translation: [f64; 3],
+    pub rotation: [f64; 4],
+    pub scale: [f64; 3],
+}
+
+pub fn SceneTrs.identity() -> SceneTrs {
+    return SceneTrs {
+        translation: [0.0f64, 0.0, 0.0],
+        rotation: [0.0f64, 0.0, 0.0, 1.0],
+        scale: [1.0f64, 1.0, 1.0],
+    };
+}
+
+/// PLACEHOLDER for export_opts.rs `ExportSettings` (WP-05); the two public fields are the
+/// complete sculta shape (pivot + smooth_deg).
+@derive(Eq)
+pub struct SceneExportSettings {
+    pub pivot: Pivot,
+    pub smooth_deg: Option<f64>,
+}
+
+pub fn SceneExportSettings.default() -> SceneExportSettings {
+    return SceneExportSettings { pivot: .Origin, smooth_deg: .None };
+}
+
+/// PLACEHOLDER for boolean.rs `BoolOp` (WP-03); variant words from scene.rs `boolean_parts`.
+pub enum SceneBoolOp {
+    Union,
+    Difference,
+    Intersect,
+}
+
+/// PLACEHOLDER for export_opts.rs `GlbOptions` (WP-05); fields from scene.rs usage.
+pub struct SceneGlbOptions {
+    pub yup: bool,
+    pub unit: Unit,
+    pub settings: SceneExportSettings,
+    pub deduplicate: bool,
+}
+
+/// PLACEHOLDER for instancing.rs `GlbSceneOptions` (WP-07); fields from scene.rs usage.
+pub struct SceneGlbSceneOptions {
+    pub yup: bool,
+    pub deduplicate: bool,
+}
+
+/// PLACEHOLDER for render.rs `PreviewOptions`/`RenderMode`/`PreviewFormat`/`BlueprintOptions`
+/// (render.blood, WP-08); opaque until that wave.
+pub struct ScenePreviewOptions { pub dummy: u64 }
+pub struct SceneRenderMode { pub dummy: u64 }
+pub struct ScenePreviewFormat { pub dummy: u64 }
+pub struct SceneBlueprintOptions { pub dummy: u64 }
+
+/// PLACEHOLDER for invariants.rs `LintOptions`/`LintReport` (WP-07 sibling / spatial); opaque.
+pub struct SceneLintOptions { pub dummy: u64 }
+pub struct SceneLintReport { pub dummy: u64 }
+
+/// PLACEHOLDERS for unported result types carried only by stubbed functions:
+/// features.rs MeshFeatures (WP-07), spatial.rs reports (WP-07), selector.rs selectors
+/// (sibling WP-02), op_cache.rs OpKey/OpKeyBuilder (later wave).
+pub struct SceneMeshFeaturesPlaceholder { pub dummy: u64 }
+pub struct SceneClearanceReportPlaceholder { pub dummy: u64 }
+pub struct SceneAnalyticClearanceReportPlaceholder { pub dummy: u64 }
+pub struct SceneSectionReportPlaceholder { pub dummy: u64 }
+pub struct SceneFaceSelectorPlaceholder { pub dummy: u64 }
+pub struct SceneEdgeSelectorPlaceholder { pub dummy: u64 }
+pub struct SceneOpKeyPlaceholder { pub dummy: u64 }
+pub struct SceneOpKeyBuilderPlaceholder { pub dummy: u64 }
+
+/// Scene-op mark (sculta `OpMark`: notes/warnings counts before an op ran). Portable data.
+pub struct SceneOpMark {
+    pub notes: u64,
+    pub warnings: u64,
+}
+
+/// PLACEHOLDER for scene.rs `OpResult` type alias (PolyMesh, certs, overlap verdicts);
+/// carried only by the op-cache stubs (op_cache.blood lands in a later wave).
+pub struct SceneOpResult {
+    pub mesh: PolyMesh,
+    pub certs: Option<(bool, bool)>,
+    pub overlap: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>),
+}
+
+// ============================================================================
+// Scene graph data (portable shapes)
+// ============================================================================
+
+/// glTF 2.0 perspective camera node (sculta `SceneCamera`, #472).
+pub struct SceneCamera {
+    pub name: str,
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub up: Vec3,
+    pub fov_deg: f64,
+    pub znear: f64,
+    pub zfar: Option<f64>,
+}
+
+/// Punctual light kind (sculta `SceneLightKind`, KHR_lights_punctual).
+@derive(Copy, Eq)
+pub enum SceneLightKind {
+    Directional,
+    Point,
+    Spot,
+}
+
+pub fn SceneLightKind.as_str(k: SceneLightKind) -> str {
+    return match k {
+        SceneLightKind.Directional => "directional",
+        SceneLightKind.Point => "point",
+        SceneLightKind.Spot => "spot",
+    };
+}
+
+/// Scene light (sculta `SceneLight`).
+pub struct SceneLight {
+    pub name: str,
+    pub kind: SceneLightKind,
+    pub color: [f64; 3],
+    pub intensity: f64,
+    pub pos: Vec3,
+    pub target: Vec3,
+    pub inner_cone_deg: f64,
+    pub outer_cone_deg: f64,
+}
+
+/// Lightweight scene-graph instance sharing a prototype mesh with a TRS transform
+/// (sculta `SceneInstance`; Arc<PolyMesh> -> owned value, Trs -> SceneTrs placeholder).
+pub struct SceneInstance {
+    pub name: str,
+    pub mesh: PolyMesh,
+    pub trs: SceneTrs,
+    pub group: Option<str>,
+}
+
+/// Copy-only invariant snapshot for incremental observation (sculta `PartObserveSnap`).
+pub struct ScenePartObserveSnap {
+    pub volume: f64,
+    pub faces: u64,
+    pub verts: u64,
+    pub components: u64,
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+}
+
+pub fn ScenePartObserveSnap.from_inv(inv: SceneInv) -> ScenePartObserveSnap {
+    return ScenePartObserveSnap {
+        volume: inv.volume,
+        faces: inv.faces,
+        verts: inv.verts,
+        components: inv.components,
+        bbox_min: inv.bbox_min.clone(),
+        bbox_max: inv.bbox_max.clone(),
+    };
+}
+
+/// Cached part: sculta `CachedPart` with `PartChecks`' OnceLock fields flattened to
+/// lazy Options (overlap/self_ix/sealed_cavities/bad_edges). `content` is the op-cache
+/// geometry fingerprint (always None on the ported surface; op_cache.blood lands later).
+pub struct SceneCachedPart {
+    pub mesh: PolyMesh,
+    pub inv: SceneInv,
+    pub certs: (bool, bool),
+    pub overlap: Option<SceneOverlapCheck>,
+    pub self_ix: Option<SceneOverlapCheck>,
+    pub sealed_cavities: Option<u64>,
+    pub bad_edges: Option<Option<str>>,
+    pub content: Option<Cert128>,
+}
+
+pub fn SceneCachedPart.blank() -> SceneCachedPart {
+    return SceneCachedPart {
+        mesh: PolyMesh.new(),
+        inv: SceneInv.blank(),
+        certs: (false, false),
+        overlap: .None,
+        self_ix: .None,
+        sealed_cavities: .None,
+        bad_edges: .None,
+        content: .None,
+    };
+}
+
+pub fn SceneInv.blank() -> SceneInv {
+    return SceneInv {
+        verts: 0,
+        edges: 0,
+        faces: 0,
+        tris: 0,
+        euler: 0,
+        genus: 0,
+        watertight: false,
+        consistent_winding: false,
+        non_manifold_edges: 0,
+        non_manifold_verts: 0,
+        boundary_edges: 0,
+        degenerate_faces: 0,
+        nan_verts: 0,
+        components: 0,
+        signed_volume: 0.0,
+        volume: 0.0,
+        surface_area: 0.0,
+        bbox_min: [0.0f64, 0.0, 0.0],
+        bbox_max: [0.0f64, 0.0, 0.0],
+        size: [0.0f64, 0.0, 0.0],
+        tags: Map.new(),
+    };
+}
+
+// ============================================================================
+// Snapshot / history / transaction / observation state
+// ============================================================================
+
+/// Full scene state snapshot (sculta `SceneSnapshot`). Arc sharing -> deep clones.
+pub struct SceneSnapshot {
+    pub boolean_approximate: bool,
+    pub parts: Map<str, SceneCachedPart>,
+    pub part_groups: Map<str, str>,
+    pub group_pivots: Map<str, Pivot>,
+    pub group_frames: Map<str, SceneTrs>,
+    pub instances: Map<str, Vec<SceneInstance>>,
+    pub scalars: Map<str, f64>,
+    pub consumed_operands: Vec<str>,
+    pub part_order: Vec<str>,
+    pub op_counter: u64,
+    pub unit: Unit,
+    pub export_settings: SceneExportSettings,
+    pub cameras: Vec<SceneCamera>,
+    pub lights: Vec<SceneLight>,
+    /// Monotonic checkpoint save order (0 for undo/tx snapshots; >0 for saved checkpoints).
+    pub saved_seq: u64,
+}
+
+pub fn SceneSnapshot.blank() -> SceneSnapshot {
+    return SceneSnapshot {
+        boolean_approximate: false,
+        parts: Map.new(),
+        part_groups: Map.new(),
+        group_pivots: Map.new(),
+        group_frames: Map.new(),
+        instances: Map.new(),
+        scalars: Map.new(),
+        consumed_operands: Vec.new(),
+        part_order: Vec.new(),
+        op_counter: 0,
+        unit: UNIT_DEFAULT,
+        export_settings: SceneExportSettings.default(),
+        cameras: Vec.new(),
+        lights: Vec.new(),
+        saved_seq: 0,
+    };
+}
+
+/// Scene history (sculta `SceneHistory`): named checkpoints + undo stack.
+pub struct SceneHistory {
+    pub snapshots: Map<str, SceneSnapshot>,
+    pub undo_stack: Vec<SceneSnapshot>,
+}
+
+pub fn SceneHistory.blank() -> SceneHistory {
+    return SceneHistory { snapshots: Map.new(), undo_stack: Vec.new() };
+}
+
+/// Full transactional savepoint for eval_script (sculta `SceneTransaction`), isolated from
+/// undo_stack and snapshots so in-script undo/rollback/checkpoint cannot corrupt recovery.
+pub struct SceneTransaction {
+    pub pre_snapshot: SceneSnapshot,
+    pub pre_revision: u64,
+    pub pre_notes: Vec<str>,
+    pub pre_warnings: Vec<str>,
+    pub pre_sections: Vec<str>,
+    pub history: SceneHistory,
+}
+
+/// Achieved radial chord deviation for one circular feature (sculta `ChordFeatureReport`, #880).
+pub struct SceneChordFeatureReport {
+    pub part: str,
+    pub kind: str,
+    pub radius: f64,
+    pub target_tol: f64,
+    pub achieved_dev: f64,
+    pub met: bool,
+}
+
+/// Compact (~80-150 token) observation (sculta `Observation`). `sections` carries
+/// placeholder text entries until spatial.rs SectionReport lands (WP-07).
+pub struct SceneObservation {
+    pub ok: bool,
+    pub boolean_approximate: bool,
+    pub elapsed_ms: f64,
+    pub parts: Map<str, SceneInv>,
+    pub diff: str,
+    pub warnings: Vec<str>,
+    pub sections: Vec<str>,
+    pub chord_features: Vec<SceneChordFeatureReport>,
+    pub text: str,
+}
+
+/// Boxed auxiliary metadata (sculta `SceneMeta`; boxing invisible -> plain field).
+pub struct SceneMeta {
+    pub part_groups: Map<str, str>,
+    pub group_pivots: Map<str, Pivot>,
+    pub group_frames: Map<str, SceneTrs>,
+    pub scalars: Map<str, f64>,
+    pub consumed_operands: Vec<str>,
+    pub fs_import_roots: Vec<str>,
+    pub script_dir: Option<str>,
+    pub section_reports: Vec<str>,
+    pub chord_tol: Option<f64>,
+    pub chord_cap_exceeded: bool,
+    pub cameras: Vec<SceneCamera>,
+    pub lights: Vec<SceneLight>,
+}
+
+pub fn SceneMeta.blank() -> SceneMeta {
+    return SceneMeta {
+        part_groups: Map.new(),
+        group_pivots: Map.new(),
+        group_frames: Map.new(),
+        scalars: Map.new(),
+        consumed_operands: Vec.new(),
+        fs_import_roots: Vec.new(),
+        script_dir: .None,
+        section_reports: Vec.new(),
+        chord_tol: .None,
+        chord_cap_exceeded: false,
+        cameras: Vec.new(),
+        lights: Vec.new(),
+    };
+}
+
+/// The transactional multi-part scene (sculta `Scene`).
+pub struct Scene {
+    pub parts: Map<str, SceneCachedPart>,
+    pub instances: Map<str, Vec<SceneInstance>>,
+    /// Live part names in assignment order, newest last (sculta `part_order`).
+    pub part_order: Vec<str>,
+    pub meta: SceneMeta,
+    pub history: SceneHistory,
+    pub op_counter: u64,
+    pub revision: u64,
+    pub last_rendered_rev: u64,
+    pub last_exported_rev: u64,
+    /// What one model unit measures (sculta `unit`).
+    pub unit: Unit,
+    /// glTF export defaults (pivot, auto-smooth).
+    pub export_settings: SceneExportSettings,
+    pub strict_manifold: bool,
+    /// Conservative scene-wide provenance, restored with undo and checkpoints.
+    pub boolean_approximate: bool,
+    pub allow_fs_import: bool,
+    pub fs_import_root: Option<str>,
+    pub max_faces_per_part: u64,
+    pub max_statements: u64,
+    pub assets: Map<str, Vec<u8>>,
+    pub query_notes: Vec<str>,
+    pub eval_warnings: Vec<str>,
+    /// Persistent seam-wrinkle hints recorded by uncreased subsurf() for lint() (#764).
+    pub subsurf_seam_warnings: Vec<str>,
+}
+
+pub fn Scene.new() -> Scene {
+    return Scene {
+        parts: Map.new(),
+        instances: Map.new(),
+        part_order: Vec.new(),
+        meta: SceneMeta.blank(),
+        history: SceneHistory.blank(),
+        op_counter: 0,
+        revision: 0,
+        last_rendered_rev: SCENE_REV_NEVER,
+        last_exported_rev: SCENE_REV_NEVER,
+        unit: UNIT_DEFAULT,
+        export_settings: SceneExportSettings.default(),
+        strict_manifold: false,
+        boolean_approximate: false,
+        allow_fs_import: true,
+        fs_import_root: .None,
+        max_faces_per_part: SCENE_DEFAULT_MAX_FACES,
+        max_statements: SCENE_MAX_STATEMENTS,
+        assets: Map.new(),
+        query_notes: Vec.new(),
+        eval_warnings: Vec.new(),
+        subsurf_seam_warnings: Vec.new(),
+    };
+}
+
+// ============================================================================
+// Formatting helpers (port of export.rs/invariants.rs byte-formatters, scene-local
+// names so the sibling invariants.blood / export wave can keep their own)
+// ============================================================================
+
+/// Rust `{}` for usize: plain decimal digits (sculta `push_usize_str`).
+pub fn scene_push_usize_str(mut out: str, n: u64) {
+    if n < 10 {
+        std.text.push_byte(mut out, (48 + n).to_u8());
+        return;
+    }
+    let digits: Vec<u8> = Vec.new();
+    let x: u64 = n;
+    while x > 0 {
+        digits.push((48 + (x % 10)).to_u8());
+        x = x / 10;
+    }
+    let i: u64 = digits.len();
+    while i > 0 {
+        i -= 1;
+        std.text.push_byte(mut out, digits[i]);
+    }
+}
+
+/// Rust `{:.2}` (sculta `push_fixed2_str` fast path == exact-value ties-to-even formatting).
+pub fn scene_push_fixed2(mut out: str, v: f64) {
+    std.text.push_f64_ties_even(mut out, v, 2);
+}
+
+/// Rust `{:.3}` of |v| branches for DisplayVolume >= 0.01 (sculta `push_display_volume`).
+pub fn scene_display_volume(mut out: str, value: f64) {
+    let av: f64 = value.abs();
+    if value == 0.0 {
+        std.text.push(mut out, "0.000");
+        return;
+    }
+    if av < 0.001 {
+        std.text.push_f64_sci(mut out, value, 2);
+        return;
+    }
+    if av < 0.01 {
+        std.text.push_f64_ties_even(mut out, value, 5);
+        return;
+    }
+    std.text.push_f64_ties_even(mut out, value, 3);
+}
+
+/// `{:+}` of DisplayVolume (sculta `push_display_volume_signed`): leading '+' for positive.
+pub fn scene_display_volume_signed(mut out: str, value: f64) {
+    let neg: bool = (value.to_bits() & 9223372036854775808) != 0;
+    if !neg {
+        std.text.push(mut out, "+");
+    }
+    scene_display_volume(mut out, value);
+}
+
+/// sculta `observed_volume_delta`: zero when within 1e-9 relative tolerance.
+pub fn scene_observed_volume_delta(previous: f64, current: f64) -> f64 {
+    let delta: f64 = current - previous;
+    let tolerance: f64 = previous.abs().max(current.abs()) * 1e-9;
+    if delta.abs() > tolerance {
+        return delta;
+    }
+    return 0.0;
+}
+
+/// invariants.rs `MIN_COMPACTNESS`.
+pub const SCENE_MIN_COMPACTNESS: f64 = 1e-9;
+
+/// invariants.rs `MeshInvariants::compactness` = signed_volume / (surface_area * sqrt(area)).
+pub fn scene_compactness(inv: SceneInv) -> f64 {
+    return inv.signed_volume / (inv.surface_area * inv.surface_area.sqrt());
+}
+
+/// invariants.rs `has_negligible_volume`.
+pub fn scene_inv_has_negligible_volume(inv: SceneInv) -> bool {
+    let c: f64 = scene_compactness(inv);
+    return !(inv.signed_volume.is_finite()
+        && inv.surface_area.is_finite()
+        && inv.surface_area > 0.0
+        && c.is_finite()
+        && c > SCENE_MIN_COMPACTNESS);
+}
+
+/// invariants.rs `MeshInvariants::summary_line` (push_summary_line, sorted-tags first 8).
+pub fn scene_inv_summary_line(inv: SceneInv, name: str) -> str {
+    let s: str = "";
+    scene_inv_push_summary_line(inv, name, mut s);
+    return s;
+}
+
+pub fn scene_inv_push_summary_line(inv: SceneInv, name: str, mut s: str) {
+    let ok: bool = inv.watertight && inv.consistent_winding;
+    std.text.push(mut s, "- ");
+    std.text.push(mut s, name);
+    std.text.push(mut s, ": V=");
+    scene_push_usize_str(mut s, inv.verts);
+    std.text.push(mut s, " F=");
+    scene_push_usize_str(mut s, inv.faces);
+    if ok {
+        std.text.push(mut s, " WT=ok NM=");
+    } else {
+        std.text.push(mut s, " WT=BAD NM=");
+    }
+    scene_push_usize_str(mut s, inv.non_manifold_edges);
+    std.text.push(mut s, " B=");
+    scene_push_usize_str(mut s, inv.boundary_edges);
+    if !ok {
+        if inv.non_manifold_verts > 0 {
+            std.text.push(mut s, " NMV=");
+            scene_push_usize_str(mut s, inv.non_manifold_verts);
+        }
+        if !inv.consistent_winding {
+            std.text.push(mut s, " CW=BAD");
+        }
+        if inv.nan_verts > 0 {
+            std.text.push(mut s, " NaN=");
+            scene_push_usize_str(mut s, inv.nan_verts);
+        }
+    }
+    std.text.push(mut s, " g=");
+    if inv.genus >= 0 {
+        scene_push_usize_str(mut s, inv.genus.to_u64());
+    } else {
+        std.text.push(mut s, "-");
+        scene_push_usize_str(mut s, (0 - inv.genus).to_u64());
+    }
+    std.text.push(mut s, " vol=");
+    scene_display_volume(mut s, inv.volume);
+    std.text.push(mut s, " bbox=[");
+    scene_push_fixed2(mut s, inv.bbox_min[0]);
+    std.text.push(mut s, ",");
+    scene_push_fixed2(mut s, inv.bbox_min[1]);
+    std.text.push(mut s, ",");
+    scene_push_fixed2(mut s, inv.bbox_min[2]);
+    std.text.push(mut s, "]..[");
+    scene_push_fixed2(mut s, inv.bbox_max[0]);
+    std.text.push(mut s, ",");
+    scene_push_fixed2(mut s, inv.bbox_max[1]);
+    std.text.push(mut s, ",");
+    scene_push_fixed2(mut s, inv.bbox_max[2]);
+    std.text.push(mut s, "] size=[");
+    scene_push_fixed2(mut s, inv.size[0]);
+    std.text.push(mut s, ",");
+    scene_push_fixed2(mut s, inv.size[1]);
+    std.text.push(mut s, ",");
+    scene_push_fixed2(mut s, inv.size[2]);
+    std.text.push(mut s, "]");
+    if !inv.tags.is_empty() {
+        std.text.push(mut s, "\n  tags:");
+        let tk: Vec<str> = scene_sorted_tag_keys(inv.tags);
+        let shown: u64 = if tk.len() < 8 { tk.len() } else { 8 };
+        let i: u64 = 0;
+        while i < shown {
+            let k: str = tk[i].clone();
+            let v: u64 = std.Map.lookup(inv.tags, k.clone()).unwrap_or(0);
+            std.text.push(mut s, " ");
+            std.text.push(mut s, k);
+            std.text.push(mut s, "(");
+            scene_push_usize_str(mut s, v);
+            std.text.push(mut s, ")");
+            i += 1;
+        }
+    }
+}
+
+priv fn scene_sorted_tag_keys(m: Map<str, u64>) -> Vec<str> {
+    let ks: Vec<str> = Vec.new();
+    for k in m.keys_view() {
+        ks.push(k.clone());
+    }
+    let out: Vec<str> = ks;
+    out.sort();
+    return out;
+}
+
+// ============================================================================
+// Sorted-key helpers (BTreeMap parity: iterate sorted explicitly, port rule 20)
+// ============================================================================
+
+priv fn scene_sorted_part_keys(m: Map<str, SceneCachedPart>) -> Vec<str> {
+    let ks: Vec<str> = Vec.new();
+    for k in m.keys_view() {
+        ks.push(k.clone());
+    }
+    let out: Vec<str> = ks;
+    out.sort();
+    return out;
+}
+
+priv fn scene_sorted_str_keys(m: Map<str, str>) -> Vec<str> {
+    let ks: Vec<str> = Vec.new();
+    for k in m.keys_view() {
+        ks.push(k.clone());
+    }
+    let out: Vec<str> = ks;
+    out.sort();
+    return out;
+}
+
+priv fn scene_sorted_f64_keys(m: Map<str, f64>) -> Vec<str> {
+    let ks: Vec<str> = Vec.new();
+    for k in m.keys_view() {
+        ks.push(k.clone());
+    }
+    let out: Vec<str> = ks;
+    out.sort();
+    return out;
+}
+
+priv fn scene_sorted_snap_keys(m: Map<str, SceneSnapshot>) -> Vec<str> {
+    let ks: Vec<str> = Vec.new();
+    for k in m.keys_view() {
+        ks.push(k.clone());
+    }
+    let out: Vec<str> = ks;
+    out.sort();
+    return out;
+}
+
+priv fn scene_sorted_inst_keys(m: Map<str, Vec<SceneInstance>>) -> Vec<str> {
+    let ks: Vec<str> = Vec.new();
+    for k in m.keys_view() {
+        ks.push(k.clone());
+    }
+    let out: Vec<str> = ks;
+    out.sort();
+    return out;
+}
+
+priv fn scene_sorted_pivot_keys(m: Map<str, Pivot>) -> Vec<str> {
+    let ks: Vec<str> = Vec.new();
+    for k in m.keys_view() {
+        ks.push(k.clone());
+    }
+    let out: Vec<str> = ks;
+    out.sort();
+    return out;
+}
+
+priv fn scene_sorted_trs_keys(m: Map<str, SceneTrs>) -> Vec<str> {
+    let ks: Vec<str> = Vec.new();
+    for k in m.keys_view() {
+        ks.push(k.clone());
+    }
+    let out: Vec<str> = ks;
+    out.sort();
+    return out;
+}
+
+priv fn scene_sorted_bytes_keys(m: Map<str, Vec<u8>>) -> Vec<str> {
+    let ks: Vec<str> = Vec.new();
+    for k in m.keys_view() {
+        ks.push(k.clone());
+    }
+    let out: Vec<str> = ks;
+    out.sort();
+    return out;
+}
+
+/// Sorted-insertion map clone (BTreeMap iteration parity for externally visible maps).
+priv fn scene_map_sorted_str_str(m: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new();
+    for k in scene_sorted_str_keys(m) {
+        let v: str = std.Map.lookup(m, k.clone()).unwrap_or("");
+        std.Map.insert(mut out, k.clone(), v.clone());
+    }
+    return out;
+}
+
+priv fn scene_str_f64_map_eq(a: Map<str, f64>, b: Map<str, f64>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for k in scene_sorted_f64_keys(a) {
+        let va: f64 = std.Map.lookup(a, k.clone()).unwrap_or(0.0);
+        let vb: f64 = std.Map.lookup(b, k.clone()).unwrap_or(0.0);
+        if va != vb {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// Lazy check caches (OnceLock -> Option; boolean-dependent paths stub loudly)
+// ============================================================================
+
+/// sculta `CachedPart::overlap_check`: components > 1 needs boolean.blood (WP-03).
+pub fn scene_part_overlap_get(entry: SceneCachedPart) -> SceneOverlapCheck fails { SceneError } {
+    if entry.overlap is .Some(_) {
+        return entry.overlap.clone().unwrap_or(SceneOverlapCheck.Clear);
+    }
+    if entry.inv.components > 1 {
+        fail SceneError.OpFailed { msg: "overlap_check: TODO(WP-03) boolean::check_overlapping_components not ported" };
+    }
+    return SceneOverlapCheck.Clear;
+}
+
+/// sculta `CachedPart::self_ix_check`: uncertified meshes need boolean.blood (WP-03).
+pub fn scene_part_self_ix_get(entry: SceneCachedPart) -> SceneOverlapCheck fails { SceneError } {
+    if entry.self_ix is .Some(_) {
+        return entry.self_ix.clone().unwrap_or(SceneOverlapCheck.Clear);
+    }
+    if entry.certs.0 {
+        return SceneOverlapCheck.Clear;
+    }
+    fail SceneError.OpFailed { msg: "self_ix_check: TODO(WP-03) boolean::check_self_intersections not ported" };
+}
+
+// ============================================================================
+// serde: explicit std.json encode/decode (mesh.blood pattern), scene-local sj_* helpers
+// ============================================================================
+
+priv fn sj_f(n: f64) -> std.json.Value {
+    return std.json.Value.from_f64(n);
+}
+
+priv fn sj_i(n: u64) -> std.json.Value {
+    return std.json.Value.from_u64(n);
+}
+
+priv fn sj_i64(n: i64) -> std.json.Value {
+    return std.json.Value.from_i64(n);
+}
+
+priv fn sj_str(s: str) -> std.json.Value {
+    return .Str { value: s.clone() };
+}
+
+priv fn sj_bool(b: bool) -> std.json.Value {
+    return .Bool { value: b };
+}
+
+priv fn sj_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    for it in items {
+        b.push(it.clone());
+    }
+    return .List { items: b };
+}
+
+priv fn sj_obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object();
+    for p in pairs {
+        o.push(p.0, p.1);
+    }
+    return std.json.ObjectBuilder.finish(o);
+}
+
+priv fn sj_opt_f64(f: Option<f64>) -> std.json.Value {
+    if f is .Some(x) {
+        return sj_f(x);
+    }
+    return .Null;
+}
+
+priv fn sj_opt_str(s: Option<str>) -> std.json.Value {
+    if s is .Some(x) {
+        return sj_str(x);
+    }
+    return .Null;
+}
+
+priv fn sj_arr3(a: [f64; 3]) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    b.push(sj_f(a[0]));
+    b.push(sj_f(a[1]));
+    b.push(sj_f(a[2]));
+    return .List { items: b };
+}
+
+priv fn sj_arr4(a: [f64; 4]) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    b.push(sj_f(a[0]));
+    b.push(sj_f(a[1]));
+    b.push(sj_f(a[2]));
+    b.push(sj_f(a[3]));
+    return .List { items: b };
+}
+
+priv fn sj_get(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    return match v {
+        .Object { keys, values } => {
+            let i: u64 = 0;
+            let found: Option<std.json.Value> = .None;
+            while i < keys.len() && found is .None {
+                if keys[i] == k {
+                    found = .Some(values[i].clone());
+                }
+                i += 1;
+            }
+            return found;
+        }
+        _ => .None,
+    };
+}
+
+priv fn sj_f64o(o: Option<std.json.Value>) -> f64 {
+    if o is .Some(x) {
+        return x.as_f64().unwrap_or(0.0);
+    }
+    return 0.0;
+}
+
+priv fn sj_u64o(o: Option<std.json.Value>) -> u64 {
+    if o is .Some(x) {
+        return x.as_u64().unwrap_or(0);
+    }
+    return 0;
+}
+
+priv fn sj_i64o(o: Option<std.json.Value>) -> i64 {
+    if o is .Some(x) {
+        return x.as_i64().unwrap_or(0);
+    }
+    return 0;
+}
+
+priv fn sj_boolo(o: Option<std.json.Value>) -> bool {
+    if o is .Some(x) {
+        return match x { .Bool { value } => value, _ => false };
+    }
+    return false;
+}
+
+priv fn sj_stro(o: Option<std.json.Value>) -> str {
+    if o is .Some(x) {
+        return x.as_str().unwrap_or("");
+    }
+    return "";
+}
+
+priv fn sj_opt_f64o(o: Option<std.json.Value>) -> Option<f64> {
+    if o is .Some(x) {
+        return match x { .Null => .None, _ => .Some(x.as_f64().unwrap_or(0.0)) };
+    }
+    return .None;
+}
+
+priv fn sj_opt_stro(o: Option<std.json.Value>) -> Option<str> {
+    if o is .Some(x) {
+        return match x { .Null => .None, _ => .Some(x.as_str().unwrap_or("")) };
+    }
+    return .None;
+}
+
+priv fn sj_listo(o: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new();
+    if o is .None {
+        return out;
+    }
+    let x: std.json.Value = match o { .Some(y) => y.clone(), .None => .Null };
+    return match x {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items[i].clone());
+            }
+            return out;
+        }
+        _ => out,
+    };
+}
+
+priv fn sj_u64listo(o: Option<std.json.Value>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new();
+    for it in sj_listo(o) {
+        out.push(it.as_u64().unwrap_or(0));
+    }
+    return out;
+}
+
+priv fn sj_f64listo(o: Option<std.json.Value>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new();
+    for it in sj_listo(o) {
+        out.push(it.as_f64().unwrap_or(0.0));
+    }
+    return out;
+}
+
+priv fn sj_arr3o(o: Option<std.json.Value>) -> [f64; 3] {
+    let v: Vec<f64> = sj_f64listo(o);
+    return [
+        if v.len() > 0 { v[0] } else { 0.0 },
+        if v.len() > 1 { v[1] } else { 0.0 },
+        if v.len() > 2 { v[2] } else { 0.0 },
+    ];
+}
+
+priv fn sj_arr4o(o: Option<std.json.Value>) -> [f64; 4] {
+    let v: Vec<f64> = sj_f64listo(o);
+    return [
+        if v.len() > 0 { v[0] } else { 0.0 },
+        if v.len() > 1 { v[1] } else { 0.0 },
+        if v.len() > 2 { v[2] } else { 0.0 },
+        if v.len() > 3 { v[3] } else { 0.0 },
+    ];
+}
+
+priv fn sj_vec3o(o: Option<std.json.Value>) -> Vec3 {
+    let a: [f64; 3] = sj_arr3o(o);
+    return Vec3.new(a[0], a[1], a[2]);
+}
+
+priv fn sj_unit_enc(u: Unit) -> std.json.Value {
+    return sj_str(Unit.symbol(u));
+}
+
+priv fn sj_unit_dec(o: Option<std.json.Value>) -> Unit {
+    let s: str = sj_stro(o);
+    let r = Unit.parse(s);
+    return match r { .Ok(u) => u, .Err(_) => UNIT_DEFAULT };
+}
+
+// Pivot encoding mirrors mesh.blood jpivot_encode (externally tagged single-key object).
+priv fn sj_pivot_enc(p: Pivot) -> std.json.Value {
+    if p is .Point(pt) {
+        return sj_obj([("Point", sj_arr3(pt))]);
+    }
+    let name: str = match p {
+        .Origin => "Origin",
+        .Center => "Center",
+        .Base => "Base",
+        .Point(_) => "Origin",
+    };
+    return sj_obj([(name, .Null)]);
+}
+
+priv fn sj_pivot_dec(o: Option<std.json.Value>) -> Pivot {
+    if o is .None {
+        return .Origin;
+    }
+    let x: std.json.Value = match o { .Some(y) => y.clone(), .None => .Null };
+    return match x {
+        .Object { keys, values } => {
+            if keys.len() == 0 {
+                return .Origin;
+            }
+            let name: str = keys[0];
+            if name == "Center" {
+                return .Center;
+            }
+            if name == "Base" {
+                return .Base;
+            }
+            if name == "Point" {
+                let pt: Option<std.json.Value> = if values.len() > 0 { .Some(values[0].clone()) } else { .None };
+                let a: [f64; 3] = sj_arr3o(pt);
+                return .Point(a);
+            }
+            return .Origin;
+        }
+        _ => .Origin,
+    };
+}
+
+priv fn sj_trs_enc(t: SceneTrs) -> std.json.Value {
+    return sj_obj([
+        ("translation", sj_arr3(t.translation)),
+        ("rotation", sj_arr4(t.rotation)),
+        ("scale", sj_arr3(t.scale)),
+    ]);
+}
+
+priv fn sj_trs_dec(o: Option<std.json.Value>) -> SceneTrs {
+    let v: std.json.Value = match o { .Some(y) => y.clone(), .None => .Null };
+    return SceneTrs {
+        translation: sj_arr3o(sj_get(v, "translation")),
+        rotation: sj_arr4o(sj_get(v, "rotation")),
+        scale: sj_arr3o(sj_get(v, "scale")),
+    };
+}
+
+priv fn sj_inv_enc(inv: SceneInv) -> std.json.Value {
+    let tag_pairs: Vec<(str, std.json.Value)> = Vec.new();
+    for k in scene_sorted_tag_keys(inv.tags) {
+        let v: u64 = std.Map.lookup(inv.tags, k.clone()).unwrap_or(0);
+        tag_pairs.push((k.clone(), sj_i(v)));
+    }
+    return sj_obj([
+        ("verts", sj_i(inv.verts)),
+        ("edges", sj_i(inv.edges)),
+        ("faces", sj_i(inv.faces)),
+        ("tris", sj_i(inv.tris)),
+        ("euler", sj_i64(inv.euler)),
+        ("genus", sj_i64(inv.genus)),
+        ("watertight", sj_bool(inv.watertight)),
+        ("consistent_winding", sj_bool(inv.consistent_winding)),
+        ("non_manifold_edges", sj_i(inv.non_manifold_edges)),
+        ("non_manifold_verts", sj_i(inv.non_manifold_verts)),
+        ("boundary_edges", sj_i(inv.boundary_edges)),
+        ("degenerate_faces", sj_i(inv.degenerate_faces)),
+        ("nan_verts", sj_i(inv.nan_verts)),
+        ("components", sj_i(inv.components)),
+        ("signed_volume", sj_f(inv.signed_volume)),
+        ("volume", sj_f(inv.volume)),
+        ("surface_area", sj_f(inv.surface_area)),
+        ("bbox_min", sj_arr3(inv.bbox_min)),
+        ("bbox_max", sj_arr3(inv.bbox_max)),
+        ("size", sj_arr3(inv.size)),
+        ("tags", sj_obj(tag_pairs)),
+    ]);
+}
+
+priv fn sj_inv_dec(o: Option<std.json.Value>) -> SceneInv {
+    let v: std.json.Value = match o { .Some(y) => y.clone(), .None => .Null };
+    let inv: SceneInv = SceneInv.blank();
+    inv.verts = sj_u64o(sj_get(v, "verts"));
+    inv.edges = sj_u64o(sj_get(v, "edges"));
+    inv.faces = sj_u64o(sj_get(v, "faces"));
+    inv.tris = sj_u64o(sj_get(v, "tris"));
+    inv.euler = sj_i64o(sj_get(v, "euler"));
+    inv.genus = sj_i64o(sj_get(v, "genus"));
+    inv.watertight = sj_boolo(sj_get(v, "watertight"));
+    inv.consistent_winding = sj_boolo(sj_get(v, "consistent_winding"));
+    inv.non_manifold_edges = sj_u64o(sj_get(v, "non_manifold_edges"));
+    inv.non_manifold_verts = sj_u64o(sj_get(v, "non_manifold_verts"));
+    inv.boundary_edges = sj_u64o(sj_get(v, "boundary_edges"));
+    inv.degenerate_faces = sj_u64o(sj_get(v, "degenerate_faces"));
+    inv.nan_verts = sj_u64o(sj_get(v, "nan_verts"));
+    inv.components = sj_u64o(sj_get(v, "components"));
+    inv.signed_volume = sj_f64o(sj_get(v, "signed_volume"));
+    inv.volume = sj_f64o(sj_get(v, "volume"));
+    inv.surface_area = sj_f64o(sj_get(v, "surface_area"));
+    inv.bbox_min = sj_arr3o(sj_get(v, "bbox_min"));
+    inv.bbox_max = sj_arr3o(sj_get(v, "bbox_max"));
+    inv.size = sj_arr3o(sj_get(v, "size"));
+    // decode tags from the object directly (keys/values pairs)
+    let tags: Map<str, u64> = Map.new();
+    let tv: Option<std.json.Value> = sj_get(v, "tags");
+    if tv is .Some(t) {
+        let x: std.json.Value = match tv { .Some(y) => y.clone(), .None => .Null };
+        match x {
+            .Object { keys, values } => {
+                let i: u64 = 0;
+                while i < keys.len() {
+                    std.Map.insert(mut tags, keys[i].clone(), values[i].as_u64().unwrap_or(0));
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    inv.tags = tags;
+    return inv;
+}
+
+priv fn sj_part_enc(name: str, p: SceneCachedPart) -> std.json.Value {
+    // `content` (op-cache geometry fingerprint) is always None on the ported surface.
+    return sj_obj([
+        ("name", sj_str(name)),
+        ("mesh", sj_str(PolyMesh.encode_json(p.mesh.clone()))),
+        ("inv", sj_inv_enc(p.inv.clone())),
+        ("certs", sj_list([sj_bool(p.certs.0), sj_bool(p.certs.1)])),
+        ("overlap", match p.overlap { .Some(o) => sj_str(scene_overlap_name(o)), .None => .Null }),
+        ("self_ix", match p.self_ix { .Some(o) => sj_str(scene_overlap_name(o)), .None => .Null }),
+        ("sealed_cavities", match p.sealed_cavities { .Some(c) => sj_i(c), .None => .Null }),
+    ]);
+}
+
+priv fn scene_overlap_name(o: SceneOverlapCheck) -> str {
+    return match o {
+        SceneOverlapCheck.Clear => "clear",
+        SceneOverlapCheck.Overlap => "overlap",
+        SceneOverlapCheck.Unverified => "unverified",
+    };
+}
+
+priv fn scene_overlap_dec(s: str) -> Option<SceneOverlapCheck> {
+    if s == "clear" {
+        return .Some(SceneOverlapCheck.Clear);
+    }
+    if s == "overlap" {
+        return .Some(SceneOverlapCheck.Overlap);
+    }
+    if s == "unverified" {
+        return .Some(SceneOverlapCheck.Unverified);
+    }
+    return .None;
+}
+
+priv fn sj_part_dec(o: std.json.Value) -> SceneCachedPart {
+    let p: SceneCachedPart = SceneCachedPart.blank();
+    p.mesh = PolyMesh.decode_json(sj_stro(sj_get(o, "mesh"))) ?? PolyMesh.new();
+    p.inv = sj_inv_dec(sj_get(o, "inv"));
+    let certs: Vec<std.json.Value> = sj_listo(sj_get(o, "certs"));
+    if certs.len() >= 2 {
+        p.certs = (certs[0].as_bool().unwrap_or(false), certs[1].as_bool().unwrap_or(false));
+    }
+    p.overlap = scene_overlap_dec(sj_stro(sj_get(o, "overlap")));
+    p.self_ix = scene_overlap_dec(sj_stro(sj_get(o, "self_ix")));
+    let sc: Option<std.json.Value> = sj_get(o, "sealed_cavities");
+    if sc is .Some(x) {
+        let y: std.json.Value = match sc { .Some(z) => z.clone(), .None => .Null };
+        p.sealed_cavities = match y { .Null => .None, _ => .Some(y.as_u64().unwrap_or(0)) };
+    }
+    return p;
+}
+
+priv fn sj_parts_enc(parts: Map<str, SceneCachedPart>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new();
+    for k in scene_sorted_part_keys(parts) {
+        let p: SceneCachedPart = std.Map.lookup(parts, k.clone()).unwrap_or(SceneCachedPart.blank());
+        items.push(sj_part_enc(k, p));
+    }
+    return sj_list(items);
+}
+
+priv fn sj_parts_dec(o: Option<std.json.Value>) -> Map<str, SceneCachedPart> {
+    let out: Map<str, SceneCachedPart> = Map.new();
+    for it in sj_listo(o) {
+        let name: str = sj_stro(sj_get(it, "name"));
+        std.Map.insert(mut out, name.clone(), sj_part_dec(it));
+    }
+    return out;
+}
+
+priv fn sj_instances_enc(instances: Map<str, Vec<SceneInstance>>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new();
+    for k in scene_sorted_inst_keys(instances) {
+        let list: Vec<SceneInstance> = std.Map.lookup(instances, k.clone()).unwrap_or(Vec.new());
+        let members: Vec<std.json.Value> = Vec.new();
+        for inst in list {
+            members.push(sj_obj([
+                ("name", sj_str(inst.name.clone())),
+                ("mesh", sj_str(PolyMesh.encode_json(inst.mesh.clone()))),
+                ("trs", sj_trs_enc(inst.trs)),
+                ("group", sj_opt_str(inst.group.clone())),
+            ]));
+        }
+        items.push(sj_obj([("key", sj_str(k)), ("members", sj_list(members))]));
+    }
+    return sj_list(items);
+}
+
+priv fn sj_instances_dec(o: Option<std.json.Value>) -> Map<str, Vec<SceneInstance>> {
+    let out: Map<str, Vec<SceneInstance>> = Map.new();
+    for it in sj_listo(o) {
+        let key: str = sj_stro(sj_get(it, "key"));
+        let members: Vec<SceneInstance> = Vec.new();
+        for m in sj_listo(sj_get(it, "members")) {
+            members.push(SceneInstance {
+                name: sj_stro(sj_get(m, "name")),
+                mesh: PolyMesh.decode_json(sj_stro(sj_get(m, "mesh"))) ?? PolyMesh.new(),
+                trs: sj_trs_dec(sj_get(m, "trs")),
+                group: sj_opt_stro(sj_get(m, "group")),
+            });
+        }
+        std.Map.insert(mut out, key, members);
+    }
+    return out;
+}
+
+priv fn sj_cameras_enc(cams: Vec<SceneCamera>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new();
+    for c in cams {
+        items.push(sj_obj([
+            ("name", sj_str(c.name.clone())),
+            ("eye", sj_arr3([c.eye.x, c.eye.y, c.eye.z])),
+            ("target", sj_arr3([c.target.x, c.target.y, c.target.z])),
+            ("up", sj_arr3([c.up.x, c.up.y, c.up.z])),
+            ("fov_deg", sj_f(c.fov_deg)),
+            ("znear", sj_f(c.znear)),
+            ("zfar", sj_opt_f64(c.zfar.clone())),
+        ]));
+    }
+    return sj_list(items);
+}
+
+priv fn sj_cameras_dec(o: Option<std.json.Value>) -> Vec<SceneCamera> {
+    let out: Vec<SceneCamera> = Vec.new();
+    for it in sj_listo(o) {
+        out.push(SceneCamera {
+            name: sj_stro(sj_get(it, "name")),
+            eye: sj_vec3o(sj_get(it, "eye")),
+            target: sj_vec3o(sj_get(it, "target")),
+            up: sj_vec3o(sj_get(it, "up")),
+            fov_deg: sj_f64o(sj_get(it, "fov_deg")),
+            znear: sj_f64o(sj_get(it, "znear")),
+            zfar: sj_opt_f64o(sj_get(it, "zfar")),
+        });
+    }
+    return out;
+}
+
+priv fn sj_lights_enc(lights: Vec<SceneLight>) -> std.json.Value {
+    let items: Vec<std.json.Value> = Vec.new();
+    for l in lights {
+        items.push(sj_obj([
+            ("name", sj_str(l.name.clone())),
+            ("kind", sj_str(SceneLightKind.as_str(l.kind))),
+            ("color", sj_arr3(l.color)),
+            ("intensity", sj_f(l.intensity)),
+            ("pos", sj_arr3([l.pos.x, l.pos.y, l.pos.z])),
+            ("target", sj_arr3([l.target.x, l.target.y, l.target.z])),
+            ("inner_cone_deg", sj_f(l.inner_cone_deg)),
+            ("outer_cone_deg", sj_f(l.outer_cone_deg)),
+        ]));
+    }
+    return sj_list(items);
+}
+
+priv fn sj_lights_dec(o: Option<std.json.Value>) -> Vec<SceneLight> {
+    let out: Vec<SceneLight> = Vec.new();
+    for it in sj_listo(o) {
+        let ks: str = sj_stro(sj_get(it, "kind"));
+        let kind: SceneLightKind = if ks == "point" {
+            SceneLightKind.Point
+        } else {
+            if ks == "spot" { SceneLightKind.Spot } else { SceneLightKind.Directional }
+        };
+        out.push(SceneLight {
+            name: sj_stro(sj_get(it, "name")),
+            kind: kind,
+            color: sj_arr3o(sj_get(it, "color")),
+            intensity: sj_f64o(sj_get(it, "intensity")),
+            pos: sj_vec3o(sj_get(it, "pos")),
+            target: sj_vec3o(sj_get(it, "target")),
+            inner_cone_deg: sj_f64o(sj_get(it, "inner_cone_deg")),
+            outer_cone_deg: sj_f64o(sj_get(it, "outer_cone_deg")),
+        });
+    }
+    return out;
+}
+
+priv fn sj_settings_enc(st: SceneExportSettings) -> std.json.Value {
+    return sj_obj([
+        ("pivot", sj_pivot_enc(st.pivot.clone())),
+        ("smooth_deg", sj_opt_f64(st.smooth_deg.clone())),
+    ]);
+}
+
+priv fn sj_settings_dec(o: Option<std.json.Value>) -> SceneExportSettings {
+    let v: std.json.Value = match o { .Some(y) => y.clone(), .None => .Null };
+    return SceneExportSettings {
+        pivot: sj_pivot_dec(sj_get(v, "pivot")),
+        smooth_deg: sj_opt_f64o(sj_get(v, "smooth_deg")),
+    };
+}
+
+/// Snapshot state encode (sculta SceneSnapshot fields; BTreeMap fields emitted sorted).
+pub fn SceneSnapshot.encode_json(snap: SceneSnapshot) -> str {
+    let groups: Vec<(str, std.json.Value)> = Vec.new();
+    for k in scene_sorted_str_keys(snap.part_groups) {
+        let v: str = std.Map.lookup(snap.part_groups, k.clone()).unwrap_or("");
+        groups.push((k.clone(), sj_str(v)));
+    }
+    let pivots: Vec<(str, std.json.Value)> = Vec.new();
+    for k in scene_sorted_pivot_keys(snap.group_pivots) {
+        let v: Pivot = std.Map.lookup(snap.group_pivots, k.clone()).unwrap_or(.Origin);
+        pivots.push((k.clone(), sj_pivot_enc(v)));
+    }
+    let frames: Vec<(str, std.json.Value)> = Vec.new();
+    for k in scene_sorted_trs_keys(snap.group_frames) {
+        let v: SceneTrs = std.Map.lookup(snap.group_frames, k.clone()).unwrap_or(SceneTrs.identity());
+        frames.push((k.clone(), sj_trs_enc(v)));
+    }
+    let scalars: Vec<(str, std.json.Value)> = Vec.new();
+    for k in scene_sorted_f64_keys(snap.scalars) {
+        let v: f64 = std.Map.lookup(snap.scalars, k.clone()).unwrap_or(0.0);
+        scalars.push((k.clone(), sj_f(v)));
+    }
+    let order: Vec<std.json.Value> = Vec.new();
+    for p in snap.part_order {
+        order.push(sj_str(p.clone()));
+    }
+    let consumed: Vec<std.json.Value> = Vec.new();
+    for c in snap.consumed_operands {
+        consumed.push(sj_str(c.clone()));
+    }
+    return std.json.Value.encode(sj_obj([
+        ("boolean_approximate", sj_bool(snap.boolean_approximate)),
+        ("parts", sj_parts_enc(snap.parts.clone())),
+        ("part_groups", sj_obj(groups)),
+        ("group_pivots", sj_obj(pivots)),
+        ("group_frames", sj_obj(frames)),
+        ("instances", sj_instances_enc(snap.instances.clone())),
+        ("scalars", sj_obj(scalars)),
+        ("consumed_operands", sj_list(consumed)),
+        ("part_order", sj_list(order)),
+        ("op_counter", sj_i(snap.op_counter)),
+        ("unit", sj_unit_enc(snap.unit)),
+        ("export_settings", sj_settings_enc(snap.export_settings.clone())),
+        ("cameras", sj_cameras_enc(snap.cameras.clone())),
+        ("lights", sj_lights_enc(snap.lights.clone())),
+        ("saved_seq", sj_i(snap.saved_seq)),
+    ]));
+}
+
+pub fn SceneSnapshot.decode_json(text: str) -> SceneSnapshot fails { std.json.Bad } {
+    let v: std.json.Value = std.json.Value.parse(text)?;
+    let snap: SceneSnapshot = SceneSnapshot.blank();
+    snap.boolean_approximate = sj_boolo(sj_get(v, "boolean_approximate"));
+    snap.parts = sj_parts_dec(sj_get(v, "parts"));
+    let pg: Option<std.json.Value> = sj_get(v, "part_groups");
+    let gp: Map<str, str> = Map.new();
+    if pg is .Some(x) {
+        let y: std.json.Value = match pg { .Some(z) => z.clone(), .None => .Null };
+        match y {
+            .Object { keys, values } => {
+                let i: u64 = 0;
+                while i < keys.len() {
+                    std.Map.insert(mut gp, keys[i].clone(), values[i].as_str().unwrap_or(""));
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    snap.part_groups = gp;
+    let gpv: Map<str, Pivot> = Map.new();
+    let pv: Option<std.json.Value> = sj_get(v, "group_pivots");
+    if pv is .Some(x) {
+        let y: std.json.Value = match pv { .Some(z) => z.clone(), .None => .Null };
+        match y {
+            .Object { keys, values } => {
+                let i: u64 = 0;
+                while i < keys.len() {
+                    std.Map.insert(mut gpv, keys[i].clone(), sj_pivot_dec(.Some(values[i].clone())));
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    snap.group_pivots = gpv;
+    snap.group_frames = sj_trs_map_dec(sj_get(v, "group_frames"));
+    snap.instances = sj_instances_dec(sj_get(v, "instances"));
+    let sc: Map<str, f64> = Map.new();
+    let sv: Option<std.json.Value> = sj_get(v, "scalars");
+    if sv is .Some(x) {
+        let y: std.json.Value = match sv { .Some(z) => z.clone(), .None => .Null };
+        match y {
+            .Object { keys, values } => {
+                let i: u64 = 0;
+                while i < keys.len() {
+                    std.Map.insert(mut sc, keys[i].clone(), values[i].as_f64().unwrap_or(0.0));
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    snap.scalars = sc;
+    let cons: Vec<str> = Vec.new();
+    for it in sj_listo(sj_get(v, "consumed_operands")) {
+        cons.push(it.as_str().unwrap_or(""));
+    }
+    snap.consumed_operands = cons;
+    let po: Vec<str> = Vec.new();
+    for it in sj_listo(sj_get(v, "part_order")) {
+        po.push(it.as_str().unwrap_or(""));
+    }
+    snap.part_order = po;
+    snap.op_counter = sj_u64o(sj_get(v, "op_counter"));
+    snap.unit = sj_unit_dec(sj_get(v, "unit"));
+    snap.export_settings = sj_settings_dec(sj_get(v, "export_settings"));
+    snap.cameras = sj_cameras_dec(sj_get(v, "cameras"));
+    snap.lights = sj_lights_dec(sj_get(v, "lights"));
+    snap.saved_seq = sj_u64o(sj_get(v, "saved_seq"));
+    return snap;
+}
+
+priv fn sj_trs_map_dec(o: Option<std.json.Value>) -> Map<str, SceneTrs> {
+    let out: Map<str, SceneTrs> = Map.new();
+    let v: std.json.Value = match o { .Some(y) => y.clone(), .None => .Null };
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0;
+            while i < keys.len() {
+                std.Map.insert(mut out, keys[i].clone(), sj_trs_dec(.Some(values[i].clone())));
+                i += 1;
+            }
+        }
+        _ => {}
+    }
+    return out;
+}
+
+/// Full observable scene state encode (for abort-restores-exactly byte assertions).
+pub fn Scene.encode_json(s: Scene) -> str {
+    let assets: Vec<(str, std.json.Value)> = Vec.new();
+    for k in scene_sorted_bytes_keys(s.assets) {
+        let bytes: Vec<u8> = std.Map.lookup(s.assets, k.clone()).unwrap_or(Vec.new());
+        let items: Vec<std.json.Value> = Vec.new();
+        for b in bytes {
+            items.push(sj_i(b.to_u64()));
+        }
+        assets.push((k.clone(), sj_list(items)));
+    }
+    let notes: Vec<std.json.Value> = Vec.new();
+    for n in s.query_notes {
+        notes.push(sj_str(n.clone()));
+    }
+    let warns: Vec<std.json.Value> = Vec.new();
+    for w in s.eval_warnings {
+        warns.push(sj_str(w.clone()));
+    }
+    let seam: Vec<std.json.Value> = Vec.new();
+    for w in s.subsurf_seam_warnings {
+        seam.push(sj_str(w.clone()));
+    }
+    let roots: Vec<std.json.Value> = Vec.new();
+    for r in s.meta.fs_import_roots {
+        roots.push(sj_str(r.clone()));
+    }
+    let secs: Vec<std.json.Value> = Vec.new();
+    for r in s.meta.section_reports {
+        secs.push(sj_str(r.clone()));
+    }
+    let cons: Vec<std.json.Value> = Vec.new();
+    for c in s.meta.consumed_operands {
+        cons.push(sj_str(c.clone()));
+    }
+    let undo: Vec<std.json.Value> = Vec.new();
+    for snap in s.history.undo_stack {
+        undo.push(sj_str(SceneSnapshot.encode_json(snap)));
+    }
+    let cps: Vec<(str, std.json.Value)> = Vec.new();
+    for k in scene_sorted_snap_keys(s.history.snapshots) {
+        let snap: SceneSnapshot = std.Map.lookup(s.history.snapshots, k.clone()).unwrap_or(SceneSnapshot.blank());
+        cps.push((k.clone(), sj_str(SceneSnapshot.encode_json(snap))));
+    }
+    return std.json.Value.encode(sj_obj([
+        ("revision", sj_i(s.revision)),
+        ("op_counter", sj_i(s.op_counter)),
+        ("last_rendered_rev", sj_i(s.last_rendered_rev)),
+        ("last_exported_rev", sj_i(s.last_exported_rev)),
+        ("unit", sj_unit_enc(s.unit)),
+        ("export_settings", sj_settings_enc(s.export_settings.clone())),
+        ("strict_manifold", sj_bool(s.strict_manifold)),
+        ("boolean_approximate", sj_bool(s.boolean_approximate)),
+        ("allow_fs_import", sj_bool(s.allow_fs_import)),
+        ("fs_import_root", sj_opt_str(s.fs_import_root.clone())),
+        ("max_faces_per_part", sj_i(s.max_faces_per_part)),
+        ("max_statements", sj_i(s.max_statements)),
+        ("parts", sj_parts_enc(s.parts.clone())),
+        ("part_order_list", sj_list(cons_rebuild(s.part_order.clone()))),
+        ("instances", sj_instances_enc(s.instances.clone())),
+        ("part_groups", sj_obj(pairs_sorted_str_map(s.meta.part_groups.clone()))),
+        ("group_pivots", sj_obj(pairs_sorted_pivot_map(s.meta.group_pivots.clone()))),
+        ("group_frames", sj_obj(pairs_sorted_trs_map(s.meta.group_frames.clone()))),
+        ("scalars", sj_obj(pairs_sorted_f64_map(s.meta.scalars.clone()))),
+        ("consumed_operands", sj_list(cons)),
+        ("fs_import_roots", sj_list(roots)),
+        ("script_dir", sj_opt_str(s.meta.script_dir.clone())),
+        ("section_reports", sj_list(secs)),
+        ("chord_tol", sj_opt_f64(s.meta.chord_tol.clone())),
+        ("chord_cap_exceeded", sj_bool(s.meta.chord_cap_exceeded)),
+        ("cameras", sj_cameras_enc(s.meta.cameras.clone())),
+        ("lights", sj_lights_enc(s.meta.lights.clone())),
+        ("assets", sj_obj(assets)),
+        ("query_notes", sj_list(notes)),
+        ("eval_warnings", sj_list(warns)),
+        ("subsurf_seam_warnings", sj_list(seam)),
+        ("undo_stack", sj_list(undo)),
+        ("checkpoints", sj_obj(cps)),
+    ]));
+}
+
+priv fn cons_rebuild(v: Vec<str>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new();
+    for x in v {
+        out.push(sj_str(x.clone()));
+    }
+    return out;
+}
+
+priv fn pairs_sorted_str_map(m: Map<str, str>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new();
+    for k in scene_sorted_str_keys(m) {
+        let v: str = std.Map.lookup(m, k.clone()).unwrap_or("");
+        out.push((k.clone(), sj_str(v)));
+    }
+    return out;
+}
+
+priv fn pairs_sorted_pivot_map(m: Map<str, Pivot>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new();
+    for k in scene_sorted_pivot_keys(m) {
+        let v: Pivot = std.Map.lookup(m, k.clone()).unwrap_or(.Origin);
+        out.push((k.clone(), sj_pivot_enc(v)));
+    }
+    return out;
+}
+
+priv fn pairs_sorted_trs_map(m: Map<str, SceneTrs>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new();
+    for k in scene_sorted_trs_keys(m) {
+        let v: SceneTrs = std.Map.lookup(m, k.clone()).unwrap_or(SceneTrs.identity());
+        out.push((k.clone(), sj_trs_enc(v)));
+    }
+    return out;
+}
+
+priv fn pairs_sorted_f64_map(m: Map<str, f64>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new();
+    for k in scene_sorted_f64_keys(m) {
+        let v: f64 = std.Map.lookup(m, k.clone()).unwrap_or(0.0);
+        out.push((k.clone(), sj_f(v)));
+    }
+    return out;
+}
+
+/// Decode a Scene encoded by `Scene.encode_json` (round-trip tests; lenient defaults).
+pub fn Scene.decode_json(text: str) -> Scene fails { std.json.Bad } {
+    let v: std.json.Value = std.json.Value.parse(text)?;
+    let s: Scene = Scene.new();
+    s.revision = sj_u64o(sj_get(v, "revision"));
+    s.op_counter = sj_u64o(sj_get(v, "op_counter"));
+    s.last_rendered_rev = sj_u64o(sj_get(v, "last_rendered_rev"));
+    s.last_exported_rev = sj_u64o(sj_get(v, "last_exported_rev"));
+    s.unit = sj_unit_dec(sj_get(v, "unit"));
+    s.export_settings = sj_settings_dec(sj_get(v, "export_settings"));
+    s.strict_manifold = sj_boolo(sj_get(v, "strict_manifold"));
+    s.boolean_approximate = sj_boolo(sj_get(v, "boolean_approximate"));
+    s.allow_fs_import = sj_boolo(sj_get(v, "allow_fs_import"));
+    s.fs_import_root = sj_opt_stro(sj_get(v, "fs_import_root"));
+    s.max_faces_per_part = sj_u64o(sj_get(v, "max_faces_per_part"));
+    s.max_statements = sj_u64o(sj_get(v, "max_statements"));
+    s.parts = sj_parts_dec(sj_get(v, "parts"));
+    let po: Vec<str> = Vec.new();
+    for it in sj_listo(sj_get(v, "part_order_list")) {
+        po.push(it.as_str().unwrap_or(""));
+    }
+    s.part_order = po;
+    s.instances = sj_instances_dec(sj_get(v, "instances"));
+    s.meta.part_groups = sj_str_map_dec(sj_get(v, "part_groups"));
+    s.meta.group_pivots = sj_pivot_map_dec(sj_get(v, "group_pivots"));
+    s.meta.group_frames = sj_trs_map_dec(sj_get(v, "group_frames"));
+    s.meta.scalars = sj_f64_map_dec(sj_get(v, "scalars"));
+    let cons: Vec<str> = Vec.new();
+    for it in sj_listo(sj_get(v, "consumed_operands")) {
+        cons.push(it.as_str().unwrap_or(""));
+    }
+    s.meta.consumed_operands = cons;
+    let roots: Vec<str> = Vec.new();
+    for it in sj_listo(sj_get(v, "fs_import_roots")) {
+        roots.push(it.as_str().unwrap_or(""));
+    }
+    s.meta.fs_import_roots = roots;
+    s.meta.script_dir = sj_opt_stro(sj_get(v, "script_dir"));
+    let secs: Vec<str> = Vec.new();
+    for it in sj_listo(sj_get(v, "section_reports")) {
+        secs.push(it.as_str().unwrap_or(""));
+    }
+    s.meta.section_reports = secs;
+    s.meta.chord_tol = sj_opt_f64o(sj_get(v, "chord_tol"));
+    s.meta.chord_cap_exceeded = sj_boolo(sj_get(v, "chord_cap_exceeded"));
+    s.meta.cameras = sj_cameras_dec(sj_get(v, "cameras"));
+    s.meta.lights = sj_lights_dec(sj_get(v, "lights"));
+    let assets: Map<str, Vec<u8>> = Map.new();
+    let av: Option<std.json.Value> = sj_get(v, "assets");
+    if av is .Some(x) {
+        let y: std.json.Value = match av { .Some(z) => z.clone(), .None => .Null };
+        match y {
+            .Object { keys, values } => {
+                let i: u64 = 0;
+                while i < keys.len() {
+                    let bytes: Vec<u8> = Vec.new();
+                    for b in sj_listo(.Some(values[i].clone())) {
+                        bytes.push(b.as_u64().unwrap_or(0).to_u8());
+                    }
+                    std.Map.insert(mut assets, keys[i].clone(), bytes);
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    s.assets = assets;
+    let notes: Vec<str> = Vec.new();
+    for it in sj_listo(sj_get(v, "query_notes")) {
+        notes.push(it.as_str().unwrap_or(""));
+    }
+    s.query_notes = notes;
+    let warns: Vec<str> = Vec.new();
+    for it in sj_listo(sj_get(v, "eval_warnings")) {
+        warns.push(it.as_str().unwrap_or(""));
+    }
+    s.eval_warnings = warns;
+    let seam: Vec<str> = Vec.new();
+    for it in sj_listo(sj_get(v, "subsurf_seam_warnings")) {
+        seam.push(it.as_str().unwrap_or(""));
+    }
+    s.subsurf_seam_warnings = seam;
+    let undo: Vec<SceneSnapshot> = Vec.new();
+    for it in sj_listo(sj_get(v, "undo_stack")) {
+        let t: str = it.as_str().unwrap_or("{}");
+        undo.push(SceneSnapshot.decode_json(t) ?? SceneSnapshot.blank());
+    }
+    s.history.undo_stack = undo;
+    let cps: Map<str, SceneSnapshot> = Map.new();
+    let cv: Option<std.json.Value> = sj_get(v, "checkpoints");
+    if cv is .Some(x) {
+        let y: std.json.Value = match cv { .Some(z) => z.clone(), .None => .Null };
+        match y {
+            .Object { keys, values } => {
+                let i: u64 = 0;
+                while i < keys.len() {
+                    let t: str = values[i].as_str().unwrap_or("{}");
+                    std.Map.insert(mut cps, keys[i].clone(), SceneSnapshot.decode_json(t) ?? SceneSnapshot.blank());
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    s.history.snapshots = cps;
+    return s;
+}
+
+priv fn sj_str_map_dec(o: Option<std.json.Value>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new();
+    let v: std.json.Value = match o { .Some(y) => y.clone(), .None => .Null };
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0;
+            while i < keys.len() {
+                std.Map.insert(mut out, keys[i].clone(), values[i].as_str().unwrap_or(""));
+                i += 1;
+            }
+        }
+        _ => {}
+    }
+    return out;
+}
+
+priv fn sj_pivot_map_dec(o: Option<std.json.Value>) -> Map<str, Pivot> {
+    let out: Map<str, Pivot> = Map.new();
+    let v: std.json.Value = match o { .Some(y) => y.clone(), .None => .Null };
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0;
+            while i < keys.len() {
+                std.Map.insert(mut out, keys[i].clone(), sj_pivot_dec(.Some(values[i].clone())));
+                i += 1;
+            }
+        }
+        _ => {}
+    }
+    return out;
+}
+
+priv fn sj_f64_map_dec(o: Option<std.json.Value>) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new();
+    let v: std.json.Value = match o { .Some(y) => y.clone(), .None => .Null };
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0;
+            while i < keys.len() {
+                std.Map.insert(mut out, keys[i].clone(), values[i].as_f64().unwrap_or(0.0));
+                i += 1;
+            }
+        }
+        _ => {}
+    }
+    return out;
+}// ============================================================================
+// Additional placeholders for stubbed signatures (unported modules)
+// ============================================================================
+
+/// PLACEHOLDER for boolean.rs `ToolNudge` (WP-03); carried only by nudge stubs.
+pub struct SceneToolNudgePlaceholder { pub dummy: u64 }
+
+/// PLACEHOLDER for import.rs `GlbImportWarnings` (WP-05); carried only by import stubs.
+pub struct SceneGlbImportWarningsPlaceholder { pub dummy: u64 }
+
+priv fn scene_sorted_inv_keys(m: Map<str, SceneInv>) -> Vec<str> {
+    let ks: Vec<str> = Vec.new();
+    for k in m.keys_view() {
+        ks.push(k.clone());
+    }
+    let out: Vec<str> = ks;
+    out.sort();
+    return out;
+}
+
+priv fn scene_push_diff_sep(mut d: str) {
+    if d.len() > 0 {
+        std.text.push(mut d, "; ");
+    }
+}
+
+// ============================================================================
+// Revision discipline (#472-style render/export freshness)
+// ============================================================================
+
+/// Monotonic revision counter bumped whenever scene geometry, units, or rollback/undo state mutates.
+pub fn Scene.revision(s: Scene) -> u64 {
+    return s.revision;
+}
+
+/// Change the model unit as a standalone, undoable edit.
+pub fn Scene.set_unit(mut s: Scene, unit: Unit) {
+    if s.unit != unit {
+        Scene.push_undo(mut s);
+        s.unit = unit;
+        s.revision += 1;
+    }
+}
+
+/// Record that the current scene revision has been visually rendered (e.g. PNG preview).
+pub fn Scene.mark_rendered(mut s: Scene) {
+    s.last_rendered_rev = s.revision;
+}
+
+/// Record that the current scene revision has been exported.
+pub fn Scene.mark_exported(mut s: Scene) {
+    s.last_exported_rev = s.revision;
+}
+
+/// Revision number of the most recent recorded render, if any.
+pub fn Scene.last_rendered_revision(s: Scene) -> Option<u64> {
+    if s.last_rendered_rev != SCENE_REV_NEVER {
+        return .Some(s.last_rendered_rev);
+    }
+    return .None;
+}
+
+/// Revision number of the most recent recorded export, if any.
+pub fn Scene.last_exported_revision(s: Scene) -> Option<u64> {
+    if s.last_exported_rev != SCENE_REV_NEVER {
+        return .Some(s.last_exported_rev);
+    }
+    return .None;
+}
+
+/// True if a render was previously recorded and the scene has mutated since then.
+pub fn Scene.is_stale_since_render(s: Scene) -> bool {
+    let r: Option<u64> = Scene.last_rendered_revision(s);
+    if r is .Some(x) {
+        return x < s.revision;
+    }
+    return false;
+}
+
+/// True if an export was previously recorded and the scene has mutated since then.
+pub fn Scene.is_stale_since_export(s: Scene) -> bool {
+    let r: Option<u64> = Scene.last_exported_revision(s);
+    if r is .Some(x) {
+        return x < s.revision;
+    }
+    return false;
+}
+
+priv fn scene_fmt_slot(mut out: str, label: str, rev: Option<u64>, cur: u64) {
+    std.text.push(mut out, label);
+    std.text.push(mut out, "=");
+    if rev is .Some(r) {
+        std.text.push(mut out, "r");
+        scene_push_usize_str(mut out, r);
+        if r == cur {
+            std.text.push(mut out, "(ok)");
+        } else {
+            std.text.push(mut out, "(stale)");
+        }
+    } else {
+        std.text.push(mut out, "none");
+    }
+}
+
+/// Compact verification/export freshness summary (sculta `sync_status`).
+pub fn Scene.sync_status(s: Scene, only_if_stale: bool) -> Option<str> {
+    let stale_r: bool = Scene.is_stale_since_render(s);
+    let stale_e: bool = Scene.is_stale_since_export(s);
+    if only_if_stale && !stale_r && !stale_e {
+        return .None;
+    }
+    let out: str = "sync: rev=r";
+    scene_push_usize_str(mut out, s.revision);
+    std.text.push(mut out, " ");
+    scene_fmt_slot(mut out, "render", Scene.last_rendered_revision(s), s.revision);
+    std.text.push(mut out, " ");
+    scene_fmt_slot(mut out, "export", Scene.last_exported_revision(s), s.revision);
+    return .Some(out);
+}
+
+// ============================================================================
+// Fs-import roots / script dir / scalars / assets / notes / warnings
+// ============================================================================
+
+/// Configure multiple allowed root directories for filesystem imports (paths as str).
+pub fn Scene.set_fs_import_roots(mut s: Scene, roots: Vec<str>) {
+    s.meta.fs_import_roots = roots.clone();
+}
+
+/// Additional allowed root directories for filesystem imports.
+pub fn Scene.fs_import_roots(s: Scene) -> Vec<str> {
+    return s.meta.fs_import_roots.clone();
+}
+
+/// Set the base directory used to resolve relative include(...) paths.
+pub fn Scene.set_script_dir(mut s: Scene, dir: Option<str>) {
+    s.meta.script_dir = dir.clone();
+}
+
+/// Return the base directory used to resolve relative include(...) paths, if any.
+pub fn Scene.script_dir(s: Scene) -> Option<str> {
+    return s.meta.script_dir.clone();
+}
+
+/// Persist a scalar variable (participates in transactional checkpoints, rollbacks, undo).
+pub fn Scene.set_scalar(mut s: Scene, name: str, val: f64) {
+    std.Map.insert(mut s.meta.scalars, name.clone(), val);
+}
+
+/// Look up a persisted scalar variable.
+pub fn Scene.get_scalar(s: Scene, name: str) -> Option<f64> {
+    return std.Map.lookup(s.meta.scalars, name);
+}
+
+/// All persisted scalar variables, inserted in sorted key order (BTreeMap iteration parity).
+pub fn Scene.scalars(s: Scene) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new();
+    for k in scene_sorted_f64_keys(s.meta.scalars) {
+        let v: f64 = std.Map.lookup(s.meta.scalars, k.clone()).unwrap_or(0.0);
+        std.Map.insert(mut out, k.clone(), v);
+    }
+    return out;
+}
+
+/// Remove all persisted scalar variables.
+pub fn Scene.clear_scalars(mut s: Scene) {
+    s.meta.scalars = Map.new();
+}
+
+/// Attach an in-memory binary asset; at 32 assets the smallest sorted key is evicted first
+/// (sculta: BTreeMap keys().next()).
+pub fn Scene.insert_asset(mut s: Scene, name: str, bytes: Vec<u8>) {
+    if !std.Map.contains(s.assets, name) && s.assets.len() >= SCENE_ASSET_CAP {
+        let keys: Vec<str> = scene_sorted_bytes_keys(s.assets);
+        if keys.len() > 0 {
+            std.Map.remove(mut s.assets, keys[0].clone());
+        }
+    }
+    std.Map.insert(mut s.assets, name.clone(), bytes.clone());
+}
+
+pub fn Scene.push_note(mut s: Scene, note: str) {
+    s.query_notes.push(note.clone());
+}
+
+pub fn Scene.push_warning(mut s: Scene, warn: str) {
+    s.eval_warnings.push(warn.clone());
+}
+
+/// Take notes and clear the structured section reports (sculta `take_notes`).
+pub fn Scene.take_notes(mut s: Scene) -> Vec<str> {
+    s.meta.section_reports = Vec.new();
+    let out: Vec<str> = s.query_notes.clone();
+    s.query_notes = Vec.new();
+    return out;
+}
+
+pub fn Scene.take_warnings(mut s: Scene) -> Vec<str> {
+    let out: Vec<str> = s.eval_warnings.clone();
+    s.eval_warnings = Vec.new();
+    return out;
+}
+
+/// Active geometric chord error budget (in model units) for circular features (#880).
+pub fn Scene.chord_tol(s: Scene) -> Option<f64> {
+    return s.meta.chord_tol.clone();
+}
+
+/// Set or clear the geometric chord error budget.
+pub fn Scene.set_chord_tol(mut s: Scene, tol: Option<f64>) {
+    s.meta.chord_tol = tol;
+    s.meta.chord_cap_exceeded = false;
+}
+
+/// Record that a circular primitive hit the hard segment cap while attempting chord_tol.
+pub fn Scene.record_chord_cap_exceeded(mut s: Scene, msg: str) {
+    s.meta.chord_cap_exceeded = true;
+    Scene.push_warning(mut s, msg);
+}
+
+/// Measure achieved radial chord deviation on cylindrical features when chord_tol is active.
+/// The measurement itself needs features.rs (WP-07): loud stub once a budget is set.
+pub fn Scene.compute_chord_feature_reports(s: Scene) -> Vec<SceneChordFeatureReport> fails { SceneError } {
+    if s.meta.chord_tol is .None {
+        return Vec.new();
+    }
+    fail SceneError.OpFailed { msg: "compute_chord_feature_reports: TODO(WP-07) features::group_cylinder_faces not ported" };
+}
+
+/// Undo and rollback restore boolean_approximate with the geometry; strict scenes reject it.
+pub fn Scene.require_unperturbed_session(s: Scene) fails { SceneError } {
+    if s.strict_manifold && s.boolean_approximate {
+        fail SceneError.InvariantViolation {
+            part: "scene",
+            reason: "$SCENE_BOOLEAN_APPROXIMATE_CODE: scene history contains a shifted Boolean. Undo it, restore a clean checkpoint or reset the scene.",
+        };
+    }
+}
+
+// ============================================================================
+// Parts ordered map access (BTreeMap parity: sorted iteration produced explicitly)
+// ============================================================================
+
+/// Sorted part names (sculta: BTreeMap keys iteration order).
+pub fn Scene.part_names(s: Scene) -> Vec<str> {
+    return scene_sorted_part_keys(s.parts);
+}
+
+pub fn Scene.part_list_str(s: Scene) -> str {
+    let names: Vec<str> = scene_sorted_part_keys(s.parts);
+    if names.len() > 0 {
+        return std.text.join(names, ", ");
+    }
+    let total_inst: u64 = Scene.total_instance_count(s);
+    if total_inst == 0 {
+        return "none";
+    }
+    let shown: Vec<str> = Vec.new();
+    let ik: Vec<str> = scene_sorted_inst_keys(s.instances);
+    let xi: u64 = 0;
+    while xi < ik.len() {
+        let k: str = ik[xi].clone();
+        let list: Vec<SceneInstance> = std.Map.lookup(s.instances, k.clone()).unwrap_or(Vec.new());
+        let mi: u64 = 0;
+        while mi < list.len() && shown.len() < 8 {
+            shown.push(list[mi].name.clone());
+            mi += 1;
+        }
+        xi += 1;
+    }
+    let out: str = "none; instances: ";
+    std.text.push(mut out, std.text.join(shown, ", "));
+    if total_inst > shown.len() {
+        std.text.push(mut out, ", ... (");
+        scene_push_usize_str(mut out, total_inst);
+        std.text.push(mut out, " total)");
+    }
+    return out;
+}
+
+pub fn Scene.has_part(s: Scene, name: str) -> bool {
+    return std.Map.contains(s.parts, name);
+}
+
+pub fn Scene.try_get_part(s: Scene, name: str) -> Option<PolyMesh> {
+    let e: Option<SceneCachedPart> = std.Map.lookup(s.parts, name);
+    if e is .Some(p) {
+        return .Some(p.mesh.clone());
+    }
+    return .None;
+}
+
+pub fn Scene.get_part(s: Scene, name: str) -> PolyMesh fails { SceneError } {
+    let e: SceneCachedPart = Scene.part_entry(s, name)?;
+    return e.mesh.clone();
+}
+
+pub fn Scene.part_entry(s: Scene, name: str) -> SceneCachedPart fails { SceneError } {
+    let e: Option<SceneCachedPart> = std.Map.lookup(s.parts, name);
+    if e is .None {
+        fail SceneError.UnknownPart { name: name.clone(), existing: Scene.part_list_str(s) };
+    }
+    return e.unwrap_or(SceneCachedPart.blank());
+}
+
+/// Cached invariants for a named part without recomputing.
+pub fn Scene.get_invariants(s: Scene, name: str) -> SceneInv fails { SceneError } {
+    let e: SceneCachedPart = Scene.part_entry(s, name)?;
+    return e.inv.clone();
+}
+
+/// Invariants for a named part or lightweight instance node ("s_0", #809).
+/// The instance path needs MeshInvariants::compute (sibling WP-02): loud stub.
+pub fn Scene.get_invariants_or_instance(s: Scene, name: str) -> SceneInv fails { SceneError } {
+    let e: Option<SceneCachedPart> = std.Map.lookup(s.parts, name);
+    if e is .Some(p) {
+        return p.inv.clone();
+    }
+    fail SceneError.OpFailed { msg: "get_invariants_or_instance: TODO(WP-02-sibling) MeshInvariants::compute not ported (instance path)" };
+}
+
+/// Snapshot cached invariants for all named parts, sorted by part name (BTreeMap parity).
+pub fn Scene.invariants_map(s: Scene) -> Map<str, SceneInv> {
+    let out: Map<str, SceneInv> = Map.new();
+    for k in scene_sorted_part_keys(s.parts) {
+        let e: SceneCachedPart = std.Map.lookup(s.parts, k.clone()).unwrap_or(SceneCachedPart.blank());
+        std.Map.insert(mut out, k.clone(), e.inv.clone());
+    }
+    return out;
+}
+
+pub fn Scene.last_part_name(s: Scene) -> Option<str> {
+    let n: u64 = s.part_order.len();
+    if n == 0 {
+        return .None;
+    }
+    return .Some(s.part_order[n - 1].clone());
+}
+
+/// Implicit single-part export omission report (#808).
+pub fn Scene.implicit_single_export_omitted(s: Scene) -> Option<(str, Vec<str>, u64)> {
+    let last: Option<str> = Scene.last_part_name(s);
+    match last {
+        .None => return .None,
+        .Some(lname) => {
+            let omitted: Vec<str> = Vec.new();
+            let total_omitted: u64 = 0;
+            for k in scene_sorted_part_keys(s.parts) {
+                if k != lname {
+                    total_omitted += 1;
+                    if omitted.len() < 6 {
+                        omitted.push(k.clone());
+                    }
+                }
+            }
+            let ik: Vec<str> = scene_sorted_inst_keys(s.instances);
+            let xi: u64 = 0;
+            while xi < ik.len() {
+                let key: str = ik[xi].clone();
+                let list: Vec<SceneInstance> = std.Map.lookup(s.instances, key).unwrap_or(Vec.new());
+                let mi: u64 = 0;
+                while mi < list.len() {
+                    total_omitted += 1;
+                    if omitted.len() < 6 {
+                        omitted.push(list[mi].name.clone());
+                    }
+                    mi += 1;
+                }
+                xi += 1;
+            }
+            if total_omitted > 0 {
+                return .Some((lname, omitted, total_omitted));
+            }
+            return .None;
+        }
+    }
+}
+
+pub fn Scene.total_instance_count(s: Scene) -> u64 {
+    let total: u64 = 0;
+    for k in scene_sorted_inst_keys(s.instances) {
+        let list: Vec<SceneInstance> = std.Map.lookup(s.instances, k.clone()).unwrap_or(Vec.new());
+        total += list.len();
+    }
+    return total;
+}
+
+/// The instance set that already exports a node called `name` (sculta `instance_set_with_node`).
+pub fn Scene.instance_set_with_node(s: Scene, name: str) -> Option<str> {
+    let single: Option<Vec<SceneInstance>> = std.Map.lookup(s.instances, name);
+    if single is .Some(ls) {
+        if ls.len() == 1 {
+            return .Some(name.clone());
+        }
+    }
+    let at: Option<u64> = try { .Some(name.rfind("_")?) } catch { _ => .None };
+    if at is .None {
+        return .None;
+    }
+    let a: u64 = at.unwrap_or(0);
+    let set: str = name[0..a].clone();
+    let tail: str = name[a + 1..name.len()].clone();
+    let index: Option<u64> = scene_parse_usize(tail);
+    if index is .None {
+        return .None;
+    }
+    let idx: u64 = index.unwrap_or(0);
+    let members: Option<Vec<SceneInstance>> = std.Map.lookup(s.instances, set.clone());
+    if members is .None {
+        return .None;
+    }
+    let ml: Vec<SceneInstance> = members.unwrap_or(Vec.new());
+    if idx >= ml.len() {
+        return .None;
+    }
+    if ml[idx].name != name {
+        return .None;
+    }
+    return .Some(set);
+}
+
+/// Resolve a lightweight instance node to its world-space mesh (#809).
+/// Needs instancing.rs Trs::transform_mesh (WP-07): loud stub.
+pub fn Scene.resolve_instance_mesh(_s: Scene, _name: str) -> Option<PolyMesh> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "resolve_instance_mesh: TODO(WP-07) instancing::Trs::transform_mesh not ported" };
+}
+
+pub fn Scene.remove_part(mut s: Scene, name: str) fails { SceneError } {
+    let removed_part: bool = match std.Map.remove(mut s.parts, name.clone()) { .Some(_) => true, .None => false };
+    let removed_inst: bool = match std.Map.remove(mut s.instances, name.clone()) { .Some(_) => true, .None => false };
+    std.Map.remove(mut s.meta.part_groups, name.clone());
+    let kept: Vec<str> = Vec.new();
+    for x in s.meta.consumed_operands {
+        if x != name {
+            kept.push(x.clone());
+        }
+    }
+    s.meta.consumed_operands = kept;
+    if removed_part || removed_inst {
+        if removed_part {
+            let po: Vec<str> = Vec.new();
+            for x in s.part_order {
+                if x != name {
+                    po.push(x.clone());
+                }
+            }
+            s.part_order = po;
+        }
+        s.revision += 1;
+        return;
+    }
+    fail SceneError.UnknownPart { name: name.clone(), existing: Scene.part_list_str(s) };
+}
+
+/// Store a checked part as the newest one, replacing any part of that name (sculta `insert_part`).
+/// Ported verbatim; the production callers (set_part family) are stubs until invariants.blood lands.
+priv fn Scene.insert_part(mut s: Scene, name: str, entry: SceneCachedPart) {
+    if !s.meta.scalars.is_empty() {
+        std.Map.remove(mut s.meta.scalars, name.clone());
+    }
+    if !s.meta.consumed_operands.is_empty() {
+        let kept: Vec<str> = Vec.new();
+        for x in s.meta.consumed_operands {
+            if x != name {
+                kept.push(x.clone());
+            }
+        }
+        s.meta.consumed_operands = kept;
+    }
+    if std.Map.contains(s.parts, name) {
+        let po: Vec<str> = Vec.new();
+        for x in s.part_order {
+            if x != name {
+                po.push(x.clone());
+            }
+        }
+        s.part_order = po;
+    }
+    std.Map.insert(mut s.parts, name.clone(), entry.clone());
+    s.part_order.push(name.clone());
+    s.revision += 1;
+}
+
+/// Test-support raw insertion (sculta's own tests insert CachedPart cells directly, e.g.
+/// `s2.parts.insert("bad", entry)`): bypasses validation until invariants.blood lands.
+pub fn Scene.test_insert_raw_part(mut s: Scene, name: str, mesh: PolyMesh, inv: SceneInv, certs: (bool, bool)) {
+    let entry: SceneCachedPart = SceneCachedPart {
+        mesh: mesh.clone(),
+        inv: inv.clone(),
+        certs: certs,
+        overlap: .None,
+        self_ix: .None,
+        sealed_cavities: .None,
+        bad_edges: .None,
+        content: .None,
+    };
+    Scene.insert_part(mut s, name, entry);
+}
+
+/// Record that `name` was consumed as a boolean/in-place refinement operand.
+pub fn Scene.mark_consumed_operand(mut s: Scene, name: str) {
+    if std.Map.contains(s.parts, name) {
+        let all: Vec<str> = s.meta.consumed_operands.clone();
+        let found: bool = false;
+        for x in all {
+            if x == name {
+                found = true;
+            }
+        }
+        if !found {
+            all.push(name.clone());
+            all.sort();
+        }
+        s.meta.consumed_operands = all;
+    }
+}
+
+/// Promote a previously consumed helper back to an active scene part.
+pub fn Scene.unmark_consumed_operand(mut s: Scene, name: str) {
+    let kept: Vec<str> = Vec.new();
+    for x in s.meta.consumed_operands {
+        if x != name {
+            kept.push(x.clone());
+        }
+    }
+    s.meta.consumed_operands = kept;
+}
+
+/// True if `name` was consumed as an operand of a downstream part.
+pub fn Scene.is_consumed_operand(s: Scene, name: str) -> bool {
+    for x in s.meta.consumed_operands {
+        if x == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Sorted names of live parts consumed as intermediate helpers (BTreeSet parity).
+pub fn Scene.consumed_helper_names(s: Scene) -> Vec<str> {
+    let out: Vec<str> = Vec.new();
+    for x in s.meta.consumed_operands {
+        if std.Map.contains(s.parts, x) {
+            out.push(x.clone());
+        }
+    }
+    return out;
+}
+
+// ============================================================================
+// Groups
+// ============================================================================
+
+/// Normalize a hierarchical slash-separated group path (sculta `group_path`).
+pub fn Scene.group_path(group: str) -> str {
+    let parts: Vec<str> = std.text.split(group, "/");
+    let out: Vec<str> = Vec.new();
+    let i: u64 = 0;
+    while i < parts.len() {
+        let t: str = std.text.trim(parts[i].clone());
+        if t.len() > 0 {
+            out.push(t.clone());
+        }
+        i += 1;
+    }
+    return std.text.join(out, "/");
+}
+
+/// Set the export origin of a whole group path, including future descendants.
+pub fn Scene.set_group_pivot(mut s: Scene, group: str, pivot: Pivot) fails { SceneError } {
+    let path: str = Scene.group_path(group);
+    if path.len() == 0 {
+        fail SceneError.OpFailed { msg: "group pivot requires a non-empty path" };
+    }
+    if pivot is .Point(p) {
+        let bad: bool = false;
+        for x in p {
+            if !(x.to_f32()).is_finite() {
+                bad = true;
+            }
+        }
+        if bad {
+            fail SceneError.OpFailed { msg: "group pivot exceeds glTF coordinate range" };
+        }
+    }
+    match pivot {
+        .Origin => {
+            std.Map.remove(mut s.meta.group_pivots, path);
+        }
+        _ => {
+            std.Map.insert(mut s.meta.group_pivots, path, pivot.clone());
+        }
+    }
+    s.revision += 1;
+}
+
+/// Assign a hierarchical group path to an existing part or instance set.
+pub fn Scene.set_part_group(mut s: Scene, name: str, group: str) fails { SceneError } {
+    let clean: str = Scene.group_path(group);
+    Scene.set_clean_part_group(mut s, name, clean)?;
+}
+
+priv fn Scene.set_clean_part_group(mut s: Scene, name: str, clean: str) fails { SceneError } {
+    let found: bool = false;
+    if std.Map.contains(s.parts, name) {
+        let kept: Vec<str> = Vec.new();
+        for x in s.meta.consumed_operands {
+            if x != name {
+                kept.push(x.clone());
+            }
+        }
+        s.meta.consumed_operands = kept;
+        if clean.len() == 0 {
+            std.Map.remove(mut s.meta.part_groups, name);
+        } else {
+            std.Map.insert(mut s.meta.part_groups, name.clone(), clean.clone());
+        }
+        found = true;
+    }
+    let list: Option<Vec<SceneInstance>> = std.Map.lookup(s.instances, name);
+    if list is .Some(ls) {
+        let nl: Vec<SceneInstance> = ls.clone();
+        let grp_opt: Option<str> = if clean.len() == 0 { .None } else { .Some(clean.clone()) };
+        let i: u64 = 0;
+        while i < nl.len() {
+            nl[i].group = grp_opt.clone();
+            i += 1;
+        }
+        std.Map.insert(mut s.instances, name.clone(), nl);
+        found = true;
+    }
+    if !found {
+        fail SceneError.UnknownPart { name: name.clone(), existing: Scene.part_list_str(s) };
+    }
+    s.revision += 1;
+}
+
+/// Look up the hierarchical group path assigned to a named part, if any.
+pub fn Scene.part_group(s: Scene, name: str) -> Option<str> {
+    return std.Map.lookup(s.meta.part_groups, name);
+}
+
+/// Export-time group frames (needs instancing.rs Trs transforms, WP-07): loud stub.
+pub fn Scene.group_transforms(_s: Scene) -> Map<str, SceneTrs> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "group_transforms: TODO(WP-07) instancing::Trs not ported" };
+}
+
+// ============================================================================
+// Snapshots / transactions / history (64-cap FIFO by saved_seq) — WP-02 core
+// ============================================================================
+
+priv fn scene_undo_push(mut stack: Vec<SceneSnapshot>, snap: SceneSnapshot) {
+    stack.push(snap.clone());
+    let n: u64 = stack.len();
+    if n > SCENE_HISTORY_CAP {
+        let kept: Vec<SceneSnapshot> = Vec.new();
+        let i: u64 = 1;
+        while i < n {
+            kept.push(stack[i].clone());
+            i += 1;
+        }
+        stack = kept;
+    }
+}
+
+fn Scene.capture_snapshot_raw(s: Scene, saved_seq: u64) -> SceneSnapshot {
+    return SceneSnapshot {
+        boolean_approximate: s.boolean_approximate,
+        parts: s.parts.clone(),
+        part_groups: s.meta.part_groups.clone(),
+        group_pivots: s.meta.group_pivots.clone(),
+        group_frames: s.meta.group_frames.clone(),
+        instances: s.instances.clone(),
+        scalars: s.meta.scalars.clone(),
+        consumed_operands: s.meta.consumed_operands.clone(),
+        part_order: s.part_order.clone(),
+        op_counter: s.op_counter,
+        unit: s.unit,
+        export_settings: s.export_settings.clone(),
+        cameras: s.meta.cameras.clone(),
+        lights: s.meta.lights.clone(),
+        saved_seq: saved_seq,
+    };
+}
+
+fn Scene.capture_snapshot(s: Scene) -> SceneSnapshot {
+    return Scene.capture_snapshot_raw(s, 0);
+}
+
+fn Scene.restore_snapshot(mut s: Scene, snap: SceneSnapshot) {
+    s.boolean_approximate = snap.boolean_approximate;
+    s.parts = snap.parts.clone();
+    s.meta.part_groups = snap.part_groups.clone();
+    s.meta.group_pivots = snap.group_pivots.clone();
+    s.meta.group_frames = snap.group_frames.clone();
+    s.instances = snap.instances.clone();
+    s.meta.scalars = snap.scalars.clone();
+    s.meta.consumed_operands = snap.consumed_operands.clone();
+    s.part_order = snap.part_order.clone();
+    s.op_counter = snap.op_counter;
+    s.unit = snap.unit;
+    s.export_settings = snap.export_settings.clone();
+    s.meta.cameras = snap.cameras.clone();
+    s.meta.lights = snap.lights.clone();
+}
+
+// NOTE: sculta's `with_transaction(f)` closure form is G-03 (capturing closures cannot be
+// stored/passed): NOT DEFINED — callers use begin_transaction / commit_transaction /
+// abort_transaction directly. Deviation recorded.
+
+pub fn Scene.begin_transaction(s: Scene) -> SceneTransaction {
+    return SceneTransaction {
+        pre_snapshot: Scene.capture_snapshot(s),
+        pre_revision: s.revision,
+        pre_notes: s.query_notes.clone(),
+        pre_warnings: s.eval_warnings.clone(),
+        pre_sections: s.meta.section_reports.clone(),
+        history: SceneHistory {
+            snapshots: s.history.snapshots.clone(),
+            undo_stack: s.history.undo_stack.clone(),
+        },
+    };
+}
+
+/// Commit: one eval = one undo frame when the tx edited geometry/units/settings/scalars
+/// (sculta `commit_transaction`, ported exactly incl. the popped-frames adjustment).
+pub fn Scene.commit_transaction(mut s: Scene, tx: SceneTransaction) {
+    let remaining: u64 = s.history.undo_stack.len();
+    let txlen: u64 = tx.history.undo_stack.len();
+    let popped: u64 = if txlen > remaining { txlen - remaining } else { 0 };
+    let baseline: SceneSnapshot = if remaining < txlen {
+        tx.history.undo_stack[remaining].clone()
+    } else {
+        tx.pre_snapshot.clone()
+    };
+    let settings_changed: bool = s.unit != baseline.unit || s.export_settings != baseline.export_settings;
+    let rev_delta: u64 = if s.revision >= tx.pre_revision { s.revision - tx.pre_revision } else { 0 };
+    let edits: bool = rev_delta > popped
+        || settings_changed
+        || !scene_str_f64_map_eq(s.meta.scalars, baseline.scalars);
+    if s.revision > tx.pre_revision || settings_changed {
+        s.revision = tx.pre_revision + 1;
+    }
+    if edits {
+        s.history.undo_stack = tx.history.undo_stack.clone();
+        scene_undo_push(mut s.history.undo_stack, tx.pre_snapshot.clone());
+    }
+}
+
+pub fn Scene.abort_transaction(mut s: Scene, tx: SceneTransaction) {
+    Scene.restore_snapshot(mut s, tx.pre_snapshot.clone());
+    s.revision = tx.pre_revision;
+    s.history = tx.history.clone();
+    s.query_notes = tx.pre_notes.clone();
+    s.meta.section_reports = tx.pre_sections.clone();
+    s.eval_warnings = tx.pre_warnings.clone();
+}
+
+pub fn Scene.push_undo(mut s: Scene) {
+    let snap: SceneSnapshot = Scene.capture_snapshot(s);
+    scene_undo_push(mut s.history.undo_stack, snap);
+}
+
+/// Save a named checkpoint; saved_seq is monotonic, and the 64-cap evicts the smallest
+/// (saved_seq, key) — NOT the alphabetically first (sculta `checkpoint`).
+pub fn Scene.checkpoint(mut s: Scene, name: str) {
+    let exists: bool = std.Map.contains(s.history.snapshots, name);
+    if !exists && s.history.snapshots.len() >= SCENE_HISTORY_CAP {
+        let keys: Vec<str> = scene_sorted_snap_keys(s.history.snapshots);
+        let oldest: str = "";
+        let oldest_seq: u64 = 0;
+        let found: bool = false;
+        for k in keys {
+            let sn: SceneSnapshot = std.Map.lookup(s.history.snapshots, k.clone()).unwrap_or(SceneSnapshot.blank());
+            if !found || sn.saved_seq < oldest_seq {
+                oldest = k.clone();
+                oldest_seq = sn.saved_seq;
+                found = true;
+            }
+        }
+        if found {
+            std.Map.remove(mut s.history.snapshots, oldest);
+        }
+    }
+    let max_seq: u64 = 0;
+    for k in scene_sorted_snap_keys(s.history.snapshots) {
+        let sn: SceneSnapshot = std.Map.lookup(s.history.snapshots, k.clone()).unwrap_or(SceneSnapshot.blank());
+        if sn.saved_seq > max_seq {
+            max_seq = sn.saved_seq;
+        }
+    }
+    let next_seq: u64 = max_seq + 1;
+    let snap: SceneSnapshot = Scene.capture_snapshot_raw(s, next_seq);
+    std.Map.insert(mut s.history.snapshots, name.clone(), snap);
+}
+
+/// Tag of the most recently saved checkpoint (max by (saved_seq, key), if any).
+pub fn Scene.latest_checkpoint_tag(s: Scene) -> Option<str> {
+    let best: str = "";
+    let best_seq: u64 = 0;
+    let found: bool = false;
+    for k in scene_sorted_snap_keys(s.history.snapshots) {
+        let sn: SceneSnapshot = std.Map.lookup(s.history.snapshots, k.clone()).unwrap_or(SceneSnapshot.blank());
+        if !found || sn.saved_seq >= best_seq {
+            best = k.clone();
+            best_seq = sn.saved_seq;
+            found = true;
+        }
+    }
+    if found {
+        return .Some(best);
+    }
+    return .None;
+}
+
+/// Roll back to the most recently saved checkpoint and return its tag name.
+pub fn Scene.rollback_latest(mut s: Scene) -> str fails { SceneError } {
+    let tag: Option<str> = Scene.latest_checkpoint_tag(s);
+    if tag is .None {
+        fail SceneError.NoCheckpoints;
+    }
+    let t: str = tag.unwrap_or("");
+    Scene.rollback(mut s, t.clone())?;
+    return t;
+}
+
+pub fn Scene.rollback(mut s: Scene, name: str) fails { SceneError } {
+    let snap: Option<SceneSnapshot> = std.Map.lookup(s.history.snapshots, name);
+    if snap is .None {
+        let keys: Vec<str> = scene_sorted_snap_keys(s.history.snapshots);
+        let avail: str = "";
+        if keys.len() > 0 {
+            std.text.push(mut avail, " (existing checkpoints: ");
+            std.text.push(mut avail, std.text.join(keys, ", "));
+            std.text.push(mut avail, ")");
+        }
+        fail SceneError.UnknownCheckpoint { name: name.clone(), avail: avail };
+    }
+    let sn: SceneSnapshot = snap.unwrap_or(SceneSnapshot.blank());
+    Scene.push_undo(mut s);
+    Scene.restore_snapshot(mut s, sn);
+    s.revision += 1;
+    s.query_notes = Vec.new();
+    s.meta.section_reports = Vec.new();
+    s.eval_warnings = Vec.new();
+    s.subsurf_seam_warnings = Vec.new();
+}
+
+pub fn Scene.undo(mut s: Scene) fails { SceneError } {
+    let n: u64 = s.history.undo_stack.len();
+    if n == 0 {
+        fail SceneError.NothingToUndo;
+    }
+    let snap: SceneSnapshot = s.history.undo_stack[n - 1].clone();
+    s.history.undo_stack.truncate(n - 1);
+    Scene.restore_snapshot(mut s, snap);
+    s.revision += 1;
+    s.query_notes = Vec.new();
+    s.meta.section_reports = Vec.new();
+    s.eval_warnings = Vec.new();
+    s.subsurf_seam_warnings = Vec.new();
+}
+
+pub fn Scene.next_op(mut s: Scene) -> u64 {
+    s.op_counter += 1;
+    return s.op_counter;
+}
+
+/// How many notes and warnings the scene held before an operation ran (sculta `op_mark`).
+pub fn Scene.op_mark(s: Scene) -> SceneOpMark {
+    return SceneOpMark { notes: s.query_notes.len(), warnings: Scene.warning_count(s) };
+}
+
+pub fn Scene.warning_count(s: Scene) -> u64 {
+    return s.eval_warnings.len() + s.subsurf_seam_warnings.len();
+}
+
+// ============================================================================
+// Mesh views (Cow<'_, PolyMesh> -> owned clones; deviation recorded)
+// ============================================================================
+
+/// Combine all named parts into an independent mesh (sorted part order = BTreeMap parity).
+/// Instances need world placement transforms (WP-07): loud stub when present.
+pub fn Scene.scene_mesh_view(s: Scene) -> PolyMesh fails { SceneError } {
+    Scene.require_unperturbed_session(s)?;
+    if !s.instances.is_empty() {
+        fail SceneError.OpFailed { msg: "scene_mesh_view: TODO(WP-07) instancing world placement not ported" };
+    }
+    let keys: Vec<str> = scene_sorted_part_keys(s.parts);
+    if keys.len() == 0 {
+        fail SceneError.EmptyScene;
+    }
+    let first: SceneCachedPart = std.Map.lookup(s.parts, keys[0].clone()).unwrap_or(SceneCachedPart.blank());
+    let out: PolyMesh = first.mesh.clone();
+    let i: u64 = 1;
+    while i < keys.len() {
+        let k: str = keys[i].clone();
+        let p: SceneCachedPart = std.Map.lookup(s.parts, k).unwrap_or(SceneCachedPart.blank());
+        out = PolyMesh.append_mesh(mut out, p.mesh.clone());
+        i += 1;
+    }
+    return out;
+}
+
+/// Combine all named parts into an independent, editable mesh (sculta `merged_scene_mesh`).
+pub fn Scene.merged_scene_mesh(s: Scene) -> PolyMesh fails { SceneError } {
+    return Scene.scene_mesh_view(s)?;
+}
+
+/// Borrow the requested named part or the last modified part (sculta `mesh_view`;
+/// Cow::Borrowed -> owned clone, deviation recorded).
+pub fn Scene.mesh_view(s: Scene, part: Option<str>) -> PolyMesh fails { SceneError } {
+    Scene.require_unperturbed_session(s)?;
+    if part is .Some(name) {
+        let e: Option<SceneCachedPart> = std.Map.lookup(s.parts, name.clone());
+        if e is .Some(p) {
+            return p.mesh.clone();
+        }
+        let im: Option<PolyMesh> = Scene.resolve_instance_mesh(s, name)?;
+        if im is .Some(_) {
+            return im.unwrap_or(PolyMesh.new());
+        }
+        fail SceneError.UnknownPart { name: name.clone(), existing: Scene.part_list_str(s) };
+    }
+    let ln: Option<str> = Scene.last_part_name(s);
+    if ln is .Some(n) {
+        let e: Option<SceneCachedPart> = std.Map.lookup(s.parts, n.clone());
+        if e is .Some(p) {
+            return p.mesh.clone();
+        }
+    }
+    return Scene.scene_mesh_view(s)?;
+}
+
+/// Read the same geometry as mesh_view and its matching cached checks (sculta
+/// `mesh_view_with_invariants`). Instance / instance-only paths need MeshInvariants
+/// (sibling WP-02): loud stub.
+pub fn Scene.mesh_view_with_invariants(s: Scene, part: Option<str>) -> (PolyMesh, SceneInv) fails { SceneError } {
+    Scene.require_unperturbed_session(s)?;
+    if part is .Some(name) {
+        let e: Option<SceneCachedPart> = std.Map.lookup(s.parts, name.clone());
+        if e is .Some(p) {
+            return (p.mesh.clone(), p.inv.clone());
+        }
+        let im: Option<PolyMesh> = Scene.resolve_instance_mesh(s, name)?;
+        if im is .Some(_) {
+            fail SceneError.OpFailed { msg: "mesh_view_with_invariants: TODO(WP-02-sibling) MeshInvariants::compute not ported (instance path)" };
+        }
+        fail SceneError.UnknownPart { name: name.clone(), existing: Scene.part_list_str(s) };
+    }
+    let ln: Option<str> = Scene.last_part_name(s);
+    if ln is .Some(n) {
+        let e: Option<SceneCachedPart> = std.Map.lookup(s.parts, n.clone());
+        if e is .Some(p) {
+            return (p.mesh.clone(), p.inv.clone());
+        }
+    }
+    let _mesh: PolyMesh = Scene.scene_mesh_view(s)?;
+    fail SceneError.OpFailed { msg: "mesh_view_with_invariants: TODO(WP-02-sibling) MeshInvariants::compute not ported (instance-only scene)" };
+}
+
+/// Return the requested named part or the last modified part (sculta `merged_mesh`).
+pub fn Scene.merged_mesh(s: Scene, part_opt: Option<str>) -> PolyMesh fails { SceneError } {
+    return Scene.mesh_view(s, part_opt)?;
+}
+
+// ============================================================================
+// Cameras / lights (data shapes ported; glTF attachment stubbed with export, WP-05)
+// ============================================================================
+
+/// Add a glTF 2.0 scene camera (#472).
+pub fn Scene.add_camera(mut s: Scene, cam: SceneCamera) {
+    s.meta.cameras.push(cam.clone());
+}
+
+/// Add a glTF 2.0 KHR_lights_punctual scene light (#472).
+pub fn Scene.add_light(mut s: Scene, light: SceneLight) {
+    s.meta.lights.push(light.clone());
+}
+
+pub fn Scene.cameras(s: Scene) -> Vec<SceneCamera> {
+    return s.meta.cameras.clone();
+}
+
+pub fn Scene.lights(s: Scene) -> Vec<SceneLight> {
+    return s.meta.lights.clone();
+}
+
+// ============================================================================
+// Observation channel (sculta observe/observe_impl — BH-GEOM-06 collapse/diff logic)
+// ============================================================================
+
+/// Minimal per-part invariant metrics in sorted part-name order (sculta `observe_snapshot`).
+pub fn Scene.observe_snapshot(s: Scene) -> Vec<(str, ScenePartObserveSnap)> {
+    let out: Vec<(str, ScenePartObserveSnap)> = Vec.new();
+    for k in scene_sorted_part_keys(s.parts) {
+        let e: SceneCachedPart = std.Map.lookup(s.parts, k.clone()).unwrap_or(SceneCachedPart.blank());
+        out.push((k.clone(), ScenePartObserveSnap.from_inv(e.inv.clone())));
+    }
+    return out;
+}
+
+priv fn scene_snap_list_from_inv_map(m: Map<str, SceneInv>) -> Vec<(str, ScenePartObserveSnap)> {
+    let out: Vec<(str, ScenePartObserveSnap)> = Vec.new();
+    for k in scene_sorted_inv_keys(m) {
+        let inv: SceneInv = std.Map.lookup(m, k.clone()).unwrap_or(SceneInv.blank());
+        out.push((k.clone(), ScenePartObserveSnap.from_inv(inv)));
+    }
+    return out;
+}
+
+priv fn scene_snap_list_from_cached_map(m: Map<str, SceneCachedPart>) -> Vec<(str, ScenePartObserveSnap)> {
+    let out: Vec<(str, ScenePartObserveSnap)> = Vec.new();
+    for k in scene_sorted_part_keys(m) {
+        let e: SceneCachedPart = std.Map.lookup(m, k.clone()).unwrap_or(SceneCachedPart.blank());
+        out.push((k.clone(), ScenePartObserveSnap.from_inv(e.inv.clone())));
+    }
+    return out;
+}
+
+/// Compact spatial & topological observation against a pre-transaction snapshot
+/// (sculta `observe_with_pre_snapshot`).
+pub fn Scene.observe_with_pre_snapshot(mut s: Scene, elapsed_ms: f64, prev: SceneSnapshot) -> (SceneObservation, Scene) fails { SceneError } {
+    let list: Vec<(str, ScenePartObserveSnap)> = scene_snap_list_from_cached_map(prev.parts.clone());
+    return Scene.observe_impl(mut s, elapsed_ms, .Some(list))?;
+}
+
+/// Compact observation against a lightweight observe_snapshot diff baseline
+/// (sculta `observe_with_snapshot`).
+pub fn Scene.observe_with_snapshot(mut s: Scene, elapsed_ms: f64, prev: Vec<(str, ScenePartObserveSnap)>) -> (SceneObservation, Scene) fails { SceneError } {
+    return Scene.observe_impl(mut s, elapsed_ms, .Some(prev.clone()))?;
+}
+
+/// Compact observation of the scene (sculta `observe`). `prev` is the previous
+/// invariants map; None on a first eval. Deviation: sculta's ObservePrev::Map Arc::ptr_eq
+/// fast path collapses to value comparison (no Arc in blood; output byte-identical).
+pub fn Scene.observe(mut s: Scene, elapsed_ms: f64, prev: Option<Map<str, SceneInv>>) -> (SceneObservation, Scene) fails { SceneError } {
+    if prev is .Some(pm) {
+        let list: Vec<(str, ScenePartObserveSnap)> = scene_snap_list_from_inv_map(pm);
+        return Scene.observe_impl(mut s, elapsed_ms, .Some(list))?;
+    }
+    return Scene.observe_impl(mut s, elapsed_ms, .None)?;
+}
+
+priv fn Scene.observe_impl(mut s: Scene, elapsed_ms: f64, prev: Option<Vec<(str, ScenePartObserveSnap)>>) -> (SceneObservation, Scene) fails { SceneError } {
+    let has_prev: bool = match prev { .Some(_) => true, .None => false };
+    let prev_list: Vec<(str, ScenePartObserveSnap)> = match prev { .Some(ps) => ps.clone(), .None => Vec.new() };
+    let compact_fresh_diff: bool = has_prev && prev_list.len() == 0 && s.parts.len() > 6;
+    let collapse_unchanged: bool = has_prev && s.parts.len() > 2;
+    let invs: Map<str, SceneInv> = Map.new();
+    let warnings: Vec<str> = s.eval_warnings.clone();
+    if s.boolean_approximate {
+        let has_code: bool = false;
+        let wi: u64 = 0;
+        while wi < warnings.len() {
+            if scene_str_contains(warnings[wi].clone(), SCENE_BOOLEAN_APPROXIMATE_CODE) {
+                has_code = true;
+            }
+            wi += 1;
+        }
+        if !has_code {
+            warnings.push("$SCENE_BOOLEAN_APPROXIMATE_CODE: scene history includes a Boolean with a shifted tool. Individual affected parts are unknown.");
+        }
+    }
+    let body: str = "";
+    let all_manifold: bool = true;
+    let unchanged_names: Vec<str> = Vec.new();
+    let removed_names: Vec<str> = Vec.new();
+    let diff: str = "";
+    let prev_cursor: u64 = 0;
+    let keys: Vec<str> = scene_sorted_part_keys(s.parts);
+    let ki: u64 = 0;
+    while ki < keys.len() {
+        let name: str = keys[ki].clone();
+        let entry: SceneCachedPart = std.Map.lookup(s.parts, name.clone()).unwrap_or(SceneCachedPart.blank());
+        let inv: SceneInv = entry.inv.clone();
+        let entry_cur: SceneCachedPart = entry;
+        let part_has_issue: bool = false;
+        if entry_cur.mesh.faces.len() == 0 {
+            // Same explanation strict mode gives when it rolls an empty result back (#242).
+            all_manifold = false;
+            part_has_issue = true;
+            warnings.push("part '$name' is empty: no geometry is left (for cut/intersect the tool contains the part, the operands do not overlap, or what remains is thinner than the boolean tolerance)");
+        } else if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 || scene_inv_has_negligible_volume(inv.clone()) {
+            all_manifold = false;
+            part_has_issue = true;
+            if inv.boundary_edges > 0 || inv.non_manifold_edges > 0 || !inv.consistent_winding {
+                fail SceneError.OpFailed { msg: "observe: TODO(WP-03) boolean::diagnose_bad_edges not ported" };
+            }
+            let wt_s: str = if inv.watertight { "true" } else { "false" };
+            let cw_s: str = if inv.consistent_winding { "true" } else { "false" };
+            let w: str = "part '$name' invalid solid (WT=$wt_s CW=$cw_s NM=";
+            scene_push_usize_str(mut w, inv.non_manifold_edges);
+            std.text.push(mut w, " B=");
+            scene_push_usize_str(mut w, inv.boundary_edges);
+            std.text.push(mut w, " vol=");
+            std.text.push_f64_sci(mut w, inv.volume, 3);
+            std.text.push(mut w, ")");
+            warnings.push(w);
+        }
+        let overlap: SceneOverlapCheck = scene_part_overlap_get(entry_cur)?;
+        entry_cur.overlap = .Some(overlap);
+        if overlap == SceneOverlapCheck.Overlap {
+            all_manifold = false;
+            part_has_issue = true;
+            let w: str = "part '$name' has overlapping/self-intersecting shells (";
+            scene_push_usize_str(mut w, inv.components);
+            std.text.push(mut w, " components overlap). ");
+            std.text.push(mut w, SCENE_OVERLAP_HINT);
+            warnings.push(w);
+        }
+        if overlap == SceneOverlapCheck.Unverified {
+            part_has_issue = true;
+            let w: str = "part '$name': shell overlap check unverified (work budget exceeded; ";
+            scene_push_usize_str(mut w, inv.components);
+            std.text.push(mut w, " shells too densely interleaved to verify)");
+            warnings.push(w);
+        }
+        if overlap != SceneOverlapCheck.Overlap {
+            let six: SceneOverlapCheck = scene_part_self_ix_get(entry_cur)?;
+            entry_cur.self_ix = .Some(six);
+            if six == SceneOverlapCheck.Overlap {
+                all_manifold = false;
+                part_has_issue = true;
+                warnings.push("part '$name' has a self-intersecting surface (faces of one shell pass through each other)");
+            }
+            if six == SceneOverlapCheck.Unverified {
+                part_has_issue = true;
+                warnings.push("part '$name': self-intersection check unverified (work budget exceeded)");
+            }
+        }
+        if inv.degenerate_faces > 0 {
+            part_has_issue = true;
+            let w: str = "part '$name' has ";
+            scene_push_usize_str(mut w, inv.degenerate_faces);
+            std.text.push(mut w, " micro-sliver faces");
+            warnings.push(w);
+        }
+        // Diff vs prev (both sides sorted by part name: merge in O(N)).
+        let had_old: bool = false;
+        let part_changed: bool = true;
+        let dv: f64 = 0.0;
+        let df: i64 = 0;
+        let bbox_moved: bool = false;
+        if has_prev {
+            while prev_cursor < prev_list.len() && scene_name_lt(prev_list[prev_cursor].0, name) {
+                removed_names.push(prev_list[prev_cursor].0.clone());
+                prev_cursor += 1;
+            }
+            if prev_cursor < prev_list.len() && prev_list[prev_cursor].0 == name {
+                let old: ScenePartObserveSnap = prev_list[prev_cursor].1.clone();
+                prev_cursor += 1;
+                had_old = true;
+                dv = scene_observed_volume_delta(old.volume, inv.volume);
+                df = inv.faces.to_i64() - old.faces.to_i64();
+                let moved: bool = false;
+                let k3: u64 = 0;
+                while k3 < 3 {
+                    if (inv.bbox_min[k3] - old.bbox_min[k3]).abs() > 1e-5 || (inv.bbox_max[k3] - old.bbox_max[k3]).abs() > 1e-5 {
+                        moved = true;
+                    }
+                    k3 += 1;
+                }
+                bbox_moved = moved;
+                part_changed = dv != 0.0 || df != 0 || inv.verts != old.verts || inv.components != old.components || bbox_moved;
+            }
+        }
+        if has_prev {
+            if had_old {
+                if dv != 0.0 || df != 0 {
+                    scene_push_diff_sep(mut diff);
+                    std.text.push(mut diff, name);
+                    std.text.push(mut diff, ": vol ");
+                    scene_display_volume_signed(mut diff, dv);
+                    std.text.push(mut diff, " -> ");
+                    scene_display_volume(mut diff, inv.volume);
+                    std.text.push(mut diff, " | F ");
+                    if df >= 0 {
+                        std.text.push(mut diff, "+");
+                        scene_push_usize_str(mut diff, df.to_u64());
+                    } else {
+                        std.text.push(mut diff, "-");
+                        let mag: i64 = 0 - df;
+                        scene_push_usize_str(mut diff, mag.to_u64());
+                    }
+                } else if bbox_moved {
+                    scene_push_diff_sep(mut diff);
+                    std.text.push(mut diff, name);
+                    std.text.push(mut diff, ": bbox=[");
+                    scene_push_fixed2(mut diff, inv.bbox_min[0]);
+                    std.text.push(mut diff, ",");
+                    scene_push_fixed2(mut diff, inv.bbox_min[1]);
+                    std.text.push(mut diff, ",");
+                    scene_push_fixed2(mut diff, inv.bbox_min[2]);
+                    std.text.push(mut diff, "]..[");
+                    scene_push_fixed2(mut diff, inv.bbox_max[0]);
+                    std.text.push(mut diff, ",");
+                    scene_push_fixed2(mut diff, inv.bbox_max[1]);
+                    std.text.push(mut diff, ",");
+                    scene_push_fixed2(mut diff, inv.bbox_max[2]);
+                    std.text.push(mut diff, "]");
+                }
+            } else if !compact_fresh_diff {
+                scene_push_diff_sep(mut diff);
+                std.text.push(mut diff, "+");
+                std.text.push(mut diff, name);
+                std.text.push(mut diff, " (vol=");
+                scene_display_volume(mut diff, inv.volume);
+                std.text.push(mut diff, ")");
+            }
+        }
+        if collapse_unchanged && !part_changed && !part_has_issue {
+            unchanged_names.push(name.clone());
+        } else {
+            std.text.push(mut body, "\n");
+            scene_inv_push_summary_line(inv.clone(), name, mut body);
+        }
+        std.Map.insert(mut invs, name.clone(), inv.clone());
+        std.Map.insert(mut s.parts, name, entry_cur);
+        ki += 1;
+    }
+    if has_prev {
+        let ci: u64 = prev_cursor;
+        while ci < prev_list.len() {
+            removed_names.push(prev_list[ci].0.clone());
+            ci += 1;
+        }
+    }
+    let ri: u64 = 0;
+    while ri < removed_names.len() {
+        scene_push_diff_sep(mut diff);
+        std.text.push(mut diff, "-");
+        std.text.push(mut diff, removed_names[ri].clone());
+        ri += 1;
+    }
+    if compact_fresh_diff && diff.len() == 0 {
+        std.text.push(mut diff, "+");
+        scene_push_usize_str(mut diff, s.parts.len());
+        std.text.push(mut diff, " parts");
+    }
+    if unchanged_names.len() > 0 {
+        std.text.push(mut body, "\nunchanged(");
+        scene_push_usize_str(mut body, unchanged_names.len());
+        std.text.push(mut body, "): ");
+        let listed: u64 = if unchanged_names.len() < 12 { unchanged_names.len() } else { 12 };
+        let ui: u64 = 0;
+        while ui < listed {
+            if ui > 0 {
+                std.text.push(mut body, ", ");
+            }
+            std.text.push(mut body, unchanged_names[ui].clone());
+            ui += 1;
+        }
+        if unchanged_names.len() > 12 {
+            std.text.push(mut body, ", +");
+            scene_push_usize_str(mut body, unchanged_names.len() - 12);
+            std.text.push(mut body, " more");
+        }
+        std.text.push(mut body, " (all WT=ok)");
+    }
+    if !s.instances.is_empty() {
+        let total_inst: u64 = Scene.total_instance_count(s);
+        std.text.push(mut body, "\ninstances: ");
+        scene_push_usize_str(mut body, total_inst);
+        std.text.push(mut body, " (");
+        scene_push_usize_str(mut body, s.instances.len());
+        if s.instances.len() == 1 {
+            std.text.push(mut body, " proto: ");
+        } else {
+            std.text.push(mut body, " protos: ");
+        }
+        let ik: Vec<str> = scene_sorted_inst_keys(s.instances);
+        let xi: u64 = 0;
+        while xi < ik.len() {
+            if xi > 0 {
+                std.text.push(mut body, ", ");
+            }
+            let k: str = ik[xi].clone();
+            let list: Vec<SceneInstance> = std.Map.lookup(s.instances, k.clone()).unwrap_or(Vec.new());
+            std.text.push(mut body, k);
+            std.text.push(mut body, " x");
+            scene_push_usize_str(mut body, list.len());
+            if list.len() > 0 {
+                if list[0].group is .Some(g) {
+                    std.text.push(mut body, " [");
+                    std.text.push(mut body, g.clone());
+                    std.text.push(mut body, "]");
+                }
+            }
+            xi += 1;
+        }
+        std.text.push(mut body, ")");
+    }
+    let status: str = if all_manifold { "OK" } else { "ERR" };
+    let text: str = status;
+    std.text.push(mut text, " [");
+    scene_push_fixed2(mut text, elapsed_ms);
+    std.text.push(mut text, "ms] parts=");
+    scene_push_usize_str(mut text, s.parts.len());
+    if !s.instances.is_empty() {
+        std.text.push(mut text, " insts=");
+        scene_push_usize_str(mut text, Scene.total_instance_count(s));
+    }
+    if s.unit != UNIT_DEFAULT {
+        std.text.push(mut text, " unit=");
+        std.text.push(mut text, Unit.symbol(s.unit));
+    }
+    std.text.push(mut text, body);
+    if diff.len() > 0 {
+        std.text.push(mut text, "\ndiff: ");
+        std.text.push(mut text, diff);
+    }
+    let chord_features: Vec<SceneChordFeatureReport> = Scene.compute_chord_feature_reports(s)?;
+    let chord_ok: bool = !s.meta.chord_cap_exceeded;
+    let cfi: u64 = 0;
+    while cfi < chord_features.len() {
+        let cf: SceneChordFeatureReport = chord_features[cfi].clone();
+        if !cf.met {
+            chord_ok = false;
+            let w: str = "chord_tol: ";
+            std.text.push(mut w, cf.part);
+            std.text.push(mut w, " ");
+            std.text.push(mut w, cf.kind);
+            std.text.push(mut w, " (r=");
+            std.text.push_f64_ties_even(mut w, cf.radius, 4);
+            std.text.push(mut w, ") achieved radial deviation ");
+            std.text.push_f64_ties_even(mut w, cf.achieved_dev, 6);
+            std.text.push(mut w, " > target ");
+            std.text.push_f64_ties_even(mut w, cf.target_tol, 6);
+            warnings.push(w);
+        }
+        cfi += 1;
+    }
+    if warnings.len() > 0 {
+        std.text.push(mut text, "\nWARN: ");
+        let wi2: u64 = 0;
+        while wi2 < warnings.len() {
+            if wi2 > 0 {
+                std.text.push(mut text, " | ");
+            }
+            std.text.push(mut text, warnings[wi2].clone());
+            wi2 += 1;
+        }
+    }
+    let ni: u64 = 0;
+    while ni < s.query_notes.len() {
+        std.text.push(mut text, "\nquery: ");
+        std.text.push(mut text, s.query_notes[ni].clone());
+        ni += 1;
+    }
+    let sync: Option<str> = Scene.sync_status(s, true);
+    if sync is .Some(sy) {
+        std.text.push(mut text, "\n");
+        std.text.push(mut text, sy.clone());
+    }
+    let obs: SceneObservation = SceneObservation {
+        ok: all_manifold && (!s.strict_manifold || chord_ok),
+        boolean_approximate: s.boolean_approximate,
+        elapsed_ms: elapsed_ms,
+        parts: invs,
+        diff: diff,
+        warnings: warnings,
+        sections: s.meta.section_reports.clone(),
+        chord_features: chord_features,
+        text: text,
+    };
+    return (obs, s.clone());
+}
+
+/// Compact invariant & tag report for one named part or instance node (#809 drill-down).
+pub fn Scene.observe_part(s: Scene, name: str) -> str fails { SceneError } {
+    let e: Option<SceneCachedPart> = std.Map.lookup(s.parts, name);
+    if e is .Some(p) {
+        let lines: Vec<str> = Vec.new();
+        lines.push(scene_inv_summary_line(p.inv.clone(), name.clone()));
+        if s.unit != UNIT_DEFAULT {
+            let u: str = "unit=";
+            std.text.push(mut u, Unit.symbol(s.unit));
+            lines.push(u);
+        }
+        let sync: Option<str> = Scene.sync_status(s, false);
+        if sync is .Some(sy) {
+            lines.push(sy.clone());
+        }
+        return std.text.join(lines, "\n");
+    }
+    // Instance path needs Trs::transform_mesh + MeshInvariants::compute (WP-07 / sibling):
+    let _im: Option<PolyMesh> = Scene.resolve_instance_mesh(s, name)?;
+    fail SceneError.UnknownPart { name: name.clone(), existing: Scene.part_list_str(s) };
+}
+
+// ============================================================================
+// Ported high-level ops that only need mesh.blood + the set_part surface
+// (they fail loudly at runtime via the set_part stub until invariants.blood lands)
+// ============================================================================
+
+pub fn Scene.transform(mut s: Scene, target: str, translate: Vec3, rotate_deg: Vec3, scale: Vec3) -> SceneInv fails { SceneError } {
+    if !scale.x.is_finite() || !scale.y.is_finite() || !scale.z.is_finite()
+        || scale.x.abs() <= 1e-9 || scale.y.abs() <= 1e-9 || scale.z.abs() <= 1e-9 {
+        let msg: str = "scale requires non-zero finite axes (sx=";
+        std.text.push_f64_shortest(mut msg, scale.x);
+        std.text.push(mut msg, ", sy=");
+        std.text.push_f64_shortest(mut msg, scale.y);
+        std.text.push(mut msg, ", sz=");
+        std.text.push_f64_shortest(mut msg, scale.z);
+        std.text.push(mut msg, ")");
+        fail SceneError.OpFailed { msg: msg };
+    }
+    let entry: SceneCachedPart = Scene.part_entry(s, target)?;
+    let m: PolyMesh = entry.mesh.clone();
+    if (scale.x - 1.0).abs() > 1e-12 || (scale.y - 1.0).abs() > 1e-12 || (scale.z - 1.0).abs() > 1e-12 {
+        m = PolyMesh.scale(mut m, scale);
+    }
+    if rotate_deg.len_sq() > 1e-12 {
+        m = PolyMesh.rotate_deg(mut m, rotate_deg.x, rotate_deg.y, rotate_deg.z);
+    }
+    if translate.len_sq() > 1e-12 {
+        m = PolyMesh.translate(mut m, translate);
+    }
+    return Scene.set_part(s, target, m)?;
+}
+
+/// Relational placement: place `target` resting on `z = z_val` (min_z aligned).
+pub fn Scene.align_bottom_z(mut s: Scene, target: str, z_val: f64) -> SceneInv fails { SceneError } {
+    let entry: SceneCachedPart = Scene.part_entry(s, target)?;
+    let m: PolyMesh = entry.mesh.clone();
+    let bb: Aabb = PolyMesh.aabb(m.clone());
+    if bb.is_valid() {
+        m = PolyMesh.translate(mut m, Vec3.new(0.0, 0.0, z_val - bb.min.z));
+    }
+    return Scene.set_part(s, target, m)?;
+}
+
+/// Relational placement: place `target` directly on top of `base` (flush in Z).
+pub fn Scene.place_on(mut s: Scene, target: str, base: str) -> SceneInv fails { SceneError } {
+    let base_entry: SceneCachedPart = Scene.part_entry(s, base)?;
+    let base_bb: Aabb = PolyMesh.aabb(base_entry.mesh.clone());
+    return Scene.align_bottom_z(mut s, target, base_bb.max.z)?;
+}
+
+/// Attach or replace a named OBB DecalAnchor on a part (or the last modified part).
+pub fn Scene.add_part_decal_anchor(mut s: Scene, part: Option<str>, anchor: DecalAnchor) fails { SceneError } {
+    let target: str = "";
+    let have: bool = false;
+    if part is .Some(p) {
+        target = p.clone();
+        have = true;
+    }
+    if !have {
+        let ln: Option<str> = Scene.last_part_name(s);
+        if ln is .Some(n) {
+            target = n.clone();
+            have = true;
+        }
+    }
+    if !have {
+        fail SceneError.EmptyScene;
+    }
+    let entry: Option<SceneCachedPart> = std.Map.lookup(s.parts, target.clone());
+    if entry is .None {
+        fail SceneError.UnknownPart { name: target.clone(), existing: Scene.part_list_str(s) };
+    }
+    let e: SceneCachedPart = entry.unwrap_or(SceneCachedPart.blank());
+    let updated: PolyMesh = PolyMesh.add_decal_anchor(e.mesh.clone(), anchor);
+    let next: SceneCachedPart = e.clone();
+    next.mesh = updated;
+    std.Map.insert(mut s.parts, target, next);
+    s.revision += 1;
+}
+
+// ============================================================================
+// LOUD STUBS — every function whose body genuinely requires an unported module.
+// Owner integration pass replaces these when the module lands.
+// ============================================================================
+
+pub fn Scene.set_part(_s: Scene, _name: str, _mesh: PolyMesh) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "set_part: TODO(WP-02-sibling) invariants::MeshInvariants not ported" };
+}
+
+pub fn Scene.set_part_certified(_s: Scene, _name: str, _mesh: PolyMesh, _known_certs: Option<(bool, bool)>) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "set_part_certified: TODO(WP-02-sibling) invariants::MeshInvariants not ported" };
+}
+
+pub fn Scene.set_part_certified_stamped(_s: Scene, _name: str, _mesh: PolyMesh, _known_certs: Option<(bool, bool)>, _certs_already_stamped: bool) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "set_part_certified_stamped: TODO(WP-02-sibling) invariants::MeshInvariants not ported" };
+}
+
+pub fn Scene.set_part_with_checks(_s: Scene, _name: str, _mesh: PolyMesh, _known_certs: Option<(bool, bool)>, _known_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "set_part_with_checks: TODO(WP-02-sibling) invariants::MeshInvariants not ported" };
+}
+
+fn Scene.validate_strict_solid(_name: str, _kind_label: str, _mesh: PolyMesh, _inv: SceneInv, _si_certified: bool, _known_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) -> (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "validate_strict_solid: TODO(WP-03) boolean not ported" };
+}
+
+fn Scene.check_boolean_nudges(_s: Scene, _part: str, _operand_pair: Option<str>, _events: Vec<SceneToolNudgePlaceholder>) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "check_boolean_nudges: TODO(WP-03) boolean::ToolNudge not ported" };
+}
+
+pub fn Scene.accept_boolean_nudges(_s: Scene, _context: str, _part: str, _events: Vec<SceneToolNudgePlaceholder>) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "accept_boolean_nudges: TODO(WP-03) boolean::ToolNudge not ported" };
+}
+
+pub fn Scene.accept_boolean_nudges_with_operands(_s: Scene, _context: str, _part: str, _operand_pair: Option<str>, _events: Vec<SceneToolNudgePlaceholder>) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "accept_boolean_nudges_with_operands: TODO(WP-03) boolean::ToolNudge not ported" };
+}
+
+fn Scene.publish_boolean_nudges(_s: Scene, _context: str, _operand_pair: Option<str>, _events: Vec<SceneToolNudgePlaceholder>) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "publish_boolean_nudges: TODO(WP-03) boolean::ToolNudge not ported" };
+}
+
+fn Scene.set_reported_part(_s: Scene, _target: str, _mesh: PolyMesh, _certs: Option<(bool, bool)>, _events: Vec<SceneToolNudgePlaceholder>) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "set_reported_part: TODO(WP-03) boolean nudges not ported" };
+}
+
+fn Scene.set_reported_part_with_operands(_s: Scene, _target: str, _operand_pair: Option<str>, _mesh: PolyMesh, _certs: Option<(bool, bool)>, _events: Vec<SceneToolNudgePlaceholder>) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "set_reported_part_with_operands: TODO(WP-03) boolean nudges not ported" };
+}
+
+pub fn Scene.boolean_parts(_s: Scene, _target: str, _other: str, _op_kind: SceneBoolOp, _keep_other: bool) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "boolean_parts: TODO(WP-03) boolean::boolean_op_certified not ported" };
+}
+
+// --- primitives (WP-04) ---
+
+pub fn Scene.add_box(_s: Scene, _name: str, _sx: f64, _sy: f64, _sz: f64, _at: Vec3) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "add_box: TODO(WP-04) primitives::make_box not ported" };
+}
+
+pub fn Scene.add_cyl(_s: Scene, _name: str, _r: f64, _h: f64, _segs: u64, _at: Vec3, _axis: str) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "add_cyl: TODO(WP-04) primitives::make_cylinder not ported" };
+}
+
+pub fn Scene.add_cone(_s: Scene, _name: str, _r_bot: f64, _r_top: f64, _h: f64, _segs: u64, _at: Vec3, _axis: str) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "add_cone: TODO(WP-04) primitives::make_cone not ported" };
+}
+
+pub fn Scene.add_sphere(_s: Scene, _name: str, _r: f64, _u: u64, _v: u64, _at: Vec3) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "add_sphere: TODO(WP-04) primitives::make_sphere not ported" };
+}
+
+pub fn Scene.add_torus(_s: Scene, _name: str, _major: f64, _minor: f64, _maj_s: u64, _min_s: u64, _at: Vec3) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "add_torus: TODO(WP-04) primitives::make_torus not ported" };
+}
+
+pub fn Scene.add_revolve(_s: Scene, _name: str, _profile: Vec<(f64, f64)>, _segs: u64, _at: Vec3) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "add_revolve: TODO(WP-04) primitives::make_revolve_with_warning not ported" };
+}
+
+pub fn Scene.add_arc_tube(_s: Scene, _name: str, _center: Vec3, _rx: f64, _rz: f64, _start_deg: f64, _end_deg: f64, _tube_r: f64, _arc_segs: u64, _ring_segs: u64) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "add_arc_tube: TODO(WP-04) primitives::make_arc_tube not ported" };
+}
+
+pub fn Scene.add_tube(_s: Scene, _name: str, _pts: Vec<Vec3>, _r: f64, _ring_segs: u64, _closed: bool) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "add_tube: TODO(WP-04) primitives::make_tube not ported" };
+}
+
+pub fn Scene.add_extrude_2d(_s: Scene, _name: str, _pts: Vec<(f64, f64)>, _z0: f64, _z1: f64) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "add_extrude_2d: TODO(WP-04) primitives::make_extrude_2d not ported" };
+}
+
+// --- ops (WP-04; extrude/inset/bevel also carry selector sibling types) ---
+
+pub fn Scene.extrude(_s: Scene, _target: str, _sel: SceneFaceSelectorPlaceholder, _dist: f64, _dir: Option<Vec3>) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "extrude: TODO(WP-04) ops::extrude_faces not ported" };
+}
+
+pub fn Scene.inset(_s: Scene, _target: str, _sel: SceneFaceSelectorPlaceholder, _amount: f64, _depth: f64) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "inset: TODO(WP-04) ops::inset_faces not ported" };
+}
+
+pub fn Scene.bevel(_s: Scene, _target: str, _sel: SceneEdgeSelectorPlaceholder, _width: f64, _segments: u64) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "bevel: TODO(WP-04) ops::bevel_edges_with_warning not ported" };
+}
+
+pub fn Scene.subsurf(_s: Scene, _target: str, _levels: u64) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "subsurf: TODO(WP-04) ops::subsurf_catmull_clark not ported" };
+}
+
+pub fn Scene.shell(_s: Scene, _target: str, _thickness: f64, _open_top: bool) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "shell: TODO(WP-04) ops::shell_solid not ported" };
+}
+
+pub fn Scene.mirror(_s: Scene, _target: str, _axis: str, _union_with_orig: bool) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "mirror: TODO(WP-04) ops::mirror_mesh not ported" };
+}
+
+pub fn Scene.array_linear(_s: Scene, _target: str, _count: u64, _step: Vec3, _union_all: bool) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "array_linear: TODO(WP-04) ops::array_linear_bounded not ported" };
+}
+
+pub fn Scene.array_radial(_s: Scene, _target: str, _count: u64, _union_all: bool) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "array_radial: TODO(WP-04) ops::array_radial_ex_bounded not ported" };
+}
+
+// --- instances (WP-07 / sibling invariants) ---
+
+pub fn Scene.add_instances(_s: Scene, _name: str, _proto: PolyMesh, _transforms: Vec<SceneTrs>, _group: Option<str>) -> u64 fails { SceneError } {
+    fail SceneError.OpFailed { msg: "add_instances: TODO(WP-02-sibling) invariants::MeshInvariants::compute not ported" };
+}
+
+// --- export / io (WP-05) ---
+
+pub fn Scene.export_mesh_bytes(_s: Scene, _mesh: PolyMesh, _ext: str) -> Vec<u8> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export_mesh_bytes: TODO(WP-05) export_opts not ported" };
+}
+
+pub fn Scene.export_part_glb_bytes(_s: Scene, _part: Option<str>) -> Vec<u8> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export_part_glb_bytes: TODO(WP-05) export_opts not ported" };
+}
+
+pub fn Scene.export_scene_glb_bytes(_s: Scene, _yup: bool) -> Vec<u8> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export_scene_glb_bytes: TODO(WP-05) export not ported" };
+}
+
+pub fn Scene.export_scene_glb_bytes_with_options(_s: Scene, _opts: SceneGlbSceneOptions) -> Vec<u8> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export_scene_glb_bytes_with_options: TODO(WP-05) export not ported" };
+}
+
+pub fn Scene.export_scene_bytes(_s: Scene, _ext: str) -> Vec<u8> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export_scene_bytes: TODO(WP-05) export not ported" };
+}
+
+pub fn Scene.export_scene_path(_s: Scene, _path: str) -> u64 fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export_scene_path: TODO(WP-05) export not ported" };
+}
+
+pub fn Scene.export(_s: Scene, _path: str, _part_opt: Option<str>) -> SceneInv fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export: TODO(WP-05) export_opts not ported" };
+}
+
+pub fn Scene.glb_options(_s: Scene, _yup: bool) -> SceneGlbOptions fails { SceneError } {
+    fail SceneError.OpFailed { msg: "glb_options: TODO(WP-05) export_opts::GlbOptions not ported" };
+}
+
+fn Scene.mark_approximate_glb(_s: Scene, _bytes: Vec<u8>) -> Vec<u8> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "mark_approximate_glb: TODO(WP-05) export_opts::patch_glb_json not ported" };
+}
+
+fn Scene.node_extras(_s: Scene, _local_mesh: PolyMesh, _inv: SceneInv, _yup: bool) -> std.json.Value fails { SceneError } {
+    fail SceneError.OpFailed { msg: "node_extras: TODO(WP-05) export not ported" };
+}
+
+fn scene_unknown_scene_format(_ext: str, _known: Vec<str>) -> SceneError fails { SceneError } {
+    fail SceneError.OpFailed { msg: "unknown_scene_format: TODO(WP-05) export::unsupported_export_extension not ported" };
+}
+
+pub fn Scene.load_asset_mesh(_s: Scene, _path_or_key: str) -> PolyMesh fails { SceneError } {
+    fail SceneError.OpFailed { msg: "load_asset_mesh: TODO(WP-05) import not ported" };
+}
+
+pub fn Scene.load_asset_mesh_with_opts(_s: Scene, _path_or_key: str, _yup: Option<bool>) -> PolyMesh fails { SceneError } {
+    fail SceneError.OpFailed { msg: "load_asset_mesh_with_opts: TODO(WP-05) import not ported" };
+}
+
+pub fn Scene.load_asset_mesh_with_warnings(_s: Scene, _path_or_key: str, _yup: Option<bool>, _warnings: SceneGlbImportWarningsPlaceholder) -> PolyMesh fails { SceneError } {
+    fail SceneError.OpFailed { msg: "load_asset_mesh_with_warnings: TODO(WP-05) import not ported" };
+}
+
+pub fn Scene.load_glb_parts(_s: Scene, _path_or_key: str, _yup: Option<bool>) -> Vec<(str, PolyMesh)> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "load_glb_parts: TODO(WP-05) import not ported" };
+}
+
+pub fn Scene.load_glb_parts_with_warnings(_s: Scene, _path_or_key: str, _yup: Option<bool>, _warnings: SceneGlbImportWarningsPlaceholder) -> Vec<(str, PolyMesh)> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "load_glb_parts_with_warnings: TODO(WP-05) import not ported" };
+}
+
+pub fn Scene.load_glb_parts_with_groups(_s: Scene, _path_or_key: str, _yup: Option<bool>) -> Vec<(str, str, PolyMesh)> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "load_glb_parts_with_groups: TODO(WP-05) import not ported" };
+}
+
+fn Scene.glb_source(_s: Scene, _path: str) -> Vec<u8> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "glb_source: TODO(WP-05) import::read_glb_file not ported" };
+}
+
+fn Scene.read_scene_parts(_s: Scene, _path_or_key: str, _yup: Option<bool>, _frames: Option<Map<str, SceneTrs>>, _warnings: SceneGlbImportWarningsPlaceholder) -> Vec<(str, str, PolyMesh)> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "read_scene_parts: TODO(WP-05) import::read_glb_geometry not ported" };
+}
+
+pub fn Scene.import_glb_scene(_s: Scene, _path: str, _yup: Option<bool>, _keep_frames: bool) -> Vec<str> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "import_glb_scene: TODO(WP-05) import not ported" };
+}
+
+pub fn Scene.import_glb_scene_with_warnings(_s: Scene, _path: str, _yup: Option<bool>, _keep_frames: bool, _warnings: SceneGlbImportWarningsPlaceholder) -> Vec<str> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "import_glb_scene_with_warnings: TODO(WP-05) import not ported" };
+}
+
+pub fn Scene.load_include_text(_s: Scene, _path_or_key: str, _base_dir: Option<str>) -> (str, str, Option<str>) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "load_include_text: TODO(WP-05) import/fs not ported" };
+}
+
+pub fn Scene.read_sandboxed_asset_bytes(_s: Scene, _path_or_key: str) -> Vec<u8> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported" };
+}
+
+fn Scene.resolve_import_path(_s: Scene, _path_or_key: str) -> str fails { SceneError } {
+    fail SceneError.OpFailed { msg: "resolve_import_path: TODO(WP-05) import/fs sandbox not ported" };
+}
+
+// --- features / spatial (WP-07) ---
+
+pub fn Scene.features(_s: Scene, _part: Option<str>) -> (str, SceneMeshFeaturesPlaceholder) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "features: TODO(WP-07) features::extract_features not ported" };
+}
+
+pub fn Scene.features_owned(_s: Scene, _part: Option<str>) -> (str, SceneMeshFeaturesPlaceholder) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "features_owned: TODO(WP-07) features::extract_features not ported" };
+}
+
+pub fn Scene.clearance(_s: Scene, _a: str, _b: str) -> SceneClearanceReportPlaceholder fails { SceneError } {
+    fail SceneError.OpFailed { msg: "clearance: TODO(WP-07) spatial::clearance not ported" };
+}
+
+pub fn Scene.clearance_analytic(_s: Scene, _a: str, _b: str) -> SceneAnalyticClearanceReportPlaceholder fails { SceneError } {
+    fail SceneError.OpFailed { msg: "clearance_analytic: TODO(WP-07) spatial::clearance_analytic not ported" };
+}
+
+pub fn Scene.section_z(_s: Scene, _part: str, _z: f64) -> SceneSectionReportPlaceholder fails { SceneError } {
+    fail SceneError.OpFailed { msg: "section_z: TODO(WP-07) spatial::section_z not ported" };
+}
+
+pub fn Scene.push_section(_s: Scene, _part: str, _report: SceneSectionReportPlaceholder) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "push_section: TODO(WP-07) spatial::SectionReport not ported" };
+}
+
+pub fn Scene.lint(_s: Scene, _opts: SceneLintOptions) -> SceneLintReport fails { SceneError } {
+    fail SceneError.OpFailed { msg: "lint: TODO(WP-07) invariants/spatial/boolean lint not ported" };
+}
+
+// --- map_world_* (G-03: sculta takes Fn parameters; capturing closures not portable) ---
+
+pub fn Scene.map_world_vertices(_s: Scene) -> Scene fails { SceneError } {
+    fail SceneError.OpFailed { msg: "map_world_vertices: TODO(WP-06) G-03 closure parameter not portable (sculta: impl Fn(Vec3)->Vec3)" };
+}
+
+pub fn Scene.map_world_meshes(_s: Scene) -> Scene fails { SceneError } {
+    fail SceneError.OpFailed { msg: "map_world_meshes: TODO(WP-06) G-03 closure parameter not portable (sculta: impl Fn(PolyMesh)->PolyMesh)" };
+}
+
+// --- op cache (op_cache.blood lands in a later wave; transaction core never routes through it) ---
+
+pub fn Scene.enable_op_cache(_s: Scene, _max_bytes: u64) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "enable_op_cache: TODO(WP-02-opcache) op_cache not ported" };
+}
+
+pub fn Scene.has_op_cache(_s: Scene) -> bool fails { SceneError } {
+    fail SceneError.OpFailed { msg: "has_op_cache: TODO(WP-02-opcache) op_cache not ported" };
+}
+
+pub fn Scene.fresh_with_same_cache(_s: Scene) -> Scene fails { SceneError } {
+    fail SceneError.OpFailed { msg: "fresh_with_same_cache: TODO(WP-02-opcache) op_cache not ported" };
+}
+
+fn Scene.lock_op_cache(_s: Scene) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "lock_op_cache: TODO(WP-02-opcache) op_cache not ported" };
+}
+
+pub fn Scene.op_key(_s: Scene, _key: SceneOpKeyBuilderPlaceholder) -> Option<SceneOpKeyPlaceholder> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "op_key: TODO(WP-02-opcache) op_cache not ported" };
+}
+
+pub fn Scene.cached_op(_s: Scene, _key: SceneOpKeyPlaceholder) -> Option<SceneOpResult> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "cached_op: TODO(WP-02-opcache) op_cache not ported" };
+}
+
+pub fn Scene.store_op(_s: Scene, _key: SceneOpKeyPlaceholder, _mark: SceneOpMark, _result: SceneOpResult) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "store_op: TODO(WP-02-opcache) op_cache not ported" };
+}
+
+pub fn Scene.part_certificates_for_arc(_s: Scene, _name: str, _mesh: PolyMesh) -> Option<(bool, bool)> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "part_certificates_for_arc: TODO(WP-02-opcache) Arc identity + op_cache not ported" };
+}
+
+pub fn Scene.part_checks_for_arc(_s: Scene, _name: str, _mesh: PolyMesh) -> Option<(Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "part_checks_for_arc: TODO(WP-02-opcache) Arc identity + op_cache not ported" };
+}
+
+// --- render / preview (WP-08; preview.rs render_scene_preview + preview_plan/PreviewCache) ---
+
+pub fn Scene.render_preview(_s: Scene, _path: str, _part_opt: Option<str>, _size: u64) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "render_preview: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.render_preview_view(_s: Scene, _path: str, _part_opt: Option<str>, _size: u64, _view: str) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "render_preview_view: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.render_preview_scene(_s: Scene, _path: str, _size: u64) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "render_preview_scene: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.render_preview_scene_view(_s: Scene, _path: str, _size: u64, _view: str) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "render_preview_scene_view: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.render_preview_view_with_options(_s: Scene, _path: str, _part_opt: Option<str>, _size: u64, _view: str, _opts: ScenePreviewOptions) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "render_preview_view_with_options: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.render_preview_scene_view_with_options(_s: Scene, _path: str, _size: u64, _view: str, _opts: ScenePreviewOptions) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "render_preview_scene_view_with_options: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.render_preview_view_with_mode(_s: Scene, _path: str, _part_opt: Option<str>, _size: u64, _view: str, _mode: SceneRenderMode) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "render_preview_view_with_mode: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.render_preview_scene_view_with_mode(_s: Scene, _path: str, _size: u64, _view: str, _mode: SceneRenderMode) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "render_preview_scene_view_with_mode: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.render_preview_view_bytes_with_mode(_s: Scene, _part_opt: Option<str>, _size: u64, _view: str, _mode: SceneRenderMode) -> Vec<u8> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "render_preview_view_bytes_with_mode: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.render_preview_scene_view_bytes_with_mode(_s: Scene, _size: u64, _view: str, _mode: SceneRenderMode) -> Vec<u8> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "render_preview_scene_view_bytes_with_mode: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.render_preview_view_bytes(_s: Scene, _part_opt: Option<str>, _size: u64, _view: str) -> Vec<u8> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "render_preview_view_bytes: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.render_preview_scene_bytes(_s: Scene, _size: u64) -> Vec<u8> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "render_preview_scene_bytes: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.render_preview_scene_view_bytes(_s: Scene, _size: u64, _view: str) -> Vec<u8> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "render_preview_scene_view_bytes: TODO(WP-08) render not ported" };
+}
+
+/// preview.rs `render_scene_preview` (shared-depth-buffer preview plan): render.blood WP-08.
+pub fn Scene.render_scene_preview(_s: Scene, _size: u64, _view: str, _options: ScenePreviewOptions, _format: ScenePreviewFormat) -> Vec<u8> fails { SceneError } {
+    fail SceneError.OpFailed { msg: "render_scene_preview: TODO(WP-08) render not ported (preview.rs)" };
+}
+
+// --- blueprint (WP-08) ---
+
+pub fn Scene.export_blueprint_pdf_with_options(_s: Scene, _path: str, _part_opt: Option<str>, _opts: SceneBlueprintOptions) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export_blueprint_pdf_with_options: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.export_blueprint_pdf_scene_with_options(_s: Scene, _path: str, _opts: SceneBlueprintOptions) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export_blueprint_pdf_scene_with_options: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.export_blueprint_svg(_s: Scene, _path: str, _part_opt: Option<str>) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export_blueprint_svg: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.export_blueprint_svg_with_options(_s: Scene, _path: str, _part_opt: Option<str>, _opts: SceneBlueprintOptions) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export_blueprint_svg_with_options: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.export_blueprint_svg_scene(_s: Scene, _path: str) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export_blueprint_svg_scene: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.export_blueprint_svg_scene_with_options(_s: Scene, _path: str, _opts: SceneBlueprintOptions) fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export_blueprint_svg_scene_with_options: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.export_blueprint_svg_scene_string(_s: Scene) -> str fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export_blueprint_svg_scene_string: TODO(WP-08) render not ported" };
+}
+
+pub fn Scene.export_blueprint_svg_scene_string_with_options(_s: Scene, _opts: SceneBlueprintOptions) -> str fails { SceneError } {
+    fail SceneError.OpFailed { msg: "export_blueprint_svg_scene_string_with_options: TODO(WP-08) render not ported" };
+}

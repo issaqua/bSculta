@@ -1,0 +1,375 @@
+/// Stamp: worker@task/t_d5b1e45e/selector
+///
+/// selector_tests.blood — golden fixtures for selector.blood.
+/// sculta's selector.rs has NO #[cfg(test)] module, so every test here is a
+/// hand-computed golden fixture on make_box-style meshes (winding/tags mirrored
+/// from mesh_tests.blood make_box_raw: faces top/bottom/front/back/left/right,
+/// outward normals, unit box [-1,1]^3). Expected values derived from sculta's
+/// predicate definitions (selector.rs @ 36d0cfe).
+/// Stamp: worker@task/t_d5b1e45e/selector
+namespace bsculpta
+
+// ============================================================================
+// Fixture helpers
+// ============================================================================
+
+/// Unit box [-1,1]^3, 6 outward-wound quad faces (0=top..5=right), per-face op ids.
+priv fn sel_box(op_top: u32, op_rest: u32) -> PolyMesh {
+    let m0: PolyMesh = PolyMesh.new()
+    let (v0, m1): (u64, PolyMesh) = PolyMesh.add_vert(m0, Vec3.new(-1.0, -1.0, -1.0))
+    let (v1, m2): (u64, PolyMesh) = PolyMesh.add_vert(m1, Vec3.new(1.0, -1.0, -1.0))
+    let (v2, m3): (u64, PolyMesh) = PolyMesh.add_vert(m2, Vec3.new(1.0, 1.0, -1.0))
+    let (v3, m4): (u64, PolyMesh) = PolyMesh.add_vert(m3, Vec3.new(-1.0, 1.0, -1.0))
+    let (v4, m5): (u64, PolyMesh) = PolyMesh.add_vert(m4, Vec3.new(-1.0, -1.0, 1.0))
+    let (v5, m6): (u64, PolyMesh) = PolyMesh.add_vert(m5, Vec3.new(1.0, -1.0, 1.0))
+    let (v6, m7): (u64, PolyMesh) = PolyMesh.add_vert(m6, Vec3.new(1.0, 1.0, 1.0))
+    let (v7, m8): (u64, PolyMesh) = PolyMesh.add_vert(m7, Vec3.new(-1.0, 1.0, 1.0))
+    let (_, n1): (u64, PolyMesh) = PolyMesh.add_face_with_tag(m8, [v4, v5, v6, v7], op_top, .Some(Tag.from("top")))
+    let (_, n2): (u64, PolyMesh) = PolyMesh.add_face_with_tag(n1, [v0, v3, v2, v1], op_rest, .Some(Tag.from("bottom")))
+    let (_, n3): (u64, PolyMesh) = PolyMesh.add_face_with_tag(n2, [v0, v1, v5, v4], op_rest, .Some(Tag.from("front")))
+    let (_, n4): (u64, PolyMesh) = PolyMesh.add_face_with_tag(n3, [v2, v3, v7, v6], op_rest, .Some(Tag.from("back")))
+    let (_, n5): (u64, PolyMesh) = PolyMesh.add_face_with_tag(n4, [v3, v0, v4, v7], op_rest, .Some(Tag.from("left")))
+    let (_, m): (u64, PolyMesh) = PolyMesh.add_face_with_tag(n5, [v1, v2, v6, v5], op_rest, .Some(Tag.from("right")))
+    return m
+}
+
+/// Flat unit quad at z=0: every edge is boundary AND lies at bmin.z == bmax.z.
+priv fn sel_flat_quad() -> PolyMesh {
+    let m0: PolyMesh = PolyMesh.new()
+    let (_, m1): (u64, PolyMesh) = PolyMesh.add_vert(m0, Vec3.new(0.0, 0.0, 0.0))
+    let (_, m2): (u64, PolyMesh) = PolyMesh.add_vert(m1, Vec3.new(1.0, 0.0, 0.0))
+    let (_, m3): (u64, PolyMesh) = PolyMesh.add_vert(m2, Vec3.new(1.0, 1.0, 0.0))
+    let (_, m4): (u64, PolyMesh) = PolyMesh.add_vert(m3, Vec3.new(0.0, 1.0, 0.0))
+    let (_, mf): (u64, PolyMesh) = PolyMesh.add_face(m4, [0, 1, 2, 3], 1, .None)
+    return mf
+}
+
+/// Two verts, one 2-vert face: zero face normal (len_sq <= 1e-18), one edge (0,1).
+priv fn sel_single_edge() -> PolyMesh {
+    let m0: PolyMesh = PolyMesh.new()
+    let (_, m1): (u64, PolyMesh) = PolyMesh.add_vert(m0, V3_ZERO)
+    let (_, m2): (u64, PolyMesh) = PolyMesh.add_vert(m1, V3_X)
+    let (_, mf): (u64, PolyMesh) = PolyMesh.add_face(m2, [0, 1], 1, .None)
+    return mf
+}
+
+// ============================================================================
+// FaceSelector golden selection (unit box: bb=[-1,1]^3, ext=(2,2,2), max_extent=2)
+// ============================================================================
+
+test "selector: face directional predicates on the unit box" {
+    let m: PolyMesh = sel_box(1, 1)
+    let all6: Vec<u64> = [0, 1, 2, 3, 4, 5]
+    let f0: Vec<u64> = [0]
+    let f1: Vec<u64> = [1]
+    let f2: Vec<u64> = [2]
+    let f3: Vec<u64> = [3]
+    let f4: Vec<u64> = [4]
+    let f5: Vec<u64> = [5]
+    let sides: Vec<u64> = [2, 3, 4, 5]
+    assert FaceSelector.select(FaceSelector.All, m) == all6
+    assert FaceSelector.select(FaceSelector.Top, m) == f0
+    assert FaceSelector.select(FaceSelector.Bottom, m) == f1
+    assert FaceSelector.select(FaceSelector.Front, m) == f2
+    assert FaceSelector.select(FaceSelector.Back, m) == f3
+    assert FaceSelector.select(FaceSelector.Left, m) == f4
+    assert FaceSelector.select(FaceSelector.Right, m) == f5
+    assert FaceSelector.select(FaceSelector.Sides, m) == sides
+}
+
+test "selector: face Normal and Slope golden angles" {
+    let m: PolyMesh = sel_box(1, 1)
+    let f0: Vec<u64> = [0]
+    let nb: Vec<u64> = [3, 5]
+    let sides: Vec<u64> = [2, 3, 4, 5]
+    let f1: Vec<u64> = [1]
+    // dir is normalized internally: (0,0,1) at 45 deg keeps only the top face (dot 1 >= cos45).
+    assert FaceSelector.select(FaceSelector.Normal { dir: Vec3.new(0.0, 0.0, 1.0), tol_deg: 45.0 }, m) == f0
+    // (1,1,0)/sqrt2 at 80 deg: back (0,1,0) and right (1,0,0) dot 0.7071 >= cos80 = 0.1736.
+    assert FaceSelector.select(FaceSelector.Normal { dir: Vec3.new(1.0, 1.0, 0.0), tol_deg: 80.0 }, m) == nb
+    // Slope from +Z: sides n.z=0 -> 90 deg in [80,100]; top 0 deg; bottom 180 deg excluded.
+    assert FaceSelector.select(FaceSelector.Slope { min_deg: 80.0, max_deg: 100.0 }, m) == sides
+    assert FaceSelector.select(FaceSelector.Slope { min_deg: 0.0, max_deg: 10.0 }, m) == f0
+    assert FaceSelector.select(FaceSelector.Slope { min_deg: 170.0, max_deg: 180.0 }, m) == f1
+}
+
+test "selector: face Tag, Op, extremes and coordinate predicates" {
+    let m: PolyMesh = sel_box(1, 1)
+    let f0: Vec<u64> = [0]
+    let f1: Vec<u64> = [1]
+    let f2: Vec<u64> = [2]
+    let f3: Vec<u64> = [3]
+    let f4: Vec<u64> = [4]
+    let f5: Vec<u64> = [5]
+    let all6: Vec<u64> = [0, 1, 2, 3, 4, 5]
+    let empty: Vec<u64> = []
+    // Tag match is exact (case-sensitive), like mesh Face::has_tag.
+    assert FaceSelector.select(FaceSelector.Tag("top"), m) == f0
+    assert FaceSelector.select(FaceSelector.Tag("TOP"), m) == empty
+    assert FaceSelector.select(FaceSelector.Tag("nope"), m) == empty
+    assert FaceSelector.select(FaceSelector.Op(1), m) == all6
+    assert FaceSelector.select(FaceSelector.Op(7), m) == empty
+    // Centroid exactly at bmax/bmin: |0| < axis_tol(2, 2) = 2e-5.
+    assert FaceSelector.select(FaceSelector.MaxZ, m) == f0
+    assert FaceSelector.select(FaceSelector.MinZ, m) == f1
+    assert FaceSelector.select(FaceSelector.MaxX, m) == f5
+    assert FaceSelector.select(FaceSelector.MinX, m) == f4
+    assert FaceSelector.select(FaceSelector.MaxY, m) == f3
+    assert FaceSelector.select(FaceSelector.MinY, m) == f2
+    assert FaceSelector.select(FaceSelector.CoordGt { axis: 122u8, val: 0.5 }, m) == f0
+    assert FaceSelector.select(FaceSelector.CoordLt { axis: 120u8, val: 0.0 }, m) == f4
+    // Non-x/y axis falls back to z; uppercase axis lowercases to z.
+    assert FaceSelector.select(FaceSelector.CoordGt { axis: 113u8, val: 0.5 }, m) == f0
+    assert FaceSelector.select(FaceSelector.CoordGt { axis: 90u8, val: 0.5 }, m) == f0
+}
+
+test "selector: face And/Or/Not composition" {
+    let m: PolyMesh = sel_box(1, 1)
+    let f0: Vec<u64> = [0]
+    let tf: Vec<u64> = [0, 2]
+    let rest: Vec<u64> = [1, 2, 3, 4, 5]
+    let empty: Vec<u64> = []
+    let top_slope: FaceSelector = FaceSelector.And(FaceSelector.Top, FaceSelector.Slope { min_deg: 0.0, max_deg: 10.0 })
+    assert FaceSelector.select(top_slope, m) == f0
+    let tb: Vec<u64> = [0, 1]
+    let or_tb: FaceSelector = FaceSelector.Or(FaceSelector.Top, FaceSelector.Bottom)
+    assert FaceSelector.select(or_tb, m) == tb
+    let not_top: FaceSelector = FaceSelector.Not(FaceSelector.Top)
+    assert FaceSelector.select(not_top, m) == rest
+    let nested: FaceSelector = FaceSelector.And(FaceSelector.Or(FaceSelector.Top, FaceSelector.Front), FaceSelector.Not(FaceSelector.Bottom))
+    assert FaceSelector.select(nested, m) == tf
+    let not_all: FaceSelector = FaceSelector.Not(FaceSelector.All)
+    assert FaceSelector.select(not_all, m) == empty
+    let and_ns: FaceSelector = FaceSelector.And(FaceSelector.Top, FaceSelector.Sides)
+    assert FaceSelector.select(and_ns, m) == empty
+}
+
+test "selector: face predicates on degenerate and empty meshes" {
+    let m: PolyMesh = sel_single_edge()
+    let e0: Vec<u64> = [0]
+    let empty: Vec<u64> = []
+    // 2-vert face: normal is zero -> Sides (|0| < 0.3) matches, Slope rejects (len_sq <= 1e-18).
+    assert FaceSelector.select(FaceSelector.All, m) == e0
+    assert FaceSelector.select(FaceSelector.Sides, m) == e0
+    assert FaceSelector.select(FaceSelector.Slope { min_deg: 0.0, max_deg: 180.0 }, m) == empty
+    assert FaceSelector.select(FaceSelector.Top, m) == empty
+    let me: PolyMesh = PolyMesh.new()
+    assert FaceSelector.select(FaceSelector.All, me) == empty
+    assert FaceSelector.select(FaceSelector.MaxZ, me) == empty
+}
+
+// ============================================================================
+// FaceSelector parse golden fixtures
+// ============================================================================
+
+test "selector: FaceSelector.parse_simple golden parses" {
+    assert FaceSelector.parse_simple("  all  ")? == FaceSelector.All
+    assert FaceSelector.parse_simple("*")? == FaceSelector.All
+    assert FaceSelector.parse_simple("TOP")? == FaceSelector.Top
+    assert FaceSelector.parse_simple("+Z")? == FaceSelector.Top
+    assert FaceSelector.parse_simple("bot")? == FaceSelector.Bottom
+    assert FaceSelector.parse_simple("-y")? == FaceSelector.Front
+    assert FaceSelector.parse_simple("+y")? == FaceSelector.Back
+    assert FaceSelector.parse_simple("-x")? == FaceSelector.Left
+    assert FaceSelector.parse_simple("+x")? == FaceSelector.Right
+    assert FaceSelector.parse_simple("SIDE")? == FaceSelector.Sides
+    assert FaceSelector.parse_simple("max_z")? == FaceSelector.MaxZ
+    assert FaceSelector.parse_simple("MIN_Y")? == FaceSelector.MinY
+    // tag: prefix is case-SENSITIVE on the original string; bare fallback keeps case.
+    assert FaceSelector.parse_simple("tag:foo")? == FaceSelector.Tag("foo")
+    assert FaceSelector.parse_simple("tag:Foo")? == FaceSelector.Tag("Foo")
+    assert FaceSelector.parse_simple("Tag:foo")? == FaceSelector.Tag("Tag:foo")
+    assert FaceSelector.parse_simple("MyTag")? == FaceSelector.Tag("MyTag")
+    assert FaceSelector.parse_simple("")? == FaceSelector.Tag("")
+    // coord prefixes match on the ascii-lowercased string; rest is trimmed and parsed.
+    assert FaceSelector.parse_simple("z>0.5")? == FaceSelector.CoordGt { axis: 122u8, val: 0.5 }
+    assert FaceSelector.parse_simple("Z< 2.5")? == FaceSelector.CoordLt { axis: 122u8, val: 2.5 }
+    assert FaceSelector.parse_simple("x>-1.25")? == FaceSelector.CoordGt { axis: 120u8, val: -1.25 }
+    assert FaceSelector.parse_simple("y<3")? == FaceSelector.CoordLt { axis: 121u8, val: 3.0 }
+    assert FaceSelector.parse_simple("slope(10, 20)")? == FaceSelector.Slope { min_deg: 10.0, max_deg: 20.0 }
+    assert FaceSelector.parse_simple("SLOPE(0,10)")? == FaceSelector.Slope { min_deg: 0.0, max_deg: 10.0 }
+}
+
+test "selector: FaceSelector.parse_simple error cases" {
+    let r1: Result<FaceSelector, SelErr> = try FaceSelector.parse_simple("slope(10)")
+    if r1 is .Err(e) {
+        assert e.msg == "slope selector expects slope(min_deg, max_deg), got 'slope(10)'"
+    } else {
+        assert false
+    }
+    let r2: Result<FaceSelector, SelErr> = try FaceSelector.parse_simple("slope(1,2,3)")
+    if r2 is .Err(e) {
+        assert e.msg == "slope selector expects slope(min_deg, max_deg), got 'slope(1,2,3)'"
+    } else {
+        assert false
+    }
+    let r3: Result<FaceSelector, SelErr> = try FaceSelector.parse_simple("slope()")
+    if r3 is .Err(e) {
+        assert e.msg == "slope selector expects slope(min_deg, max_deg), got 'slope()'"
+    } else {
+        assert false
+    }
+    let r4: Result<FaceSelector, SelErr> = try FaceSelector.parse_simple("slope(abc,2)")
+    if r4 is .Err(e) {
+        assert e.msg == "invalid slope min_deg in 'slope(abc,2)'"
+    } else {
+        assert false
+    }
+    // Range violations (f64-interpolated message text not asserted; see deviations).
+    let r5: Result<FaceSelector, SelErr> = try FaceSelector.parse_simple("slope(20,10)")
+    assert r5 is .Err(_)
+    let r6: Result<FaceSelector, SelErr> = try FaceSelector.parse_simple("slope(-5,10)")
+    assert r6 is .Err(_)
+    let r7: Result<FaceSelector, SelErr> = try FaceSelector.parse_simple("slope(10,181)")
+    assert r7 is .Err(_)
+    let r8: Result<FaceSelector, SelErr> = try FaceSelector.parse_simple("z>abc")
+    assert r8 is .Err(_)
+}
+
+// ============================================================================
+// EdgeSelector golden selection (unit box: 12 edges, all dihedral 90 deg)
+// ============================================================================
+
+test "selector: edge directional predicates on the unit box" {
+    let m: PolyMesh = sel_box(1, 1)
+    let all12: Vec<(u64, u64)> = [(0, 1), (0, 3), (0, 4), (1, 2), (1, 5), (2, 3), (2, 6), (3, 7), (4, 5), (4, 7), (5, 6), (6, 7)]
+    let vert: Vec<(u64, u64)> = [(0, 4), (1, 5), (2, 6), (3, 7)]
+    let horiz: Vec<(u64, u64)> = [(0, 1), (0, 3), (1, 2), (2, 3), (4, 5), (4, 7), (5, 6), (6, 7)]
+    let top4: Vec<(u64, u64)> = [(4, 5), (4, 7), (5, 6), (6, 7)]
+    let bot4: Vec<(u64, u64)> = [(0, 1), (0, 3), (1, 2), (2, 3)]
+    // Closed box: every edge has 2 faces, dihedral 90 >= 2 deg.
+    assert EdgeSelector.select(EdgeSelector.All, m) == all12
+    assert EdgeSelector.select(EdgeSelector.Vertical, m) == vert
+    assert EdgeSelector.select(EdgeSelector.Horizontal, m) == horiz
+    assert EdgeSelector.select(EdgeSelector.TopRim, m) == top4
+    assert EdgeSelector.select(EdgeSelector.BottomRim, m) == bot4
+    assert EdgeSelector.select(EdgeSelector.OuterRim, m) == horiz
+}
+
+test "selector: edge Sharp, Seam, Boundary, OnFaces, Between" {
+    let m: PolyMesh = sel_box(1, 1)
+    let all12: Vec<(u64, u64)> = [(0, 1), (0, 3), (0, 4), (1, 2), (1, 5), (2, 3), (2, 6), (3, 7), (4, 5), (4, 7), (5, 6), (6, 7)]
+    let empty: Vec<(u64, u64)> = []
+    let top4: Vec<(u64, u64)> = [(4, 5), (4, 7), (5, 6), (6, 7)]
+    // All box dihedrals are exactly 90 deg: 35 keeps all, 95 keeps none.
+    assert EdgeSelector.select(EdgeSelector.Sharp { min_deg: 35.0 }, m) == all12
+    assert EdgeSelector.select(EdgeSelector.Sharp { min_deg: 95.0 }, m) == empty
+    // Uniform op_id -> seam_op None -> Seam selects nothing; top op=2 -> top rim.
+    assert EdgeSelector.select(EdgeSelector.Seam, m) == empty
+    let seam_m: PolyMesh = sel_box(2, 1)
+    assert EdgeSelector.select(EdgeSelector.Seam, seam_m) == top4
+    // Closed box has no boundary edges; the flat quad is all boundary.
+    assert EdgeSelector.select(EdgeSelector.Boundary, m) == empty
+    let q: PolyMesh = sel_flat_quad()
+    let qe: Vec<(u64, u64)> = [(0, 1), (0, 3), (1, 2), (2, 3)]
+    assert EdgeSelector.select(EdgeSelector.Boundary, q) == qe
+    let on_top: EdgeSelector = EdgeSelector.OnFaces(FaceSelector.Top)
+    assert EdgeSelector.select(on_top, m) == top4
+    let on_sides: EdgeSelector = EdgeSelector.OnFaces(FaceSelector.Sides)
+    assert EdgeSelector.select(on_sides, m) == all12
+    let bf: EdgeSelector = EdgeSelector.Between(FaceSelector.Top, FaceSelector.Front)
+    let e45: Vec<(u64, u64)> = [(4, 5)]
+    assert EdgeSelector.select(bf, m) == e45
+    let bl: EdgeSelector = EdgeSelector.Between(FaceSelector.Front, FaceSelector.Left)
+    let e04: Vec<(u64, u64)> = [(0, 4)]
+    assert EdgeSelector.select(bl, m) == e04
+    let bt: EdgeSelector = EdgeSelector.Between(FaceSelector.Top, FaceSelector.Bottom)
+    assert EdgeSelector.select(bt, m) == empty
+}
+
+test "selector: edge And/Or/Not and flat-quad eps quirk" {
+    let m: PolyMesh = sel_box(1, 1)
+    let vert: Vec<(u64, u64)> = [(0, 4), (1, 5), (2, 6), (3, 7)]
+    let horiz: Vec<(u64, u64)> = [(0, 1), (0, 3), (1, 2), (2, 3), (4, 5), (4, 7), (5, 6), (6, 7)]
+    let rest8: Vec<(u64, u64)> = [(0, 1), (0, 3), (0, 4), (1, 2), (1, 5), (2, 3), (2, 6), (3, 7)]
+    let av: EdgeSelector = EdgeSelector.And(EdgeSelector.Vertical, EdgeSelector.Sharp { min_deg: 80.0 })
+    assert EdgeSelector.select(av, m) == vert
+    let ot: EdgeSelector = EdgeSelector.Or(EdgeSelector.TopRim, EdgeSelector.BottomRim)
+    assert EdgeSelector.select(ot, m) == horiz
+    let nt: EdgeSelector = EdgeSelector.Not(EdgeSelector.TopRim)
+    assert EdgeSelector.select(nt, m) == rest8
+    // Flat quad: all z at bmin == bmax, eps = 1e-9 > 0 -> TopRim and BottomRim both take all 4.
+    let q: PolyMesh = sel_flat_quad()
+    let qe: Vec<(u64, u64)> = [(0, 1), (0, 3), (1, 2), (2, 3)]
+    let empty: Vec<(u64, u64)> = []
+    assert EdgeSelector.select(EdgeSelector.TopRim, q) == qe
+    assert EdgeSelector.select(EdgeSelector.BottomRim, q) == qe
+    assert EdgeSelector.select(EdgeSelector.All, q) == qe
+    assert EdgeSelector.select(EdgeSelector.Sharp { min_deg: 35.0 }, q) == empty
+    let e: PolyMesh = PolyMesh.new()
+    assert EdgeSelector.select(EdgeSelector.All, e) == empty
+    // Single 2-vert face: both half-edges (0->1 and 1->0) land in bucket u=0 as
+    // (v=1, fi=0) twice, so faces_buf = [0, 0] (len 2) — faithful to sculta's
+    // counting-bucket grouping. Boundary needs len==1 -> none; All/Sharp see a
+    // "pair" of zero normals: dot = 0 < cos(threshold) -> selected.
+    let s: PolyMesh = sel_single_edge()
+    let se: Vec<(u64, u64)> = [(0, 1)]
+    assert EdgeSelector.select(EdgeSelector.All, s) == se
+    assert EdgeSelector.select(EdgeSelector.Boundary, s) == empty
+    assert EdgeSelector.select(EdgeSelector.Sharp { min_deg: 35.0 }, s) == se
+}
+
+// ============================================================================
+// EdgeSelector parse golden fixtures
+// ============================================================================
+
+test "selector: EdgeSelector.parse_simple golden parses" {
+    assert EdgeSelector.parse_simple("all")? == EdgeSelector.All
+    assert EdgeSelector.parse_simple("*")? == EdgeSelector.All
+    assert EdgeSelector.parse_simple("VERTICAL")? == EdgeSelector.Vertical
+    assert EdgeSelector.parse_simple("vert")? == EdgeSelector.Vertical
+    assert EdgeSelector.parse_simple("horiz")? == EdgeSelector.Horizontal
+    assert EdgeSelector.parse_simple("top_rim")? == EdgeSelector.TopRim
+    assert EdgeSelector.parse_simple("TOP")? == EdgeSelector.TopRim
+    assert EdgeSelector.parse_simple("top_edges")? == EdgeSelector.TopRim
+    assert EdgeSelector.parse_simple("bottom_rim")? == EdgeSelector.BottomRim
+    assert EdgeSelector.parse_simple("bot_rim")? == EdgeSelector.BottomRim
+    assert EdgeSelector.parse_simple("rim")? == EdgeSelector.OuterRim
+    assert EdgeSelector.parse_simple("rims")? == EdgeSelector.OuterRim
+    assert EdgeSelector.parse_simple("top_and_bottom")? == EdgeSelector.OuterRim
+    assert EdgeSelector.parse_simple("sharp")? == EdgeSelector.Sharp { min_deg: 35.0 }
+    assert EdgeSelector.parse_simple("sharp:50")? == EdgeSelector.Sharp { min_deg: 50.0 }
+    assert EdgeSelector.parse_simple("dihedral>45")? == EdgeSelector.Sharp { min_deg: 45.0 }
+    assert EdgeSelector.parse_simple("seam")? == EdgeSelector.Seam
+    assert EdgeSelector.parse_simple("cut_rim")? == EdgeSelector.Seam
+    assert EdgeSelector.parse_simple("boolean_seam")? == EdgeSelector.Seam
+    assert EdgeSelector.parse_simple("last_op")? == EdgeSelector.Seam
+    assert EdgeSelector.parse_simple("boundary")? == EdgeSelector.Boundary
+    assert EdgeSelector.parse_simple("between:top,front")? == EdgeSelector.Between(FaceSelector.Top, FaceSelector.Front)
+    assert EdgeSelector.parse_simple("between(top,front)")? == EdgeSelector.Between(FaceSelector.Top, FaceSelector.Front)
+    assert EdgeSelector.parse_simple("on:top")? == EdgeSelector.OnFaces(FaceSelector.Top)
+    assert EdgeSelector.parse_simple("on(sides)")? == EdgeSelector.OnFaces(FaceSelector.Sides)
+    // Edge dispatch lowercases; the inner face selector dispatch lowercases too.
+    assert EdgeSelector.parse_simple("on:TOP")? == EdgeSelector.OnFaces(FaceSelector.Top)
+}
+
+test "selector: EdgeSelector.parse_simple error cases" {
+    let r1: Result<EdgeSelector, SelErr> = try EdgeSelector.parse_simple("bogus")
+    if r1 is .Err(e) {
+        assert e.msg == "unknown edge selector 'bogus' (valid: all, vertical, horizontal, top_rim, bottom_rim, outer_rim, sharp, sharp:<deg>, seam, between:<a>,<b>, on:<face>, boundary)"
+    } else {
+        assert false
+    }
+    // sharp:/between:/on: prefixes are case-SENSITIVE on the original string.
+    let r2: Result<EdgeSelector, SelErr> = try EdgeSelector.parse_simple("SHARP:50")
+    assert r2 is .Err(_)
+    let r3: Result<EdgeSelector, SelErr> = try EdgeSelector.parse_simple("sharp:abc")
+    assert r3 is .Err(_)
+    let r4: Result<EdgeSelector, SelErr> = try EdgeSelector.parse_simple("between:top")
+    if r4 is .Err(e) {
+        assert e.msg == "between selector requires two face selectors 'between:a,b', got 'between:top'"
+    } else {
+        assert false
+    }
+    let r5: Result<EdgeSelector, SelErr> = try EdgeSelector.parse_simple("between(top)")
+    if r5 is .Err(e) {
+        assert e.msg == "between selector requires two face selectors 'between(a,b)', got 'between(top)'"
+    } else {
+        assert false
+    }
+    // Face-parse errors propagate through on:/between:.
+    let r6: Result<EdgeSelector, SelErr> = try EdgeSelector.parse_simple("on:slope(1,2,3)")
+    assert r6 is .Err(_)
+    let r7: Result<EdgeSelector, SelErr> = try EdgeSelector.parse_simple("")
+    assert r7 is .Err(_)
+}

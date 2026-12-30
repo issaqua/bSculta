@@ -1,0 +1,403 @@
+/// WP-02 acceptance: ports of sculta invariants.rs `#[cfg(test)]` fixtures plus
+/// BH-GEOM-04/BH-GEOM-05 golden fixtures. Goldens computed from sculta's own
+/// format strings with exact-double ties-to-even rounding (Rust `{:.nf}` parity).
+/// Sphere-based sculta tests use box/cylinder/triangulated fixtures instead
+/// (primitives.rs is not ported yet — WP-03+). The lint-layer test surface is
+/// WP-07 (deferred). `tag_counts_merge_shared...` is a mesh.tag_histogram test,
+/// left to mesh_tests (already green).
+/// Stamp: worker@task/t_d5b1e45e/invariants
+namespace bsculpta
+
+priv fn offset_verts(fv: Vec<u64>, offset: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new();
+    for k in 0..fv.len() {
+        out.push(fv[k] + offset);
+    }
+    return out;
+}
+
+/// Pinch mapping (sculta check_manifold_closure fixture): b2's vertex 0 maps to
+/// the shared pinch vertex 0; vertex i>0 lands at `off + i - 1` (vertex 0 was
+/// never pushed, so the shifted block starts one lower).
+priv fn pinch_verts(fv: Vec<u64>, off: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new();
+    for k in 0..fv.len() {
+        out.push(if fv[k] == 0 { 0 } else { off + fv[k] - 1 });
+    }
+    return out;
+}
+
+// ============================================================================
+// BH-GEOM-05: summary_line goldens
+// ============================================================================
+
+test "invariants: summary_line golden for unit box (BH-GEOM-05)" {
+    let b: PolyMesh = make_box(1.0, 1.0, 1.0, 1);
+    let inv: MeshInvariants = MeshInvariants.compute(b);
+    assert inv.verts == 8
+    assert inv.faces == 6
+    assert inv.edges == 12
+    assert inv.watertight && inv.consistent_winding
+    assert inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+    assert inv.genus == 0
+    assert (inv.volume - 1.0).abs() < 1e-12
+    let line: str = inv.summary_line("unit")
+    assert line == "- unit: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=1.000 bbox=[-0.50,-0.50,-0.50]..[0.50,0.50,0.50] size=[1.00,1.00,1.00]\n  tags: back(1) bottom(1) front(1) left(1) right(1) top(1)"
+}
+
+test "invariants: summary_line golden cylinder + DisplayVolume overrides (BH-GEOM-05)" {
+    let cyl: PolyMesh = make_cylinder(3.0, 8.0, 24, 1);
+    let inv: MeshInvariants = MeshInvariants.compute(cyl);
+    assert inv.summary_line("peg_0") == "- peg_0: V=48 F=26 WT=ok NM=0 B=0 g=0 vol=223.620 bbox=[-3.00,-3.00,-4.00]..[3.00,3.00,4.00] size=[6.00,6.00,8.00]\n  tags: bottom(1) side(24) top(1)"
+    // Bad flags, negative genus, edge volumes (0, -0.0, tiny < 1e-3, < 1e-2, half-tie,
+    // large) and >8 tags — sculta's override list, golden strings from sculta's format.
+    let vols: Vec<f64> = Vec.new();
+    vols.push(0.0f64);
+    vols.push(-0.0);
+    vols.push(1.23e-5);
+    vols.push(0.00456);
+    vols.push(0.01);
+    vols.push(1.5705);
+    vols.push(1.571);
+    vols.push(999999.999);
+    vols.push(2.5e7);
+    let goldens: Vec<str> = Vec.new();
+    goldens.push("- part: V=48 F=26 WT=BAD NM=0 B=0 CW=BAD g=-1 vol=0.000 bbox=[-0.00,-12.35,0.01]..[1234.56,100000000.00,9.99] size=[6.00,6.00,8.00]\n  tags: t00(1) t01(12) t02(23)");
+    goldens.push("- part: V=48 F=26 WT=BAD NM=0 B=0 NMV=2 g=1 vol=-0.000 bbox=[-0.00,-12.35,0.01]..[1234.56,100000000.00,9.99] size=[6.00,6.00,8.00]\n  tags: t00(1) t01(12) t02(23) t03(34)");
+    goldens.push("- part: V=48 F=26 WT=ok NM=0 B=0 g=2 vol=1.23e-5 bbox=[-0.00,-12.35,0.01]..[1234.56,100000000.00,9.99] size=[6.00,6.00,8.00]\n  tags: t00(1) t01(12) t02(23) t03(34) t04(45)");
+    goldens.push("- part: V=48 F=26 WT=BAD NM=0 B=0 NMV=2 CW=BAD NaN=1 g=3 vol=0.00456 bbox=[-0.00,-12.35,0.01]..[1234.56,100000000.00,9.99] size=[6.00,6.00,8.00]\n  tags: t00(1) t01(12) t02(23) t03(34) t04(45) t05(56)");
+    goldens.push("- part: V=48 F=26 WT=ok NM=0 B=0 g=4 vol=0.010 bbox=[-0.00,-12.35,0.01]..[1234.56,100000000.00,9.99] size=[6.00,6.00,8.00]\n  tags: t00(1) t01(12) t02(23) t03(34) t04(45) t05(56) t06(67)");
+    goldens.push("- part: V=48 F=26 WT=BAD NM=0 B=0 NMV=2 g=5 vol=1.571 bbox=[-0.00,-12.35,0.01]..[1234.56,100000000.00,9.99] size=[6.00,6.00,8.00]\n  tags: t00(1) t01(12) t02(23) t03(34) t04(45) t05(56) t06(67) t07(78)");
+    goldens.push("- part: V=48 F=26 WT=BAD NM=0 B=0 CW=BAD g=6 vol=1.571 bbox=[-0.00,-12.35,0.01]..[1234.56,100000000.00,9.99] size=[6.00,6.00,8.00]\n  tags: t00(1) t01(12) t02(23) t03(34) t04(45) t05(56) t06(67) t07(78)");
+    goldens.push("- part: V=48 F=26 WT=BAD NM=0 B=0 NMV=2 NaN=1 g=7 vol=999999.999 bbox=[-0.00,-12.35,0.01]..[1234.56,100000000.00,9.99] size=[6.00,6.00,8.00]\n  tags: t00(1) t01(12) t02(23) t03(34) t04(45) t05(56) t06(67) t07(78)");
+    goldens.push("- part: V=48 F=26 WT=ok NM=0 B=0 g=8 vol=25000000.000 bbox=[-0.00,-12.35,0.01]..[1234.56,100000000.00,9.99] size=[6.00,6.00,8.00]\n  tags: t00(1) t01(12) t02(23) t03(34) t04(45) t05(56) t06(67) t07(78)");
+    let n_cases: u64 = 9;
+    for idx in 0..n_cases {
+        let o: MeshInvariants = inv.clone();
+        o.watertight = idx % 2 == 0;
+        o.consistent_winding = idx % 3 != 0;
+        o.non_manifold_verts = if idx % 2 == 1 { 2 } else { 0 };
+        o.nan_verts = if idx % 4 == 3 { 1 } else { 0 };
+        o.genus = if idx == 0 { -1 } else { idx.to_i64() };
+        o.volume = vols[idx];
+        o.bbox_min = [-0.0f64, -12.345, 0.005];
+        o.bbox_max = [1234.56f64, 1e8, 9.995];
+        o.tags = Vec.new();
+        for t in 0..(idx + 3) {
+            let name: str = "t";
+            if t < 10 {
+                name.push("0");
+            }
+            std.text.push_u64(mut name, t);
+            o.tags.push((name, t * 11 + 1));
+        }
+        assert o.summary_line("part") == goldens[idx]
+    }
+}
+
+// ============================================================================
+// BH-GEOM-04: strict validation rejects broken meshes
+// ============================================================================
+
+test "invariants: strict validation rejects broken meshes (BH-GEOM-04)" {
+    // non-watertight: open box (one face removed) -> B=4 reason string
+    let open: PolyMesh = make_box(2.0, 1.0, 0.5, 1);
+    let dropped: Face = open.faces.pop()?;
+    assert dropped.verts.len() == 4
+    let inv_open: MeshInvariants = MeshInvariants.compute(open);
+    assert !inv_open.watertight && inv_open.boundary_edges == 4 && inv_open.non_manifold_edges == 0
+    assert !MeshInvariants.is_valid_solid(inv_open)
+    assert inv_open.summary_line("open") == "- open: V=8 F=5 WT=BAD NM=0 B=4 g=0 vol=0.833 bbox=[-1.00,-0.50,-0.25]..[1.00,0.50,0.25] size=[2.00,1.00,0.50]\n  tags: back(1) bottom(1) front(1) left(1) top(1)"
+
+    // NM>0: duplicate face -> NM=4, CW=BAD
+    let dup: PolyMesh = make_box(2.0, 1.0, 0.5, 1);
+    let f0: Face = dup.faces[0].clone();
+    dup.faces.push(f0);
+    let inv_dup: MeshInvariants = MeshInvariants.compute(dup);
+    assert !inv_dup.watertight && inv_dup.non_manifold_edges == 4 && inv_dup.boundary_edges == 0
+    assert !inv_dup.consistent_winding
+    assert !MeshInvariants.is_valid_solid(inv_dup)
+    assert inv_dup.summary_line("dup") == "- dup: V=8 F=7 WT=BAD NM=4 B=0 CW=BAD g=0 vol=1.167 bbox=[-1.00,-0.50,-0.25]..[1.00,0.50,0.25] size=[2.00,1.00,0.50]\n  tags: back(1) bottom(1) front(1) left(1) right(1) top(2)"
+
+    // NaN vertex -> NaN=1 reason segment, rejected
+    let nanm: PolyMesh = make_box(2.0, 1.0, 0.5, 1);
+    let nv0: Vec3 = nanm.verts[0];
+    nanm.verts[0] = Vec3.new(std.f64.NAN, nv0.y, nv0.z);
+    let inv_nan: MeshInvariants = MeshInvariants.compute(nanm);
+    assert inv_nan.nan_verts == 1 && !inv_nan.watertight
+    assert !MeshInvariants.is_valid_solid(inv_nan)
+    let nan_line: str = inv_nan.summary_line("nan")
+    assert nan_line.len() > 0
+
+    // self-intersecting (pinched vertex: two boxes sharing one vertex) -> NMV=1
+    let pinch: PolyMesh = make_box(2.0, 1.0, 0.5, 1);
+    let b2: PolyMesh = make_box_raw(2.0, 1.0, 0.5, 2);
+    let off: u64 = pinch.verts.len();
+    for i in 1..b2.verts.len() {
+        let v: Vec3 = b2.verts[i];
+        pinch.verts.push(v.add(Vec3.new(2.0, 1.0, 0.5)));
+    }
+    for fi in 0..b2.faces.len() {
+        let fv: Vec<u64> = b2.faces[fi].verts;
+        pinch.faces.push(Face.new(pinch_verts(fv, off), 0, 2));
+    }
+    let inv_pinch: MeshInvariants = MeshInvariants.compute(pinch);
+    assert inv_pinch.non_manifold_verts == 1 && !inv_pinch.watertight
+    assert inv_pinch.boundary_edges == 0 && inv_pinch.non_manifold_edges == 0
+    assert !MeshInvariants.is_valid_solid(inv_pinch)
+}
+
+test "invariants: negligible volume + empty mesh (BH-GEOM-04)" {
+    let empty: PolyMesh = PolyMesh.new();
+    let inv_e: MeshInvariants = MeshInvariants.compute(empty);
+    assert inv_e.verts == 0 && inv_e.faces == 0 && !inv_e.watertight
+    assert MeshInvariants.has_negligible_volume(inv_e)
+    assert !MeshInvariants.is_valid_solid(inv_e)
+    assert inv_e.summary_line("empty") == "- empty: V=0 F=0 WT=BAD NM=0 B=0 g=0 vol=0.000 bbox=[0.00,0.00,0.00]..[0.00,0.00,0.00] size=[0.00,0.00,0.00]"
+
+    // scale-relative: a 100x100x0.01 sheet is NOT negligible (sculta fixture)
+    let sheet: PolyMesh = make_box(100.0, 100.0, 0.01, 2);
+    let inv_s: MeshInvariants = MeshInvariants.compute(sheet);
+    assert inv_s.watertight
+    assert !MeshInvariants.has_negligible_volume(inv_s)
+    let ref_c: f64 = inv_s.signed_volume / (inv_s.surface_area * inv_s.surface_area.sqrt());
+    assert (MeshInvariants.compactness(inv_s) - ref_c).abs() <= ref_c.abs() * 1e-14 + 1e-15
+
+    // a 10x10x1e-8 sliver IS negligible -> rejected as invalid solid
+    let sliver: PolyMesh = make_box(10.0, 10.0, 1e-8, 3);
+    let inv_v: MeshInvariants = MeshInvariants.compute(sliver);
+    assert inv_v.watertight && MeshInvariants.has_negligible_volume(inv_v)
+    assert MeshInvariants.compactness(inv_v) < MIN_COMPACTNESS
+    assert !MeshInvariants.is_valid_solid(inv_v)
+}
+
+test "invariants: inverted shell rejected + winding auto-flip (BH-GEOM-04)" {
+    let inv_box: PolyMesh = make_box(2.0, 3.0, 4.0, 1);
+    for i in 0..inv_box.faces.len() {
+        let f: Face = inv_box.faces[i].clone();
+        f.verts.reverse();
+        inv_box.faces[i] = f;
+    }
+    let inv: MeshInvariants = MeshInvariants.compute(inv_box);
+    // B=0 and vol<0: watertight but inverted -> negative compactness -> invalid solid
+    assert inv.boundary_edges == 0 && inv.signed_volume < 0.0
+    assert inv.watertight && inv.consistent_winding
+    assert !MeshInvariants.is_valid_solid(inv)
+    assert MeshInvariants.has_negligible_volume(inv)
+    let (flipped, fixed): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut inv_box);
+    assert flipped
+    let inv2: MeshInvariants = MeshInvariants.compute(fixed);
+    assert inv2.signed_volume > 0.0 && MeshInvariants.is_valid_solid(inv2)
+    assert inv2.watertight && inv2.boundary_edges == 0
+}
+
+test "invariants: overlapping shells — pinch rejected, components counted (BH-GEOM-04)" {
+    // Two boxes joined at a single vertex: non-manifold vertex -> rejected.
+    let joined: PolyMesh = make_box(2.0, 2.0, 2.0, 1);
+    let b2: PolyMesh = make_box_raw(2.0, 2.0, 2.0, 2);
+    let off: u64 = joined.verts.len();
+    for i in 1..b2.verts.len() {
+        let v: Vec3 = b2.verts[i];
+        joined.verts.push(v.add(Vec3.new(2.0, 2.0, 2.0)));
+    }
+    for fi in 0..b2.faces.len() {
+        let fv: Vec<u64> = b2.faces[fi].verts;
+        joined.faces.push(Face.new(pinch_verts(fv, off), 0, 2));
+    }
+    let inv_j: MeshInvariants = MeshInvariants.compute(joined);
+    assert inv_j.non_manifold_verts == 1 && !inv_j.watertight && !MeshInvariants.is_valid_solid(inv_j)
+
+    // Two disjoint closed shells: 2 components, watertight, valid solid.
+    let two: PolyMesh = make_box(1.0, 1.0, 1.0, 3);
+    let second: PolyMesh = make_box(1.0, 1.0, 1.0, 4);
+    second = PolyMesh.translate(mut second, Vec3.new(5.0, 0.0, 0.0));
+    two = PolyMesh.append_mesh(mut two, second);
+    let inv2: MeshInvariants = MeshInvariants.compute(two);
+    assert inv2.components == 2 && inv2.watertight && MeshInvariants.is_valid_solid(inv2)
+
+    // Interpenetrating shells stay topologically watertight in sculta's invariants
+    // (geometric-overlap rejection lives in the WP-07 lint layer — deferred).
+    let over: PolyMesh = make_box(1.0, 1.0, 1.0, 5);
+    let o2: PolyMesh = make_box(1.0, 1.0, 1.0, 6);
+    o2 = PolyMesh.translate(mut o2, Vec3.new(0.5, 0.0, 0.0));
+    over = PolyMesh.append_mesh(mut over, o2);
+    let inv_o: MeshInvariants = MeshInvariants.compute(over);
+    assert inv_o.components == 2 && inv_o.watertight
+}
+
+// ============================================================================
+// sculta #[cfg(test)] fixtures
+// ============================================================================
+
+test "invariants: check_manifold_closure matches compute (sculta fixture)" {
+    let cases: Vec<PolyMesh> = Vec.new();
+    cases.push(PolyMesh.new());
+    let b: PolyMesh = make_box(2.0, 1.0, 0.5, 1);
+    cases.push(b.clone());
+    let b_cert: PolyMesh = PolyMesh.add_certificates(b, false, true);
+    cases.push(b_cert);
+    let open: PolyMesh = b.clone();
+    let dropped: Face = open.faces.pop()?;
+    assert dropped.verts.len() == 4
+    cases.push(open);
+    let nm: PolyMesh = b.clone();
+    let f0: Face = nm.faces[0].clone();
+    nm.faces.push(f0);
+    cases.push(nm);
+    let nan_m: PolyMesh = b.clone();
+    let nv0: Vec3 = nan_m.verts[0];
+    nan_m.verts[0] = Vec3.new(std.f64.NAN, nv0.y, nv0.z);
+    cases.push(nan_m);
+    let pinch: PolyMesh = b.clone();
+    let b2: PolyMesh = make_box(2.0, 1.0, 0.5, 2);
+    let off: u64 = pinch.verts.len();
+    for i in 1..b2.verts.len() {
+        let v: Vec3 = b2.verts[i];
+        pinch.verts.push(v.add(Vec3.new(2.0, 1.0, 0.5)));
+    }
+    for fi in 0..b2.faces.len() {
+        let fv: Vec<u64> = b2.faces[fi].verts;
+        pinch.faces.push(Face.new(pinch_verts(fv, off), 0, 2));
+    }
+    cases.push(pinch);
+    for ci in 0..cases.len() {
+        let full: MeshInvariants = MeshInvariants.compute(cases[ci].clone());
+        let got: (bool, u64, u64) = MeshInvariants.check_manifold_closure(cases[ci]);
+        assert got.0 == full.watertight && got.1 == full.boundary_edges && got.2 == full.non_manifold_edges
+    }
+    // Intra-face self-pair face must report non-manifold (sculta fixture).
+    let self_pair: PolyMesh = make_box(2.0, 1.0, 0.5, 3);
+    let sv: Vec<u64> = Vec.new();
+    sv.push(0);
+    sv.push(1);
+    sv.push(2);
+    sv.push(1);
+    sv.push(0);
+    sv.push(3);
+    self_pair.faces.push(Face.new(sv, 0, 3));
+    let full_sp: MeshInvariants = MeshInvariants.compute(self_pair);
+    let got_sp: (bool, u64, u64) = MeshInvariants.check_manifold_closure(self_pair);
+    assert got_sp.0 == full_sp.watertight && got_sp.1 == full_sp.boundary_edges && got_sp.2 == full_sp.non_manifold_edges
+    assert !full_sp.watertight && full_sp.non_manifold_edges > 0
+}
+
+test "invariants: components ignore unused vertices, merge late connections (sculta fixture)" {
+    let mesh: PolyMesh = PolyMesh.new();
+    mesh.verts.push(V3_ZERO);
+    let n_rounds: u64 = 3;
+    for count in 0..n_rounds {
+        if count > 0 {
+            let cube: PolyMesh = make_box(1.0, 1.0, 1.0, 1);
+            let offset: u64 = mesh.verts.len();
+            for vi in 0..cube.verts.len() {
+                let v: Vec3 = cube.verts[vi];
+                mesh.verts.push(v.add(Vec3.new(3.0 * count.to_f64(), 0.0, 0.0)));
+            }
+            for fi in 0..cube.faces.len() {
+                let fv: Vec<u64> = cube.faces[fi].verts;
+                if count == 1 {
+                    mesh.faces.push(Face.new(offset_verts(fv, offset), 0, 0));
+                } else {
+                    let t1: Vec<u64> = Vec.new();
+                    t1.push(fv[0] + offset);
+                    t1.push(fv[1] + offset);
+                    t1.push(fv[2] + offset);
+                    let t2: Vec<u64> = Vec.new();
+                    t2.push(fv[0] + offset);
+                    t2.push(fv[2] + offset);
+                    t2.push(fv[3] + offset);
+                    mesh.faces.push(Face.new(t1, 0, 0));
+                    mesh.faces.push(Face.new(t2, 0, 0));
+                }
+            }
+        }
+        let inv: MeshInvariants = MeshInvariants.compute(mesh.clone());
+        assert inv.components == count
+    }
+}
+
+test "invariants: repeated triangle index forces full validation (sculta fixture)" {
+    let tri_cases: Vec<[u64; 3]> = Vec.new();
+    tri_cases.push([0, 0, 1]);
+    tri_cases.push([0, 1, 1]);
+    tri_cases.push([0, 1, 0]);
+    for indices in tri_cases {
+        let mesh: PolyMesh = make_box(1.0, 1.0, 1.0, 1);
+        let vs: Vec<u64> = Vec.new();
+        vs.push(indices[0]);
+        vs.push(indices[1]);
+        vs.push(indices[2]);
+        mesh.faces.push(Face.new(vs, 0, 0));
+        let inv_k: MeshInvariants = MeshInvariants.compute_known(mesh, true);
+        assert !inv_k.watertight
+        let inv: MeshInvariants = MeshInvariants.compute(mesh);
+        assert !inv.watertight
+        assert inv.non_manifold_edges == 1
+    }
+}
+
+test "invariants: planar ngon volume matches blueprint and analytic (sculta fixture)" {
+    let cyl: PolyMesh = make_cylinder(2.0, 5.0, 24, 1);
+    cyl = PolyMesh.rotate_deg(mut cyl, 17.0, -29.0, 41.0);
+    cyl = PolyMesh.translate(mut cyl, Vec3.new(10.0, -4.0, 3.0));
+    let inv: MeshInvariants = MeshInvariants.compute(cyl);
+    let bp: BlueprintMeshData = MeshInvariants.compute_for_blueprint(cyl, std.f64.cos(22.0 * (std.f64.PI / 180.0)));
+    assert inv.volume == bp.volume
+    assert inv.components == 1
+    assert inv.watertight
+    let expected_polygon_vol: f64 = 0.5 * 24.0 * 4.0 * std.f64.sin(2.0 * std.f64.PI / 24.0) * 5.0;
+    assert (inv.volume - expected_polygon_vol).abs() < 1e-9
+    assert bp.watertight && bp.genus == 0
+    assert bp.face_normals.len() == 26
+    assert bp.feature_edges.len() == 48
+    assert bp.smooth_edges.len() == 24
+}
+
+test "invariants: signed DisplayVolume + compactness match reference (sculta fixture)" {
+    let vals: Vec<f64> = Vec.new();
+    vals.push(0.0f64);
+    vals.push(-0.0);
+    vals.push(1e-6);
+    vals.push(-1e-6);
+    vals.push(0.00456);
+    vals.push(-0.00456);
+    vals.push(0.01);
+    vals.push(-0.01);
+    vals.push(1.5705);
+    vals.push(-1.5705);
+    vals.push(12.345);
+    vals.push(-12.345);
+    vals.push(999999.999);
+    vals.push(-999999.999);
+    vals.push(2.5e7);
+    vals.push(-2.5e7);
+    let goldens: Vec<str> = Vec.new();
+    goldens.push("+0.000");
+    goldens.push("-0.000");
+    goldens.push("+1.00e-6");
+    goldens.push("-1.00e-6");
+    goldens.push("+0.00456");
+    goldens.push("-0.00456");
+    goldens.push("+0.010");
+    goldens.push("-0.010");
+    goldens.push("+1.571");
+    goldens.push("-1.571");
+    goldens.push("+12.345");
+    goldens.push("-12.345");
+    goldens.push("+999999.999");
+    goldens.push("-999999.999");
+    goldens.push("+25000000.000");
+    goldens.push("-25000000.000");
+    let n_vals: u64 = 16;
+    for i in 0..n_vals {
+        let fast: str = "";
+        push_display_volume_signed(mut fast, vals[i]);
+        assert fast == goldens[i]
+    }
+    for mesh in [make_box(2.0, 3.0, 4.0, 1), make_box(100.0, 100.0, 0.01, 2), PolyMesh.triangulated(make_box(1.0, 1.0, 1.0, 3))] {
+        let inv: MeshInvariants = MeshInvariants.compute(mesh);
+        let ref_c: f64 = inv.signed_volume / (inv.surface_area * inv.surface_area.sqrt());
+        assert (MeshInvariants.compactness(inv) - ref_c).abs() <= ref_c.abs() * 1e-14 + 1e-15
+        assert !MeshInvariants.has_negligible_volume(inv)
+    }
+}
