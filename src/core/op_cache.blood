@@ -1,0 +1,1127 @@
+/// Stamp: worker@task/t_d5b1e45e/op_cache
+///
+/// op_cache.blood — port of sculta-core `op_cache.rs` @ 36d0cfe (661 lines), WP-02 scope:
+/// content keys (OpKeyBuilder/OpKey), op-id rank translation (StoredOp/Replay), stored
+/// ops with heap budgeting, LRU op cache, bounded part-findings map, part_key.
+///
+/// Depends on: crate::mesh (PolyMesh/Face/Tag/Pivot/Material/Texture/MeshRenderMeta/
+/// DecalAnchor/SmoothSpan/TangentMode/Cert128/GeomHasher), crate::analytic
+/// (AnalyticSurface/SurfaceRef), crate::math (Vec3), crate::invariants (MeshInvariants),
+/// src/scene (SceneOpResult/SceneOverlapCheck — scene.blood owns those shapes; nothing
+/// here redefines them).
+///
+/// Deviations recorded (port report):
+///  - fasthash u128 content keys -> mesh.blood GeomHasher (faithful port of sculta's
+///    GeomHasher lanes/constants/finish) -> Cert128 { upper, lower }; cache maps are
+///    std.Map keyed by the deterministic hex string of the Cert128 (OpKey.key_str).
+///    Observable contract is hit/miss semantics + stored-op content, not hash values
+///    (recorded analysis decision); mesh content keys are bit-identical to sculta's
+///    u128 halves because the hasher itself is sculta's.
+///  - Rust `Debug` text feeds (key.debug(pivot/render_meta/intents/materials) and the
+///    part_key argument tuple) -> explicit injective word encodings (op_cache_debug_*);
+///    no Debug trait in blood. Deterministic and value-distinguishing; the byte streams
+///    (hence those hash values) differ from sculta's Debug text.
+///  - PolyMesh.describe_content / heap_estimate stay loud TODO(WP-06) stubs in mesh.blood
+///    (mesh.blood is not editable here); the ported logic lives in op_cache_describe_mesh
+///    / op_cache_heap_estimate for the owner to rewire. heap_estimate: Rust size_of_val
+///    -> documented fixed byte constants (budget arithmetic only).
+///  - Arc<StoredOp> sharing -> owned clones (no Arc in blood); OpCache.op returns a clone.
+///  - Generic BoundedMap<K, V> -> concrete get_part/put_part on OpCache.parts (same
+///    replace-in-place / clear-at-limit semantics). `contacts: BoundedMap<ContactKey,
+///    (ContactKind, f64)>` field OMITTED: spatial.ContactKind is WP-07 and nothing in
+///    op_cache.rs reads or writes it (loud op_cache_contacts_put stub + report).
+///  - PartFindings.checks: Arc<PartChecks> -> flattened Option fields mirroring
+///    scene.blood SceneCachedPart (overlap/self_ix/sealed_cavities/bad_edges); PartChecks'
+///    lazy `features` (WP-07) and `mesh_certs` fields are not carried (scene.blood exposes
+///    neither on its flattened shape).
+///  - u32 ids kept as u32 (mesh.blood Face.op_id is u32); usize -> u64; u128 -> Cert128;
+///    checked_sub/checked_add -> explicit range guards returning .None (same miss semantics).
+///  - Blood values move: getters that sculta wrote as &self (is_usable, accepts, size,
+///    replay, key_str, get_part) take their receiver by value — callers clone to keep it.
+///  - Scene-side glue (enable_op_cache/op_key/cached_op/store_op/fresh_with_same_cache/
+///    lock_op_cache/part_*_for_arc) stays in scene.blood as TODO(WP-02-opcache) stubs;
+///    this module is the pure cache surface they will call (Scene has no cache field).
+/// Stamp: worker@task/t_d5b1e45e/op_cache
+namespace bsculpta
+
+// ============================================================================
+// Errors and constants
+// ============================================================================
+
+/// Loud-failure error channel for op-cache entry points whose dependencies are unported
+/// (mirrors mesh.blood MeshErr shape).
+pub struct OpCacheErr {
+    pub msg: str,
+}
+
+/// An input with more distinct operation ids than this is not worth keying (sculta 512).
+pub const OP_CACHE_MAX_DISTINCT_IDS: u64 = 512;
+
+/// Validated-parts cap for the bounded parts map (sculta MAX_PARTS).
+pub const OP_CACHE_MAX_PARTS: u64 = 256;
+
+/// Pairwise-contacts cap (sculta MAX_CONTACTS). The contacts map itself is omitted until
+/// spatial.ContactKind lands (WP-07); the constant is kept so the wiring has its cap.
+pub const OP_CACHE_MAX_CONTACTS: u64 = 4096;
+
+/// u32::MAX sentinel counter for part keys (sculta `finish(u32::MAX)`).
+pub const OP_CACHE_PART_KEY_COUNTER: u32 = 4294967295;
+
+/// Largest u32 (checked-add guard for replay counters).
+pub const OP_CACHE_U32_MAX: u64 = 4294967295;
+
+/// Marks a face whose tags equal those of the face before it (sculta SAME_TAGS).
+pub const OP_CACHE_SAME_TAGS: u64 = 4294967295;
+
+// heap_estimate byte constants (Rust size_of_val stand-ins; documented deviation):
+// Vec3 = 24, Face struct header ~128, AnalyticSurface ~96, Material ~192, uv pair 8,
+// color quad 16, StoredOp struct ~64. Only budget arithmetic depends on these.
+pub const OP_CACHE_BYTES_VERT: u64 = 24;
+pub const OP_CACHE_BYTES_FACE: u64 = 128;
+pub const OP_CACHE_BYTES_SURFACE: u64 = 96;
+pub const OP_CACHE_BYTES_MATERIAL: u64 = 192;
+pub const OP_CACHE_BYTES_UV: u64 = 8;
+pub const OP_CACHE_BYTES_COLOR: u64 = 16;
+pub const OP_CACHE_BYTES_STORED_OP: u64 = 64;
+
+// ============================================================================
+// Small helpers
+// ============================================================================
+
+/// fasthash `le_words` parity: 8 little-endian bytes at `start`, zero-filled past the end.
+priv fn op_cache_le_word(bytes: [u8], start: u64) -> u64 {
+    let out: u64 = 0;
+    let j: u64 = 0;
+    while j < 8 && start + j < bytes.len() {
+        out = out | (bytes[start + j].to_u64() << (8 * j));
+        j += 1;
+    }
+    return out;
+}
+
+/// Vec<u8> variant (texture data; no Vec<u8> -> [u8] slice conversion assumed).
+priv fn op_cache_le_word_v(bytes: Vec<u8>, start: u64) -> u64 {
+    let out: u64 = 0;
+    let j: u64 = 0;
+    while j < 8 && start + j < bytes.len() {
+        out = out | (bytes[start + j].to_u64() << (8 * j));
+        j += 1;
+    }
+    return out;
+}
+
+priv fn op_cache_hex_digit(nib: u64) -> u8 {
+    if nib < 10 {
+        return (48 + nib).to_u8();
+    }
+    return (87 + nib).to_u8();
+}
+
+/// 16-digit lowercase hex of a u64 (deterministic std.Map key material).
+priv fn op_cache_hex64(x: u64) -> str {
+    let out: str = "";
+    let i: u64 = 0;
+    while i < 16 {
+        let nib: u64 = (x >> (60 - 4 * i)) & 15;
+        std.text.push_byte(mut out, op_cache_hex_digit(nib));
+        i += 1;
+    }
+    return out;
+}
+
+/// Element-wise Vec<Tag> equality (Tag has std.Eq).
+priv fn op_cache_tags_eq(a: Vec<Tag>, b: Vec<Tag>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let i: u64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// SceneOverlapCheck -> injective word (None handled by the caller's presence word).
+priv fn op_cache_overlap_word(o: SceneOverlapCheck) -> u64 {
+    return match o {
+        SceneOverlapCheck.Clear => 1,
+        SceneOverlapCheck.Overlap => 2,
+        SceneOverlapCheck.Unverified => 3,
+    };
+}
+
+priv fn op_cache_overlap_dec(w: u64) -> Option<SceneOverlapCheck> {
+    if w == 1 {
+        return .Some(SceneOverlapCheck.Clear);
+    }
+    if w == 2 {
+        return .Some(SceneOverlapCheck.Overlap);
+    }
+    if w == 3 {
+        return .Some(SceneOverlapCheck.Unverified);
+    }
+    return .None;
+}
+
+priv fn op_cache_f32_word(x: f32) -> u64 {
+    return x.to_bits().to_u64();
+}
+
+// ============================================================================
+// OpKeyBuilder — collects everything a result depends on (sculta op_cache.rs 38-199)
+// ============================================================================
+
+/// Collects everything that the result of an operation depends on. Feed inputs in a
+/// fixed order; anything that cannot be described calls reject, after which no key
+/// comes out and the operation simply runs.
+pub struct OpKeyBuilder {
+    pub hash: GeomHasher,
+    pub ids: Vec<u32>,
+    pub slot_of: Map<u32, u32>,
+    /// Neighbouring faces mostly share an id, which saves the lookup.
+    pub last: Option<(u32, u32)>,
+    pub rejected: bool,
+}
+
+pub fn OpKeyBuilder.new() -> OpKeyBuilder {
+    return OpKeyBuilder {
+        hash: GeomHasher.new(),
+        ids: Vec.new(),
+        slot_of: Map.new(),
+        last: .None,
+        rejected: false,
+    };
+}
+
+/// Add one 64-bit word.
+pub fn OpKeyBuilder.word(mut b: OpKeyBuilder, x: u64) {
+    let hh: GeomHasher = b.hash;
+    b.hash = GeomHasher.word(mut hh, x);
+}
+
+/// Add a string together with its length (fasthash le_words parity).
+pub fn OpKeyBuilder.text(mut b: OpKeyBuilder, s: str) {
+    let sb: [u8] = s;
+    OpKeyBuilder.word(mut b, sb.len());
+    let i: u64 = 0;
+    while i < sb.len() {
+        OpKeyBuilder.word(mut b, op_cache_le_word(sb, i));
+        i += 8;
+    }
+}
+
+/// Exact bits of a float.
+pub fn OpKeyBuilder.float(mut b: OpKeyBuilder, x: f64) {
+    OpKeyBuilder.word(mut b, x.to_bits());
+}
+
+pub fn OpKeyBuilder.opt_float(mut b: OpKeyBuilder, x: Option<f64>) {
+    OpKeyBuilder.word(mut b, if x is .Some(_) { 1u64 } else { 0u64 });
+    OpKeyBuilder.float(mut b, x.unwrap_or(0.0));
+}
+
+/// Option<u128> parity: presence word, then low half, then high half (sculta opt_u128
+/// word order: `x as u64` = Cert128.lower, `x >> 64` = Cert128.upper).
+pub fn OpKeyBuilder.opt_cert(mut b: OpKeyBuilder, x: Option<Cert128>) {
+    OpKeyBuilder.word(mut b, if x is .Some(_) { 1u64 } else { 0u64 });
+    let lo: u64 = 0;
+    let hi: u64 = 0;
+    if x is .Some(c) {
+        let cc: Cert128 = c;
+        lo = cc.lower;
+        hi = cc.upper;
+    }
+    OpKeyBuilder.word(mut b, lo);
+    OpKeyBuilder.word(mut b, hi);
+}
+
+pub fn OpKeyBuilder.point(mut b: OpKeyBuilder, p: Vec3) {
+    let hh: GeomHasher = b.hash;
+    b.hash = GeomHasher.words3(mut hh, p.x.to_bits(), p.y.to_bits(), p.z.to_bits());
+}
+
+/// Position of `id` in order of first appearance across all inputs so far.
+pub fn OpKeyBuilder.op_slot(mut b: OpKeyBuilder, id: u32) -> u32 {
+    let last: Option<(u32, u32)> = b.last.clone();
+    if last is .Some(p) {
+        if p.0 == id {
+            return p.1;
+        }
+    }
+    return OpKeyBuilder.find_slot(mut b, id);
+}
+
+priv fn OpKeyBuilder.find_slot(mut b: OpKeyBuilder, id: u32) -> u32 {
+    let next: u32 = b.ids.len().to_u32();
+    let existing: Option<u32> = std.Map.lookup(b.slot_of, id);
+    let slot: u32 = 0;
+    if existing is .Some(x) {
+        slot = x;
+    } else {
+        std.Map.insert(mut b.slot_of, id, next);
+        slot = next;
+    }
+    if slot == next {
+        if b.ids.len() == OP_CACHE_MAX_DISTINCT_IDS {
+            b.rejected = true;
+            std.Map.remove(mut b.slot_of, id);
+            return next;
+        }
+        b.ids.push(id);
+    }
+    b.last = .Some((id, slot));
+    return slot;
+}
+
+/// Full analytic surface content: kind word, three points, two size floats (sculta order).
+pub fn OpKeyBuilder.surface(mut b: OpKeyBuilder, surface: AnalyticSurface) {
+    let kind: u64 = 0;
+    let points: [Vec3; 3] = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 0.0)];
+    let sizes: [f64; 2] = [0.0f64, 0.0];
+    match surface {
+        AnalyticSurface.Plane { origin, normal, ref_dir } => {
+            kind = 0;
+            points = [origin, normal, ref_dir];
+            sizes = [0.0f64, 0.0];
+        }
+        AnalyticSurface.Cylinder { origin, axis, ref_dir, radius } => {
+            kind = 1;
+            points = [origin, axis, ref_dir];
+            sizes = [radius, 0.0];
+        }
+        AnalyticSurface.Cone { origin, axis, ref_dir, base_radius, semi_angle } => {
+            kind = 2;
+            points = [origin, axis, ref_dir];
+            sizes = [base_radius, semi_angle];
+        }
+        AnalyticSurface.Sphere { center, axis, ref_dir, radius } => {
+            kind = 3;
+            points = [center, axis, ref_dir];
+            sizes = [radius, 0.0];
+        }
+        AnalyticSurface.Torus { center, axis, ref_dir, major_radius, minor_radius } => {
+            kind = 4;
+            points = [center, axis, ref_dir];
+            sizes = [major_radius, minor_radius];
+        }
+    }
+    OpKeyBuilder.word(mut b, kind);
+    let pi: u64 = 0;
+    while pi < 3 {
+        OpKeyBuilder.point(mut b, points[pi]);
+        pi += 1;
+    }
+    let si: u64 = 0;
+    while si < 2 {
+        OpKeyBuilder.float(mut b, sizes[si]);
+        si += 1;
+    }
+}
+
+/// Give up: the operation has an input that cannot be described.
+pub fn OpKeyBuilder.reject(mut b: OpKeyBuilder) {
+    b.rejected = true;
+}
+
+/// False once some input was rejected. Consumes the builder (blood has no borrow);
+/// callers that keep feeding should read `b.rejected` directly.
+pub fn OpKeyBuilder.is_usable(b: OpKeyBuilder) -> bool {
+    return !b.rejected;
+}
+
+/// Close the key against the operation counter as it stands before the operation runs.
+/// Ids are hashed by first-appearance order, sorted rank, and distance above the counter
+/// — never by raw value (sculta finish parity).
+pub fn OpKeyBuilder.finish(b: OpKeyBuilder, counter: u32) -> Option<OpKey> {
+    if b.rejected {
+        return .None;
+    }
+    let sorted: Vec<u32> = b.ids.clone();
+    sorted.sort();
+    let h2: GeomHasher = b.hash.clone();
+    h2 = GeomHasher.word(mut h2, b.ids.len());
+    let i: u64 = 0;
+    while i < b.ids.len() {
+        let id: u32 = b.ids[i];
+        let rank: u64 = 0;
+        let j: u64 = 0;
+        while j < sorted.len() {
+            if sorted[j] < id {
+                rank += 1;
+            }
+            j += 1;
+        }
+        // An operation draws its own ids from just above the counter, so an input id up
+        // there may meet one of them. Its distance settles whether it does.
+        let above: u64 = if id > counter { (id - counter).to_u64() } else { 0u64 };
+        let zero_bit: u64 = if id == 0 { 1u64 << 32 } else { 0u64 };
+        h2 = GeomHasher.word(mut h2, rank | zero_bit);
+        h2 = GeomHasher.word(mut h2, above);
+        i += 1;
+    }
+    let ids_out: Vec<u32> = b.ids.clone();
+    return .Some(OpKey { hash: GeomHasher.finish(h2), ids: ids_out, counter: counter });
+}
+
+/// Identity of an operation applied to particular inputs.
+pub struct OpKey {
+    pub hash: Cert128,
+    pub ids: Vec<u32>,
+    pub counter: u32,
+}
+
+/// Deterministic std.Map key material: hex of the two Cert128 halves.
+pub fn OpKey.key_str(k: OpKey) -> str {
+    let out: str = op_cache_hex64(k.hash.upper);
+    std.text.push(mut out, "-");
+    std.text.push(mut out, op_cache_hex64(k.hash.lower));
+    return out;
+}
+
+// ============================================================================
+// Mesh content description (sculta mesh.rs describe_content — mesh.blood keeps the
+// TODO(WP-06) stub; owner rewires PolyMesh.describe_content to this function)
+// ============================================================================
+
+/// Debug-text stand-in for `Option<Pivot>` (explicit injective words).
+priv fn op_cache_debug_pivot(mut b: OpKeyBuilder, p: Option<Pivot>) {
+    OpKeyBuilder.word(mut b, if p is .Some(_) { 1u64 } else { 0u64 });
+    if p is .Some(x) {
+        let pv: Pivot = x;
+        match pv {
+            Pivot.Origin => {
+                OpKeyBuilder.word(mut b, 0);
+            }
+            Pivot.Center => {
+                OpKeyBuilder.word(mut b, 1);
+            }
+            Pivot.Base => {
+                OpKeyBuilder.word(mut b, 2);
+            }
+            Pivot.Point(pt) => {
+                OpKeyBuilder.word(mut b, 3);
+                OpKeyBuilder.float(mut b, pt[0]);
+                OpKeyBuilder.float(mut b, pt[1]);
+                OpKeyBuilder.float(mut b, pt[2]);
+            }
+        }
+    }
+}
+
+/// Debug-text stand-in for `Option<MeshRenderMeta>`.
+priv fn op_cache_debug_render_meta(mut b: OpKeyBuilder, rm: Option<MeshRenderMeta>) {
+    OpKeyBuilder.word(mut b, if rm is .Some(_) { 1u64 } else { 0u64 });
+    if rm is .Some(x) {
+        let meta: MeshRenderMeta = x;
+        OpKeyBuilder.word(mut b, if meta.tangent_mode is .Some(_) { 1u64 } else { 0u64 });
+        if meta.tangent_mode is .Some(tm) {
+            match tm {
+                TangentMode.Mikk => {
+                    OpKeyBuilder.word(mut b, 0);
+                }
+                TangentMode.Radial { origin, axis } => {
+                    OpKeyBuilder.word(mut b, 1);
+                    OpKeyBuilder.point(mut b, origin);
+                    OpKeyBuilder.point(mut b, axis);
+                }
+            }
+        }
+        OpKeyBuilder.word(mut b, meta.decal_anchors.len());
+        for d in meta.decal_anchors {
+            OpKeyBuilder.text(mut b, d.name.clone());
+            OpKeyBuilder.point(mut b, d.origin);
+            OpKeyBuilder.point(mut b, d.normal);
+            OpKeyBuilder.point(mut b, d.up);
+            OpKeyBuilder.float(mut b, d.size[0]);
+            OpKeyBuilder.float(mut b, d.size[1]);
+            OpKeyBuilder.float(mut b, d.size[2]);
+            OpKeyBuilder.word(mut b, if d.mode is .Some(_) { 1u64 } else { 0u64 });
+            if d.mode is .Some(m) {
+                OpKeyBuilder.text(mut b, m);
+            }
+        }
+        OpKeyBuilder.word(mut b, meta.smooth_spans.len());
+        for sp in meta.smooth_spans {
+            OpKeyBuilder.word(mut b, sp.face_end);
+            OpKeyBuilder.opt_float(mut b, sp.smooth_angle_deg.clone());
+            OpKeyBuilder.word(mut b, if sp.weighted_normals { 1u64 } else { 0u64 });
+        }
+    }
+}
+
+/// Debug-text stand-in for the sorted intent set (Vec<str>, BTreeSet parity).
+priv fn op_cache_debug_intents(mut b: OpKeyBuilder, intents: Vec<str>) {
+    OpKeyBuilder.word(mut b, intents.len());
+    for s in intents {
+        OpKeyBuilder.text(mut b, s.clone());
+    }
+}
+
+/// Debug-text stand-in for `Option<Texture>` (presence, name, mime, data words, sampler).
+priv fn op_cache_debug_texture(mut b: OpKeyBuilder, t: Option<Texture>) {
+    OpKeyBuilder.word(mut b, if t is .Some(_) { 1u64 } else { 0u64 });
+    if t is .Some(x) {
+        let tex: Texture = x;
+        OpKeyBuilder.text(mut b, tex.name.clone());
+        OpKeyBuilder.text(mut b, tex.mime.clone());
+        OpKeyBuilder.word(mut b, tex.data.len());
+        let i: u64 = 0;
+        while i < tex.data.len() {
+            OpKeyBuilder.word(mut b, op_cache_le_word_v(tex.data.clone(), i));
+            i += 8;
+        }
+        OpKeyBuilder.word(mut b, tex.sampler[0].to_u64());
+        OpKeyBuilder.word(mut b, tex.sampler[1].to_u64());
+        OpKeyBuilder.word(mut b, tex.sampler[2].to_u64());
+        OpKeyBuilder.word(mut b, tex.sampler[3].to_u64());
+    }
+}
+
+/// Debug-text stand-in for `Vec<Material>`.
+priv fn op_cache_debug_materials(mut b: OpKeyBuilder, mats: Vec<Material>) {
+    OpKeyBuilder.word(mut b, mats.len());
+    for m in mats {
+        OpKeyBuilder.text(mut b, m.name.clone());
+        OpKeyBuilder.word(mut b, op_cache_f32_word(m.color[0]));
+        OpKeyBuilder.word(mut b, op_cache_f32_word(m.color[1]));
+        OpKeyBuilder.word(mut b, op_cache_f32_word(m.color[2]));
+        OpKeyBuilder.word(mut b, op_cache_f32_word(m.color[3]));
+        OpKeyBuilder.word(mut b, op_cache_f32_word(m.metallic));
+        OpKeyBuilder.word(mut b, op_cache_f32_word(m.roughness));
+        OpKeyBuilder.word(mut b, op_cache_f32_word(m.emissive[0]));
+        OpKeyBuilder.word(mut b, op_cache_f32_word(m.emissive[1]));
+        OpKeyBuilder.word(mut b, op_cache_f32_word(m.emissive[2]));
+        OpKeyBuilder.word(mut b, op_cache_f32_word(m.emissive_strength));
+        OpKeyBuilder.word(mut b, op_cache_f32_word(m.transmission));
+        OpKeyBuilder.word(mut b, op_cache_f32_word(m.ior));
+        OpKeyBuilder.word(mut b, if m.double_sided { 1u64 } else { 0u64 });
+        op_cache_debug_texture(mut b, m.base_color_tex.clone());
+        op_cache_debug_texture(mut b, m.emissive_tex.clone());
+    }
+}
+
+/// Feed everything a mesh holds to a cache key (sculta PolyMesh::describe_content).
+/// A mesh with embedded textures rejects the key.
+pub fn op_cache_describe_mesh(mut b: OpKeyBuilder, mesh: PolyMesh) {
+    let mats: Vec<Material> = mesh.materials.clone();
+    let has_tex: bool = false;
+    for mat in mats {
+        if mat.base_color_tex is .Some(_) || mat.emissive_tex is .Some(_) {
+            has_tex = true;
+        }
+    }
+    if has_tex {
+        OpKeyBuilder.reject(mut b);
+    }
+    if b.rejected {
+        return;
+    }
+
+    OpKeyBuilder.opt_float(mut b, mesh.smooth_angle_deg.clone());
+    OpKeyBuilder.word(mut b, if mesh.weighted_normals { 1u64 } else { 0u64 });
+    OpKeyBuilder.word(mut b, mesh.placement_count);
+    OpKeyBuilder.word(mut b, mesh.next_lineage);
+    OpKeyBuilder.opt_cert(mut b, mesh.si_cert.clone());
+    OpKeyBuilder.opt_cert(mut b, mesh.manifold_cert.clone());
+    op_cache_debug_pivot(mut b, mesh.pivot.clone());
+    op_cache_debug_render_meta(mut b, mesh.render_meta.clone());
+    op_cache_debug_intents(mut b, mesh.intents.clone());
+    op_cache_debug_materials(mut b, mats);
+
+    OpKeyBuilder.word(mut b, mesh.surfaces.len());
+    for surface in mesh.surfaces {
+        OpKeyBuilder.surface(mut b, surface);
+    }
+    OpKeyBuilder.word(mut b, mesh.verts.len());
+    for v in mesh.verts {
+        OpKeyBuilder.point(mut b, v);
+    }
+
+    OpKeyBuilder.word(mut b, mesh.faces.len());
+    let prev_tags: Option<Vec<Tag>> = .None;
+    let fi: u64 = 0;
+    while fi < mesh.faces.len() {
+        let f: Face = mesh.faces[fi].clone();
+        let ftags: Vec<Tag> = f.tags.clone();
+        let has_prev: bool = match prev_tags { .Some(_) => true, .None => false };
+        let ptags: Vec<Tag> = match prev_tags { .Some(x) => x.clone(), .None => Vec.new() };
+        let repeated: bool = has_prev && op_cache_tags_eq(ptags, ftags.clone());
+        let tag_word: u64 = if repeated { OP_CACHE_SAME_TAGS } else { ftags.len() };
+        let surface_word: u64 = 0;
+        if f.surface is .Some(s) {
+            let sr: SurfaceRef = s;
+            surface_word = 1u64
+                | ((if sr.same_sense { 1u64 } else { 0u64 }) << 1)
+                | (sr.id.to_u64() << 2);
+        }
+        let slot: u32 = OpKeyBuilder.op_slot(mut b, f.op_id);
+        OpKeyBuilder.word(mut b, f.verts.len() | (tag_word << 32));
+        OpKeyBuilder.word(mut b, f.uvs.len() | (f.colors.len() << 32));
+        OpKeyBuilder.word(mut b, slot.to_u64() | (f.mat_id.to_u64() << 32));
+        OpKeyBuilder.word(mut b, f.lineage);
+        OpKeyBuilder.word(mut b, surface_word);
+        for vi in f.verts {
+            OpKeyBuilder.word(mut b, vi);
+        }
+        if !repeated {
+            for tag in ftags.clone() {
+                OpKeyBuilder.text(mut b, Tag.as_str(tag));
+            }
+            prev_tags = .Some(ftags);
+        }
+        for uv in f.uvs {
+            OpKeyBuilder.word(mut b, op_cache_f32_word(uv[0]) | (op_cache_f32_word(uv[1]) << 32));
+        }
+        for col in f.colors {
+            OpKeyBuilder.word(mut b, op_cache_f32_word(col[0]) | (op_cache_f32_word(col[1]) << 32));
+            OpKeyBuilder.word(mut b, op_cache_f32_word(col[2]) | (op_cache_f32_word(col[3]) << 32));
+        }
+        fi += 1;
+    }
+}
+
+/// Rough heap footprint in bytes for cache budgeting (sculta heap_estimate; Rust
+/// size_of_val -> documented fixed constants — deviation recorded).
+pub fn op_cache_heap_estimate(m: PolyMesh) -> u64 {
+    let per_face: u64 = 0;
+    for f in m.faces {
+        per_face += f.uvs.len() * OP_CACHE_BYTES_UV + f.colors.len() * OP_CACHE_BYTES_COLOR;
+    }
+    return m.verts.len() * OP_CACHE_BYTES_VERT
+        + m.faces.len() * OP_CACHE_BYTES_FACE
+        + m.surfaces.len() * OP_CACHE_BYTES_SURFACE
+        + m.materials.len() * OP_CACHE_BYTES_MATERIAL
+        + per_face;
+}
+
+// ============================================================================
+// StoredOp / Replay — op-id rank translation (sculta op_cache.rs 218-299)
+// ============================================================================
+
+/// A finished operation in the id numbering of the run that produced it.
+pub struct StoredOp {
+    pub result: SceneOpResult,
+    pub notes: Vec<str>,
+    pub ids: Vec<u32>,
+    pub counter: u32,
+    pub advance: u32,
+}
+
+priv fn op_cache_storedop_blank() -> StoredOp {
+    return StoredOp {
+        result: SceneOpResult { mesh: PolyMesh.new(), certs: .None, overlap: (.None, .None) },
+        notes: Vec.new(),
+        ids: Vec.new(),
+        counter: 0,
+        advance: 0,
+    };
+}
+
+/// `None` when some face id is neither new nor inherited from an input, since such an id
+/// could not be translated later.
+pub fn StoredOp.new(key: OpKey, counter_after: u32, notes: Vec<str>, result: SceneOpResult) -> Option<StoredOp> {
+    if counter_after < key.counter {
+        return .None;
+    }
+    let advance: u32 = counter_after - key.counter;
+    let ids: Vec<u32> = key.ids.clone();
+    let known: Map<u32, u64> = Map.new();
+    let ii: u64 = 0;
+    while ii < ids.len() {
+        std.Map.insert(mut known, ids[ii], 1u64);
+        ii += 1;
+    }
+    let faces: Vec<Face> = result.mesh.faces.clone();
+    let have_last: bool = false;
+    let last_id: u32 = 0;
+    for face in faces {
+        if !have_last || last_id != face.op_id {
+            if face.op_id <= key.counter && !std.Map.contains(known, face.op_id) {
+                return .None;
+            }
+            have_last = true;
+            last_id = face.op_id;
+        }
+    }
+    return .Some(StoredOp {
+        result: result.clone(),
+        notes: notes.clone(),
+        ids: ids,
+        counter: key.counter,
+        advance: advance,
+    });
+}
+
+/// Notes carried by the stored run (sculta `notes(&self) -> &[String]`). Consumes.
+pub fn StoredOp.notes_list(s: StoredOp) -> Vec<str> {
+    return s.notes.clone();
+}
+
+/// Heap footprint for budgeting (mesh estimate + ids + notes + struct constant). Consumes.
+pub fn StoredOp.size(s: StoredOp) -> u64 {
+    let notes_len: u64 = 0;
+    for n in s.notes.clone() {
+        notes_len += n.len();
+    }
+    return op_cache_heap_estimate(s.result.mesh.clone())
+        + s.ids.len() * 4
+        + notes_len
+        + OP_CACHE_BYTES_STORED_OP;
+}
+
+/// A remembered operation translated to the current numbering.
+pub struct Replay {
+    pub result: SceneOpResult,
+    pub counter: u32,
+}
+
+/// Translate the result for the current inputs. `None` means: treat it as a miss.
+/// Consumes the StoredOp (clone to keep it).
+pub fn StoredOp.replay(s: StoredOp, key: OpKey) -> Option<Replay> {
+    if key.ids.len() != s.ids.len() {
+        return .None;
+    }
+    let counter: u64 = key.counter.to_u64() + s.advance.to_u64();
+    if counter > OP_CACHE_U32_MAX {
+        return .None;
+    }
+    let counter32: u32 = counter.to_u32();
+    let inherited: Map<u32, u32> = Map.new();
+    let i: u64 = 0;
+    while i < s.ids.len() {
+        std.Map.insert(mut inherited, s.ids[i], key.ids[i]);
+        i += 1;
+    }
+    let result2: SceneOpResult = s.result.clone();
+    let faces: Vec<Face> = result2.mesh.faces.clone();
+    let have_last: bool = false;
+    let last_from: u32 = 0;
+    let last_to: u32 = 0;
+    let fi: u64 = 0;
+    while fi < faces.len() {
+        let old: u32 = faces[fi].op_id;
+        let new_id: u32 = 0;
+        if have_last && last_from == old {
+            new_id = last_to;
+        } else if old > s.counter {
+            let cand: u64 = key.counter.to_u64() + (old - s.counter).to_u64();
+            if cand > OP_CACHE_U32_MAX {
+                return .None;
+            }
+            new_id = cand.to_u32();
+        } else {
+            let inh: Option<u32> = std.Map.lookup(inherited, old);
+            if inh is .None {
+                return .None;
+            }
+            new_id = inh.unwrap_or(0);
+        }
+        faces[fi].op_id = new_id;
+        have_last = true;
+        last_from = old;
+        last_to = new_id;
+        fi += 1;
+    }
+    result2.mesh.faces = faces;
+    return .Some(Replay { result: result2, counter: counter32 });
+}
+
+// ============================================================================
+// serde: explicit std.json encode/decode (mesh.blood/scene.blood pattern)
+// ============================================================================
+
+priv fn oc_str(s: str) -> std.json.Value {
+    return .Str { value: s.clone() };
+}
+
+priv fn oc_bool(b: bool) -> std.json.Value {
+    return .Bool { value: b };
+}
+
+priv fn oc_i(n: u64) -> std.json.Value {
+    return std.json.Value.from_u64(n);
+}
+
+priv fn oc_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    for it in items {
+        b.push(it.clone());
+    }
+    return .List { items: b };
+}
+
+priv fn oc_obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object();
+    for p in pairs {
+        o.push(p.0, p.1);
+    }
+    return std.json.ObjectBuilder.finish(o);
+}
+
+priv fn oc_get(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    return match v {
+        .Object { keys, values } => {
+            let i: u64 = 0;
+            let found: Option<std.json.Value> = .None;
+            while i < keys.len() && found is .None {
+                if keys[i] == k {
+                    found = .Some(values[i].clone());
+                }
+                i += 1;
+            }
+            return found;
+        }
+        _ => .None,
+    };
+}
+
+priv fn oc_stro(o: Option<std.json.Value>) -> str {
+    if o is .Some(x) {
+        return x.as_str().unwrap_or("");
+    }
+    return "";
+}
+
+priv fn oc_u64o(o: Option<std.json.Value>) -> u64 {
+    if o is .Some(x) {
+        return x.as_u64().unwrap_or(0);
+    }
+    return 0;
+}
+
+priv fn oc_listo(o: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new();
+    if o is .None {
+        return out;
+    }
+    let x: std.json.Value = match o { .Some(y) => y.clone(), .None => .Null };
+    return match x {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items[i].clone());
+            }
+            return out;
+        }
+        _ => out,
+    };
+}
+
+priv fn oc_u64listo(o: Option<std.json.Value>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new();
+    for it in oc_listo(o) {
+        out.push(it.as_u64().unwrap_or(0));
+    }
+    return out;
+}
+
+priv fn oc_opt_overlap(o: Option<SceneOverlapCheck>) -> std.json.Value {
+    if o is .Some(x) {
+        return oc_i(op_cache_overlap_word(x));
+    }
+    return .Null;
+}
+
+priv fn oc_opt_certs(c: Option<(bool, bool)>) -> std.json.Value {
+    if c is .Some(t) {
+        let pair: (bool, bool) = t;
+        return oc_list([oc_bool(pair.0), oc_bool(pair.1)]);
+    }
+    return .Null;
+}
+
+/// Stored-op content encode (round-trip tests; mesh via PolyMesh.encode_json).
+pub fn StoredOp.encode_json(s: StoredOp) -> str {
+    let ov: Vec<std.json.Value> = Vec.new();
+    ov.push(oc_opt_overlap(s.result.overlap.0.clone()));
+    ov.push(oc_opt_overlap(s.result.overlap.1.clone()));
+    let notes: Vec<std.json.Value> = Vec.new();
+    for n in s.notes {
+        notes.push(oc_str(n));
+    }
+    let ids: Vec<std.json.Value> = Vec.new();
+    for x in s.ids {
+        ids.push(oc_i(x.to_u64()));
+    }
+    return std.json.Value.encode(oc_obj([
+        ("mesh", oc_str(PolyMesh.encode_json(s.result.mesh.clone()))),
+        ("certs", oc_opt_certs(s.result.certs.clone())),
+        ("overlap", oc_list(ov)),
+        ("notes", oc_list(notes)),
+        ("ids", oc_list(ids)),
+        ("counter", oc_i(s.counter.to_u64())),
+        ("advance", oc_i(s.advance.to_u64())),
+    ]));
+}
+
+/// Decode a StoredOp encoded by `StoredOp.encode_json` (lenient defaults).
+pub fn StoredOp.decode_json(text: str) -> StoredOp fails { std.json.Bad } {
+    let v: std.json.Value = std.json.Value.parse(text)?;
+    let out: StoredOp = op_cache_storedop_blank();
+    out.result.mesh = PolyMesh.decode_json(oc_stro(oc_get(v, "mesh")))?;
+    let cv: Option<std.json.Value> = oc_get(v, "certs");
+    if cv is .Some(x) {
+        let y: std.json.Value = match cv { .Some(z) => z.clone(), .None => .Null };
+        match y {
+            .List { items } => {
+                if items.len() >= 2 {
+                    out.result.certs = .Some((items[0].as_bool().unwrap_or(false), items[1].as_bool().unwrap_or(false)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let ov: Vec<std.json.Value> = oc_listo(oc_get(v, "overlap"));
+    let ov0: Option<SceneOverlapCheck> = .None;
+    let ov1: Option<SceneOverlapCheck> = .None;
+    if ov.len() >= 1 {
+        ov0 = op_cache_overlap_dec(oc_u64o(.Some(ov[0].clone())));
+    }
+    if ov.len() >= 2 {
+        ov1 = op_cache_overlap_dec(oc_u64o(.Some(ov[1].clone())));
+    }
+    out.result.overlap = (ov0, ov1);
+    let notes: Vec<str> = Vec.new();
+    for it in oc_listo(oc_get(v, "notes")) {
+        notes.push(it.as_str().unwrap_or(""));
+    }
+    out.notes = notes;
+    let ids: Vec<u32> = Vec.new();
+    for x in oc_u64listo(oc_get(v, "ids")) {
+        ids.push(x.to_u32());
+    }
+    out.ids = ids;
+    out.counter = oc_u64o(oc_get(v, "counter")).to_u32();
+    out.advance = oc_u64o(oc_get(v, "advance")).to_u32();
+    return out;
+}
+
+// ============================================================================
+// PartFindings + OpCache (sculta op_cache.rs 301-443)
+// ============================================================================
+
+/// What the validation of a part established. It holds for every part with the same
+/// content, so it leaves out the mesh and the name. sculta `Arc<PartChecks>` -> flattened
+/// Option fields mirroring scene.blood SceneCachedPart (deviation recorded).
+pub struct PartFindings {
+    pub overlap: Option<SceneOverlapCheck>,
+    pub self_ix: Option<SceneOverlapCheck>,
+    pub sealed_cavities: Option<u64>,
+    pub bad_edges: Option<Option<str>>,
+    /// Whether the mesh is certified free of self-intersections, and a closed manifold.
+    pub certs: (bool, bool),
+    pub inv: MeshInvariants,
+}
+
+pub fn PartFindings.blank() -> PartFindings {
+    return PartFindings {
+        overlap: .None,
+        self_ix: .None,
+        sealed_cavities: .None,
+        bad_edges: .None,
+        certs: (false, false),
+        inv: MeshInvariants {
+            verts: 0,
+            edges: 0,
+            faces: 0,
+            tris: 0,
+            euler: 0,
+            genus: 0,
+            watertight: false,
+            consistent_winding: false,
+            non_manifold_edges: 0,
+            non_manifold_verts: 0,
+            boundary_edges: 0,
+            degenerate_faces: 0,
+            nan_verts: 0,
+            components: 0,
+            signed_volume: 0.0,
+            volume: 0.0,
+            surface_area: 0.0,
+            bbox_min: [0.0f64, 0.0, 0.0],
+            bbox_max: [0.0f64, 0.0, 0.0],
+            size: [0.0f64, 0.0, 0.0],
+            tags: Vec.new(),
+        },
+    };
+}
+
+/// One cache entry: the stored op plus its budget and LRU stamp.
+pub struct OpCacheSlot {
+    pub op: StoredOp,
+    pub size: u64,
+    pub used_at: u64,
+}
+
+priv fn op_cache_slot_blank() -> OpCacheSlot {
+    return OpCacheSlot { op: op_cache_storedop_blank(), size: 0, used_at: 0 };
+}
+
+/// The store itself. (sculta shares it between scenes behind a mutex via Arc; blood has
+/// neither — owner integration decides sharing. No Arc<StoredOp>: owned clones.)
+pub struct OpCache {
+    pub budget: u64,
+    pub size: u64,
+    pub clock: u64,
+    pub ops: Map<str, OpCacheSlot>,
+    /// Validated parts by `part_key` hex (BoundedMap semantics, sculta MAX_PARTS).
+    pub parts: Map<str, PartFindings>,
+    // NOTE: sculta's `contacts: BoundedMap<ContactKey, (ContactKind, f64)>` field is
+    // OMITTED — spatial.ContactKind is WP-07 and nothing in op_cache.rs touches it.
+    // TODO(WP-07): restore the contacts map when spatial lands (OP_CACHE_MAX_CONTACTS kept).
+}
+
+pub fn OpCache.new(budget: u64) -> OpCache {
+    return OpCache {
+        budget: budget,
+        size: 0,
+        clock: 0,
+        ops: Map.new(),
+        parts: Map.new(),
+    };
+}
+
+priv fn OpCache.tick(mut c: OpCache) -> u64 {
+    c.clock += 1;
+    return c.clock;
+}
+
+/// Look up a stored op, stamping its use time (sculta `op(&mut self, hash)`).
+pub fn OpCache.op(mut c: OpCache, key: str) -> Option<StoredOp> {
+    let now: u64 = OpCache.tick(mut c);
+    let slot: Option<OpCacheSlot> = std.Map.lookup(c.ops, key.clone());
+    if slot is .None {
+        return .None;
+    }
+    let s: OpCacheSlot = slot.unwrap_or(op_cache_slot_blank());
+    let slot2: OpCacheSlot = OpCacheSlot { op: s.op.clone(), size: s.size, used_at: now };
+    std.Map.insert(mut c.ops, key.clone(), slot2);
+    return .Some(s.op);
+}
+
+/// Whether a result of this size is worth keeping at all. Consumes the cache.
+pub fn OpCache.accepts(c: OpCache, size: u64) -> bool {
+    return size <= c.budget / 2;
+}
+
+/// Store an op under its content key; evict LRU entries when over budget.
+pub fn OpCache.put_op(mut c: OpCache, key: str, op: StoredOp) {
+    let size: u64 = StoredOp.size(op.clone());
+    if !(size <= c.budget / 2) {
+        return;
+    }
+    let used_at: u64 = OpCache.tick(mut c);
+    let old_size: u64 = 0;
+    let have: Option<OpCacheSlot> = std.Map.lookup(c.ops, key.clone());
+    if have is .Some(s) {
+        old_size = s.size;
+    }
+    let slot2: OpCacheSlot = OpCacheSlot { op: op.clone(), size: size, used_at: used_at };
+    std.Map.insert(mut c.ops, key.clone(), slot2);
+    c.size = c.size - old_size + size;
+    if c.size > c.budget {
+        OpCache.evict_oldest(mut c);
+    }
+}
+
+/// Drop the operations unused for longest until the rest fit the budget (sculta
+/// `evict_oldest`: sort by (used_at, hash) — deterministic tie-break on the key string).
+priv fn OpCache.evict_oldest(mut c: OpCache) {
+    let pairs: Vec<(u64, str)> = Vec.new();
+    for k in c.ops.keys_view() {
+        let s: OpCacheSlot = std.Map.lookup(c.ops, k.clone()).unwrap_or(op_cache_slot_blank());
+        pairs.push((s.used_at, k.clone()));
+    }
+    let n: u64 = pairs.len();
+    let i: u64 = 0;
+    while i < n {
+        let best: u64 = i;
+        let j: u64 = i + 1;
+        while j < n {
+            let a: (u64, str) = pairs[j].clone();
+            let b: (u64, str) = pairs[best].clone();
+            if a.0 < b.0 || (a.0 == b.0 && std.text.cmp(a.1, b.1) == std.Ordering.Less) {
+                best = j;
+            }
+            j += 1;
+        }
+        if best != i {
+            let t: (u64, str) = pairs[i].clone();
+            pairs[i] = pairs[best].clone();
+            pairs[best] = t;
+        }
+        i += 1;
+    }
+    let pi: u64 = 0;
+    while pi < n && c.size > c.budget {
+        let k: str = pairs[pi].1.clone();
+        let gone: Option<OpCacheSlot> = std.Map.remove(mut c.ops, k.clone());
+        if gone is .Some(s) {
+            c.size -= s.size;
+        }
+        pi += 1;
+    }
+}
+
+/// Validated part by content key (BoundedMap.get parity: cloned value). Consumes the cache.
+pub fn OpCache.get_part(c: OpCache, key: str) -> Option<PartFindings> {
+    return std.Map.lookup(c.parts, key);
+}
+
+/// Store part findings (BoundedMap.put parity: replace in place; clear at the limit).
+pub fn OpCache.put_part(mut c: OpCache, key: str, findings: PartFindings) {
+    if std.Map.contains(c.parts, key.clone()) {
+        std.Map.insert(mut c.parts, key.clone(), findings.clone());
+        return;
+    }
+    if c.parts.len() >= OP_CACHE_MAX_PARTS {
+        c.parts = Map.new();
+    }
+    std.Map.insert(mut c.parts, key.clone(), findings.clone());
+}
+
+/// Content identity of a part together with the arguments its validation depends on
+/// (sculta `part_key`; returns the Cert128 content hash — `OpKey.key_str` for map keys).
+/// `None` when any input cannot be described (e.g. embedded textures, > 512 distinct ids).
+pub fn part_key(
+    mesh: PolyMesh,
+    strict: bool,
+    certs: Option<(bool, bool)>,
+    checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>),
+    certs_already_stamped: bool,
+) -> Option<Cert128> {
+    let b: OpKeyBuilder = OpKeyBuilder.new();
+    // sculta feeds the Debug text of (strict, certs, checks, certs_already_stamped);
+    // explicit injective words instead (Debug text not portable — deviation recorded).
+    OpKeyBuilder.word(mut b, if strict { 1u64 } else { 0u64 });
+    OpKeyBuilder.word(mut b, if certs is .Some(_) { 1u64 } else { 0u64 });
+    if certs is .Some(t) {
+        let pair: (bool, bool) = t;
+        OpKeyBuilder.word(mut b, if pair.0 { 1u64 } else { 0u64 });
+        OpKeyBuilder.word(mut b, if pair.1 { 1u64 } else { 0u64 });
+    }
+    OpKeyBuilder.word(mut b, if checks.0 is .Some(_) { 1u64 } else { 0u64 });
+    if checks.0 is .Some(o) {
+        OpKeyBuilder.word(mut b, op_cache_overlap_word(o));
+    }
+    OpKeyBuilder.word(mut b, if checks.1 is .Some(_) { 1u64 } else { 0u64 });
+    if checks.1 is .Some(o) {
+        OpKeyBuilder.word(mut b, op_cache_overlap_word(o));
+    }
+    OpKeyBuilder.word(mut b, if certs_already_stamped { 1u64 } else { 0u64 });
+    op_cache_describe_mesh(mut b, mesh);
+    // Part content only compares ids with each other, so there is no counter to relate them to.
+    let key: Option<OpKey> = OpKeyBuilder.finish(b, OP_CACHE_PART_KEY_COUNTER);
+    if key is .Some(k) {
+        return .Some(k.hash);
+    }
+    return .None;
+}
+
+/// Loud stub: sculta's contacts cache entry (`BoundedMap<ContactKey, (ContactKind, f64)>`).
+/// spatial.ContactKind is WP-07; the field is omitted from OpCache until it lands.
+pub fn op_cache_contacts_put(_c: OpCache, _a: u64, _b: u64, _salt: u64, _salt2: Option<u64>, _kind: u64, _dist: f64) fails { OpCacheErr } {
+    fail OpCacheErr { msg: "op_cache_contacts_put: TODO(WP-07) spatial::ContactKind not ported" };
+}

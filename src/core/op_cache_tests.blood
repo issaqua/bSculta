@@ -1,0 +1,452 @@
+/// WP-02 acceptance: op_cache.rs ports — content-key determinism/sensitivity, op-id rank
+/// translation goldens (StoredOp.new/replay), stored-op JSON round-trip, LRU eviction and
+/// budget acceptance, bounded parts map, part_key identity, plus the reachable sculta
+/// #[cfg(test)] fixtures (keys_follow_id_order..., undescribable_inputs..., LRU).
+/// Deferred with their modules: the Scene-glue halves (a_hit_equals_a_real_run / undo-hit /
+/// warnings-not-kept / repeated_parts_and_contacts) — scene.blood cache entry points are
+/// TODO(WP-02-opcache) stubs and lint/set_part need WP-07; see the port report.
+/// Stamp: worker@task/t_d5b1e45e/op_cache
+namespace bsculpta
+
+// ============================================================================
+// Fixture helpers (mirror sculta primitives::make_box; renamed to avoid the
+// mesh_tests.blood / scene_tests.blood priv fixtures in the same namespace)
+// ============================================================================
+
+priv fn opc_box_raw(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
+    if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
+        return PolyMesh.new()
+    }
+    let hx: f64 = sx * 0.5
+    let hy: f64 = sy * 0.5
+    let hz: f64 = sz * 0.5
+    let m0: PolyMesh = PolyMesh.new()
+    let (v0, m1): (u64, PolyMesh) = PolyMesh.add_vert(m0, Vec3.new(-hx, -hy, -hz))
+    let (v1, m2): (u64, PolyMesh) = PolyMesh.add_vert(m1, Vec3.new(hx, -hy, -hz))
+    let (v2, m3): (u64, PolyMesh) = PolyMesh.add_vert(m2, Vec3.new(hx, hy, -hz))
+    let (v3, m4): (u64, PolyMesh) = PolyMesh.add_vert(m3, Vec3.new(-hx, hy, -hz))
+    let (v4, m5): (u64, PolyMesh) = PolyMesh.add_vert(m4, Vec3.new(-hx, -hy, hz))
+    let (v5, m6): (u64, PolyMesh) = PolyMesh.add_vert(m5, Vec3.new(hx, -hy, hz))
+    let (v6, m7): (u64, PolyMesh) = PolyMesh.add_vert(m6, Vec3.new(hx, hy, hz))
+    let (v7, m8): (u64, PolyMesh) = PolyMesh.add_vert(m7, Vec3.new(-hx, hy, hz))
+    let (s_top, m9): (u32, PolyMesh) = PolyMesh.add_surface(m8, AnalyticSurface.plane(Vec3.new(0.0, 0.0, hz), V3_Z))
+    let (s_bot, m10): (u32, PolyMesh) = PolyMesh.add_surface(m9, AnalyticSurface.plane(Vec3.new(0.0, 0.0, -hz), V3_Z.neg()))
+    let (s_front, m11): (u32, PolyMesh) = PolyMesh.add_surface(m10, AnalyticSurface.plane(Vec3.new(0.0, -hy, 0.0), V3_Y.neg()))
+    let (s_back, m12): (u32, PolyMesh) = PolyMesh.add_surface(m11, AnalyticSurface.plane(Vec3.new(0.0, hy, 0.0), V3_Y))
+    let (s_left, m13): (u32, PolyMesh) = PolyMesh.add_surface(m12, AnalyticSurface.plane(Vec3.new(-hx, 0.0, 0.0), V3_X.neg()))
+    let (s_right, m14): (u32, PolyMesh) = PolyMesh.add_surface(m13, AnalyticSurface.plane(Vec3.new(hx, 0.0, 0.0), V3_X))
+    let (_, m15): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m14, [v4, v5, v6, v7], op_id, Tag.from("top"), .Some(SurfaceRef.new(s_top, true)))
+    let (_, m16): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m15, [v0, v3, v2, v1], op_id, Tag.from("bottom"), .Some(SurfaceRef.new(s_bot, true)))
+    let (_, m17): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m16, [v0, v1, v5, v4], op_id, Tag.from("front"), .Some(SurfaceRef.new(s_front, true)))
+    let (_, m18): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m17, [v2, v3, v7, v6], op_id, Tag.from("back"), .Some(SurfaceRef.new(s_back, true)))
+    let (_, m19): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m18, [v3, v0, v4, v7], op_id, Tag.from("left"), .Some(SurfaceRef.new(s_left, true)))
+    let (_, m20): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m19, [v1, v2, v6, v5], op_id, Tag.from("right"), .Some(SurfaceRef.new(s_right, true)))
+    return m20
+}
+
+priv fn opc_box(op_id: u32) -> PolyMesh {
+    let raw: PolyMesh = opc_box_raw(1.0, 1.0, 1.0, op_id)
+    if raw.faces.len() == 0 {
+        return raw
+    }
+    return PolyMesh.add_certificates(raw, true, true)
+}
+
+/// Set one face's op_id (nested index assignment goes through a local Vec copy).
+priv fn opc_set_face_id(m: PolyMesh, i: u64, id: u32) -> PolyMesh {
+    let fs: Vec<Face> = m.faces.clone()
+    fs[i].op_id = id
+    let out: PolyMesh = m.clone()
+    out.faces = fs
+    return out
+}
+
+/// Add a tag to one face's tag list.
+priv fn opc_add_face_tag(m: PolyMesh, i: u64, tag: Tag) -> PolyMesh {
+    let fs: Vec<Face> = m.faces.clone()
+    fs[i].tags.push(tag.clone())
+    let out: PolyMesh = m.clone()
+    out.faces = fs
+    return out
+}
+
+/// Keep only the first n faces.
+priv fn opc_truncate_faces(m: PolyMesh, n: u64) -> PolyMesh {
+    let fs: Vec<Face> = m.faces.clone()
+    fs.truncate(n)
+    let out: PolyMesh = m.clone()
+    out.faces = fs
+    return out
+}
+
+/// u64 -> decimal string (bounded-parts map keys).
+priv fn opc_itoa(n: u64) -> str {
+    if n == 0 {
+        return "0"
+    }
+    let digits: Vec<u8> = Vec.new()
+    let x: u64 = n
+    while x > 0 {
+        digits.push((48 + x % 10).to_u8())
+        x = x / 10
+    }
+    let out: str = ""
+    let i: u64 = digits.len()
+    while i > 0 {
+        std.text.push_byte(mut out, digits[i - 1])
+        i -= 1
+    }
+    return out
+}
+
+priv fn vec_of_str(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(s.clone())
+    return out
+}
+
+/// Key of a list of meshes closed against `counter` (sculta test `key_of` without Scene).
+priv fn opc_key_of(meshes: Vec<PolyMesh>, counter: u32) -> Option<OpKey> {
+    let b: OpKeyBuilder = OpKeyBuilder.new()
+    for m in meshes {
+        op_cache_describe_mesh(mut b, m)
+    }
+    return OpKeyBuilder.finish(b, counter)
+}
+
+priv fn opc_cert_default() -> Cert128 {
+    return Cert128 { upper: 0, lower: 0 }
+}
+
+/// Content hash of meshes, or None when the key was refused.
+priv fn opc_hash(meshes: Vec<PolyMesh>, counter: u32) -> Option<Cert128> {
+    let k: Option<OpKey> = opc_key_of(meshes, counter)
+    if k is .Some(x) {
+        return .Some(x.hash)
+    }
+    return .None
+}
+
+/// Box whose six faces cycle through `ids` (first-appearance order = ids order).
+priv fn opc_hash_ids(ids: [u32; 3], counter: u32) -> Option<Cert128> {
+    let acc: PolyMesh = opc_box_raw(1.0, 1.0, 1.0, 4294967295)
+    let i: u64 = 0
+    while i < acc.faces.len() {
+        acc = opc_set_face_id(acc, i, ids[i % 3])
+        i += 1
+    }
+    let ms: Vec<PolyMesh> = Vec.new()
+    ms.push(acc)
+    return opc_hash(ms, counter)
+}
+
+priv fn opc_result(mesh: PolyMesh) -> SceneOpResult {
+    return SceneOpResult { mesh: mesh.clone(), certs: .None, overlap: (.None, .None) }
+}
+
+priv fn opc_face_ids(m: PolyMesh) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for f in m.faces {
+        out.push(f.op_id)
+    }
+    return out
+}
+
+priv fn opc_lru_entry() -> StoredOp {
+    let m: PolyMesh = opc_box_raw(1.0, 1.0, 1.0, 0)
+    let ms: Vec<PolyMesh> = Vec.new()
+    ms.push(m.clone())
+    let key: OpKey = opc_key_of(ms, 0).unwrap_or(OpKey { hash: opc_cert_default(), ids: Vec.new(), counter: 0 })
+    return StoredOp.new(key, 0, Vec.new(), opc_result(m)).unwrap_or(op_cache_storedop_blank())
+}
+
+// ============================================================================
+// Content-key determinism and sensitivity
+// ============================================================================
+
+test "op_cache: content key determinism — same inputs give the same key, edits differ" {
+    let m: PolyMesh = opc_box(3)
+    let ms: Vec<PolyMesh> = Vec.new()
+    ms.push(m.clone())
+    let k1: Option<Cert128> = opc_hash(ms.clone(), 5)
+    let k2: Option<Cert128> = opc_hash(ms.clone(), 5)
+    assert k1 is .Some(_)
+    assert k1 == k2
+    let s1: str = OpKey.key_str(opc_key_of(ms.clone(), 5).unwrap_or(OpKey { hash: opc_cert_default(), ids: Vec.new(), counter: 0 }))
+    let s2: str = OpKey.key_str(opc_key_of(ms.clone(), 5).unwrap_or(OpKey { hash: opc_cert_default(), ids: Vec.new(), counter: 0 }))
+    assert s1 == s2
+    // A moved vertex changes the key.
+    let moved: PolyMesh = PolyMesh.translate(mut m.clone(), Vec3.new(0.001, 0.0, 0.0))
+    let ms2: Vec<PolyMesh> = Vec.new()
+    ms2.push(moved)
+    assert opc_hash(ms2, 5) != k1
+    // A new tag on one face changes the key.
+    let tagged: PolyMesh = opc_add_face_tag(opc_box(3), 0, Tag.from("custom"))
+    let ms3: Vec<PolyMesh> = Vec.new()
+    ms3.push(tagged)
+    assert opc_hash(ms3, 5) != k1
+    // Another analytic surface in the table changes the key.
+    let (_, surfaced2): (u32, PolyMesh) = PolyMesh.add_surface(opc_box(3), AnalyticSurface.plane(Vec3.new(9.0, 0.0, 0.0), V3_X))
+    let ms4: Vec<PolyMesh> = Vec.new()
+    ms4.push(surfaced2)
+    assert opc_hash(ms4, 5) != k1
+    // A different material changes the key.
+    let mat: PolyMesh = opc_box(3)
+    mat.materials.push(Material.default())
+    let ms5: Vec<PolyMesh> = Vec.new()
+    ms5.push(mat)
+    assert opc_hash(ms5, 5) != k1
+}
+
+// ============================================================================
+// sculta `keys_follow_id_order_and_sharing_but_not_values` (portable half)
+// ============================================================================
+
+test "op_cache: keys follow id order and sharing but not values" {
+    let a: Option<Cert128> = opc_hash_ids([1u32, 2, 3], 1000)
+    let b: Option<Cert128> = opc_hash_ids([10u32, 200, 999], 1000)
+    assert a is .Some(_)
+    assert a == b
+    assert opc_hash_ids([2u32, 1, 3], 1000) != a
+    assert opc_hash_ids([1u32, 2, 2], 1000) != a
+    assert opc_hash_ids([0u32, 2, 3], 1000) != a
+    assert opc_hash_ids([1u32, 2, 1001], 1000) != opc_hash_ids([1u32, 2, 1002], 1000)
+}
+
+// ============================================================================
+// sculta `undescribable_inputs_have_no_key` (portable half; the cache-less-Scene
+// half is scene glue — scene.blood TODO(WP-02-opcache))
+// ============================================================================
+
+test "op_cache: undescribable inputs have no key" {
+    let mesh: PolyMesh = opc_box_raw(1.0, 1.0, 1.0, 1)
+    mesh.materials.push(Material.default())
+    assert part_key(mesh.clone(), false, .None, (.None, .None), false) is .Some(_)
+    let db: Vec<u8> = Vec.new()
+    db.push(1u8)
+    db.push(2u8)
+    db.push(3u8)
+    let tex: Texture = Texture { name: "", mime: "image/png", data: db, sampler: [0u16, 0, 0, 0] }
+    mesh.materials[0].emissive_tex = .Some(tex)
+    assert part_key(mesh.clone(), false, .None, (.None, .None), false) is .None
+
+    let many: PolyMesh = PolyMesh.new()
+    let id: u64 = 0
+    while id <= 512 {
+        assert part_key(many.clone(), false, .None, (.None, .None), false) is .Some(_)
+        let one: PolyMesh = opc_truncate_faces(opc_box_raw(1.0, 1.0, 1.0, id.to_u32()), 1)
+        many = PolyMesh.append_mesh(mut many, one)
+        id += 1
+    }
+    assert part_key(many.clone(), false, .None, (.None, .None), false) is .None
+}
+
+// ============================================================================
+// op-id rank translation goldens (sculta StoredOp::new/replay semantics)
+// ============================================================================
+
+test "op_cache: op-id rank translation golden — inherited and above-counter ids" {
+    // Input ids [5, 9] at counter 20; result faces carry 5, 9 and the new id 21.
+    let km: PolyMesh = opc_set_face_id(opc_set_face_id(opc_set_face_id(opc_box_raw(1.0, 1.0, 1.0, 5), 3, 9), 4, 9), 5, 9)
+    let kms: Vec<PolyMesh> = Vec.new()
+    kms.push(km.clone())
+    let key: Option<OpKey> = opc_key_of(kms, 20)
+    assert key is .Some(_)
+    let rm: PolyMesh = opc_set_face_id(opc_set_face_id(opc_set_face_id(opc_box_raw(1.0, 1.0, 1.0, 5), 3, 9), 4, 21), 5, 21)
+    let stored: Option<StoredOp> = StoredOp.new(key.clone().unwrap_or(OpKey { hash: opc_cert_default(), ids: Vec.new(), counter: 0 }), 22, Vec.new(), opc_result(rm.clone()))
+    assert stored is .Some(_)
+    let so: StoredOp = stored.unwrap_or(op_cache_storedop_blank())
+    // Same ids at counter 0: inherited 5->5, 9->9; 21 was above the old counter -> 0 + (21-20) = 1.
+    let key2: Option<OpKey> = opc_key_of(kms, 0)
+    let rep: Option<Replay> = StoredOp.replay(so.clone(), key2.unwrap_or(OpKey { hash: opc_cert_default(), ids: Vec.new(), counter: 0 }))
+    assert rep is .Some(_)
+    let r: Replay = rep.unwrap_or(Replay { result: opc_result(PolyMesh.new()), counter: 0 })
+    assert opc_face_ids(r.result.mesh) == [5u32, 5, 5, 9, 1, 1]
+    assert r.counter == 2
+    // A foreign id (neither new nor inherited) is refused at store time.
+    let fm: PolyMesh = opc_set_face_id(opc_box_raw(1.0, 1.0, 1.0, 5), 3, 4)
+    assert StoredOp.new(key.unwrap_or(OpKey { hash: opc_cert_default(), ids: Vec.new(), counter: 0 }), 22, Vec.new(), opc_result(fm)) is .None
+    // Id-count mismatch at replay is a miss.
+    let km3: PolyMesh = opc_set_face_id(opc_set_face_id(opc_set_face_id(opc_box_raw(1.0, 1.0, 1.0, 5), 3, 9), 4, 9), 5, 3)
+    let kms3: Vec<PolyMesh> = Vec.new()
+    kms3.push(km3)
+    let key3: Option<OpKey> = opc_key_of(kms3, 20)
+    assert StoredOp.replay(so, key3.unwrap_or(OpKey { hash: opc_cert_default(), ids: Vec.new(), counter: 0 })) is .None
+    // Counter overflow at replay is a miss.
+    let oids: Vec<u32> = Vec.new()
+    oids.push(5u32)
+    let overflow: StoredOp = StoredOp { result: opc_result(PolyMesh.new()), notes: Vec.new(), ids: oids, counter: 4294967290, advance: 100 }
+    let kms0: Vec<PolyMesh> = Vec.new()
+    kms0.push(opc_box_raw(1.0, 1.0, 1.0, 5))
+    let key0: Option<OpKey> = opc_key_of(kms0, 4294967290)
+    assert StoredOp.replay(overflow, key0.unwrap_or(OpKey { hash: opc_cert_default(), ids: Vec.new(), counter: 0 })) is .None
+}
+
+test "op_cache: replay hit equals a fresh run in the current numbering" {
+    // sculta `a_hit_equals_a_real_run_in_the_current_numbering` essence, without Scene:
+    // join boxes with uneven gaps; the stored ids translate to what a fresh run at the
+    // current counter would produce.
+    let a: PolyMesh = opc_box(1)
+    let b: PolyMesh = opc_set_face_id(opc_box(2), 2, 0)
+    let bs: Vec<PolyMesh> = Vec.new()
+    bs.push(a.clone())
+    bs.push(b.clone())
+    let key1: Option<OpKey> = opc_key_of(bs, 2)
+    assert key1 is .Some(_)
+    let joined: PolyMesh = opc_set_face_id(PolyMesh.append_mesh(mut a.clone(), b.clone()), 0, 3)
+    let stored: Option<StoredOp> = StoredOp.new(key1.unwrap_or(OpKey { hash: opc_cert_default(), ids: Vec.new(), counter: 0 }), 4, vec_of_str("joined"), opc_result(joined))
+    assert stored is .Some(_)
+    let so: StoredOp = stored.unwrap_or(op_cache_storedop_blank())
+    // Fresh run at counter 0 (the boxes' own ids land on 1, 2, 0 again; op id would be 1).
+    let key2: Option<OpKey> = opc_key_of(bs, 0)
+    let rep: Replay = StoredOp.replay(so.clone(), key2.unwrap_or(OpKey { hash: opc_cert_default(), ids: Vec.new(), counter: 0 })).unwrap_or(Replay { result: opc_result(PolyMesh.new()), counter: 0 })
+    let ids: Vec<u32> = opc_face_ids(rep.result.mesh)
+    assert ids[0] == 1
+    assert ids[6] == 2
+    assert ids[8] == 0
+    assert rep.counter == 2
+    // Rewound run at counter 7 with the same id pattern (6, 7, 0): translation shifts
+    // every inherited id and the new id keeps its distance above the counter.
+    let a2: PolyMesh = opc_box(6)
+    let b2: PolyMesh = opc_set_face_id(opc_box(7), 2, 0)
+    let bs2: Vec<PolyMesh> = Vec.new()
+    bs2.push(a2)
+    bs2.push(b2)
+    let key3: Option<OpKey> = opc_key_of(bs2, 7)
+    let rep2: Replay = StoredOp.replay(so, key3.unwrap_or(OpKey { hash: opc_cert_default(), ids: Vec.new(), counter: 0 })).unwrap_or(Replay { result: opc_result(PolyMesh.new()), counter: 0 })
+    let ids2: Vec<u32> = opc_face_ids(rep2.result.mesh)
+    assert ids2[0] == 8
+    assert ids2[6] == 7
+    assert ids2[8] == 0
+    assert ids2[11] == 7
+    assert rep2.counter == 9
+}
+
+// ============================================================================
+// Stored-op content round-trip (serde)
+// ============================================================================
+
+test "op_cache: stored op content json round-trip" {
+    let a: PolyMesh = opc_box(1)
+    let b: PolyMesh = opc_set_face_id(opc_box(2), 2, 0)
+    let bs: Vec<PolyMesh> = Vec.new()
+    bs.push(a.clone())
+    bs.push(b.clone())
+    let key: OpKey = opc_key_of(bs, 2).unwrap_or(OpKey { hash: opc_cert_default(), ids: Vec.new(), counter: 0 })
+    let joined: PolyMesh = opc_set_face_id(PolyMesh.append_mesh(mut a.clone(), b.clone()), 0, 3)
+    let res: SceneOpResult = opc_result(joined)
+    res.certs = .Some((true, false))
+    res.overlap = (.Some(SceneOverlapCheck.Clear), .None)
+    let so: StoredOp = StoredOp.new(key, 4, vec_of_str("joined"), res).unwrap_or(op_cache_storedop_blank())
+    let text: str = StoredOp.encode_json(so.clone())
+    let back: StoredOp = StoredOp.decode_json(text)?
+    assert back.counter == so.counter
+    assert back.advance == so.advance
+    assert back.ids == so.ids
+    assert back.notes == so.notes
+    assert back.result.certs == so.result.certs
+    assert PolyMesh.encode_json(back.result.mesh.clone()) == PolyMesh.encode_json(so.result.mesh.clone())
+    let o0: Option<SceneOverlapCheck> = back.result.overlap.0
+    assert o0 is .Some(_)
+    assert o0.unwrap_or(SceneOverlapCheck.Clear) == SceneOverlapCheck.Clear
+    assert back.result.overlap.1 is .None
+    // The decoded op replays to the same translated numbering.
+    let key2: OpKey = opc_key_of(bs, 0).unwrap_or(OpKey { hash: opc_cert_default(), ids: Vec.new(), counter: 0 })
+    let r1: Replay = StoredOp.replay(so, key2.clone()).unwrap_or(Replay { result: opc_result(PolyMesh.new()), counter: 0 })
+    let r2: Replay = StoredOp.replay(back, key2).unwrap_or(Replay { result: opc_result(PolyMesh.new()), counter: 0 })
+    assert r1.counter == r2.counter
+    assert PolyMesh.encode_json(r1.result.mesh) == PolyMesh.encode_json(r2.result.mesh)
+}
+
+// ============================================================================
+// sculta `the_least_recently_used_operation_goes_first` (portable half)
+// ============================================================================
+
+test "op_cache: the least recently used operation goes first" {
+    let entry: StoredOp = opc_lru_entry()
+    let size: u64 = StoredOp.size(entry.clone())
+    let cache: OpCache = OpCache.new(3 * size)
+    for h in ["1", "2", "3", "2"] {
+        OpCache.put_op(mut cache, h, entry.clone())
+    }
+    assert cache.size == 3 * size
+    assert OpCache.op(mut cache, "1") is .Some(_)
+    OpCache.put_op(mut cache, "4", entry.clone())
+    // sculta golden: kept = [true, true, false, true] — "3" was least recently used.
+    assert OpCache.op(mut cache, "1") is .Some(_)
+    assert OpCache.op(mut cache, "2") is .Some(_)
+    assert OpCache.op(mut cache, "3") is .None
+    assert OpCache.op(mut cache, "4") is .Some(_)
+
+    let small: OpCache = OpCache.new(2 * size - 1)
+    OpCache.put_op(mut small, "1", entry.clone())
+    assert OpCache.op(mut small, "1") is .None
+}
+
+test "op_cache: accepts threshold gates storage" {
+    let entry: StoredOp = opc_lru_entry()
+    let size: u64 = StoredOp.size(entry.clone())
+    let cache: OpCache = OpCache.new(2 * size)
+    assert OpCache.accepts(cache.clone(), size)
+    assert !(OpCache.accepts(cache.clone(), size + 1))
+    OpCache.put_op(mut cache, "x", entry.clone())
+    assert cache.ops.len() == 1
+    let tight: OpCache = OpCache.new(2 * size - 1)
+    OpCache.put_op(mut tight, "x", entry.clone())
+    assert tight.ops.len() == 0
+    assert tight.size == 0
+}
+
+// ============================================================================
+// Bounded parts map (sculta BoundedMap: replace in place, clear at the limit)
+// ============================================================================
+
+test "op_cache: bounded parts map clears at the limit and replaces in place" {
+    let cache: OpCache = OpCache.new(1024)
+    let i: u64 = 0
+    while i < 256 {
+        let f: PartFindings = PartFindings.blank()
+        f.certs = (true, false)
+        OpCache.put_part(mut cache, opc_itoa(i), f)
+        i += 1
+    }
+    assert cache.parts.len() == 256
+    let over: PartFindings = PartFindings.blank()
+    over.certs = (false, true)
+    OpCache.put_part(mut cache, "256", over)
+    assert cache.parts.len() == 1
+    assert cache.clone().get_part("256") is .Some(_)
+    let got: PartFindings = cache.clone().get_part("256").unwrap_or(PartFindings.blank())
+    assert got.certs.0 == false
+    assert got.certs.1 == true
+    // Replace in place keeps the length.
+    let repl: PartFindings = PartFindings.blank()
+    repl.certs = (true, true)
+    OpCache.put_part(mut cache, "256", repl)
+    assert cache.parts.len() == 1
+    let got2: PartFindings = cache.clone().get_part("256").unwrap_or(PartFindings.blank())
+    assert got2.certs.0 == true
+    assert got2.certs.1 == true
+    assert cache.get_part("0") is .None
+}
+
+// ============================================================================
+// part_key identity and sensitivity
+// ============================================================================
+
+test "op_cache: part_key identity and sensitivity" {
+    let m: PolyMesh = opc_box(4)
+    let k1: Option<Cert128> = part_key(m.clone(), false, .None, (.None, .None), false)
+    let k2: Option<Cert128> = part_key(m.clone(), false, .None, (.None, .None), false)
+    assert k1 is .Some(_)
+    assert k1 == k2
+    assert part_key(m.clone(), true, .None, (.None, .None), false) != k1
+    assert part_key(m.clone(), false, .Some((true, true)), (.None, .None), false) != k1
+    assert part_key(m.clone(), false, .None, (.Some(SceneOverlapCheck.Clear), .None), false) != k1
+    assert part_key(m.clone(), false, .None, (.None, .Some(SceneOverlapCheck.Overlap)), false) != k1
+    assert part_key(m.clone(), false, .None, (.None, .None), true) != k1
+    let moved: PolyMesh = PolyMesh.translate(mut m.clone(), Vec3.new(5.0, 0.0, 0.0))
+    assert part_key(moved, false, .None, (.None, .None), false) != k1
+    // Same content under different validation arguments stays distinct per argument set.
+    assert part_key(m.clone(), false, .Some((true, false)), (.None, .None), false) != part_key(m.clone(), false, .Some((false, true)), (.None, .None), false)
+}
