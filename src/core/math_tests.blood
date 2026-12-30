@@ -1,0 +1,111 @@
+/// WP-01 acceptance: Vec3/Aabb ops match sculta `math.rs` semantics on fixture
+/// vectors (golden numbers, incl. aabb merge/overlap/size/center); plus the
+/// `@budget(max_heap_allocs: 0)` hot-path test (WP-01 AC4).
+/// Stamp: developer@task/t_d5b1e45e
+namespace bsculpta
+
+test "vec3: dot/cross/len golden fixtures" {
+    let a = Vec3.new(1.0, 2.0, 3.0)
+    let b = Vec3.new(4.0, 5.0, 6.0)
+    assert a.dot(b) == 32.0
+    assert a.cross(b) == Vec3.new(-3.0, 6.0, -3.0)
+    assert Vec3.new(1.0, 0.0, 0.0).cross(Vec3.new(0.0, 1.0, 0.0)) == V3_Z
+    assert Vec3.new(3.0, 4.0, 0.0).len() == 5.0
+    assert Vec3.new(3.0, 4.0, 0.0).len_sq() == 25.0
+}
+
+test "vec3: normalized/lerp/min/max/splat" {
+    assert Vec3.new(3.0, 4.0, 0.0).normalized() == Vec3.new(0.6, 0.8, 0.0)
+    assert V3_ZERO.normalized() == V3_ZERO
+    assert Vec3.new(0.0, 0.0, 0.0).lerp(Vec3.new(2.0, 4.0, 6.0), 0.5) == Vec3.new(1.0, 2.0, 3.0)
+    assert Vec3.new(1.0, 9.0, 4.0).min(Vec3.new(5.0, 2.0, 9.0)) == Vec3.new(1.0, 2.0, 4.0)
+    assert Vec3.new(1.0, 9.0, 4.0).max(Vec3.new(5.0, 2.0, 9.0)) == Vec3.new(5.0, 9.0, 9.0)
+    assert Vec3.splat(2.5) == Vec3.new(2.5, 2.5, 2.5)
+}
+
+test "vec3: arithmetic methods preserve sculta op order" {
+    let a = Vec3.new(1.0, 2.0, 3.0)
+    let b = Vec3.new(4.0, 5.0, 6.0)
+    assert a.add(b) == Vec3.new(5.0, 7.0, 9.0)
+    assert a.sub(b) == Vec3.new(-3.0, -3.0, -3.0)
+    assert a.scale(2.0) == Vec3.new(2.0, 4.0, 6.0)
+    assert a.div(2.0) == Vec3.new(0.5, 1.0, 1.5)
+    assert a.neg() == Vec3.new(-1.0, -2.0, -3.0)
+}
+
+test "vec3: rotations 90 degrees and euler matrix consistency" {
+    let v = Vec3.new(0.0, 1.0, 0.0)
+    let rx = v.rotate_x(std.f64.HALF_PI)
+    assert rx.x.abs() < 1e-15 && (rx.y - 0.0).abs() < 1e-15 && (rx.z - 1.0).abs() < 1e-15
+    let w = Vec3.new(1.0, 0.0, 0.0)
+    let rz = w.rotate_z(std.f64.HALF_PI)
+    assert rz.x.abs() < 1e-15 && (rz.y - 1.0).abs() < 1e-15 && rz.z.abs() < 1e-15
+    // euler_xyz_deg_matrix must agree with rotate_euler_xyz_deg (Rz * Ry * Rx)
+    let p = Vec3.new(0.3, -0.7, 1.1)
+    let direct = p.rotate_euler_xyz_deg(30.0, 45.0, 60.0)
+    let mat = Vec3.euler_xyz_deg_matrix(30.0, 45.0, 60.0)
+    let via = p.mul_mat3(mat)
+    assert (direct.x - via.x).abs() < 1e-12
+    assert (direct.y - via.y).abs() < 1e-12
+    assert (direct.z - via.z).abs() < 1e-12
+}
+
+test "vec3: scaled_normal inverse-transpose semantics" {
+    // diagonal scale (1,1,2): z normal untouched after renormalize
+    assert Vec3.new(0.0, 0.0, 1.0).scaled_normal(Vec3.new(1.0, 1.0, 2.0)) == Vec3.new(0.0, 0.0, 1.0)
+    // scale (0.5,1,1): x normal grows then renormalizes to itself
+    assert Vec3.new(1.0, 0.0, 0.0).scaled_normal(Vec3.new(0.5, 1.0, 1.0)) == Vec3.new(1.0, 0.0, 0.0)
+    // near-zero scale components leave that component unchanged
+    let n = Vec3.new(1e-13, 0.0, 0.0)
+    assert n.scaled_normal(Vec3.new(0.5, 1.0, 1.0)) == n
+    // near-zero cofactor vector returns self
+    let tiny = Vec3.new(1e-10, 0.0, 0.0)
+    assert tiny.scaled_normal(Vec3.new(1.0, 1.0, 1.0)) == tiny
+}
+
+test "vec3: is_finite and array conversions" {
+    assert Vec3.new(1.0, std.f64.NAN, 0.0).is_finite() == false
+    assert Vec3.new(1.0, 2.0, 3.0).is_finite() == true
+    assert Vec3.from_array([1.0, 2.0, 3.0]).to_array() == [1.0, 2.0, 3.0]
+    let f3 = Vec3.new(1.0, 2.0, 3.0).to_f32_array()
+    assert f3[0].to_f64() == 1.0 && f3[1].to_f64() == 2.0 && f3[2].to_f64() == 3.0
+}
+
+test "aabb: empty/include/size/center/overlaps golden fixtures" {
+    let box = Aabb.empty()
+    assert box.is_valid() == false
+    box.include(Vec3.new(1.0, 2.0, 3.0))
+    box.include(Vec3.new(-1.0, -2.0, -3.0))
+    assert box.min == Vec3.new(-1.0, -2.0, -3.0)
+    assert box.max == Vec3.new(1.0, 2.0, 3.0)
+    assert box.size() == Vec3.new(2.0, 4.0, 6.0)
+    assert box.center() == V3_ZERO
+    let other = Aabb.empty()
+    other.include(Vec3.new(0.5, 0.0, 0.0))
+    other.include(Vec3.new(2.0, 1.0, 1.0))
+    assert box.overlaps(other, 0.0) == true
+    let far = Aabb.empty()
+    far.include(Vec3.new(5.0, 0.0, 0.0))
+    far.include(Vec3.new(6.0, 1.0, 1.0))
+    assert box.overlaps(far, 0.0) == false
+    assert box.overlaps(far, 4.0) == true
+    // empty size/center are ZERO
+    assert Aabb.empty().size() == V3_ZERO
+    assert Aabb.empty().center() == V3_ZERO
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vec3_hot_loop() -> Vec3 {
+    let acc = Vec3.new(0.0, 0.0, 0.0)
+    for i in 0..100 {
+        let v = Vec3.new(i.to_f64(), (i * 2).to_f64(), (i * 3).to_f64())
+        let w = Vec3.new(1.0, 2.0, 3.0)
+        acc = Vec3.add(acc, Vec3.scale(Vec3.normalized(Vec3.cross(v, w)), Vec3.dot(v, w)))
+    }
+    acc
+}
+
+test "vec3 hot paths are allocation-free (WP-01 AC4)" {
+    let acc = vec3_hot_loop()
+    assert acc.is_finite()
+}

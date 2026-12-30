@@ -1,0 +1,37 @@
+/// WP-01 acceptance: unit parse/round-trip for all 6 units; `meters_per_unit`
+/// golden table matches sculta `units.rs`; sculta-exact error text (BH parity).
+/// Ports sculta `units.rs` tests `names_parse_in_any_case_and_default_is_the_metre`
+/// and `symbols_and_3mf_names_parse_back`.
+/// Stamp: developer@task/t_d5b1e45e
+namespace bsculpta
+
+test "unit: names parse in any case and default is the metre" {
+    assert Unit.parse("MM") == .Ok(.Millimeter)
+    assert Unit.parse("metres") == .Ok(.Meter)
+    assert Unit.parse(" inches ") == .Ok(.Inch)
+    assert Unit.parse("micron") == .Ok(.Micrometer)
+    assert Unit.parse("Parsec") == .Err(.Unknown { name: "parsec" })
+    assert UnitError.message(.Unknown { name: "parsec" })
+        == "unknown unit 'parsec' (valid: m, cm, mm, um, in, ft)"
+    assert UNIT_DEFAULT == .Meter
+    assert UNIT_DEFAULT.meters_per_unit() == 1.0
+}
+
+test "unit: meters_per_unit golden table matches sculta units.rs" {
+    assert Unit.Micrometer.meters_per_unit() == 1e-6
+    assert Unit.Millimeter.meters_per_unit() == 1e-3
+    assert Unit.Centimeter.meters_per_unit() == 1e-2
+    assert Unit.Meter.meters_per_unit() == 1.0
+    assert Unit.Inch.meters_per_unit() == 0.0254
+    assert Unit.Foot.meters_per_unit() == 0.3048
+}
+
+test "unit: symbols and 3mf names parse back" {
+    let all: [Unit; 6] = [.Micrometer, .Millimeter, .Centimeter, .Meter, .Inch, .Foot]
+    for u in all {
+        assert Unit.parse(u.symbol()) == .Ok(u)
+        assert Unit.parse(u.threemf_name()) == .Ok(u)
+    }
+    assert Unit.Micrometer.symbol() == "um"
+    assert Unit.Foot.threemf_name() == "foot"
+}

@@ -1,0 +1,94 @@
+/// Model length units: what one unit of a script's coordinates means in the real world.
+/// Port of sculta-core `units.rs` (WP-01). Scenes default to metres.
+/// G-02 disposition: closed enum family (mirrors sculta's own enum).
+/// Stamp: developer@task/t_d5b1e45e
+namespace bsculpta
+
+/// Length unit of a model's coordinates.
+@derive(Copy, Eq) pub enum Unit {
+    Micrometer,
+    Millimeter,
+    Centimeter,
+    Meter,
+    Inch,
+    Foot,
+}
+
+/// The scene default unit (sculta `Unit::default()` == `Meter`).
+pub const UNIT_DEFAULT: Unit = .Meter
+
+/// Parse failure: carries the trimmed, lowercased name sculta could not read.
+/// The caller renders the sculta-exact message via `UnitError.message`.
+@derive(Eq) pub enum UnitError {
+    Unknown { name: str },
+}
+
+/// Sculta-exact error text: `unknown unit '<name>' (valid: m, cm, mm, um, in, ft)`.
+pub fn UnitError.message(e: UnitError) -> str {
+    match e {
+        .Unknown { name } => "unknown unit '$name' (valid: m, cm, mm, um, in, ft)",
+    }
+}
+
+/// Parse a symbol or an English unit name, ignoring case and surrounding whitespace.
+pub fn Unit.parse(s: str) -> Result<Unit, UnitError> {
+    let name = std.text.lower(s.trim())
+    if name == "um" || name == "micron" || name == "microns" || name == "micrometer"
+        || name == "micrometers" || name == "micrometre" || name == "micrometres" {
+        return .Ok(.Micrometer)
+    }
+    if name == "mm" || name == "millimeter" || name == "millimeters" || name == "millimetre"
+        || name == "millimetres" {
+        return .Ok(.Millimeter)
+    }
+    if name == "cm" || name == "centimeter" || name == "centimeters" || name == "centimetre"
+        || name == "centimetres" {
+        return .Ok(.Centimeter)
+    }
+    if name == "m" || name == "meter" || name == "meters" || name == "metre" || name == "metres" {
+        return .Ok(.Meter)
+    }
+    if name == "in" || name == "inch" || name == "inches" {
+        return .Ok(.Inch)
+    }
+    if name == "ft" || name == "foot" || name == "feet" {
+        return .Ok(.Foot)
+    }
+    .Err(.Unknown { name })
+}
+
+/// Length of one unit in metres (golden table: sculta `units.rs`).
+pub fn Unit.meters_per_unit(u: Unit) -> f64 {
+    match u {
+        .Micrometer => 1e-6,
+        .Millimeter => 1e-3,
+        .Centimeter => 1e-2,
+        .Meter => 1.0,
+        .Inch => 0.0254,
+        .Foot => 0.3048,
+    }
+}
+
+/// Short symbol, as accepted by `Unit.parse` (sculta `Display` for Unit).
+pub fn Unit.symbol(u: Unit) -> str {
+    match u {
+        .Micrometer => "um",
+        .Millimeter => "mm",
+        .Centimeter => "cm",
+        .Meter => "m",
+        .Inch => "in",
+        .Foot => "ft",
+    }
+}
+
+/// Value of the `unit` attribute of a 3MF `<model>` (sculta `threemf_name`).
+pub fn Unit.threemf_name(u: Unit) -> str {
+    match u {
+        .Micrometer => "micron",
+        .Millimeter => "millimeter",
+        .Centimeter => "centimeter",
+        .Meter => "meter",
+        .Inch => "inch",
+        .Foot => "foot",
+    }
+}

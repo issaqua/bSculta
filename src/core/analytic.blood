@@ -1,0 +1,678 @@
+/// Exact analytic surface metadata tracked alongside the polyhedral mesh —
+/// port of sculta-core `analytic.rs` (WP-01).
+///
+/// Sculta's polyhedral CSG kernel remains the sole topological oracle; primitives
+/// tag faces with an optional `SurfaceRef` into the mesh's surface table, rigid/
+/// uniform transforms update those records in closed form, and STEP export lifts
+/// these exact implicit surfaces into watertight ISO 10303-21 solids.
+/// G-02 disposition: closed enum family (mirrors sculta's own enum).
+/// Stamp: developer@task/t_d5b1e45e
+namespace bsculpta
+
+/// Minimum radial segment count for a revolved/cylindrical primitive to be tagged
+/// as a curved analytic quadric. Coarser prisms (e.g. a 6-sided hex nut
+/// `cyl(..., segs=6)`) are tagged as individual planar faces so they export as
+/// crisp flat `PLANE`s rather than cylinders.
+pub const MIN_ANALYTIC_CURVED_SEGS: u64 = 16
+
+/// Reference from a mesh face to an `AnalyticSurface` entry on its owning mesh.
+@derive(Copy, Eq) pub struct SurfaceRef {
+    /// Index into the owning mesh's surface table.
+    pub id: u32,
+    /// `true` when the face's outward solid normal agrees with the surface's
+    /// canonical outward normal (`ADVANCED_FACE(..., .T.)`); `false` for
+    /// interior/inverted faces such as drilled cylindrical bores (`.F.`).
+    pub same_sense: bool,
+}
+
+/// Create a new surface reference with explicit orientation agreement.
+pub fn SurfaceRef.new(id: u32, same_sense: bool) -> SurfaceRef {
+    .{ id: id, same_sense: same_sense }
+}
+
+/// Return the same surface reference with inverted orientation sense.
+pub fn SurfaceRef.flipped(r: SurfaceRef) -> SurfaceRef {
+    .{ id: r.id, same_sense: !r.same_sense }
+}
+
+/// Exact implicit/parametric surface primitive aligned with ISO 10303-21 (STEP AP214).
+///
+/// Every variant defines a smooth signed-distance function `f(p) = 0` whose canonical
+/// gradient points outward when `(ref_dir, axis × ref_dir, axis)` forms a right-handed
+/// frame.
+@derive(Copy) pub enum AnalyticSurface {
+    /// Planar surface `dot(normal, p - origin) = 0`.
+    Plane { origin: Vec3, normal: Vec3, ref_dir: Vec3 },
+    /// Right circular cylinder of `radius` around `(origin, axis)`.
+    Cylinder { origin: Vec3, axis: Vec3, ref_dir: Vec3, radius: f64 },
+    /// Right circular cone (`CONICAL_SURFACE`): at axial coordinate
+    /// `z = dot(p - origin, axis)`, radius is `base_radius + z * tan(semi_angle)`,
+    /// with `base_radius >= 0` and `semi_angle in (0, pi/2)`. `axis` always points
+    /// in the direction of *increasing* radius, matching ISO 10303-21 Part 42.
+    Cone { origin: Vec3, axis: Vec3, ref_dir: Vec3, base_radius: f64, semi_angle: f64 },
+    /// Sphere of `radius` centered at `center`.
+    Sphere { center: Vec3, axis: Vec3, ref_dir: Vec3, radius: f64 },
+    /// Torus with `major_radius > minor_radius > 0` centered at `center` with
+    /// revolution `axis`.
+    Torus { center: Vec3, axis: Vec3, ref_dir: Vec3, major_radius: f64, minor_radius: f64 },
+}
+
+/// Construct a deterministic unit vector orthogonal to unit vector `axis`.
+pub fn ortho_ref_dir(axis: Vec3, preferred: Option<Vec3>) -> Vec3 {
+    if preferred is .Some(p) {
+        let proj = Vec3.sub(p, Vec3.scale(axis, Vec3.dot(p, axis)))
+        if Vec3.len_sq(proj) > 1e-18 {
+            return Vec3.normalized(proj)
+        }
+    }
+    let fallback = if axis.x.abs() < 0.9 { V3_X } else { V3_Y }
+    Vec3.normalized(Vec3.cross(fallback, axis))
+}
+
+priv fn scale_pt(p: Vec3, s: Vec3) -> Vec3 {
+    .{ x: p.x * s.x, y: p.y * s.y, z: p.z * s.z }
+}
+
+/// Construct a normalized plane.
+pub fn AnalyticSurface.plane(origin: Vec3, normal: Vec3) -> AnalyticSurface {
+    let n = Vec3.normalized(normal)
+    let ref_dir = ortho_ref_dir(n, .None)
+    .Plane { origin: origin, normal: n, ref_dir: ref_dir }
+}
+
+/// Construct a normalized cylinder.
+pub fn AnalyticSurface.cylinder(origin: Vec3, axis: Vec3, radius: f64) -> AnalyticSurface {
+    let a = Vec3.normalized(axis)
+    let ref_dir = ortho_ref_dir(a, .Some(V3_X))
+    .Cylinder { origin: origin, axis: a, ref_dir: ref_dir, radius: radius }
+}
+
+/// Construct a normalized cone from a Z-like axis segment
+/// `(origin_at_small_end, axis_toward_large_end, base_radius >= 0, semi_angle)`.
+pub fn AnalyticSurface.cone(origin: Vec3, axis: Vec3, base_radius: f64, semi_angle: f64) -> AnalyticSurface {
+    let a = Vec3.normalized(axis)
+    let ref_dir = ortho_ref_dir(a, .Some(V3_X))
+    .Cone {
+        origin: origin,
+        axis: a,
+        ref_dir: ref_dir,
+        base_radius: base_radius.max(0.0),
+        semi_angle: semi_angle.clamp(1e-7, std.f64.HALF_PI - 1e-7),
+    }
+}
+
+/// Construct a normalized sphere.
+pub fn AnalyticSurface.sphere(center: Vec3, radius: f64) -> AnalyticSurface {
+    .Sphere { center: center, axis: V3_Z, ref_dir: V3_X, radius: radius }
+}
+
+/// Construct a normalized torus.
+pub fn AnalyticSurface.torus(center: Vec3, axis: Vec3, major_radius: f64, minor_radius: f64) -> AnalyticSurface {
+    let a = Vec3.normalized(axis)
+    let ref_dir = ortho_ref_dir(a, .Some(V3_X))
+    .Torus { center: center, axis: a, ref_dir: ref_dir, major_radius: major_radius, minor_radius: minor_radius }
+}
+
+/// `true` if all stored parameters are finite and strictly valid (sculta `is_valid`).
+pub fn AnalyticSurface.is_valid(s: AnalyticSurface) -> bool {
+    match s {
+        .Plane { origin, normal, ref_dir } => {
+            Vec3.is_finite(origin)
+                && Vec3.is_finite(normal)
+                && Vec3.is_finite(ref_dir)
+                && Vec3.len_sq(normal) > 0.5
+                && Vec3.len_sq(ref_dir) > 0.5
+        }
+        .Cylinder { origin, axis, ref_dir, radius } => {
+            Vec3.is_finite(origin)
+                && Vec3.is_finite(axis)
+                && Vec3.is_finite(ref_dir)
+                && Vec3.len_sq(axis) > 0.5
+                && radius.is_finite()
+                && radius > 1e-9
+        }
+        .Cone { origin, axis, ref_dir, base_radius, semi_angle } => {
+            Vec3.is_finite(origin)
+                && Vec3.is_finite(axis)
+                && Vec3.is_finite(ref_dir)
+                && Vec3.len_sq(axis) > 0.5
+                && base_radius.is_finite()
+                && base_radius >= 0.0
+                && semi_angle.is_finite()
+                && semi_angle > 1e-7
+                && semi_angle < std.f64.HALF_PI - 1e-7
+        }
+        .Sphere { center, axis, ref_dir, radius } => {
+            Vec3.is_finite(center)
+                && Vec3.is_finite(axis)
+                && Vec3.is_finite(ref_dir)
+                && radius.is_finite()
+                && radius > 1e-9
+        }
+        .Torus { center, axis, ref_dir, major_radius, minor_radius } => {
+            Vec3.is_finite(center)
+                && Vec3.is_finite(axis)
+                && Vec3.is_finite(ref_dir)
+                && major_radius.is_finite()
+                && minor_radius.is_finite()
+                && minor_radius > 1e-9
+                && major_radius > minor_radius + 1e-9
+        }
+    }
+}
+
+/// Exact Euclidean signed distance `f(p)` (`0` on the surface, positive outside).
+pub fn AnalyticSurface.signed_distance(s: AnalyticSurface, p: Vec3) -> f64 {
+    match s {
+        .Plane { origin, normal, .. } => Vec3.dot(Vec3.sub(p, origin), normal),
+        .Cylinder { origin, axis, radius, .. } => {
+            let d = Vec3.sub(p, origin)
+            let radial = Vec3.sub(d, Vec3.scale(axis, Vec3.dot(d, axis)))
+            Vec3.len(radial) - radius
+        }
+        .Cone { origin, axis, base_radius, semi_angle, .. } => {
+            let d = Vec3.sub(p, origin)
+            let z = Vec3.dot(d, axis)
+            let radial = Vec3.len(Vec3.sub(d, Vec3.scale(axis, z)))
+            let (sa, ca) = semi_angle.sin_cos()
+            // Exact perpendicular signed distance to the cone's generator line:
+            // (r - r_0) * cos(alpha) - z * sin(alpha)
+            (radial - base_radius) * ca - z * sa
+        }
+        .Sphere { center, radius, .. } => Vec3.len(Vec3.sub(p, center)) - radius,
+        .Torus { center, axis, major_radius, minor_radius, .. } => {
+            let d = Vec3.sub(p, center)
+            let z = Vec3.dot(d, axis)
+            let r_xy = Vec3.len(Vec3.sub(d, Vec3.scale(axis, z)))
+            (r_xy - major_radius).hypot(z) - minor_radius
+        }
+    }
+}
+
+/// Canonical outward unit normal `grad f(p)` (unit length everywhere away from
+/// singular axes).
+pub fn AnalyticSurface.unit_normal(s: AnalyticSurface, p: Vec3) -> Vec3 {
+    match s {
+        .Plane { normal, .. } => normal,
+        .Cylinder { origin, axis, ref_dir, .. } => {
+            let d = Vec3.sub(p, origin)
+            let radial = Vec3.sub(d, Vec3.scale(axis, Vec3.dot(d, axis)))
+            if Vec3.len_sq(radial) > 1e-24 {
+                Vec3.normalized(radial)
+            } else {
+                ref_dir
+            }
+        }
+        .Cone { origin, axis, ref_dir, semi_angle, .. } => {
+            let d = Vec3.sub(p, origin)
+            let radial = Vec3.sub(d, Vec3.scale(axis, Vec3.dot(d, axis)))
+            let er = if Vec3.len_sq(radial) > 1e-24 {
+                Vec3.normalized(radial)
+            } else {
+                ref_dir
+            }
+            let (sa, ca) = semi_angle.sin_cos()
+            Vec3.normalized(Vec3.sub(Vec3.scale(er, ca), Vec3.scale(axis, sa)))
+        }
+        .Sphere { center, axis, .. } => {
+            let d = Vec3.sub(p, center)
+            if Vec3.len_sq(d) > 1e-24 {
+                Vec3.normalized(d)
+            } else {
+                axis
+            }
+        }
+        .Torus { center, axis, ref_dir, major_radius, .. } => {
+            let d = Vec3.sub(p, center)
+            let z = Vec3.dot(d, axis)
+            let radial = Vec3.sub(d, Vec3.scale(axis, z))
+            let er = if Vec3.len_sq(radial) > 1e-24 {
+                Vec3.normalized(radial)
+            } else {
+                ref_dir
+            }
+            let tube_center = Vec3.add(center, Vec3.scale(er, major_radius))
+            let to_p = Vec3.sub(p, tube_center)
+            if Vec3.len_sq(to_p) > 1e-24 {
+                Vec3.normalized(to_p)
+            } else {
+                er
+            }
+        }
+    }
+}
+
+/// Outward solid normal taking `SurfaceRef.same_sense` into account.
+pub fn AnalyticSurface.oriented_normal(s: AnalyticSurface, p: Vec3, same_sense: bool) -> Vec3 {
+    let n = AnalyticSurface.unit_normal(s, p)
+    if same_sense { n } else { Vec3.neg(n) }
+}
+
+/// Exact closed-form orthogonal projection of `p` onto this surface.
+pub fn AnalyticSurface.project_point(s: AnalyticSurface, p: Vec3) -> Vec3 {
+    let f = AnalyticSurface.signed_distance(s, p)
+    let n = AnalyticSurface.unit_normal(s, p)
+    Vec3.sub(p, Vec3.scale(n, f))
+}
+
+/// Translate the surface by `delta`.
+pub fn AnalyticSurface.translated(s: AnalyticSurface, delta: Vec3) -> AnalyticSurface {
+    match s {
+        .Plane { origin, normal, ref_dir } => .Plane { origin: Vec3.add(origin, delta), normal: normal, ref_dir: ref_dir },
+        .Cylinder { origin, axis, ref_dir, radius } => .Cylinder { origin: Vec3.add(origin, delta), axis: axis, ref_dir: ref_dir, radius: radius },
+        .Cone { origin, axis, ref_dir, base_radius, semi_angle } => .Cone { origin: Vec3.add(origin, delta), axis: axis, ref_dir: ref_dir, base_radius: base_radius, semi_angle: semi_angle },
+        .Sphere { center, axis, ref_dir, radius } => .Sphere { center: Vec3.add(center, delta), axis: axis, ref_dir: ref_dir, radius: radius },
+        .Torus { center, axis, ref_dir, major_radius, minor_radius } => .Torus { center: Vec3.add(center, delta), axis: axis, ref_dir: ref_dir, major_radius: major_radius, minor_radius: minor_radius },
+    }
+}
+
+/// Rotate the surface by proper orthogonal 3x3 matrix `m`.
+pub fn AnalyticSurface.rotated_mat3(s: AnalyticSurface, m: [[f64; 3]; 3]) -> AnalyticSurface {
+    match s {
+        .Plane { origin, normal, ref_dir } => {
+            let n = Vec3.normalized(Vec3.mul_mat3(normal, m))
+            .Plane { origin: Vec3.mul_mat3(origin, m), normal: n, ref_dir: ortho_ref_dir(n, .Some(Vec3.mul_mat3(ref_dir, m))) }
+        }
+        .Cylinder { origin, axis, ref_dir, radius } => {
+            let a = Vec3.normalized(Vec3.mul_mat3(axis, m))
+            .Cylinder { origin: Vec3.mul_mat3(origin, m), axis: a, ref_dir: ortho_ref_dir(a, .Some(Vec3.mul_mat3(ref_dir, m))), radius: radius }
+        }
+        .Cone { origin, axis, ref_dir, base_radius, semi_angle } => {
+            let a = Vec3.normalized(Vec3.mul_mat3(axis, m))
+            .Cone { origin: Vec3.mul_mat3(origin, m), axis: a, ref_dir: ortho_ref_dir(a, .Some(Vec3.mul_mat3(ref_dir, m))), base_radius: base_radius, semi_angle: semi_angle }
+        }
+        .Sphere { center, axis, ref_dir, radius } => {
+            let a = Vec3.normalized(Vec3.mul_mat3(axis, m))
+            .Sphere { center: Vec3.mul_mat3(center, m), axis: a, ref_dir: ortho_ref_dir(a, .Some(Vec3.mul_mat3(ref_dir, m))), radius: radius }
+        }
+        .Torus { center, axis, ref_dir, major_radius, minor_radius } => {
+            let a = Vec3.normalized(Vec3.mul_mat3(axis, m))
+            .Torus { center: Vec3.mul_mat3(center, m), axis: a, ref_dir: ortho_ref_dir(a, .Some(Vec3.mul_mat3(ref_dir, m))), major_radius: major_radius, minor_radius: minor_radius }
+        }
+    }
+}
+
+/// Apply component-wise scale `s` (including reflections when `s.x * s.y * s.z < 0`).
+///
+/// `.None` if a non-uniform scale turns a circular quadric into an unsupported
+/// elliptical/ellipsoidal surface (allowing callers to demote just those faces to
+/// facets). Canonical outward normals are preserved even across reflections, so
+/// `SurfaceRef.same_sense` remains unchanged.
+pub fn AnalyticSurface.scaled(s: AnalyticSurface, sc: Vec3) -> Option<AnalyticSurface> {
+    let ax = sc.x.abs()
+    let ay = sc.y.abs()
+    let az = sc.z.abs()
+    let max_s = ax.max(ay).max(az)
+    if !max_s.is_finite() || ax < 1e-12 || ay < 1e-12 || az < 1e-12 {
+        return .None
+    }
+    let is_uniform = (ax - ay).abs() <= 1e-9 * max_s && (ay - az).abs() <= 1e-9 * max_s
+
+    match s {
+        .Plane { origin, normal, ref_dir } => {
+            // Covariant normal transform: n' = (S^{-T} n).normalized(), preserving
+            // outward direction even across reflections.
+            let inv_n = Vec3 { x: normal.x / sc.x, y: normal.y / sc.y, z: normal.z / sc.z }
+            if Vec3.len_sq(inv_n) < 1e-24 {
+                return .None
+            }
+            let n = Vec3.normalized(inv_n)
+            let r = ortho_ref_dir(n, .Some(scale_pt(ref_dir, sc)))
+            .Some(.Plane { origin: scale_pt(origin, sc), normal: n, ref_dir: r })
+        }
+        .Cylinder { origin, axis, ref_dir, radius } => {
+            if is_uniform {
+                let a = Vec3.normalized(scale_pt(axis, sc))
+                let r = ortho_ref_dir(a, .Some(scale_pt(ref_dir, sc)))
+                return .Some(.Cylinder { origin: scale_pt(origin, sc), axis: a, ref_dir: r, radius: radius * ax })
+            }
+            // Also preserve axis-aligned cylinders stretched along their axis when the
+            // two perpendicular scale factors match (e.g. scaling a Z-cylinder by (1,1,2)).
+            let perp_scale: Option<f64> =
+                if axis.x.abs() > 1.0 - 1e-9 && (ay - az).abs() <= 1e-9 * max_s {
+                    .Some(ay)
+                } else if (axis.y.abs() > 1.0 - 1e-9 && (ax - az).abs() <= 1e-9 * max_s)
+                    || (axis.z.abs() > 1.0 - 1e-9 && (ax - ay).abs() <= 1e-9 * max_s) {
+                    .Some(ax)
+                } else {
+                    .None
+                }
+            let ps = perp_scale?
+            let a = Vec3.normalized(scale_pt(axis, sc))
+            let r = ortho_ref_dir(a, .Some(scale_pt(ref_dir, sc)))
+            .Some(.Cylinder { origin: scale_pt(origin, sc), axis: a, ref_dir: r, radius: radius * ps })
+        }
+        .Cone { origin, axis, ref_dir, base_radius, semi_angle } => {
+            if is_uniform {
+                let a = Vec3.normalized(scale_pt(axis, sc))
+                let r = ortho_ref_dir(a, .Some(scale_pt(ref_dir, sc)))
+                return .Some(.Cone { origin: scale_pt(origin, sc), axis: a, ref_dir: r, base_radius: base_radius * ax, semi_angle: semi_angle })
+            }
+            // Preserve axis-aligned cones stretched along their axis with uniform radial scale.
+            let axial_scale: Option<f64> =
+                if axis.x.abs() > 1.0 - 1e-9 && (ay - az).abs() <= 1e-9 * max_s {
+                    .Some(ax)
+                } else if axis.y.abs() > 1.0 - 1e-9 && (ax - az).abs() <= 1e-9 * max_s {
+                    .Some(ay)
+                } else if axis.z.abs() > 1.0 - 1e-9 && (ax - ay).abs() <= 1e-9 * max_s {
+                    .Some(az)
+                } else {
+                    .None
+                }
+            let radial_scale: Option<f64> =
+                if axis.x.abs() > 1.0 - 1e-9 && (ay - az).abs() <= 1e-9 * max_s {
+                    .Some(ay)
+                } else if axis.y.abs() > 1.0 - 1e-9 && (ax - az).abs() <= 1e-9 * max_s {
+                    .Some(ax)
+                } else if axis.z.abs() > 1.0 - 1e-9 && (ax - ay).abs() <= 1e-9 * max_s {
+                    .Some(ax)
+                } else {
+                    .None
+                }
+            let axs = axial_scale?
+            let rds = radial_scale?
+            let new_angle = (semi_angle.tan() * (rds / axs)).atan()
+            if !(new_angle > 1e-7 && new_angle < std.f64.HALF_PI - 1e-7) {
+                return .None
+            }
+            let a = Vec3.normalized(scale_pt(axis, sc))
+            let r = ortho_ref_dir(a, .Some(scale_pt(ref_dir, sc)))
+            .Some(.Cone { origin: scale_pt(origin, sc), axis: a, ref_dir: r, base_radius: base_radius * rds, semi_angle: new_angle })
+        }
+        .Sphere { center, axis, ref_dir, radius } => {
+            if !is_uniform {
+                return .None
+            }
+            let a = Vec3.normalized(scale_pt(axis, sc))
+            let r = ortho_ref_dir(a, .Some(scale_pt(ref_dir, sc)))
+            .Some(.Sphere { center: scale_pt(center, sc), axis: a, ref_dir: r, radius: radius * ax })
+        }
+        .Torus { center, axis, ref_dir, major_radius, minor_radius } => {
+            if !is_uniform {
+                return .None
+            }
+            let a = Vec3.normalized(scale_pt(axis, sc))
+            let r = ortho_ref_dir(a, .Some(scale_pt(ref_dir, sc)))
+            .Some(.Torus { center: scale_pt(center, sc), axis: a, ref_dir: r, major_radius: major_radius * ax, minor_radius: minor_radius * ax })
+        }
+    }
+}
+
+/// Offset the surface along its canonical outward normal by `d` (negative offsets
+/// inward). `.None` if offsetting collapses a curved surface to a non-positive radius.
+pub fn AnalyticSurface.offset(s: AnalyticSurface, d: f64) -> Option<AnalyticSurface> {
+    if !d.is_finite() {
+        return .None
+    }
+    match s {
+        .Plane { origin, normal, ref_dir } => .Some(.Plane { origin: Vec3.add(origin, Vec3.scale(normal, d)), normal: normal, ref_dir: ref_dir }),
+        .Cylinder { origin, axis, ref_dir, radius } => {
+            let r = radius + d
+            if r > 1e-9 {
+                .Some(.Cylinder { origin: origin, axis: axis, ref_dir: ref_dir, radius: r })
+            } else {
+                .None
+            }
+        }
+        .Cone { origin, axis, ref_dir, base_radius, semi_angle } => {
+            let (sa, ca) = semi_angle.sin_cos()
+            let r0 = base_radius + d / ca
+            if r0 >= 0.0 {
+                .Some(.Cone { origin: origin, axis: axis, ref_dir: ref_dir, base_radius: r0, semi_angle: semi_angle })
+            } else {
+                // Shift origin along +axis to the new apex where radius = 0.
+                let shift_z = -r0 / (sa / ca)
+                .Some(.Cone { origin: Vec3.add(origin, Vec3.scale(axis, shift_z)), axis: axis, ref_dir: ref_dir, base_radius: 0.0, semi_angle: semi_angle })
+            }
+        }
+        .Sphere { center, axis, ref_dir, radius } => {
+            let r = radius + d
+            if r > 1e-9 {
+                .Some(.Sphere { center: center, axis: axis, ref_dir: ref_dir, radius: r })
+            } else {
+                .None
+            }
+        }
+        .Torus { center, axis, ref_dir, major_radius, minor_radius } => {
+            let r = minor_radius + d
+            if r > 1e-9 && major_radius > r + 1e-9 {
+                .Some(.Torus { center: center, axis: axis, ref_dir: ref_dir, major_radius: major_radius, minor_radius: r })
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Apply a similarity transform around `pivot`:
+/// `p' = pivot + R * ((p - pivot) * sc) + shift`.
+pub fn AnalyticSurface.similarity_transformed(s: AnalyticSurface, pivot: Vec3, sc: f64, rot: Option<[[f64; 3]; 3]>, shift: Vec3) -> Option<AnalyticSurface> {
+    let t = AnalyticSurface.translated(s, Vec3.neg(pivot))
+    let scaled = AnalyticSurface.scaled(t, .{ x: sc, y: sc, z: sc })?
+    let r = if rot is .Some(m) {
+        AnalyticSurface.rotated_mat3(scaled, m)
+    } else {
+        scaled
+    }
+    .Some(AnalyticSurface.translated(r, Vec3.add(pivot, shift)))
+}
+
+/// Check if two plane surfaces (with their respective `same_sense` flags) represent
+/// the exact same oriented geometric plane within `tol`.
+pub fn AnalyticSurface.same_oriented_plane(s: AnalyticSurface, same_sense_a: bool, other: AnalyticSurface, same_sense_b: bool, dist_tol: f64) -> bool {
+    let (oa, na, ob, nb) = match (s, other) {
+        (.Plane { origin: oa, normal: na, .. }, .Plane { origin: ob, normal: nb, .. }) => (oa, na, ob, nb),
+        _ => return false,
+    }
+    let eff_a = if same_sense_a { na } else { Vec3.neg(na) }
+    let eff_b = if same_sense_b { nb } else { Vec3.neg(nb) }
+    Vec3.dot(eff_a, eff_b) > 1.0 - 1e-8 && Vec3.dot(Vec3.sub(ob, oa), eff_a).abs() <= dist_tol
+}
+
+/// Check if two non-plane surfaces represent the same geometric quadric with the
+/// same oriented normal direction within `dist_tol`.
+pub fn AnalyticSurface.same_oriented_quadric(s: AnalyticSurface, same_sense_a: bool, other: AnalyticSurface, same_sense_b: bool, dist_tol: f64) -> bool {
+    if same_sense_a != same_sense_b {
+        return false
+    }
+    match (s, other) {
+        (.Cylinder { origin: oa, axis: aa, radius: ra, .. }, .Cylinder { origin: ob, axis: ab, radius: rb, .. }) => {
+            let d = Vec3.sub(ob, oa)
+            let perp = Vec3.sub(d, Vec3.scale(aa, Vec3.dot(d, aa)))
+            Vec3.dot(aa, ab).abs() > 1.0 - 1e-8 && (ra - rb).abs() <= dist_tol && Vec3.len(perp) <= dist_tol
+        }
+        (.Sphere { center: ca, radius: ra, .. }, .Sphere { center: cb, radius: rb, .. }) => {
+            Vec3.len(Vec3.sub(ca, cb)) <= dist_tol && (ra - rb).abs() <= dist_tol
+        }
+        (.Torus { center: ca, axis: aa, major_radius: ma, minor_radius: na, .. }, .Torus { center: cb, axis: ab, major_radius: mb, minor_radius: nb, .. }) => {
+            Vec3.len(Vec3.sub(ca, cb)) <= dist_tol
+                && Vec3.dot(aa, ab).abs() > 1.0 - 1e-8
+                && (ma - mb).abs() <= dist_tol
+                && (na - nb).abs() <= dist_tol
+        }
+        _ => false,
+    }
+}
+
+/// Solve a 3x3 linear system `A x = b` via partial-pivoting Gaussian elimination.
+/// `.None` if the matrix is singular or ill-conditioned.
+pub fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let pivot = col
+        let max_abs = a[col][col].abs()
+        for row in (col + 1)..3 {
+            let v = a[row][col].abs()
+            if v > max_abs {
+                max_abs = v
+                pivot = row
+            }
+        }
+        if !max_abs.is_finite() || max_abs < 1e-12 {
+            return .None
+        }
+        if pivot != col {
+            let ta = a[col]; a[col] = a[pivot]; a[pivot] = ta
+            let tb = b[col]; b[col] = b[pivot]; b[pivot] = tb
+        }
+        let diag = a[col][col]
+        let pivot_row = a[col]
+        for row in (col + 1)..3 {
+            let factor = a[row][col] / diag
+            let r = a[row]
+            r[col] = 0.0
+            for k in (col + 1)..3 {
+                r[k] = r[k] - factor * pivot_row[k]
+            }
+            a[row] = r
+            b[row] = b[row] - factor * b[col]
+        }
+    }
+    let x = [0.0f64, 0.0, 0.0]
+    for i in 0..3 {
+        let row = 2 - i
+        let sum = b[row]
+        for k in (row + 1)..3 {
+            sum = sum - a[row][k] * x[k]
+        }
+        x[row] = sum / a[row][row]
+        if !x[row].is_finite() {
+            return .None
+        }
+    }
+    .Some(x)
+}
+
+/// Snap a polyhedral corner vertex `seed` to the exact intersection of 3 analytic
+/// surfaces via damped 3x3 Newton-Raphson (`f_0 = f_1 = f_2 = 0`).
+///
+/// `.Some(p)` only when residuals drop below `1e-10` and `||p - seed|| <= max_disp`.
+pub fn snap_3_surfaces(s0: AnalyticSurface, s1: AnalyticSurface, s2: AnalyticSurface, seed: Vec3, max_disp: f64) -> Option<Vec3> {
+    let p = seed
+    for _ in 0..10 {
+        let f0 = AnalyticSurface.signed_distance(s0, p)
+        let f1 = AnalyticSurface.signed_distance(s1, p)
+        let f2 = AnalyticSurface.signed_distance(s2, p)
+        let err = f0.abs().max(f1.abs()).max(f2.abs())
+        if err < 1e-12 {
+            return if Vec3.len(Vec3.sub(p, seed)) <= max_disp { .Some(p) } else { .None }
+        }
+        let g0 = AnalyticSurface.unit_normal(s0, p)
+        let g1 = AnalyticSurface.unit_normal(s1, p)
+        let g2 = AnalyticSurface.unit_normal(s2, p)
+        let det = Vec3.dot(g0, Vec3.cross(g1, g2)).abs()
+        if det < 1e-6 {
+            return .None
+        }
+        let j = [
+            [g0.x, g0.y, g0.z],
+            [g1.x, g1.y, g1.z],
+            [g2.x, g2.y, g2.z],
+        ]
+        let step = solve_3x3(mut j, mut [-f0, -f1, -f2])?
+        let dp = Vec3 { x: step[0], y: step[1], z: step[2] }
+        let dp_len = Vec3.len(dp)
+        if !dp_len.is_finite() || dp_len > max_disp * 4.0 {
+            return .None
+        }
+        p = Vec3.add(p, dp)
+        if Vec3.len(Vec3.sub(p, seed)) > max_disp * 2.0 {
+            return .None
+        }
+        if dp_len < 1e-13 {
+            break
+        }
+    }
+    let final_err = AnalyticSurface.signed_distance(s0, p).abs()
+        .max(AnalyticSurface.signed_distance(s1, p).abs())
+        .max(AnalyticSurface.signed_distance(s2, p).abs())
+    if final_err < 1e-10 && Vec3.len(Vec3.sub(p, seed)) <= max_disp {
+        .Some(p)
+    } else {
+        .None
+    }
+}
+
+/// Project `seed` onto the intersection curve `{f_a(p) = 0, f_b(p) = 0}` via
+/// Levenberg-Marquardt damped 2x3 Gauss-Newton
+/// (`dp = -J^T (J J^T + lambda I)^{-1} f`).
+///
+/// Damping prevents divergence near rank-deficient tangential saddle points (e.g.
+/// equal-radius orthogonal cylinders where `||grad(f_a) x grad(f_b)|| -> 0`).
+pub fn project_2_surfaces(sa: AnalyticSurface, sb: AnalyticSurface, seed: Vec3, max_disp: f64) -> Vec3 {
+    let p = seed
+    for _ in 0..12 {
+        let fa = AnalyticSurface.signed_distance(sa, p)
+        let fb = AnalyticSurface.signed_distance(sb, p)
+        let err = fa.abs().max(fb.abs())
+        if err < 1e-12 {
+            break
+        }
+        let ga = AnalyticSurface.unit_normal(sa, p)
+        let gb = AnalyticSurface.unit_normal(sb, p)
+        let a00 = Vec3.dot(ga, ga)
+        let a01 = Vec3.dot(ga, gb)
+        let a11 = Vec3.dot(gb, gb)
+        let cross_sq = Vec3.len_sq(Vec3.cross(ga, gb))
+        // Smooth LM damping when gradients are nearly parallel (tangential saddle).
+        let lambda = if cross_sq < 1e-6 { 1e-5 } else { 0.0 }
+        let m00 = a00 + lambda
+        let m11 = a11 + lambda
+        let det = m00 * m11 - a01 * a01
+        if !det.is_finite() || det.abs() < 1e-18 {
+            break
+        }
+        let inv_det = 1.0 / det
+        let y0 = (m11 * (-fa) - a01 * (-fb)) * inv_det
+        let y1 = (-a01 * (-fa) + m00 * (-fb)) * inv_det
+        let dp = Vec3.add(Vec3.scale(ga, y0), Vec3.scale(gb, y1))
+        let dp_len = Vec3.len(dp)
+        if !dp_len.is_finite() {
+            break
+        }
+        if dp_len > max_disp {
+            dp = Vec3.scale(dp, max_disp / dp_len)
+        }
+        let cand = Vec3.add(p, dp)
+        if Vec3.len(Vec3.sub(cand, seed)) > max_disp * 1.5 {
+            break
+        }
+        let cand_err = AnalyticSurface.signed_distance(sa, cand).abs().max(AnalyticSurface.signed_distance(sb, cand).abs())
+        if cand_err <= err + 1e-13 {
+            p = cand
+            if dp_len < 1e-13 {
+                break
+            }
+        } else {
+            // Backtrack half-step once
+            let half = Vec3.add(p, Vec3.scale(dp, 0.5))
+            let half_err = AnalyticSurface.signed_distance(sa, half).abs().max(AnalyticSurface.signed_distance(sb, half).abs())
+            if half_err < err {
+                p = half
+            } else {
+                break
+            }
+        }
+    }
+    p
+}
+
+/// Compute the exact unit tangent vector of the intersection curve `{f_a = 0, f_b = 0}`
+/// at `p`, oriented to agree with `chord_hint`. Falls back smoothly to `chord_hint`
+/// right at a tangential saddle where `||grad(f_a) x grad(f_b)|| < 1e-4`.
+pub fn intersection_tangent(sa: AnalyticSurface, sb: AnalyticSurface, p: Vec3, chord_hint: Vec3) -> Vec3 {
+    let hint = if Vec3.len_sq(chord_hint) > 1e-24 {
+        Vec3.normalized(chord_hint)
+    } else {
+        V3_X
+    }
+    let ga = AnalyticSurface.unit_normal(sa, p)
+    let gb = AnalyticSurface.unit_normal(sb, p)
+    let t = Vec3.cross(ga, gb)
+    let tl = Vec3.len(t)
+    if tl > 1e-4 {
+        let dir = Vec3 { x: t.x / tl, y: t.y / tl, z: t.z / tl }
+        if Vec3.dot(dir, hint) >= 0.0 { dir } else { Vec3.neg(dir) }
+    } else {
+        hint
+    }
+}

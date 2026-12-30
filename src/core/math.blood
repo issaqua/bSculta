@@ -1,0 +1,226 @@
+/// Minimal f64 3D vector & transform math — port of sculta-core `math.rs` (WP-01).
+/// Zero external dependencies, deterministic. G-01 disposition: no arithmetic
+/// operator overloading in blood — method-based arithmetic (`add`/`sub`/`scale`/
+/// `div`/`neg`) with the sculta operation order preserved for bit-parity.
+/// Deviation from the port plan's "over pkg/math DVec3/DAabb": pkg/math ships
+/// `DVec3` (f64) but its `Aabb` is f32-only (no `DAabb`), and sculta's Aabb is
+/// f64 with merge/contains/overlap semantics that are parity-critical — so the
+/// 251-line self-contained sculta module is hand-ported 1:1 instead (recorded
+/// in the port plan; acceptance criterion is semantic equivalence).
+/// Stamp: developer@task/t_d5b1e45e
+namespace bsculpta
+
+/// f64 3D vector (sculta `Vec3`, `#[repr(C)]` x/y/z order preserved).
+@derive(Copy, Eq) pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+pub const V3_ZERO: Vec3 = .{ x: 0.0, y: 0.0, z: 0.0 }
+pub const V3_X: Vec3 = .{ x: 1.0, y: 0.0, z: 0.0 }
+pub const V3_Y: Vec3 = .{ x: 0.0, y: 1.0, z: 0.0 }
+pub const V3_Z: Vec3 = .{ x: 0.0, y: 0.0, z: 1.0 }
+
+/// Rust `f64::to_radians` == `x * (PI / 180)` with the constant folded.
+priv fn to_radians(x: f64) -> f64 {
+    x * (std.f64.PI / 180.0)
+}
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    .{ x: x, y: y, z: z }
+}
+
+pub fn Vec3.from_array(a: [f64; 3]) -> Vec3 {
+    .{ x: a[0], y: a[1], z: a[2] }
+}
+
+pub fn Vec3.to_array(v: Vec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
+}
+
+pub fn Vec3.to_f32_array(v: Vec3) -> [f32; 3] {
+    [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()]
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    .{
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn Vec3.len_sq(v: Vec3) -> f64 {
+    Vec3.dot(v, v)
+}
+
+pub fn Vec3.len(v: Vec3) -> f64 {
+    Vec3.len_sq(v).sqrt()
+}
+
+pub fn Vec3.normalized(v: Vec3) -> Vec3 {
+    let l = Vec3.len(v)
+    if l > 1e-15 {
+        // sculta: `self / l` — component-wise divide, not scale-by-reciprocal.
+        .{ x: v.x / l, y: v.y / l, z: v.z / l }
+    } else {
+        V3_ZERO
+    }
+}
+
+pub fn Vec3.lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
+    Vec3.add(a, Vec3.scale(Vec3.sub(b, a), t))
+}
+
+pub fn Vec3.min(a: Vec3, b: Vec3) -> Vec3 {
+    .{ x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z) }
+}
+
+pub fn Vec3.max(a: Vec3, b: Vec3) -> Vec3 {
+    .{ x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z) }
+}
+
+pub fn Vec3.is_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+pub fn Vec3.rotate_x(v: Vec3, rad: f64) -> Vec3 {
+    let (s, c) = rad.sin_cos()
+    .{ x: v.x, y: v.y * c - v.z * s, z: v.y * s + v.z * c }
+}
+
+pub fn Vec3.rotate_y(v: Vec3, rad: f64) -> Vec3 {
+    let (s, c) = rad.sin_cos()
+    .{ x: v.x * c + v.z * s, y: v.y, z: -v.x * s + v.z * c }
+}
+
+pub fn Vec3.rotate_z(v: Vec3, rad: f64) -> Vec3 {
+    let (s, c) = rad.sin_cos()
+    .{ x: v.x * c - v.y * s, y: v.x * s + v.y * c, z: v.z }
+}
+
+pub fn Vec3.splat(v: f64) -> Vec3 {
+    .{ x: v, y: v, z: v }
+}
+
+pub fn Vec3.rotate_euler_xyz_deg(v: Vec3, rx: f64, ry: f64, rz: f64) -> Vec3 {
+    Vec3.rotate_z(Vec3.rotate_y(Vec3.rotate_x(v, to_radians(rx)), to_radians(ry)), to_radians(rz))
+}
+
+/// Precompute the 3x3 rotation matrix equivalent to `rotate_euler_xyz_deg`
+/// (`Rz * Ry * Rx`) so bulk vertex transforms compute `sin_cos()` 3 times
+/// total instead of 3 times per vertex (sculta `euler_xyz_deg_matrix`).
+pub fn Vec3.euler_xyz_deg_matrix(rx: f64, ry: f64, rz: f64) -> [[f64; 3]; 3] {
+    let (sx, cx) = to_radians(rx).sin_cos()
+    let (sy, cy) = to_radians(ry).sin_cos()
+    let (sz, cz) = to_radians(rz).sin_cos()
+    [
+        [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+        [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+        [-sy, cy * sx, cy * cx],
+    ]
+}
+
+pub fn Vec3.mul_mat3(v: Vec3, m: [[f64; 3]; 3]) -> Vec3 {
+    .{
+        x: m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z,
+        y: m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z,
+        z: m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z,
+    }
+}
+
+/// Transform a surface normal by the inverse-transpose of a diagonal scale
+/// `s` and renormalize (sculta `scaled_normal`). Near-zero scale components
+/// (`|s_i| <= 1e-12`) leave that component unchanged; if the resulting
+/// vector is near-zero, returns `v`.
+pub fn Vec3.scaled_normal(v: Vec3, s: Vec3) -> Vec3 {
+    let cof = Vec3 {
+        x: if s.x.abs() > 1e-12 { v.x / s.x } else { v.x },
+        y: if s.y.abs() > 1e-12 { v.y / s.y } else { v.y },
+        z: if s.z.abs() > 1e-12 { v.z / s.z } else { v.z },
+    }
+    if Vec3.len_sq(cof) > 1e-18 {
+        Vec3.normalized(cof)
+    } else {
+        v
+    }
+}
+
+// -- arithmetic (G-01: methods, sculta operation order) --
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    .{ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    .{ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+/// sculta `Mul<f64>`: component-wise scalar multiply.
+pub fn Vec3.scale(v: Vec3, s: f64) -> Vec3 {
+    .{ x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+/// sculta `Div<f64>`: component-wise scalar divide.
+pub fn Vec3.div(v: Vec3, s: f64) -> Vec3 {
+    .{ x: v.x / s, y: v.y / s, z: v.z / s }
+}
+
+/// sculta `Neg`.
+pub fn Vec3.neg(v: Vec3) -> Vec3 {
+    .{ x: -v.x, y: -v.y, z: -v.z }
+}
+
+/// Axis-aligned bounding box (sculta `Aabb`, f64, closed bounds).
+@derive(Copy, Eq) pub struct Aabb {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+pub fn Aabb.empty() -> Aabb {
+    .{
+        min: .{ x: std.f64.INFINITY, y: std.f64.INFINITY, z: std.f64.INFINITY },
+        max: .{ x: std.f64.NEG_INFINITY, y: std.f64.NEG_INFINITY, z: std.f64.NEG_INFINITY },
+    }
+}
+
+/// Grow to include `p` (sculta `include`, in place).
+pub fn Aabb.include(mut b: Aabb, p: Vec3) {
+    b.min = Vec3.min(b.min, p)
+    b.max = Vec3.max(b.max, p)
+}
+
+pub fn Aabb.is_valid(b: Aabb) -> bool {
+    b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z
+}
+
+pub fn Aabb.size(b: Aabb) -> Vec3 {
+    if Aabb.is_valid(b) {
+        Vec3.sub(b.max, b.min)
+    } else {
+        V3_ZERO
+    }
+}
+
+pub fn Aabb.center(b: Aabb) -> Vec3 {
+    if Aabb.is_valid(b) {
+        Vec3.scale(Vec3.add(b.max, b.min), 0.5)
+    } else {
+        V3_ZERO
+    }
+}
+
+/// sculta `overlaps`: closed-interval overlap with slack `eps` on every axis.
+pub fn Aabb.overlaps(b: Aabb, other: Aabb, eps: f64) -> bool {
+    b.min.x <= other.max.x + eps
+        && b.max.x >= other.min.x - eps
+        && b.min.y <= other.max.y + eps
+        && b.max.y >= other.min.y - eps
+        && b.min.z <= other.max.z + eps
+        && b.max.z >= other.min.z - eps
+}

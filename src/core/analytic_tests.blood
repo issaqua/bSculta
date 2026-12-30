@@ -1,0 +1,274 @@
+/// WP-01 acceptance: analytic surface constructors + solvers reproduce sculta
+/// `analytic.rs` fixture results (plane/cylinder/cone/sphere/torus intersections),
+/// ports the three sculta unit tests, and covers solve_3x3/scaled/offset/
+/// same_oriented_*/is_valid/ortho_ref_dir/intersection_tangent fixtures.
+/// Stamp: developer@task/t_d5b1e45e
+namespace bsculpta
+
+test "analytic: cylinder_and_plane_snap_3_surfaces_exact (sculta test port)" {
+    let cyl = AnalyticSurface.cylinder(V3_ZERO, V3_Z, 5.0)
+    let pl_z = AnalyticSurface.plane(Vec3.new(0.0, 0.0, 2.0), V3_Z)
+    let pl_x = AnalyticSurface.plane(Vec3.new(3.0, 0.0, 0.0), V3_X)
+    let seed = Vec3.new(3.05, 3.92, 2.02)
+    let snapped = snap_3_surfaces(cyl, pl_z, pl_x, seed, 0.5)
+    if snapped is .Some(p) {
+        assert (p.x - 3.0).abs() < 1e-11
+        assert (p.y - 4.0).abs() < 1e-11
+        assert (p.z - 2.0).abs() < 1e-11
+    } else {
+        assert false
+    }
+}
+
+test "analytic: equal_radius_orthogonal_cylinders_project_smoothly_at_saddle (sculta test port)" {
+    let c1 = AnalyticSurface.cylinder(V3_ZERO, V3_Z, 10.0)
+    let c2 = AnalyticSurface.cylinder(V3_ZERO, V3_X, 10.0)
+    // Near the saddle point (0, 10, 0) where both normals equal +Y
+    let p = project_2_surfaces(c1, c2, Vec3.new(0.01, 9.95, 0.01), 1.0)
+    assert p.is_finite()
+    assert AnalyticSurface.signed_distance(c1, p).abs() < 1e-6
+    assert AnalyticSurface.signed_distance(c2, p).abs() < 1e-6
+}
+
+test "analytic: cone_signed_distance_and_normal_match_iso_step_convention (sculta test port)" {
+    // Frustum r_bot=4 at z=-5, r_top=2 at z=+5 -> radius increases toward -Z
+    let axis = Vec3.neg(V3_Z)
+    let origin = Vec3.new(0.0, 0.0, 5.0) // small end r=2
+    let semi_angle: f64 = (2.0f64 / 10.0).atan()
+    let cone = AnalyticSurface.cone(origin, axis, 2.0, semi_angle)
+    assert AnalyticSurface.signed_distance(cone, Vec3.new(2.0, 0.0, 5.0)).abs() < 1e-12
+    assert AnalyticSurface.signed_distance(cone, Vec3.new(4.0, 0.0, -5.0)).abs() < 1e-12
+    assert AnalyticSurface.signed_distance(cone, Vec3.new(3.0, 0.0, 0.0)).abs() < 1e-12
+    let n = AnalyticSurface.unit_normal(cone, Vec3.new(3.0, 0.0, 0.0))
+    // Outward normal leans upward (+Z) and outward (+X)
+    assert n.x > 0.9 && n.z > 0.1
+}
+
+test "analytic: plane/plane/plane corner snap golden fixture" {
+    let px = AnalyticSurface.plane(Vec3.new(1.0, 0.0, 0.0), V3_X)
+    let py = AnalyticSurface.plane(Vec3.new(0.0, 2.0, 0.0), V3_Y)
+    let pz = AnalyticSurface.plane(Vec3.new(0.0, 0.0, 3.0), V3_Z)
+    let snapped = snap_3_surfaces(px, py, pz, Vec3.new(1.05, 1.95, 3.05), 0.5)
+    if snapped is .Some(p) {
+        assert (p.x - 1.0).abs() < 1e-11 && (p.y - 2.0).abs() < 1e-11 && (p.z - 3.0).abs() < 1e-11
+    } else {
+        assert false
+    }
+}
+
+test "analytic: sphere/plane/plane corner snap golden fixture" {
+    let sph = AnalyticSurface.sphere(V3_ZERO, 5.0)
+    let pz = AnalyticSurface.plane(Vec3.new(0.0, 0.0, 0.0), V3_Z)
+    let px = AnalyticSurface.plane(Vec3.new(3.0, 0.0, 0.0), V3_X)
+    // exact corner: x=3, z=0, y=4 (9 + 16 + 0 = 25), transversal (well-conditioned)
+    let snapped = snap_3_surfaces(sph, pz, px, Vec3.new(3.05, 3.95, 0.02), 0.5)
+    if snapped is .Some(p) {
+        assert (p.x - 3.0).abs() < 1e-11 && (p.y - 4.0).abs() < 1e-11 && p.z.abs() < 1e-11
+    } else {
+        assert false
+    }
+}
+
+test "analytic: torus/plane/plane corner snap golden fixture" {
+    let tor = AnalyticSurface.torus(V3_ZERO, V3_Z, 5.0, 1.0)
+    let pz = AnalyticSurface.plane(Vec3.new(0.0, 0.0, 0.0), V3_Z)
+    let py = AnalyticSurface.plane(Vec3.new(0.0, 0.0, 0.0), V3_Y)
+    let snapped = snap_3_surfaces(tor, pz, py, Vec3.new(6.02, 0.03, 0.01), 0.5)
+    if snapped is .Some(p) {
+        assert (p.x - 6.0).abs() < 1e-11 && p.y.abs() < 1e-11 && p.z.abs() < 1e-11
+    } else {
+        assert false
+    }
+}
+
+test "analytic: project_2_surfaces cylinder+plane golden fixture" {
+    let cyl = AnalyticSurface.cylinder(V3_ZERO, V3_Z, 2.0)
+    let pz = AnalyticSurface.plane(Vec3.new(0.0, 0.0, 1.0), V3_Z)
+    let p = project_2_surfaces(cyl, pz, Vec3.new(1.5, 0.5, 3.0), 2.0)
+    // exact: (2*1.5/sqrt(2.5), 2*0.5/sqrt(2.5), 1)
+    assert (p.x - 1.8973665961010275).abs() < 1e-9
+    assert (p.y - 0.6324555320336759).abs() < 1e-9
+    assert (p.z - 1.0).abs() < 1e-9
+}
+
+test "analytic: intersection_tangent orientation and saddle fallback" {
+    let cyl = AnalyticSurface.cylinder(V3_ZERO, V3_Z, 1.0)
+    let pz = AnalyticSurface.plane(V3_ZERO, V3_Z)
+    // ga=(1,0,0), gb=(0,0,1), t=ga x gb=(0,-1,0); hint (0,1,0) flips to (0,1,0)
+    let t = intersection_tangent(cyl, pz, Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0))
+    assert t.x.abs() < 1e-12 && (t.y - 1.0).abs() < 1e-12 && t.z.abs() < 1e-12
+    // saddle: equal-radius orthogonal cylinders at (0,10,0) -> falls back to hint
+    let c1 = AnalyticSurface.cylinder(V3_ZERO, V3_Z, 10.0)
+    let c2 = AnalyticSurface.cylinder(V3_ZERO, V3_X, 10.0)
+    let hint = Vec3.new(0.0, 0.0, 1.0)
+    let ts = intersection_tangent(c1, c2, Vec3.new(0.0, 10.0, 0.0), hint)
+    assert ts.x.abs() < 1e-12 && ts.y.abs() < 1e-12 && (ts.z - 1.0).abs() < 1e-12
+}
+
+test "analytic: solve_3x3 pivot swap and singular refusal" {
+    let a = [[0.0f64, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
+    let x = solve_3x3(mut a, mut [1.0, 2.0, 3.0])
+    if x is .Some(v) {
+        assert (v[0] - 2.0).abs() < 1e-12 && (v[1] - 1.0).abs() < 1e-12 && (v[2] - 3.0).abs() < 1e-12
+    } else {
+        assert false
+    }
+    let singular = [[1.0f64, 2.0, 3.0], [2.0, 4.0, 6.0], [1.0, 1.0, 1.0]]
+    assert solve_3x3(mut singular, mut [1.0, 2.0, 3.0]) is .None
+}
+
+test "analytic: scaled uniform/axis-aligned/non-uniform behaviour" {
+    let cyl = AnalyticSurface.cylinder(V3_ZERO, V3_Z, 5.0)
+    // uniform x2 -> radius x2
+    let u2 = cyl.scaled(Vec3.new(2.0, 2.0, 2.0))
+    if u2 is .Some(.Cylinder { radius: r, .. }) {
+        assert r == 10.0
+    } else {
+        assert false
+    }
+    // Z-axis cylinder stretched (1,1,2) -> perpendicular scale 1, radius stays 5
+    let uz = cyl.scaled(Vec3.new(1.0, 1.0, 2.0))
+    if uz is .Some(.Cylinder { radius: r2, .. }) {
+        assert r2 == 5.0
+    } else {
+        assert false
+    }
+    // tilted axis non-uniform -> unsupported
+    let tilted = AnalyticSurface.cylinder(V3_ZERO, Vec3.new(1.0, 1.0, 0.0), 5.0)
+    assert tilted.scaled(Vec3.new(1.0, 1.0, 2.0)) is .None
+    // sphere non-uniform -> None; uniform -> radius scales
+    let sph = AnalyticSurface.sphere(V3_ZERO, 2.0)
+    assert sph.scaled(Vec3.new(1.0, 2.0, 1.0)) is .None
+    let su = sph.scaled(Vec3.new(3.0, 3.0, 3.0))
+    if su is .Some(.Sphere { radius: r3, .. }) {
+        assert r3 == 6.0
+    } else {
+        assert false
+    }
+    // degenerate scale -> None
+    assert cyl.scaled(Vec3.new(0.0, 1.0, 1.0)) is .None
+}
+
+test "analytic: offset collapse rules and cone apex shift" {
+    let cyl = AnalyticSurface.cylinder(V3_ZERO, V3_Z, 5.0)
+    let o1 = cyl.offset(1.0)
+    if o1 is .Some(.Cylinder { radius: r, .. }) {
+        assert r == 6.0
+    } else {
+        assert false
+    }
+    assert cyl.offset(-6.0) is .None
+    let pl = AnalyticSurface.plane(Vec3.new(0.0, 0.0, 0.0), V3_Z)
+    let po = pl.offset(2.0)
+    if po is .Some(.Plane { origin: o, .. }) {
+        assert o.x == 0.0 && o.y == 0.0 && o.z == 2.0
+    } else {
+        assert false
+    }
+    // cone: semi angle HALF_PI/4 (= pi/8), base_radius 1, offset -2 -> r0 < 0 -> apex shift
+    let cone = AnalyticSurface.cone(V3_ZERO, V3_Z, 1.0, std.f64.HALF_PI / 4.0)
+    let shifted = cone.offset(-2.0)
+    if shifted is .Some(.Cone { base_radius: br, origin: co, .. }) {
+        assert br == 0.0
+        // sculta: r0 = base_radius + d/cos(a); apex shift_z = -r0/tan(a)
+        let (sa_s, ca_s) = (std.f64.HALF_PI / 4.0).sin_cos()
+        let r0 = 1.0 + (-2.0) / ca_s
+        assert (co.z - (-r0) * (ca_s / sa_s)).abs() < 1e-12
+    } else {
+        assert false
+    }
+    // torus: minor collapse -> None; minor +1 (r=2 < major 5) -> Some
+    let tor = AnalyticSurface.torus(V3_ZERO, V3_Z, 5.0, 1.0)
+    assert tor.offset(-2.0) is .None
+    let to = tor.offset(1.0)
+    if to is .Some(.Torus { minor_radius: mr, .. }) {
+        assert mr == 2.0
+    } else {
+        assert false
+    }
+}
+
+test "analytic: same_oriented_plane and same_oriented_quadric" {
+    let p1 = AnalyticSurface.plane(Vec3.new(0.0, 0.0, 1.0), V3_Z)
+    let p2 = AnalyticSurface.plane(Vec3.new(0.0, 0.0, 1.05), V3_Z)
+    assert AnalyticSurface.same_oriented_plane(p1, true, p2, true, 0.1) == true
+    assert AnalyticSurface.same_oriented_plane(p1, true, p2, false, 0.1) == false
+    assert AnalyticSurface.same_oriented_plane(p1, true, p2, true, 0.01) == false
+    let c1 = AnalyticSurface.cylinder(V3_ZERO, V3_Z, 5.0)
+    let c2 = AnalyticSurface.cylinder(Vec3.new(0.005, 0.0, 0.0), V3_Z, 5.005)
+    assert AnalyticSurface.same_oriented_quadric(c1, true, c2, true, 0.01) == true
+    assert AnalyticSurface.same_oriented_quadric(c1, true, c2, false, 0.01) == false
+    let sph = AnalyticSurface.sphere(V3_ZERO, 2.0)
+    assert AnalyticSurface.same_oriented_quadric(sph, true, c1, true, 0.01) == false // mixed kinds
+}
+
+test "analytic: is_valid and constructor normalization" {
+    assert AnalyticSurface.is_valid(AnalyticSurface.plane(V3_ZERO, V3_Z)) == true
+    assert AnalyticSurface.is_valid(AnalyticSurface.cylinder(V3_ZERO, V3_Z, 0.0)) == false
+    assert AnalyticSurface.is_valid(AnalyticSurface.sphere(V3_ZERO, 1.0)) == true
+    assert AnalyticSurface.is_valid(AnalyticSurface.torus(V3_ZERO, V3_Z, 1.0, 2.0)) == false // major < minor
+    assert AnalyticSurface.is_valid(AnalyticSurface.torus(V3_ZERO, V3_Z, 5.0, 1.0)) == true
+    // cone clamps semi_angle into (1e-7, pi/2 - 1e-7) and base_radius >= 0
+    let cone = AnalyticSurface.cone(V3_ZERO, V3_Z, -1.0, 10.0)
+    if cone is .Cone { base_radius: br, semi_angle: sa, .. } {
+        assert br == 0.0
+        assert sa == std.f64.HALF_PI - 1e-7
+    } else {
+        assert false
+    }
+    // plane constructor normalizes and picks an orthogonal ref_dir
+    let pl = AnalyticSurface.plane(V3_ZERO, Vec3.new(0.0, 0.0, 2.0))
+    if pl is .Plane { normal: n, ref_dir: r, .. } {
+        assert (n.z - 1.0).abs() < 1e-12 && Vec3.dot(r, n).abs() < 1e-12
+    } else {
+        assert false
+    }
+}
+
+test "analytic: ortho_ref_dir preferred and fallback" {
+    // preferred Y orthogonal to Z -> (0,1,0)
+    let d1 = ortho_ref_dir(V3_Z, .Some(V3_Y))
+    assert d1.x.abs() < 1e-12 && (d1.y - 1.0).abs() < 1e-12 && d1.z.abs() < 1e-12
+    // preferred parallel to axis -> fallback X cross Z = (0,-1,0)
+    let d2 = ortho_ref_dir(V3_Z, .Some(V3_Z))
+    assert d2.x.abs() < 1e-12 && (d2.y + 1.0).abs() < 1e-12 && d2.z.abs() < 1e-12
+    // no preferred, axis.x < 0.9 -> fallback X
+    let d3 = ortho_ref_dir(V3_Z, .None)
+    assert d3.x.abs() < 1e-12 && (d3.y + 1.0).abs() < 1e-12
+}
+
+test "analytic: SurfaceRef flipped, translated/rotated closed forms, MIN_ANALYTIC_CURVED_SEGS" {
+    assert MIN_ANALYTIC_CURVED_SEGS == 16
+    let r = SurfaceRef.new(3, true)
+    assert SurfaceRef.flipped(r) == SurfaceRef.new(3, false)
+    assert SurfaceRef.flipped(SurfaceRef.flipped(r)) == r
+    let cyl = AnalyticSurface.cylinder(V3_ZERO, V3_Z, 5.0)
+    let moved = AnalyticSurface.translated(cyl, Vec3.new(1.0, 0.0, 0.0))
+    if moved is .Cylinder { origin: o, .. } {
+        assert o.x == 1.0
+    } else {
+        assert false
+    }
+    // rotate 90deg about X (Rx): axis (0,0,1) -> (0,-1,0)
+    let m = Vec3.euler_xyz_deg_matrix(90.0, 0.0, 0.0)
+    let rot = AnalyticSurface.rotated_mat3(cyl, m)
+    if rot is .Cylinder { axis: a, .. } {
+        assert a.x.abs() < 1e-12 && (a.y + 1.0).abs() < 1e-12 && a.z.abs() < 1e-12
+    } else {
+        assert false
+    }
+    // oriented_normal flips with same_sense
+    let n_pos = AnalyticSurface.oriented_normal(cyl, Vec3.new(5.0, 0.0, 0.0), true)
+    let n_neg = AnalyticSurface.oriented_normal(cyl, Vec3.new(5.0, 0.0, 0.0), false)
+    assert (n_pos.x - 1.0).abs() < 1e-12 && (n_neg.x + 1.0).abs() < 1e-12
+    // project_point lands on the surface
+    let pp = AnalyticSurface.project_point(cyl, Vec3.new(6.0, 0.0, 0.0))
+    assert AnalyticSurface.signed_distance(cyl, pp).abs() < 1e-12
+    // similarity_transformed: scale 2 about origin, no rotation, no shift -> radius x2
+    let sim = AnalyticSurface.similarity_transformed(cyl, V3_ZERO, 2.0, .None, V3_ZERO)
+    if sim is .Some(.Cylinder { radius: rs, .. }) {
+        assert rs == 10.0
+    } else {
+        assert false
+    }
+}
