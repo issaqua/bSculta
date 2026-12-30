@@ -1,0 +1,850 @@
+/// Stamp: worker@task/t_d5b1e45e/boolean
+///
+/// boolean_boxes.blood — port of sculta-core `boolean/boxes.rs` (WP-03):
+/// axis-aligned box recognition and Booleans (six face planes partition space
+/// into <=27 bounded cells; shared faces classified directly so welding cannot
+/// erase a thin overlap), plus the `split_touching_solids` edge/vertex-touch
+/// splitter that `combine` calls (sculta boolean.rs:4422).
+///
+/// DEVIATION(WP-03): sculta's all-triangle fast path (`split_triangle_fans`) and
+/// the Frozen seam branch are omitted — `combine` only ever feeds quad faces
+/// (sides() requires 6 quads) and NO_FROZEN has no seam edges, so both are dead
+/// here; TODO(WP-03) triangle-input touching splits if a future caller needs them.
+///
+/// Sculta reference: crates/sculta-core/src/boolean/boxes.rs @ 36d0cfe.
+namespace bsculpta
+
+// ============================================================================
+// Local helpers (invariants dsu is priv there; deterministic edge-key sorts)
+// ============================================================================
+
+priv fn dsu_find_u(mut parent: Vec<u64>, x0: u64) -> u64 {
+    let x: u64 = x0
+    while parent[x] != x {
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    }
+    return x
+}
+
+priv fn dsu_union_u(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra: u64 = dsu_find_u(mut parent, a)
+    let rb: u64 = dsu_find_u(mut parent, b)
+    if ra != rb {
+        parent[rb] = ra
+    }
+}
+
+priv fn edge_key_cmp(a: (u64, u64), b: (u64, u64)) -> std.Ordering {
+    let ka: u64 = a.0 >> 32
+    let kb: u64 = b.0 >> 32
+    if ka != kb {
+        return std.Ord.cmp(ka, kb)
+    }
+    if a.0 != b.0 {
+        return std.Ord.cmp(a.0, b.0)
+    }
+    return std.Ord.cmp(a.1, b.1)
+}
+
+// ============================================================================
+// sculta boxes.rs: sides / vertex / keep_face / alternate_diagonals
+// ============================================================================
+
+/// sculta `sides` (boxes.rs:71): require eight distinct corners and six outward
+/// rectangular quads; map each (axis, min/max) side to its source face index.
+pub fn box_sides(mesh: PolyMesh, bounds: Aabb) -> Option<[[u64; 2]; 3]> {
+    if mesh.verts.len() != 8 || mesh.faces.len() != 6 {
+        return .None
+    }
+    let lo: [f64; 3] = bounds.min.to_array()
+    let hi: [f64; 3] = bounds.max.to_array()
+    let corners: Vec<u64> = Vec.filled(8, 0)
+    let seen: u64 = 0
+    let vi: u64 = 0
+    while vi < 8 {
+        let p: Vec3 = mesh.verts[vi]
+        let pa: [f64; 3] = p.to_array()
+        let c: u64 = 0
+        let axis: u64 = 0
+        while axis < 3 {
+            if pa[axis] == hi[axis] {
+                c = c | (1 << axis)
+            } else if pa[axis] != lo[axis] {
+                return .None
+            }
+            axis = axis + 1
+        }
+        corners[vi] = c
+        seen = seen | (1 << c)
+        vi = vi + 1
+    }
+    if seen != 255 {
+        return .None
+    }
+    let none: u64 = 18446744073709551615
+    let faces: Vec<u64> = Vec.filled(6, none)
+    let fi: u64 = 0
+    while fi < 6 {
+        let f: Face = mesh.faces[fi]
+        let fv: Vec<u64> = f.verts
+        if fv.len() != 4 {
+            return .None
+        }
+        let a: u64 = corners[fv[0]]
+        let b: u64 = corners[fv[1]]
+        let c: u64 = corners[fv[2]]
+        let d: u64 = corners[fv[3]]
+        let u: u64 = a ^ b
+        let v: u64 = a ^ d
+        if u == 0 || (u & (u - 1)) != 0 || v == 0 || (v & (v - 1)) != 0 || u == v || c != (a ^ u ^ v) {
+            return .None
+        }
+        // The unused bit is the face normal axis (trailing_zeros of 7^u^v).
+        let t: u64 = 7 ^ u ^ v
+        let axis: u64 = 0
+        let tt: u64 = t
+        while tt > 1 {
+            tt = tt >> 1
+            axis = axis + 1
+        }
+        let side: u64 = (a >> axis) & 1
+        let three: u64 = (axis + 1) % 3
+        let ubit: u64 = 1 << three
+        let positive: bool = ((u == ubit) != (a & u != 0)) != (a & v != 0)
+        if positive != (side == 1) || faces[(axis * 2 + side)] != none {
+            return .None
+        }
+        faces[(axis * 2 + side)] = fi
+        fi = fi + 1
+    }
+    let out: [[u64; 2]; 3] = [
+        [faces[0], faces[1]],
+        [faces[2], faces[3]],
+        [faces[4], faces[5]],
+    ]
+    return .Some(out)
+}
+
+/// sculta `vertex` (boxes.rs:25): exact-position intern or append.
+pub fn box_vertex(mut mesh: PolyMesh, p: Vec3) -> u64 {
+    let n: u64 = mesh.verts.len()
+    let i: u64 = 0
+    while i < n {
+        let q: Vec3 = mesh.verts[i]
+        if q.x == p.x && q.y == p.y && q.z == p.z {
+            return i
+        }
+        i = i + 1
+    }
+    mesh.verts.push(p)
+    return mesh.verts.len() - 1
+}
+
+/// sculta `keep_face` (boxes.rs:41): retain an uncut source quad, inserting the
+/// edge points needed to match adjoining split faces. DEVIATION(WP-03): the
+/// ColorSrc recolor is skipped (colors not ported; fixtures are colorless).
+pub fn keep_face(mut out: PolyMesh, source: Face, verts: Vec<Vec3>) {
+    let face: Face = source.clone()
+    let fc: Face = face
+    fc.verts = Vec.new()
+    let i: u64 = 0
+    while i < 4 {
+        let p: Vec3 = verts[source.verts[i]]
+        let q: Vec3 = verts[source.verts[(i + 1) % 4]]
+        let vid: u64 = box_vertex(mut out, p)
+        fc.verts.push(vid)
+        let lo: Vec3 = Vec3.min(p, q)
+        let hi: Vec3 = Vec3.max(p, q)
+        let cuts: Vec<u64> = Vec.new()
+        let nv: u64 = out.verts.len()
+        let rid: u64 = 0
+        while rid < nv {
+            let r: Vec3 = out.verts[rid]
+            let same_p: bool = r.x == p.x && r.y == p.y && r.z == p.z
+            let same_q: bool = r.x == q.x && r.y == q.y && r.z == q.z
+            if !same_p && !same_q {
+                if Vec3.min(r, lo) == lo && Vec3.max(r, hi) == hi {
+                    cuts.push(rid)
+                }
+            }
+            rid = rid + 1
+        }
+        cuts.sort_by(|a: u64, b: u64| -> std.Ordering {
+            let da: Vec3 = Vec3.sub(out.verts[a], p)
+            let db: Vec3 = Vec3.sub(out.verts[b], p)
+            return std.Ord.cmp(Vec3.len_sq(da), Vec3.len_sq(db))
+        })
+        let ci: u64 = 0
+        while ci < cuts.len() {
+            fc.verts.push(cuts[ci])
+            ci = ci + 1
+        }
+        i = i + 1
+    }
+    out.faces.push(fc)
+}
+
+/// sculta `alternate_diagonals` (boxes.rs:10): rotate every face loop one corner
+/// later, flipping the triangulator's tie break without moving any plane.
+pub fn alternate_diagonals(mesh: PolyMesh) -> Option<PolyMesh> {
+    if box_sides(mesh, mesh.aabb()) is .None {
+        return .None
+    }
+    let alt: PolyMesh = mesh.clone()
+    let nf: u64 = alt.faces.len()
+    let fi: u64 = 0
+    let faces: Vec<Face> = Vec.new()
+    while fi < nf {
+        let f2: Face = alt.faces[fi].clone()
+        let fv: Vec<u64> = f2.verts.clone()
+        let n: u64 = fv.len()
+        let rot: Vec<u64> = Vec.new()
+        let k: u64 = 1
+        while k < n {
+            rot.push(fv[k])
+            k = k + 1
+        }
+        rot.push(fv[0])
+        f2.verts = rot
+        faces.push(f2)
+        fi = fi + 1
+    }
+    alt.faces = faces
+    return .Some(alt)
+}
+priv fn poly_normal_first3(mut mesh: PolyMesh, f: u64) -> Vec3 {
+    let fv: Vec<u64> = mesh.faces[f].verts
+    let n: Vec3 = Vec3.cross(Vec3.sub(mesh.verts[fv[1]], mesh.verts[fv[0]]), Vec3.sub(mesh.verts[fv[2]], mesh.verts[fv[0]]))
+    let l: f64 = Vec3.len(n)
+    if l > 1e-13 { Vec3.div(n, l) } else { n }
+}
+// ============================================================================
+// split_touching_solids (sculta boolean.rs:4422-4684 polygon path, Frozen-free,
+// fresh scratch, loop-only): pair non-manifold edge fans by angle, DSU the
+// corner successors (two attempts: solid wedges, then empty wedges), and give
+// each extra fan its own vertex copy. Geometry is never moved.
+// ============================================================================
+
+priv fn dc_new(h: u64, u: u64, v: u64) -> u64 {
+    return (h << 1) | (if u < v { 1 } else { 0 })
+}
+
+priv fn dc_index(dc: u64) -> u64 {
+    return dc >> 1
+}
+
+priv fn dc_forward(dc: u64) -> bool {
+    return (dc & 1) != 0
+}
+
+priv fn st_face_of(he_face: Vec<u64>, h: u64) -> u64 {
+    return he_face[h]
+}
+
+priv fn st_next_he(base: Vec<u64>, he_face: Vec<u64>, h: u64) -> u64 {
+    let f: u64 = st_face_of(he_face, h)
+    let nx: u64 = h + 1
+    if nx == base[f + 1] { base[f] } else { nx }
+}
+
+priv fn st_he_verts(mut mesh: PolyMesh, base: Vec<u64>, he_face: Vec<u64>, h: u64) -> (u64, u64) {
+    let f: u64 = st_face_of(he_face, h)
+    let fv: Vec<u64> = mesh.faces[f].verts
+    let k: u64 = h - base[f]
+    let n: u64 = fv.len()
+    return (fv[k], fv[(k + 1) % n])
+}
+
+/// Separate solids that touch only along an edge or at a vertex (sculta
+/// `split_touching_solids_impl`; returns the post-split bad-edge count).
+pub fn split_touching_solids(mut mesh: PolyMesh) -> u64 {
+    let nv: u64 = mesh.verts.len()
+    let base: Vec<u64> = Vec.new()
+    let he_face: Vec<u64> = Vec.new()
+    let keys: Vec<(u64, u64)> = Vec.new()
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        base.push(he_face.len())
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let n: u64 = fv.len()
+        let k: u64 = 0
+        while k < n {
+            let u: u64 = fv[k]
+            let v: u64 = fv[(k + 1) % n]
+            he_face.push(fi)
+            if u != v {
+                let lo: u64 = if u < v { u } else { v }
+                let hi: u64 = if u < v { v } else { u }
+                keys.push(((lo << 32) | hi, dc_new(he_face.len() - 1, u, v)))
+            }
+            k = k + 1
+        }
+        fi = fi + 1
+    }
+    base.push(he_face.len())
+    let nh: u64 = he_face.len()
+    if nh == 0 {
+        return if mesh.faces.len() == 0 { 1 } else { 0 }
+    }
+    keys.sort_by(edge_key_cmp)
+    let none: u64 = 18446744073709551615
+    let fan_next: Vec<u64> = Vec.filled(nh, none)
+    let blocked: Vec<bool> = Vec.filled(nv, false)
+    let nm_fans: Vec<Vec<u64>> = Vec.new()
+    let bad: u64 = 0
+    let mk: u64 = keys.len()
+    let i: u64 = 0
+    let badc: u64 = bad
+    while i < mk {
+        let key: u64 = keys[i].0
+        let j: u64 = i + 1
+        while j < mk && keys[j].0 == key {
+            j = j + 1
+        }
+        let gsize: u64 = j - i
+        if gsize == 2 {
+            let a: u64 = keys[i].1
+            let b: u64 = keys[j - 1].1
+            if dc_forward(a) != dc_forward(b) {
+                fan_next[dc_index(a)] = st_next_he(base, he_face, dc_index(b))
+                fan_next[dc_index(b)] = st_next_he(base, he_face, dc_index(a))
+                i = j
+                continue
+            }
+        }
+        badc = badc + 1
+        if gsize < 4 {
+            i = j
+            continue
+        }
+        let fwd: u64 = 0
+        let t: u64 = i
+        while t < j {
+            if dc_forward(keys[t].1) {
+                fwd = fwd + 1
+            }
+            t = t + 1
+        }
+        if 2 * fwd != gsize {
+            i = j
+            continue
+        }
+        let lo: u64 = key >> 32
+        let hi: u64 = key & 4294967295
+        let d: Vec3 = Vec3.normalized(Vec3.sub(mesh.verts[hi], mesh.verts[lo]))
+        if Vec3.len_sq(d) < 0.5 {
+            i = j
+            continue
+        }
+        // (angle, ord key, solid on positive-angle side, half-edge)
+        let fan: Vec<(f64, u64, bool, u64)> = Vec.new()
+        let ok: bool = true
+        let r: Vec3 = Vec3.new(0.0, 0.0, 0.0)
+        let t2: u64 = i
+        while t2 < j && ok {
+            let h: u64 = dc_index(keys[t2].1)
+            let f: u64 = st_face_of(he_face, h)
+            let nrm: Vec3 = poly_normal_first3(mut mesh, f)
+            let e: Vec3 = if dc_forward(keys[t2].1) { d } else { Vec3.neg(d) }
+            let into: Vec3 = Vec3.cross(nrm, e)
+            if Vec3.len_sq(nrm) < 0.5 || Vec3.len_sq(into) < 0.5 {
+                ok = false
+            } else {
+                let rr: Vec3 = if r.x == 0.0 && r.y == 0.0 && r.z == 0.0 { into } else { r }
+                let ang: f64 = Vec3.dot(into, Vec3.cross(d, rr)).atan2(Vec3.dot(into, rr))
+                let solid: bool = Vec3.dot(Vec3.cross(d, into), nrm) < 0.0
+                fan.push((ang, f64_ord_u64(ang), solid, h))
+                let _ = rr
+            }
+            t2 = t2 + 1
+        }
+        if ok && fan.len() == gsize {
+            fan.sort_by(|a: (f64, u64, bool, u64), b: (f64, u64, bool, u64)| -> std.Ordering {
+                if a.1 != b.1 {
+                    return std.Ord.cmp(a.1, b.1)
+                }
+                return std.Ord.cmp(a.3, b.3)
+            })
+            let m: u64 = fan.len()
+            let start: u64 = if fan[0].2 { 0 } else { 1 }
+            let twopi: f64 = 2.0 * std.f64.PI
+            let valid: bool = true
+            let t3: u64 = 0
+            while t3 < m && valid {
+                let ea: (f64, u64, bool, u64) = fan[((start + t3) % m)]
+                let eb: (f64, u64, bool, u64) = fan[((start + t3 + 1) % m)]
+                let gap: f64 = ((eb.0 - ea.0) % twopi + twopi) % twopi
+                let (ua, _va): (u64, u64) = st_he_verts(mut mesh, base, he_face, ea.3)
+                let (ub, _vb): (u64, u64) = st_he_verts(mut mesh, base, he_face, eb.3)
+                if ea.2 != (t3 % 2 == 0) || eb.2 == ea.2 || ua == ub || gap <= 1e-9 {
+                    valid = false
+                }
+                t3 = t3 + 1
+            }
+            if valid {
+                let cyc: Vec<u64> = Vec.new()
+                let t4: u64 = 0
+                while t4 < m {
+                    cyc.push(fan[(start + t4) % m].3)
+                    t4 = t4 + 1
+                }
+                nm_fans.push(cyc)
+            }
+        }
+        i = j
+    }
+    // Two attempts: solid wedges first, then empty wedges where solid fans stay
+    // joined around both ends (sculta boolean.rs:4598-4651).
+    let nfans: u64 = nm_fans.len()
+    let solid_pairs: Vec<bool> = Vec.filled(nfans, true)
+    let parent: Vec<u64> = Vec.filled(nh, 0)
+    let attempt: u64 = 0
+    let att: u64 = attempt
+    while att < 2 {
+        let fpi: u64 = 0
+        while fpi < nfans {
+            let solid: bool = solid_pairs[fpi]
+            let fan: Vec<u64> = nm_fans[fpi]
+            let m: u64 = fan.len()
+            let off: u64 = if solid { 0 } else { 1 }
+            let t: u64 = 0
+            while t < m {
+                if t % 2 == 0 {
+                    let a: u64 = fan[((t + off) % m)]
+                    let b: u64 = fan[((t + off + 1) % m)]
+                    fan_next[a] = st_next_he(base, he_face, b)
+                    fan_next[b] = st_next_he(base, he_face, a)
+                }
+                t = t + 2
+            }
+            fpi = fpi + 1
+        }
+        parent = Vec.filled(nh, 0)
+        let h0: u64 = 0
+        while h0 < nh {
+            parent[h0] = h0
+            h0 = h0 + 1
+        }
+        let bi: u64 = 0
+        while bi < nv {
+            blocked[bi] = false
+            bi = bi + 1
+        }
+        let h: u64 = 0
+        while h < nh {
+            let nxt: u64 = fan_next[h]
+            if nxt == none {
+                let (u, v): (u64, u64) = st_he_verts(mut mesh, base, he_face, h)
+                if u < nv && v < nv {
+                    blocked[u] = true
+                    blocked[v] = true
+                }
+            } else {
+                dsu_union_u(mut parent, h, nxt)
+            }
+            h = h + 1
+        }
+        if att == 1 {
+            att = att + 1
+            continue
+        }
+        // Where solid wedges stay joined around both ends, pair the empty wedges.
+        let changed: bool = false
+        let fi2: u64 = 0
+        while fi2 < nfans {
+            let fan: Vec<u64> = nm_fans[fi2]
+            let m: u64 = fan.len()
+            let ends: Vec<(u64, u64)> = Vec.new()
+            let t: u64 = 0
+            while t < m {
+                if t % 2 == 0 {
+                    let h2: u64 = fan[t]
+                    let ra: u64 = dsu_find_u(mut parent, h2)
+                    let rb: u64 = dsu_find_u(mut parent, st_next_he(base, he_face, h2))
+                    let (u, v): (u64, u64) = st_he_verts(mut mesh, base, he_face, h2)
+                    if u < v {
+                        ends.push((ra, rb))
+                    } else {
+                        ends.push((rb, ra))
+                    }
+                }
+                t = t + 2
+            }
+            ends.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+                if a.0 != b.0 {
+                    return std.Ord.cmp(a.0, b.0)
+                }
+                return std.Ord.cmp(a.1, b.1)
+            })
+            let w: u64 = 0
+            while w + 1 < ends.len() {
+                if ends[w] == ends[w + 1] {
+                    solid_pairs[fi2] = false
+                    changed = true
+                }
+                w = w + 1
+            }
+            fi2 = fi2 + 1
+        }
+        if !changed {
+            att = 2
+            continue
+        }
+        att = att + 1
+    }
+    // One vertex copy per extra fan, keyed by the fan's DSU root.
+    let first_root: Vec<u64> = Vec.filled(nv, none)
+    let extra: Map<u64, u64> = Map.new()
+    let split: bool = false
+    let splitc: bool = split
+    let new_loops: Vec<Vec<u64>> = Vec.new()
+    let fi3: u64 = 0
+    while fi3 < mesh.faces.len() {
+        let fv: Vec<u64> = mesh.faces[fi3].verts
+        let n: u64 = fv.len()
+        let loop2: Vec<u64> = Vec.new()
+        let k: u64 = 0
+        while k < n {
+            let v: u64 = fv[k]
+            if v >= nv || blocked[v] {
+                loop2.push(v)
+            } else {
+                let r: u64 = dsu_find_u(mut parent, base[fi3] + k)
+                if first_root[v] == none {
+                    first_root[v] = r
+                    loop2.push(v)
+                } else if first_root[v] != r {
+                    let e: Option<u64> = std.Map.lookup(extra, r)
+                    let nvi: u64 = 0
+                    if e is .Some(x) {
+                        nvi = x
+                    } else {
+                        mesh.verts.push(mesh.verts[v])
+                        nvi = mesh.verts.len() - 1
+                        std.Map.insert(mut extra, r, nvi)
+                    }
+                    splitc = true
+                    loop2.push(nvi)
+                } else {
+                    loop2.push(v)
+                }
+            }
+            k = k + 1
+        }
+        new_loops.push(loop2)
+        fi3 = fi3 + 1
+    }
+    if splitc || keys.len() != nh {
+        let new_faces: Vec<Face> = Vec.new()
+        let q: u64 = 0
+        while q < new_loops.len() {
+            let f: Face = mesh.faces[q].clone()
+            let g: Face = f
+            g.verts = new_loops[q].clone()
+            new_faces.push(g)
+            q = q + 1
+        }
+        mesh.faces = new_faces
+        return count_bad_or_unoriented_edges(mesh.clone())
+    }
+    return badc
+}// ============================================================================
+// sculta boxes.rs: combine + single_plane_slab_cut
+// ============================================================================
+
+priv fn cell_filled(op: BoolOp, in_a: bool, in_b: bool) -> bool {
+    if op is .Union {
+        return in_a || in_b
+    }
+    if op is .Difference {
+        return in_a && !in_b
+    }
+    return in_a && in_b
+}
+
+priv fn adjacent_span(
+    lo: [f64; 3],
+    hi: [f64; 3],
+    axis: u64,
+    p: f64,
+    u: u64,
+    v: u64,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+) -> (bool, bool) {
+    let spans: bool = lo[u] <= x0 && x1 <= hi[u] && lo[v] <= y0 && y1 <= hi[v]
+    return (spans && lo[axis] < p && p <= hi[axis], spans && lo[axis] <= p && p < hi[axis])
+}
+
+/// sculta `combine` (boxes.rs:123): the six face planes of two recognized boxes
+/// partition space into cells; classify each shared face directly. DEVIATION
+/// (WP-03): ColorSrc recolor skipped (colors not ported).
+pub fn boxes_combine(
+    a: PolyMesh,
+    b: PolyMesh,
+    bb_a: Aabb,
+    bb_b: Aabb,
+    op: BoolOp,
+    b_name: Option<str>,
+    op_id: u32,
+) -> Option<PolyMesh> {
+    let sa: Option<[[u64; 2]; 3]> = box_sides(a.clone(), bb_a)
+    let sb: Option<[[u64; 2]; 3]> = box_sides(b.clone(), bb_b)
+    if sa is .None {
+        return .None
+    }
+    if sb is .None {
+        return .None
+    }
+    if sa is .Some(saa) {
+        if sb is .Some(sbb) {
+            let faces_a: [[u64; 2]; 3] = saa
+            let faces_b: [[u64; 2]; 3] = sbb
+            let al: [f64; 3] = bb_a.min.to_array()
+            let ah: [f64; 3] = bb_a.max.to_array()
+            let bl: [f64; 3] = bb_b.min.to_array()
+            let bh: [f64; 3] = bb_b.max.to_array()
+            // Sorted plane palette per axis; round-off ambiguities go to the general kernel.
+            let planes: Vec<[f64; 4]> = Vec.new()
+            let k: u64 = 0
+            while k < 3 {
+                let row: [f64; 4] = [al[k], ah[k], bl[k], bh[k]]
+                let rv: Vec<f64> = Vec.new()
+                rv.push(row[0])
+                rv.push(row[1])
+                rv.push(row[2])
+                rv.push(row[3])
+                rv.sort_by(|x: f64, y: f64| -> std.Ordering {
+                    return std.Ord.cmp(f64_ord_u64(x), f64_ord_u64(y))
+                })
+                planes.push([rv[0], rv[1], rv[2], rv[3]])
+                let eps: f64 = 16.0 * 2.220446049250313e-16 * (rv[3] - rv[0])
+                let w: u64 = 0
+                let bail: bool = false
+                while w < 3 && !bail {
+                    if rv[w] != rv[w + 1] && rv[w + 1] - rv[w] <= eps {
+                        bail = true
+                    }
+                    w = w + 1
+                }
+                if bail {
+                    return .None
+                }
+                k = k + 1
+            }
+            let na: u64 = a.faces.len()
+            let out: PolyMesh = a.clone()
+            PolyMesh.append_mesh(mut out, b)
+            let tag: Option<str> = .None
+            if b_name is .Some(n) {
+                let s: str = "bool:$n"
+                tag = .Some(s)
+            }
+            // Restamp the appended tool faces (op_id, lineage, tag, flipped planes).
+            let nf: u64 = out.faces.len()
+            let combined: Vec<Face> = Vec.new()
+            let i: u64 = 0
+            while i < nf {
+                let f: Face = out.faces[i].clone()
+                let g: Face = f
+                if i >= na {
+                    g.op_id = op_id
+                    g.lineage = b.faces[(i - na)].lineage
+                    if tag is .Some(t) {
+                        g = Face.add_tag(g, Tag.from(t))
+                    }
+                    if op is .Difference {
+                        let s: Option<SurfaceRef> = g.surface
+                        if s is .Some(sr) {
+                            g.surface = .Some(SurfaceRef.flipped(sr))
+                        }
+                    }
+                }
+                combined.push(g)
+                i = i + 1
+            }
+            out.faces = combined
+            if op is .Union {
+                if !Aabb.overlaps(bb_a, bb_b, 0.0) {
+                    return .Some(out)
+                }
+            }
+            let source: Vec<Face> = out.faces.clone()
+            let orig_verts: Vec<Vec3> = out.verts.clone()
+            out.faces = Vec.new()
+            out.verts = Vec.new()
+            let uncut: Vec<u64> = Vec.new()
+            let axis: u64 = 0
+            while axis < 3 {
+                let u: u64 = (axis + 1) % 3
+                let v: u64 = (axis + 2) % 3
+                let pi: u64 = 0
+                while pi < 4 {
+                    let p: f64 = planes[axis][pi]
+                    let skip_cont: bool = false
+                    if pi > 0 && p == planes[axis][pi - 1] {
+                        skip_cont = true
+                    }
+                    if !skip_cont {
+                        if p < bl[axis] || p > bh[axis] {
+                            if op is .Intersect {
+                                skip_cont = true
+                            } else {
+                                let side: u64 = if p == ah[axis] { 1 } else { 0 }
+                                uncut.push(faces_a[axis][side])
+                                skip_cont = true
+                            }
+                        }
+                    }
+                    if !skip_cont {
+                        if p < al[axis] || p > ah[axis] {
+                            if op is .Union {
+                                let side: u64 = if p == bh[axis] { 1 } else { 0 }
+                                uncut.push(na + faces_b[axis][side])
+                            }
+                            skip_cont = true
+                        }
+                    }
+                    if !skip_cont {
+                        let xi: u64 = 0
+                        while xi < 3 {
+                            let x0: f64 = planes[u][xi]
+                            let x1: f64 = planes[u][xi + 1]
+                            if x0 < x1 {
+                                let yi: u64 = 0
+                                while yi < 3 {
+                                    let y0: f64 = planes[v][yi]
+                                    let y1: f64 = planes[v][yi + 1]
+                                    if y0 < y1 {
+                                        let (a0, a1): (bool, bool) = adjacent_span(al, ah, axis, p, u, v, x0, x1, y0, y1)
+                                        let (b0, b1): (bool, bool) = adjacent_span(bl, bh, axis, p, u, v, x0, x1, y0, y1)
+                                        let positive: bool = cell_filled(op, a0, b0)
+                                        if positive != cell_filled(op, a1, b1) {
+                                            let index: u64 = if a0 != a1 {
+                                                faces_a[axis][if a0 { 1 } else { 0 }]
+                                            } else {
+                                                na + faces_b[axis][if b0 { 1 } else { 0 }]
+                                            }
+                                            let face: Face = source[index]
+                                            let fc: Face = face.clone()
+                                            fc.verts = Vec.new()
+                                            fc.uvs = Vec.new()
+                                            let corners: [[u64; 2]; 4] = [[0, 0], [1, 0], [1, 1], [0, 1]]
+                                            let ci: u64 = 0
+                                            while ci < 4 {
+                                                let s: u64 = corners[ci][0]
+                                                let t: u64 = corners[ci][1]
+                                                let xyz: [f64; 3] = [0.0, 0.0, 0.0]
+                                                xyz[axis] = p
+                                                xyz[u] = if s == 0 { x0 } else { x1 }
+                                                xyz[v] = if t == 0 { y0 } else { y1 }
+                                                let vid: u64 = box_vertex(mut out, Vec3.from_array(xyz))
+                                                fc.verts.push(vid)
+                                                ci = ci + 1
+                                            }
+                                            if !positive {
+                                                let rev: Vec<u64> = Vec.new()
+                                                rev.push(fc.verts[3])
+                                                rev.push(fc.verts[2])
+                                                rev.push(fc.verts[1])
+                                                rev.push(fc.verts[0])
+                                                fc.verts = rev
+                                            }
+                                            out.faces.push(fc)
+                                        }
+                                    }
+                                    yi = yi + 1
+                                }
+                            }
+                            xi = xi + 1
+                        }
+                    }
+                    pi = pi + 1
+                }
+                axis = axis + 1
+            }
+            let ui: u64 = 0
+            while ui < uncut.len() {
+                keep_face(mut out, source[uncut[ui]].clone(), orig_verts.clone())
+                ui = ui + 1
+            }
+            split_touching_solids(mut out)
+            return .Some(out)
+        }
+    }
+    return .None
+}
+
+/// sculta `single_plane_slab_cut` (boxes.rs:252): detection ported; the cut itself
+/// needs `remesh::bisect_plane_direct` (wave C) — DEVIATION(WP-03) TODO: fall
+/// through to the general kernel, which produces a valid (topologically equal)
+/// result for the slab cases; V/F may differ from sculta's bisect path.
+pub fn single_plane_slab_cut(
+    a: PolyMesh,
+    b: PolyMesh,
+    bb_a: Aabb,
+    bb_b: Aabb,
+    op: BoolOp,
+) -> Option<PolyMesh> {
+    if op is .Union {
+        return .None
+    }
+    let has_color: bool = false
+    let fa: u64 = 0
+    while fa < a.faces.len() {
+        if a.faces[fa].colors.len() > 0 {
+            has_color = true
+        }
+        fa = fa + 1
+    }
+    let fb: u64 = 0
+    while fb < b.faces.len() {
+        if b.faces[fb].colors.len() > 0 {
+            has_color = true
+        }
+        fb = fb + 1
+    }
+    if a.faces.len() == 0 || has_color {
+        return .None
+    }
+    if box_sides(b, bb_b) is .None {
+        return .None
+    }
+    let a_min: [f64; 3] = bb_a.min.to_array()
+    let a_max: [f64; 3] = bb_a.max.to_array()
+    let b_min: [f64; 3] = bb_b.min.to_array()
+    let b_max: [f64; 3] = bb_b.max.to_array()
+    let scale: f64 = Vec3.len(Aabb.size(bb_a))
+    let scale2: f64 = if scale > 1e-6 { scale } else { 1e-6 }
+    let eps: f64 = 1e-6 * scale2
+    let cut_found: bool = false
+    let axis: u64 = 0
+    while axis < 3 {
+        let lo_strictly_outside: bool = b_min[axis] <= a_min[axis] - eps
+        let hi_strictly_outside: bool = b_max[axis] >= a_max[axis] + eps
+        let lo_cuts: bool = b_min[axis] > a_min[axis] + eps && b_min[axis] < a_max[axis] - eps
+        let hi_cuts: bool = b_max[axis] > a_min[axis] + eps && b_max[axis] < a_max[axis] - eps
+        if lo_cuts && hi_strictly_outside {
+            if cut_found {
+                return .None
+            }
+            cut_found = true
+        } else if hi_cuts && lo_strictly_outside {
+            if cut_found {
+                return .None
+            }
+            cut_found = true
+        } else if !(lo_strictly_outside && hi_strictly_outside) {
+            return .None
+        }
+        axis = axis + 1
+    }
+    if !cut_found {
+        return .None
+    }
+    // TODO(WP-03): remesh::bisect_plane_direct not ported (wave C dependency).
+    return .None
+}

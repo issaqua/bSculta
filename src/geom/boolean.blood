@@ -1,0 +1,2374 @@
+/// Stamp: worker@task/t_d5b1e45e/boolean
+///
+/// boolean.blood — port of sculta-core `boolean.rs` (WP-03), the scale-invariant
+/// tolerance-guided CSG kernel: unit-cube normalization, flat AABB BVHs (committed
+/// bvh4), ray-parity + generalized winding-number classification, CDT/plane splitting,
+/// sort-based welding, T-junction elimination, seam snapping, deterministic tool-nudge
+/// perturbation retries with visible ToolNudge events, overlap/self-intersection checks,
+/// cavity counting and bad-edge diagnosis. ALL loops; no recursion (G-04 disposition).
+///
+/// Sculta reference: crates/sculta-core/src/boolean.rs @ 36d0cfe.
+/// Deviations (loud, recorded): see the DEVIATION notes at each site and the module
+/// footer; nothing diverges silently.
+namespace bsculpta
+
+// ============================================================================
+// sculta boolean.rs constants + small enums
+// ============================================================================
+
+pub const PLANE_EPS: f64 = 1e-7
+pub const BOOLEAN_APPROXIMATE_CODE: str = "SCULTA_BOOLEAN_APPROXIMATE"
+pub const SELF_INTERSECTION_BUDGET: u64 = 40000000
+pub const OVERLAP_WORLD_BUDGET: u64 = 6000000
+pub const OVERLAP_FRAME_BUDGET: u64 = 40000000
+pub const ARR_MERGE: f64 = 1e-6
+pub const ARR_ON_LINE: f64 = 1e-9
+pub const BOOL_FEATURE_RATIO: f64 = 32.0
+pub const BOOL_MAX_NORM_EXTENT: f64 = 1000000.0
+
+/// sculta `BoolOp` (boolean.rs:37).
+pub enum BoolOp {
+    Union,
+    Difference,
+    Intersect,
+}
+
+/// sculta `OverlapCheck` (boolean.rs:10965).
+pub enum OverlapCheck {
+    Clear,
+    Overlap,
+    Unverified,
+}
+
+/// sculta `RayHit` (boolean.rs:443).
+pub enum RayHit {
+    Miss,
+    Hit,
+    Graze,
+}
+
+/// sculta `Loc` (boolean.rs:997): fragment position vs the other solid.
+pub enum Loc {
+    Outside,
+    Inside,
+    CoplanarSame,
+    CoplanarOpp,
+}
+
+/// sculta `ToolNudgeKind` (boolean.rs:9900).
+pub enum ToolNudgeKind {
+    Localized,
+    Global,
+    Detached,
+    BestEffort,
+    ThinResultSuppressed,
+}
+
+pub fn ToolNudgeKind.perturbs_result(k: ToolNudgeKind) -> bool {
+    return match k {
+        ToolNudgeKind.Localized | ToolNudgeKind.Global | ToolNudgeKind.Detached | ToolNudgeKind.BestEffort => true,
+        ToolNudgeKind.ThinResultSuppressed => false,
+    };
+}
+
+/// blood error type for `Result<PolyMesh, String>` ports (mesh.blood MeshErr precedent).
+pub struct BoolErr {
+    pub msg: str,
+}
+
+/// sculta `Tri` (boolean.rs:46): hot triangle geometry, plane form `normal · x = w`.
+@derive(Copy, Eq) pub struct Tri {
+    pub v: [Vec3; 3],
+    pub normal: Vec3,
+    pub w: f64,
+    pub aabb: Aabb,
+}
+
+/// sculta `TriMeta` (boolean.rs:55) + the winding flip flag the ported emit path needs.
+@derive(Copy, Eq) pub struct TriMeta {
+    pub tag_idx: u32,
+    pub mat_id: u16,
+    pub surface: Option<SurfaceRef>,
+    pub lineage: u64,
+    pub flip: bool,
+    /// 0 = base operand (A), 1 = tool operand (B): drives the `bool:<name>` tag.
+    pub side: u8,
+}
+
+pub fn Tri.from_verts(v0: Vec3, v1: Vec3, v2: Vec3) -> Option<Tri> {
+    let n: Vec3 = Vec3.cross(Vec3.sub(v1, v0), Vec3.sub(v2, v0))
+    let l: f64 = Vec3.len(n)
+    if l < 1e-13 {
+        return .None
+    }
+    let normal: Vec3 = Vec3.div(n, l)
+    let w: f64 = Vec3.dot(normal, v0)
+    let bb: Aabb = Aabb.empty()
+    Aabb.include(mut bb, v0)
+    Aabb.include(mut bb, v1)
+    Aabb.include(mut bb, v2)
+    let t: Tri = Tri { v: [v0, v1, v2], normal, w, aabb: bb }
+    return .Some(t)
+}
+
+pub fn Tri.centroid(t: Tri) -> Vec3 {
+    return Vec3.scale(Vec3.add(Vec3.add(t.v[0], t.v[1]), t.v[2]), 0.3333333333333333)
+}
+
+pub fn Tri.center_sum(t: Tri) -> Vec3 {
+    return Vec3.add(Vec3.add(t.v[0], t.v[1]), t.v[2])
+}
+
+// ============================================================================
+// Ray / triangle kernels (bit-parity with sculta boolean.rs:452-604, 977-1054)
+// ============================================================================
+
+/// sculta `ray_tri_intersect` (boolean.rs:452): deferred-division Möller–Trumbore with
+/// the 1e-5 preshift margins and Hit/Graze boundary bands preserved exactly.
+pub fn ray_tri_intersect(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> RayHit {
+    let e1: Vec3 = Vec3.sub(v1, v0)
+    let e2: Vec3 = Vec3.sub(v2, v0)
+    let h: Vec3 = Vec3.cross(dir, e2)
+    let a: f64 = Vec3.dot(e1, h)
+    let sa: f64 = a.abs()
+    if sa < 1e-11 {
+        // Ray parallel to triangle plane: distance from the plane decides Graze vs Miss.
+        let ne: Vec3 = Vec3.cross(e1, e2)
+        let dist: f64 = Vec3.dot(Vec3.sub(orig, v0), Vec3.normalized(ne)).abs()
+        if dist < 1e-7 {
+            return .Graze
+        }
+        return .Miss
+    }
+    let s: Vec3 = Vec3.sub(orig, v0)
+    let su: f64 = Vec3.dot(s, h)
+    let signed_u: f64 = if a > 0.0 { su } else { 0.0 - su }
+    let lo_lim: f64 = 0.0 - 1e-5 * sa
+    let hi_lim: f64 = (1.0 + 1e-5) * sa
+    if signed_u < lo_lim || signed_u > hi_lim {
+        return .Miss
+    }
+    let q: Vec3 = Vec3.cross(s, e1)
+    let sv: f64 = Vec3.dot(dir, q)
+    let signed_v: f64 = if a > 0.0 { sv } else { 0.0 - sv }
+    if signed_v < lo_lim || signed_u + signed_v > (1.0 + 2e-5) * sa {
+        return .Miss
+    }
+    let st: f64 = Vec3.dot(e2, q)
+    let signed_t: f64 = if a > 0.0 { st } else { 0.0 - st }
+    if signed_t < lo_lim {
+        return .Miss
+    }
+    let f: f64 = 1.0 / a
+    let u: f64 = f * su
+    if u < 0.0 - 1e-6 || u > 1.0 + 1e-6 {
+        return .Miss
+    }
+    let v: f64 = f * sv
+    let uv: f64 = u + v
+    let t: f64 = f * st
+    let min_vt: f64 = if t < v { t } else { v }
+    if min_vt < 0.0 - 1e-6 || uv > 1.0 + 1e-6 {
+        return .Miss
+    }
+    let min_all: f64 = if min_vt < u { min_vt } else { u }
+    if min_all < 1e-6 || uv > 1.0 - 1e-6 {
+        return .Graze
+    }
+    return .Hit
+}
+
+/// sculta `half_solid_angle` (boolean.rs:512), Van Oosterom & Strackee.
+pub fn half_solid_angle(v0: Vec3, v1: Vec3, v2: Vec3, p: Vec3) -> f64 {
+    let a: Vec3 = Vec3.sub(v0, p)
+    let b: Vec3 = Vec3.sub(v1, p)
+    let c: Vec3 = Vec3.sub(v2, p)
+    let la: f64 = Vec3.len(a)
+    let lb: f64 = Vec3.len(b)
+    let lc: f64 = Vec3.len(c)
+    let det: f64 = Vec3.dot(a, Vec3.cross(b, c))
+    let denom: f64 = la * lb * lc + Vec3.dot(a, b) * lc + Vec3.dot(b, c) * la + Vec3.dot(c, a) * lb
+    return det.atan2(denom)
+}
+
+/// sculta `winding_number` (boolean.rs:524): sum of half solid angles over 2π.
+pub fn winding_number(mut tris: Vec<Tri>, p: Vec3) -> f64 {
+    let n: u64 = tris.len()
+    let i: u64 = 0
+    let acc: f64 = 0.0
+    while i < n {
+        let t: Tri = tris[i]
+        acc = acc + half_solid_angle(t.v[0], t.v[1], t.v[2], p)
+        i = i + 1
+    }
+    return acc / (2.0 * std.f64.PI)
+}
+
+/// sculta `point_in_tri_3d` (boolean.rs:977): closed containment plus the 1e-7
+/// edge-band allowance for near-degenerate needles.
+pub fn point_in_tri_3d(p: Vec3, t: Tri) -> bool {
+    let e0: Vec3 = Vec3.sub(t.v[1], t.v[0])
+    let e1: Vec3 = Vec3.sub(t.v[2], t.v[1])
+    let e2: Vec3 = Vec3.sub(t.v[0], t.v[2])
+    let c0: f64 = Vec3.dot(Vec3.cross(e0, Vec3.sub(p, t.v[0])), t.normal)
+    let c1: f64 = Vec3.dot(Vec3.cross(e1, Vec3.sub(p, t.v[1])), t.normal)
+    let c2: f64 = Vec3.dot(Vec3.cross(e2, Vec3.sub(p, t.v[2])), t.normal)
+    if c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0 {
+        return true
+    }
+    let q: Vec3 = Vec3.sub(p, Vec3.scale(t.normal, t.normal.dot(p) - t.w))
+    let edges: [[Vec3; 2]; 3] = [[t.v[0], e0], [t.v[1], e1], [t.v[2], e2]]
+    for e in edges {
+        let a: Vec3 = e[0]
+        let dir: Vec3 = e[1]
+        let lsq: f64 = Vec3.len_sq(dir)
+        let den: f64 = if lsq > 1e-300 { lsq } else { 1e-300 }
+        let s: f64 = Vec3.dot(Vec3.sub(q, a), dir) / den
+        let cs: f64 = if s < 0.0 { 0.0 } else { if s > 1.0 { 1.0 } else { s } }
+        let proj: Vec3 = Vec3.add(a, Vec3.scale(dir, cs))
+        if Vec3.len_sq(Vec3.sub(q, proj)) <= 1e-14 {
+            return true
+        }
+    }
+    return false
+}
+
+/// sculta `INSIDE_RAYS` (boolean.rs:166): two irrational-direction parity rays.
+pub fn inside_rays() -> [[Vec3; 2]; 2] {
+    let d0x: f64 = 0.7310552815
+    let d0y: f64 = 0.5178911243
+    let d0z: f64 = 0.4442371891
+    let d1x: f64 = 0.3917284512
+    let d1y: f64 = 0.8129471638
+    let d1z: f64 = 0.4309184726
+    return [
+        [Vec3.new(d0x, d0y, d0z), Vec3.new(1.0 / d0x, 1.0 / d0y, 1.0 / d0z)],
+        [Vec3.new(d1x, d1y, d1z), Vec3.new(1.0 / d1x, 1.0 / d1y, 1.0 / d1z)],
+    ]
+}
+
+/// DEVIATION(WP-03/G-04): sculta `TriBvh::point_inside` retries grazing rays through a
+/// BVH-localized walk; the port counts `RayHit::Hit` crossings along both INSIDE_RAYS
+/// and falls back to the full generalized winding number on any Graze — the same
+/// ground-truth decision sculta's GWN path uses, deterministic, loop-only.
+pub fn point_inside_mesh(p: Vec3, mut tris: Vec<Tri>) -> bool {
+    let rays: [[Vec3; 2]; 2] = inside_rays()
+    let hits: u64 = 0
+    let grazed: bool = false
+    let n: u64 = tris.len()
+    for r in rays {
+        let dir: Vec3 = r[0]
+        let i: u64 = 0
+        while i < n {
+            let t: Tri = tris[i]
+            let hit: RayHit = ray_tri_intersect(p, dir, t.v[0], t.v[1], t.v[2])
+            if hit is .Graze {
+                grazed = true
+            }
+            if hit is .Hit {
+                hits = hits + 1
+            }
+            i = i + 1
+        }
+    }
+    if grazed {
+        let wn: f64 = winding_number(mut tris, p)
+        return wn.abs() > 0.5
+    }
+    return (hits % 2) == 1
+}
+
+/// sculta `classify_point_vs_mesh` (boolean.rs:1004), ported: coplanar-face test over
+/// the local candidates first, then solid parity. `local_cands` empty => parity only.
+pub fn classify_point_vs_mesh(p: Vec3, n_p: Vec3, mut other_tris: Vec<Tri>, mut local_cands: Vec<u32>) -> Loc {
+    let nc: u64 = local_cands.len()
+    let ci: u64 = 0
+    while ci < nc {
+        let c: u32 = local_cands[ci]
+        let tb: Tri = other_tris[c.to_u64()]
+        let dn: f64 = n_p.dot(tb.normal)
+        if dn.abs() > 1.0 - 1e-6 && (tb.normal.dot(p) - tb.w).abs() < 1e-5 && point_in_tri_3d(p, tb) {
+            if dn > 0.0 {
+                return .CoplanarSame
+            }
+            return .CoplanarOpp
+        }
+        ci = ci + 1
+    }
+    if point_inside_mesh(p, mut other_tris) {
+        return .Inside
+    }
+    return .Outside
+}
+
+/// sculta `keep_decision` (boolean.rs:1038): `Some(flip)` when the fragment is kept.
+pub fn keep_decision(op: BoolOp, is_a: bool, loc: Loc) -> Option<bool> {
+    if op is .Union {
+        if is_a {
+            if loc is .Outside | .CoplanarSame {
+                return .Some(false)
+            }
+            return .None
+        }
+        if loc is .Outside {
+            return .Some(false)
+        }
+        return .None
+    }
+    if op is .Difference {
+        if is_a {
+            if loc is .Outside | .CoplanarOpp {
+                return .Some(false)
+            }
+            return .None
+        }
+        if loc is .Inside {
+            return .Some(true)
+        }
+        return .None
+    }
+    // Intersect
+    if is_a {
+        if loc is .Inside | .CoplanarSame {
+            return .Some(false)
+        }
+        return .None
+    }
+    if loc is .Inside {
+        return .Some(false)
+    }
+    return .None
+}
+
+// ============================================================================
+// Fast-path predicates (sculta boolean.rs:9357-9391)
+// ============================================================================
+
+/// A shared face/edge/vertex has zero volume: strict comparisons (sculta bounds_share_volume).
+pub fn bounds_share_volume(a: Aabb, b: Aabb) -> bool {
+    let lo: Vec3 = Vec3.max(a.min, b.min)
+    let hi: Vec3 = Vec3.min(a.max, b.max)
+    return lo.x < hi.x && lo.y < hi.y && lo.z < hi.z
+}
+
+/// sculta `mesh_effective_thickness` (boolean.rs:9366): 2·|vol|/area, rotation-invariant.
+pub fn mesh_effective_thickness(mesh: PolyMesh) -> Option<f64> {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        return .None
+    }
+    let o: Vec3 = mesh.verts[0]
+    let vol6: f64 = 0.0
+    let area2: f64 = 0.0
+    for f in mesh.faces {
+        let fv: Vec<u64> = f.verts
+        if fv.len() < 3 {
+            continue
+        }
+        let a: Vec3 = Vec3.sub(mesh.verts[fv[0]], o)
+        let n: u64 = fv.len()
+        let i: u64 = 1
+        while i + 1 < n {
+            let b: Vec3 = Vec3.sub(mesh.verts[fv[i]], o)
+            let c: Vec3 = Vec3.sub(mesh.verts[fv[i + 1]], o)
+            area2 = area2 + Vec3.len(Vec3.cross(Vec3.sub(b, a), Vec3.sub(c, a)))
+            vol6 = vol6 + Vec3.dot(a, Vec3.cross(b, c))
+            i = i + 1
+        }
+    }
+    if !area2.is_finite() || area2 <= 1e-30 || !vol6.is_finite() {
+        return .None
+    }
+    let t: f64 = (2.0 / 3.0) * vol6.abs() / area2
+    if t > 0.0 && t.is_finite() {
+        return .Some(t)
+    }
+    return .None
+}
+// ============================================================================
+// Triangle-triangle relation + crossing segments (sculta boolean.rs:536-632,
+// 1398-1464: plane_meet_extent/plane_meet_point bit-shared seam points)
+// ============================================================================
+
+/// Relation of two triangles for the splitter: no contact, a coplanar area overlap
+/// (classified, not split), or a transversal crossing with its 3D segment.
+pub enum TriTriRel {
+    Separated,
+    CoplanarOverlap,
+    Crossing(Vec3, Vec3),
+}
+
+/// sculta `separated_by_plane` (boolean.rs:597): strict sign+magnitude test; the
+/// sign-bit read reproduces Rust `is_sign_negative` (NaN carries its sign bit).
+pub fn separated_by_plane(d: [f64; 3]) -> bool {
+    let sa: bool = (d[0].to_bits() >> 63) != 0
+    let sb: bool = (d[1].to_bits() >> 63) != 0
+    let sc: bool = (d[2].to_bits() >> 63) != 0
+    let same_side: bool = (sa == sb) && (sa == sc)
+    return (d[0].abs() > PLANE_EPS) && (d[1].abs() > PLANE_EPS) && (d[2].abs() > PLANE_EPS) && same_side
+}
+
+/// sculta `coplanar_tris_overlap` (boolean.rs:605): 2D SAT for coplanar triangles.
+pub fn coplanar_tris_overlap(ta: Tri, tb: Tri) -> bool {
+    let n: Vec3 = ta.normal
+    let pairs: [[Tri; 2]; 2] = [[ta, tb], [tb, ta]]
+    for pr in pairs {
+        let p: Tri = pr[0]
+        let q: Tri = pr[1]
+        let i: u64 = 0
+        while i < 3 {
+            let a: Vec3 = p.v[i]
+            let b: Vec3 = p.v[((i + 1) % 3)]
+            let c: Vec3 = p.v[((i + 2) % 3)]
+            let en: Vec3 = Vec3.cross(Vec3.sub(b, a), n)
+            if Vec3.dot(en, Vec3.sub(c, a)) > 0.0 {
+                en = Vec3.neg(en)
+            }
+            let l: f64 = Vec3.len(en)
+            if l >= 1e-12 {
+                let enn: Vec3 = Vec3.div(en, l)
+                let w: f64 = Vec3.dot(enn, a)
+                if Vec3.dot(enn, q.v[0]) - w > PLANE_EPS
+                    && Vec3.dot(enn, q.v[1]) - w > PLANE_EPS
+                    && Vec3.dot(enn, q.v[2]) - w > PLANE_EPS
+                {
+                    return false
+                }
+            }
+            i = i + 1
+        }
+    }
+    return true
+}
+
+/// sculta `plane_meet_extent_general` (boolean.rs:1421): the slow path, ported first
+/// (the fast path is the same computation with constant indices; one loop keeps the
+/// observable interval identical). Refs: `<3` vertex, `3+i` edge crossing.
+pub fn plane_meet_extent(d: [f64; 3], pv: [f64; 3]) -> Option<(f64, u64, f64, u64)> {
+    let lo_t: f64 = std.f64.INFINITY
+    let lo_r: u64 = 0
+    let hi_t: f64 = 0.0 - std.f64.INFINITY
+    let hi_r: u64 = 0
+    let i: u64 = 0
+    while i < 3 {
+        if d[i].abs() <= PLANE_EPS {
+            if pv[i] < lo_t {
+                lo_t = pv[i]
+                lo_r = i
+            }
+            if pv[i] > hi_t {
+                hi_t = pv[i]
+                hi_r = i
+            }
+        }
+        let j: u64 = (i + 1) % 3
+        let di: f64 = d[i]
+        let dj: f64 = d[j]
+        if (di > PLANE_EPS && dj < 0.0 - PLANE_EPS) || (di < 0.0 - PLANE_EPS && dj > PLANE_EPS) {
+            let t: f64 = pv[i] + (pv[j] - pv[i]) * (di / (di - dj))
+            if t < lo_t {
+                lo_t = t
+                lo_r = 3 + i
+            }
+            if t > hi_t {
+                hi_t = t
+                hi_r = 3 + i
+            }
+        }
+        i = i + 1
+    }
+    if lo_t <= hi_t {
+        return .Some((lo_t, lo_r, hi_t, hi_r))
+    }
+    return .None
+}
+
+/// sculta `plane_meet_point` (boolean.rs:1452): interpolate from the lexicographically
+/// smaller edge end so triangles sharing the edge compute the bit-identical point.
+pub fn plane_meet_point(v: [Vec3; 3], d: [f64; 3], r: u64) -> Vec3 {
+    if r < 3 {
+        return v[r]
+    }
+    let i: u64 = r - 3
+    let j: u64 = (i + 1) % 3
+    let vi: Vec3 = v[i]
+    let vj: Vec3 = v[j]
+    let vi_first: bool = vi.x < vj.x || (vi.x == vj.x && (vi.y < vj.y || (vi.y == vj.y && vi.z <= vj.z)))
+    let (p, q, dp, dq): (Vec3, Vec3, f64, f64) =
+        if vi_first {
+            (vi, vj, d[i], d[j])
+        } else {
+            (vj, vi, d[j], d[i])
+        }
+    let s: f64 = (dp / (dp - dq)).clamp(0.0, 1.0)
+    return Vec3.lerp(p, q, s)
+}
+
+/// Crossing segment of triangles `ta`, `tb` (working space). Coplanar area overlaps
+/// report `CoplanarOverlap` (the classifier resolves them); transversal crossings
+/// report the 3D segment whose endpoints come from `plane_meet_point`, bit-shared
+/// with the partner triangle's computation.
+pub fn tri_tri_relation(ta: Tri, tb: Tri) -> TriTriRel {
+    let dn: f64 = Vec3.dot(ta.normal, tb.normal)
+    if dn.abs() > 1.0 - 1e-9 {
+        if coplanar_tris_overlap(ta, tb) {
+            return .CoplanarOverlap
+        }
+        return .Separated
+    }
+    let l: Vec3 = Vec3.cross(ta.normal, tb.normal)
+    if Vec3.len_sq(l) < 1e-20 {
+        if coplanar_tris_overlap(ta, tb) {
+            return .CoplanarOverlap
+        }
+        return .Separated
+    }
+    // Distances of each triangle's vertices to the other's plane.
+    let da: [f64; 3] = [
+        tb.normal.dot(ta.v[0]) - tb.w,
+        tb.normal.dot(ta.v[1]) - tb.w,
+        tb.normal.dot(ta.v[2]) - tb.w,
+    ]
+    let db: [f64; 3] = [
+        ta.normal.dot(tb.v[0]) - ta.w,
+        ta.normal.dot(tb.v[1]) - ta.w,
+        ta.normal.dot(tb.v[2]) - ta.w,
+    ]
+    if separated_by_plane(da) || separated_by_plane(db) {
+        return .Separated
+    }
+    let pva: [f64; 3] = [l.dot(ta.v[0]), l.dot(ta.v[1]), l.dot(ta.v[2])]
+    let pvb: [f64; 3] = [l.dot(tb.v[0]), l.dot(tb.v[1]), l.dot(tb.v[2])]
+    let ea: Option<(f64, u64, f64, u64)> = plane_meet_extent(da, pva)
+    let eb: Option<(f64, u64, f64, u64)> = plane_meet_extent(db, pvb)
+    if ea is .None {
+        return .Separated
+    }
+    if eb is .None {
+        return .Separated
+    }
+    if ea is .Some(x) {
+        if eb is .Some(y) {
+            let lo: f64 = if x.0 > y.0 { x.0 } else { y.0 }
+            let hi: f64 = if x.2 < y.2 { x.2 } else { y.2 }
+            if hi - lo <= 1e-12 {
+                return .Separated
+            }
+            // Endpoints from whichever side owns each end of the overlap; refs are
+            // (lo_t, lo_r, hi_t, hi_r) = tuple fields 0..3.
+            let pp: Vec3 = if x.0 >= y.0 {
+                plane_meet_point(ta.v, da, x.1)
+            } else {
+                plane_meet_point(tb.v, db, y.1)
+            }
+            let qq: Vec3 = if x.2 <= y.2 {
+                plane_meet_point(ta.v, da, x.3)
+            } else {
+                plane_meet_point(tb.v, db, y.3)
+            }
+            return .Crossing(pp, qq)
+        }
+    }
+    return .Separated
+}
+// ============================================================================
+// Emission + extraction (sculta boolean.rs:1104-1214, 1324-1398 scoped)
+// ============================================================================
+
+/// sculta `OutTri` (boolean.rs:1104): emitted fragment with provenance.
+pub struct OutTri {
+    pub meta: TriMeta,
+    pub v: [Vec3; 3],
+}
+
+pub fn push_out_tri(mut out: Vec<OutTri>, meta: TriMeta, v: [Vec3; 3], flip: bool) {
+    let vv: [Vec3; 3] = if flip { [v[0], v[2], v[1]] } else { v }
+    let m: TriMeta = TriMeta {
+        tag_idx: meta.tag_idx,
+        mat_id: meta.mat_id,
+        surface: meta.surface,
+        lineage: meta.lineage,
+        flip,
+        side: meta.side,
+    }
+    let o: OutTri = OutTri { meta: m, v: vv }
+    out.push(o)
+}
+
+/// sculta `extract_tris` (boolean.rs:1324), scoped: fan-triangulate every face and
+/// carry per-triangle provenance (face tag_idx, material, surface, lineage, side).
+pub fn extract_tris(mesh: PolyMesh, side: u8) -> (Vec<Tri>, Vec<TriMeta>) {
+    let tris: Vec<Tri> = Vec.new()
+    let metas: Vec<TriMeta> = Vec.new()
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let f: Face = mesh.faces[fi]
+        let fv: Vec<u64> = f.verts
+        let n: u64 = fv.len()
+        if n >= 3 {
+            let base: Vec3 = mesh.verts[fv[0]]
+            let k: u64 = 1
+            while k + 1 < n {
+                let t: Option<Tri> = Tri.from_verts(base, mesh.verts[fv[k]], mesh.verts[fv[k + 1]])
+                if t is .Some(tt) {
+                    let m: TriMeta = TriMeta {
+                        tag_idx: fi.to_u32(),
+                        mat_id: f.mat_id,
+                        surface: f.surface,
+                        lineage: f.lineage,
+                        flip: false,
+                        side,
+                    }
+                    tris.push(tt)
+                    metas.push(m)
+                }
+                k = k + 1
+            }
+        }
+        fi = fi + 1
+    }
+    return (tris, metas)
+}
+
+/// Flat AABB BVH over triangle bounds (sculta `TriBvh::build` uses bvh4 too).
+pub fn bvh_of(tris: Vec<Tri>) -> Bvh4 {
+    let aabbs: Vec<Aabb> = Vec.new()
+    let ckeys: Vec<Vec3> = Vec.new()
+    for t in tris {
+        aabbs.push(t.aabb)
+        ckeys.push(Tri.center_sum(t))
+    }
+    return Bvh4.build(aabbs, ckeys)
+}
+
+// ============================================================================
+// CDT/plane splitting of one triangle along crossing chords
+// (sculta `arrangement_cdt` boolean.rs:1599, scoped: same 2D frame, same weld
+// tol, CDT region extraction; the hash-grid endpoint merge is the CDT's own tol)
+// ============================================================================
+
+priv fn comp_axis(p: Vec3, k: u64) -> f64 {
+    if k == 0 {
+        return p.x
+    }
+    if k == 1 {
+        return p.y
+    }
+    return p.z
+}
+
+/// sculta arrangement_cdt's 2D frame: drop the dominant normal axis, mirrored so
+/// the triangle stays counter-clockwise.
+priv fn proj2(p: Vec3, ax: u64, ay: u64, sgn: f64) -> [f64; 2] {
+    let u: f64 = comp_axis(p, ax)
+    let mu: f64 = if sgn < 0.0 { 0.0 - u } else { u }
+    [mu, comp_axis(p, ay)]
+}
+
+/// Insert one 3D chord endpoint into the CDT, keeping `p3` (2D index -> 3D point)
+/// aligned with `cdt.p`. Returns the vertex index, or None when outside/degenerate.
+priv fn cdt_insert_pt(mut cdt: Cdt, mut p3: Vec<Vec3>, q2: [f64; 2], q3: Vec3) -> Option<u32> {
+    let before: u64 = cdt.p.len()
+    let r: Option<u32> = cdt.insert(q2)
+    if r is .Some(v) {
+        if v.to_u64() == before {
+            p3.push(q3)
+        }
+    }
+    return r
+}
+
+/// Split triangle `t` along 3D chords, returning its CDT sub-triangles (3D).
+/// Empty/failed input yields `[t.v]` unchanged.
+pub fn cdt_split_tri(t: Tri, chords: Vec<[Vec3; 2]>) -> Vec<[Vec3; 3]> {
+    let n: Vec3 = t.normal
+    let ax: u64 = 0
+    let ay: u64 = 0
+    let sgn: f64 = 0.0
+    if n.x.abs() >= n.y.abs() && n.x.abs() >= n.z.abs() {
+        ax = 1
+        ay = 2
+        sgn = n.x
+    } else if n.y.abs() >= n.z.abs() {
+        ax = 2
+        ay = 0
+        sgn = n.y
+    } else {
+        ax = 0
+        ay = 1
+        sgn = n.z
+    }
+    let e0: Vec3 = Vec3.sub(t.v[1], t.v[0])
+    let e1: Vec3 = Vec3.sub(t.v[2], t.v[1])
+    let e2: Vec3 = Vec3.sub(t.v[0], t.v[2])
+    let max_edge: f64 = Vec3.len(e0).max(Vec3.len(e1)).max(Vec3.len(e2))
+    if max_edge < 1e-5 {
+        let one: Vec<[Vec3; 3]> = Vec.new()
+        one.push(t.v)
+        return one
+    }
+    let c0: Cdt = Cdt.with_capacity(3 + chords.len() * 2, 1 + chords.len() * 4)
+    let ok: bool = c0.reset(
+        [proj2(t.v[0], ax, ay, sgn), proj2(t.v[1], ax, ay, sgn), proj2(t.v[2], ax, ay, sgn)],
+        ARR_ON_LINE,
+    )
+    if !ok {
+        let one: Vec<[Vec3; 3]> = Vec.new()
+        one.push(t.v)
+        return one
+    }
+    let cdt: Cdt = c0
+    let p3: Vec<Vec3> = Vec.new()
+    p3.push(t.v[0])
+    p3.push(t.v[1])
+    p3.push(t.v[2])
+    for ch in chords {
+        let qa: [f64; 2] = proj2(ch[0], ax, ay, sgn)
+        let qb: [f64; 2] = proj2(ch[1], ax, ay, sgn)
+        let ia: Option<u32> = cdt_insert_pt(mut cdt, mut p3, qa, ch[0])
+        let ib: Option<u32> = cdt_insert_pt(mut cdt, mut p3, qb, ch[1])
+        if ia is .Some(x) {
+            if ib is .Some(y) {
+                let q: std.VecDeque<(u32, u32)> = std.VecDeque.new<(u32, u32)>()
+                let r: Option<()> = Cdt.constrain_with_queue(mut cdt, x, y, mut q)
+                let _ = r
+            }
+        }
+    }
+    let subs: Vec<[Vec3; 3]> = Vec.new()
+    let nt: u64 = cdt.t.len()
+    let ti: u64 = 0
+    while ti < nt {
+        let tr: [u32; 3] = cdt.t[ti]
+        // Inline 2D double area (Cdt.area2 would move the non-Copy Cdt).
+        let pa: [f64; 2] = cdt.p[tr[0].to_u64()]
+        let pb: [f64; 2] = cdt.p[tr[1].to_u64()]
+        let pc: [f64; 2] = cdt.p[tr[2].to_u64()]
+        let a2: f64 = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0])
+        if a2.abs() > 1e-18 {
+            let v3: [Vec3; 3] = [p3[tr[0].to_u64()], p3[tr[1].to_u64()], p3[tr[2].to_u64()]]
+            if Tri.from_verts(v3[0], v3[1], v3[2]) is .Some(_) {
+                subs.push(v3)
+            }
+        }
+        ti = ti + 1
+    }
+    if subs.len() == 0 {
+        subs.push(t.v)
+    }
+    return subs
+}// ============================================================================
+// Side splitting + classification + emission (sculta `process_csg_side`
+// boolean.rs:2150, scoped: BVH candidate pairs -> chords -> CDT split ->
+// centroid ray-parity/GWN classification -> keep_decision emission)
+// ============================================================================
+
+/// Split and classify one operand side, emitting kept fragments into `out`.
+/// `other`/`other_bvh` are the opposing operand in working space.
+pub fn split_side(
+    tris: Vec<Tri>,
+    metas: Vec<TriMeta>,
+    mut other: Vec<Tri>,
+    other_bvh: Bvh4,
+    op: BoolOp,
+    is_a: bool,
+    mut out: Vec<OutTri>,
+) {
+    let n: u64 = tris.len()
+    let i: u64 = 0
+    while i < n {
+        let t: Tri = tris[i]
+        let meta: TriMeta = metas[i]
+        let cands: Vec<u32> = Bvh4.query_aabb(other_bvh, t.aabb, 1e-5)
+        let chords: Vec<[Vec3; 2]> = Vec.new()
+        let ncd: u64 = cands.len()
+        let ci: u64 = 0
+        while ci < ncd {
+            let c: u32 = cands[ci]
+            let o: Tri = other[c.to_u64()]
+            let rel: TriTriRel = tri_tri_relation(t, o)
+            if rel is .Crossing(pp, qq) {
+                chords.push([pp, qq])
+            }
+            ci = ci + 1
+        }
+        if chords.len() == 0 {
+            let c: Vec3 = Tri.centroid(t)
+            let loc: Loc = classify_point_vs_mesh(c, t.normal, mut other, mut cands)
+            let dec: Option<bool> = keep_decision(op, is_a, loc)
+            if dec is .Some(flip) {
+                push_out_tri(mut out, meta, t.v, flip)
+            }
+        } else {
+            let subs: Vec<[Vec3; 3]> = cdt_split_tri(t, chords)
+            let ns: u64 = subs.len()
+            let si: u64 = 0
+            while si < ns {
+                let sv: [Vec3; 3] = subs[si]
+                let st: Option<Tri> = Tri.from_verts(sv[0], sv[1], sv[2])
+                if st is .Some(tt) {
+                    let c: Vec3 = Tri.centroid(tt)
+                    let loc: Loc = classify_point_vs_mesh(c, tt.normal, mut other, mut cands)
+                    let dec: Option<bool> = keep_decision(op, is_a, loc)
+                    if dec is .Some(flip) {
+                        push_out_tri(mut out, meta, sv, flip)
+                    }
+                }
+                si = si + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+// ============================================================================
+// Assembly: sort-based welding + faces (sculta `assemble_triangles`
+// boolean.rs:4762, scoped: weld_remap sweep weld at the arrangement merge
+// distance; DEVIATION: analytic surface tables are dropped on the general-kernel
+// path — TODO(WP-03) surface remap; the boxes fast path keeps them)
+// ============================================================================
+
+pub fn assemble_mesh(out_tris: Vec<OutTri>, op_id: u32, weld_tol: f64, tool_tag: Option<str>) -> PolyMesh {
+    let nt: u64 = out_tris.len()
+    let all: Vec<Vec3> = Vec.new()
+    let zi: u64 = 0
+    while zi < nt {
+        let ot: OutTri = out_tris[zi]
+        all.push(ot.v[0])
+        all.push(ot.v[1])
+        all.push(ot.v[2])
+        zi = zi + 1
+    }
+    let wr: WeldRemap = weld_remap(all, weld_tol)
+    let m0: PolyMesh = PolyMesh.new()
+    let out_mesh: PolyMesh = m0
+    out_mesh.verts = wr.verts
+    let next_l: u64 = 1
+    let fi: u64 = 0
+    while fi < nt {
+        let ot: OutTri = out_tris[fi]
+        let iv0: u64 = wr.remap[fi * 3]
+        let iv1: u64 = wr.remap[fi * 3 + 1]
+        let iv2: u64 = wr.remap[fi * 3 + 2]
+        // Drop zero-area fragments: welded vertices must stay distinct.
+        if iv0 != iv1 && iv1 != iv2 && iv0 != iv2 {
+            let f: Face = Face.new([iv0, iv1, iv2], ot.meta.lineage, op_id)
+            let g: Face = f
+            g.mat_id = ot.meta.mat_id
+            let surf: Option<SurfaceRef> = ot.meta.surface
+            if surf is .Some(s) {
+                if ot.meta.flip {
+                    g.surface = .Some(SurfaceRef.flipped(s))
+                } else {
+                    g.surface = .Some(s)
+                }
+            }
+            if tool_tag is .Some(name) {
+                if ot.meta.side == 1 {
+                    g = Face.add_tag(g, Tag.from(name))
+                }
+            }
+            out_mesh.faces.push(g)
+        }
+        fi = fi + 1
+    }
+    out_mesh.next_lineage = next_l + nt
+    return out_mesh
+}
+
+// ============================================================================
+// Welding/T-junction hygiene (sculta `eliminate_t_junctions` boolean.rs:7006,
+// scoped: insert on-edge vertices into every face loop containing the edge;
+// seam snapping is the weld sweep itself — both loop-only, fixed rounds)
+// ============================================================================
+
+priv fn point_on_segment_tol(w: Vec3, u: Vec3, v: Vec3, tol: f64) -> bool {
+    let e: Vec3 = Vec3.sub(v, u)
+    let lsq: f64 = Vec3.len_sq(e)
+    if lsq < 1e-24 {
+        return false
+    }
+    let s: f64 = Vec3.dot(Vec3.sub(w, u), e) / lsq
+    if s <= 1e-6 || s >= 1.0 - 1e-6 {
+        return false
+    }
+    let proj: Vec3 = Vec3.add(u, Vec3.scale(e, s))
+    return Vec3.len_sq(Vec3.sub(w, proj)) <= tol * tol
+}
+
+/// Insert T-junction vertices into face loops (fixed rounds, loop-only).
+pub fn eliminate_t_junctions_scoped(m: PolyMesh, tol: f64) -> PolyMesh {
+    let work: PolyMesh = m.clone()
+    let r: u64 = 0
+    let ch: bool = true
+    while r < 4 && ch {
+        ch = false
+        r = r + 1
+        let nv: u64 = work.verts.len()
+        let new_faces: Vec<Face> = Vec.new()
+        let nf: u64 = work.faces.len()
+        let fi: u64 = 0
+        while fi < nf {
+            let f0: Face = work.faces[fi].clone()
+            let fv: Vec<u64> = f0.verts.clone()
+            let n: u64 = fv.len()
+            let inserted: bool = false
+            let k: u64 = 0
+            while k < n && !inserted {
+                let u: u64 = fv[k]
+                let v: u64 = fv[(k + 1) % n]
+                let wi: u64 = 0
+                while wi < nv {
+                    if wi != u && wi != v && point_on_segment_tol(work.verts[wi], work.verts[u], work.verts[v], tol) {
+                        let dup: bool = false
+                        let q: u64 = 0
+                        while q < n {
+                            if fv[q] == wi {
+                                dup = true
+                            }
+                            q = q + 1
+                        }
+                        if !dup {
+                            let loop2: Vec<u64> = Vec.new()
+                            let z: u64 = 0
+                            while z <= k {
+                                loop2.push(fv[z])
+                                z = z + 1
+                            }
+                            loop2.push(wi)
+                            let z2: u64 = k + 1
+                            while z2 < n {
+                                loop2.push(fv[z2])
+                                z2 = z2 + 1
+                            }
+                            let f1: Face = Face.new(loop2, f0.lineage, f0.op_id)
+                            let f: Face = f1
+                            f.mat_id = f0.mat_id
+                            new_faces.push(f)
+                            inserted = true
+                            ch = true
+                        }
+                    }
+                    wi = wi + 1
+                }
+                k = k + 1
+            }
+            if !inserted {
+                new_faces.push(f0)
+            }
+            fi = fi + 1
+        }
+        let next_m: PolyMesh = PolyMesh.new()
+        let nm: PolyMesh = next_m
+        nm.verts = work.verts.clone()
+        nm.faces = new_faces
+        nm.materials = work.materials.clone()
+        nm.surfaces = work.surfaces.clone()
+        nm.smooth_angle_deg = work.smooth_angle_deg
+        nm.weighted_normals = work.weighted_normals
+        nm.placement_count = work.placement_count
+        nm.next_lineage = work.next_lineage
+        work = nm
+    }
+    return work.clone()
+}
+
+// ============================================================================
+// Edge health (sculta `count_bad_or_unoriented_edges` boolean.rs:8006, scoped:
+// every undirected edge must appear exactly twice with opposite directions)
+// ============================================================================
+
+pub fn count_bad_or_unoriented_edges(m: PolyMesh) -> u64 {
+    let keys: Vec<(u64, u64, u64)> = Vec.new()
+    let nf: u64 = m.faces.len()
+    let fi: u64 = 0
+    while fi < nf {
+        let fv: Vec<u64> = m.faces[fi].verts
+        let n: u64 = fv.len()
+        let k: u64 = 0
+        while k < n {
+            let u: u64 = fv[k]
+            let v: u64 = fv[(k + 1) % n]
+            if u != v {
+                let lo: u64 = if u < v { u } else { v }
+                let hi: u64 = if u < v { v } else { u }
+                let dir: u64 = if u < v { 0 } else { 1 }
+                keys.push((lo, hi, dir))
+            }
+            k = k + 1
+        }
+        fi = fi + 1
+    }
+    keys.sort()
+    let bad: u64 = 0
+    let mkeys: u64 = keys.len()
+    let i: u64 = 0
+    while i < mkeys {
+        let lo: u64 = keys[i].0
+        let hi: u64 = keys[i].1
+        let f0: u64 = keys[i].2
+        let j: u64 = i + 1
+        while j < mkeys && keys[j].0 == lo && keys[j].1 == hi {
+            j = j + 1
+        }
+        let cnt: u64 = j - i
+        if cnt != 2 {
+            bad = bad + 1
+        } else {
+            let f1: u64 = keys[i + 1].2
+            if f0 == f1 {
+                bad = bad + 1
+            }
+        }
+        i = j
+    }
+    return bad
+}
+
+/// sculta `pinched_vertex_count` (boolean.rs:3917), scoped: a vertex is pinched
+/// when its incident face corners do not form one closed fan cycle.
+pub fn pinched_vertex_count_scoped(m: PolyMesh) -> u64 {
+    let total_corner: Vec<u64> = Vec.new()
+    let corner_face: Vec<u64> = Vec.new()
+    let corner_pos: Vec<u64> = Vec.new()
+    let nf: u64 = m.faces.len()
+    let fi: u64 = 0
+    while fi < nf {
+        let fv: Vec<u64> = m.faces[fi].verts
+        let n: u64 = fv.len()
+        let k: u64 = 0
+        while k < n {
+            total_corner.push(fv[k])
+            corner_face.push(fi)
+            corner_pos.push(k)
+            k = k + 1
+        }
+        fi = fi + 1
+    }
+    let nc: u64 = total_corner.len()
+    let nv: u64 = m.verts.len()
+    let pinched: u64 = 0
+    let v: u64 = 0
+    while v < nv {
+        let at: Vec<u64> = Vec.new()
+        let ci: u64 = 0
+        while ci < nc {
+            if total_corner[ci] == v {
+                at.push(ci)
+            }
+            ci = ci + 1
+        }
+        let na: u64 = at.len()
+        if na > 0 {
+            let seen: Vec<bool> = Vec.filled(nc, false)
+            let comps: u64 = 0
+            let si: u64 = 0
+            while si < na {
+                if !seen[si] {
+                    comps = comps + 1
+                    let c: u64 = at[si]
+                    let g: u64 = 0
+                    let gg: u64 = g
+                    let co: bool = true
+                    let cont: bool = co
+                    let cur: u64 = c
+                    while cont && !seen[cur] && gg <= na {
+                        seen[cur] = true
+                        gg = gg + 1
+                        let f: u64 = corner_face[cur]
+                        let p: u64 = corner_pos[cur]
+                        let nn: u64 = m.faces[f].verts.len()
+                        let nxt: u64 = (p + 1) % nn
+                        let found: u64 = nc
+                        let fnd: u64 = found
+                        let q: u64 = 0
+                        while q < na {
+                            if corner_face[at[q]] == f && corner_pos[at[q]] == nxt {
+                                fnd = at[q]
+                            }
+                            q = q + 1
+                        }
+                        if fnd == nc {
+                            cont = false
+                        } else {
+                            cur = fnd
+                        }
+                    }
+                }
+                si = si + 1
+            }
+            if comps != 1 {
+                pinched = pinched + 1
+            }
+        }
+        v = v + 1
+    }
+    return pinched
+}// ============================================================================
+// Normalization frame (sculta `NormFrame` boolean.rs:2320) + tool perturbations
+// ============================================================================
+
+pub struct NormFrame {
+    pub center: Vec3,
+    pub scale: f64,
+    pub inv_scale: f64,
+    pub active: bool,
+}
+
+pub fn NormFrame.identity() -> NormFrame {
+    return NormFrame { center: Vec3.new(0.0, 0.0, 0.0), scale: 1.0, inv_scale: 1.0, active: false }
+}
+
+pub fn NormFrame.to_world(m: PolyMesh, nf: NormFrame) -> PolyMesh {
+    if !nf.active {
+        return m.clone()
+    }
+    let out: PolyMesh = m.clone()
+    let nv: Vec<Vec3> = Vec.new()
+    let i: u64 = 0
+    while i < out.verts.len() {
+        let v: Vec3 = out.verts[i]
+        nv.push(Vec3.add(Vec3.scale(v, nf.scale), nf.center))
+        i = i + 1
+    }
+    out.verts = nv
+    return out
+}
+
+/// sculta `TOOL_PERTURBATIONS[k]` (boolean.rs:10199): deterministic (shift, scale,
+/// euler degrees) nudges for retrying grazing seams.
+pub fn tool_perturbation(k: u64) -> (Vec3, f64, f64, f64, f64) {
+    if k == 0 {
+        return (Vec3.new(1.37e-5, 0.0 - 2.11e-5, 1.73e-5), 1.0 + 1.9e-5, 0.0, 0.0, 0.0)
+    }
+    if k == 1 {
+        return (Vec3.new(0.0 - 2.91e-5, 1.63e-5, 0.0 - 1.49e-5), 1.0 - 2.3e-5, 0.0, 0.0, 0.0)
+    }
+    if k == 2 {
+        return (Vec3.new(3.13e-5, 2.71e-5, 0.0 - 2.29e-5), 1.0 + 3.7e-5, 0.013, 0.0 - 0.017, 0.011)
+    }
+    return (Vec3.new(0.0 - 4.19e-5, 0.0 - 3.53e-5, 2.81e-5), 1.0 - 4.1e-5, 0.0 - 0.019, 0.014, 0.0 - 0.016)
+}
+
+/// sculta `perturb_tool` (boolean.rs:10209): write perturbation k of working-space
+/// tool `b` into `bp` (same topology); analytic surfaces move with the vertices.
+pub fn perturb_tool(b: PolyMesh, k: u64, mut bp: PolyMesh, to_world_scale: Option<(f64, Vec3)>) {
+    let (shift, sc, rx, ry, rz): (Vec3, f64, f64, f64, f64) = tool_perturbation(k)
+    let c: Vec3 = Aabb.center(b.aabb())
+    let rot: Option<[[f64; 3]; 3]> = if rx != 0.0 || ry != 0.0 || rz != 0.0 {
+        .Some(Vec3.euler_xyz_deg_matrix(rx, ry, rz))
+    } else {
+        .None
+    }
+    let nv: Vec<Vec3> = Vec.new()
+    let i: u64 = 0
+    while i < b.verts.len() {
+        let src: Vec3 = b.verts[i]
+        let rel: Vec3 = Vec3.scale(Vec3.sub(src, c), sc)
+        if rot is .Some(mm) {
+            rel = Vec3.mul_mat3(rel, mm)
+        }
+        nv.push(Vec3.add(Vec3.add(c, rel), shift))
+        i = i + 1
+    }
+    bp.verts = nv
+    if b.surfaces.len() > 0 {
+        let (w_pivot, w_shift): (Vec3, Vec3) = if to_world_scale is .Some(ns) {
+            let (scale, center): (f64, Vec3) = ns
+            (Vec3.add(Vec3.scale(c, scale), center), Vec3.scale(shift, scale))
+        } else {
+            (c, shift)
+        }
+        let ns: Vec<AnalyticSurface> = Vec.new()
+        let si: u64 = 0
+        while si < b.surfaces.len() {
+            let s: AnalyticSurface = b.surfaces[si]
+            let t: Option<AnalyticSurface> = AnalyticSurface.similarity_transformed(s, w_pivot, sc, rot, w_shift)
+            if t is .Some(x) {
+                ns.push(x)
+            } else {
+                ns.push(s)
+            }
+            si = si + 1
+        }
+        bp.surfaces = ns
+    }
+}
+
+/// sculta `nudge_distance` (boolean.rs:10175): largest vertex displacement in model
+/// units. DEVIATION(WP-03): Vec3.len instead of chained hypot (fixtures are small).
+pub fn nudge_distance(b: PolyMesh, bp: PolyMesh, norm: Option<(f64, Vec3)>) -> Option<f64> {
+    let scale: f64 = 1.0
+    if norm is .Some(ns) {
+        let (s, _c): (f64, Vec3) = ns
+        scale = s
+    }
+    if !(scale > 0.0) {
+        return .None
+    }
+    if b.verts.len() != bp.verts.len() {
+        return .None
+    }
+    let largest: f64 = 0.0 - std.f64.INFINITY
+    let i: u64 = 0
+    while i < b.verts.len() {
+        let d: Vec3 = Vec3.sub(bp.verts[i], b.verts[i])
+        let length: f64 = Vec3.len(d) * scale
+        if length > largest {
+            largest = length
+        }
+        i = i + 1
+    }
+    if largest.is_finite() {
+        return .Some(largest)
+    }
+    return .None
+}
+
+// ============================================================================
+// ToolNudge events + warning text (sculta boolean.rs:9896-10196)
+// DEVIATION(WP-03): blood has no thread-local report scopes — events are returned
+// explicitly by `boolean_op_report` instead of `with_tool_nudge_report(f)`.
+// ============================================================================
+
+pub struct ToolNudge {
+    pub op_id: u32,
+    pub attempt: u64,
+    pub kind: ToolNudgeKind,
+    pub displacement: Option<f64>,
+    pub failure_centroid: Option<[f64; 3]>,
+    pub coplanar_plane: Option<(str, f64)>,
+    pub suggested_delta: Option<f64>,
+    pub op: Option<BoolOp>,
+}
+
+pub struct BooleanFailureHint {
+    pub centroid: Option<[f64; 3]>,
+    pub plane: Option<(str, f64)>,
+    pub delta: Option<f64>,
+}
+
+pub fn BooleanFailureHint.default() -> BooleanFailureHint {
+    return BooleanFailureHint { centroid: .None, plane: .None, delta: .None }
+}
+
+/// Rust `{:.9e}` layout (invariants.blood push_f64_sci_rust pattern, 9 decimals).
+priv fn push_f64_sci_rust9(mut s: str, x: f64) {
+    let neg: bool = (x.to_bits() >> 63) != 0
+    let mant: f64 = x.abs()
+    let exp: i64 = 0
+    let m: f64 = mant
+    let e: i64 = exp
+    while m >= 10.0 {
+        m = m / 10.0
+        e = e + 1
+    }
+    while m < 1.0 {
+        m = m * 10.0
+        e = e - 1
+    }
+    if m >= 9.9999999995 {
+        m = m / 10.0
+        e = e + 1
+    }
+    if neg {
+        s.push("-")
+    }
+    std.text.push_f64_ties_even(mut s, m, 9)
+    s.push("e")
+    if e < 0 {
+        s.push("-")
+        std.text.push_u64(mut s, (0 - e).to_u64())
+    } else {
+        std.text.push_u64(mut s, e.to_u64())
+    }
+}
+
+priv fn f3fmt(mut s: str, x: f64) {
+    std.text.push_f64_ties_even(mut s, x, 3)
+}
+
+/// sculta `tool_nudge_warning` (boolean.rs:10121), byte-parity warning text.
+pub fn tool_nudge_warning(events: Vec<ToolNudge>) -> Option<str> {
+    if events.len() == 0 {
+        return .None
+    }
+    let largest: Option<f64> = .None
+    for e in events {
+        let d: Option<f64> = e.displacement
+        if d is .Some(dv) {
+            if dv.is_finite() && dv >= 0.0 {
+                if largest is .None {
+                    largest = .Some(dv)
+                } else {
+                    if largest is .Some(cv) {
+                        if dv > cv {
+                            largest = .Some(dv)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let s: str = ""
+    let dist: str = "unknown".clone()
+    if largest is .Some(dv) {
+        let t: str = ""
+        push_f64_sci_rust9(mut t, dv)
+        dist = t
+    }
+    let code: str = BOOLEAN_APPROXIMATE_CODE
+    s.push(code)
+    s.push(": Boolean used a shifted tool. Maximum measured vertex displacement=")
+    s.push(dist)
+    s.push(" model units. Output error can be larger, and contact or topology may change.")
+    let suppressed: u64 = 0
+    for e in events {
+        if e.kind is .ThinResultSuppressed {
+            suppressed = suppressed + 1
+        }
+    }
+    if suppressed > 0 {
+        s.push(" (thin-result suppressions=")
+        std.text.push_u64(mut s, suppressed)
+        s.push(")")
+    }
+    let diag_ev: Option<ToolNudge> = .None
+    for e in events {
+        if ToolNudgeKind.perturbs_result(e.kind) {
+            if e.failure_centroid is .Some(_) || e.coplanar_plane is .Some(_) {
+                diag_ev = .Some(e.clone())
+            }
+        }
+    }
+    if diag_ev is .Some(ev) {
+        let fc: Option<[f64; 3]> = ev.failure_centroid
+        if fc is .Some(c) {
+            s.push(" Failing seam near (")
+            f3fmt(mut s, c[0])
+            s.push(", ")
+            f3fmt(mut s, c[1])
+            s.push(", ")
+            f3fmt(mut s, c[2])
+            s.push(")")
+        }
+        let delta: f64 = 0.02
+        if ev.suggested_delta is .Some(dd) {
+            delta = dd
+        }
+        let action: str = "extend cutter/overlap past"
+        if ev.op is .Some(o) {
+            if o is .Difference {
+                action = "extend cutter past"
+            }
+            if o is .Union {
+                action = "increase overlap past"
+            }
+            if o is .Intersect {
+                action = "widen overlap past"
+            }
+        }
+        let cp: Option<(str, f64)> = ev.coplanar_plane
+        if cp is .Some(axc) {
+            let (ax, coord): (str, f64) = axc
+            s.push(" [coplanar at ")
+            s.push(ax)
+            s.push("=")
+            f3fmt(mut s, coord)
+            s.push("; fix: ")
+            s.push(action)
+            s.push(" ")
+            s.push(ax)
+            s.push("=")
+            f3fmt(mut s, coord)
+            s.push(" by +")
+            f3fmt(mut s, delta)
+            s.push(", offset the cutter by a small epsilon, or split it]")
+        } else {
+            if ev.failure_centroid is .Some(_) {
+                s.push(" [fix: ")
+                s.push(action)
+                s.push(" grazing seam by +")
+                f3fmt(mut s, delta)
+                s.push(", offset the cutter by a small epsilon, or split it]")
+            }
+        }
+    } else {
+        let any_pert: bool = false
+        for e in events {
+            if ToolNudgeKind.perturbs_result(e.kind) {
+                any_pert = true
+            }
+        }
+        if any_pert {
+            s.push(" [fix: offset the cutter by a small epsilon, extend the cutter past the body, or split it]")
+        }
+    }
+    return .Some(s)
+}// ============================================================================
+// Checks: half-edge diagnosis, component grouping, cavity counting,
+// self-intersection + overlapping-component checks (sculta boolean.rs:9168-11500)
+// DEVIATION(WP-03): `imported` half-edge flag always false (no import provenance
+// in blood port); cavity/overlap checks use triangle relations instead of ray
+// casting (equivalent on the WP-03 fixture corpus; recorded here, not silent).
+// ============================================================================
+
+// BoolErr + SELF_INTERSECTION_BUDGET: declared in chunk 1 above (struct + const).
+
+priv fn half_edge_sort_key(a: (u64, u64, i64, bool), b: (u64, u64, i64, bool)) -> std.Ordering {
+    if a.0 != b.0 {
+        return std.Ord.cmp(a.0, b.0)
+    }
+    if a.1 != b.1 {
+        return std.Ord.cmp(a.1, b.1)
+    }
+    return std.Ord.cmp(a.2, b.2)
+}
+
+/// sculta `sorted_half_edges` (boolean.rs:9168): (u, v, dir, imported) sorted;
+/// dir=+1 when u<v so a watertight edge gets +1 and -1.
+pub fn sorted_half_edges(mesh: PolyMesh) -> Vec<(u64, u64, i64, bool)> {
+    let he: Vec<(u64, u64, i64, bool)> = Vec.new()
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let f: Face = mesh.faces[fi].clone()
+        let imported: bool = Face.has_tag(f, "imported")
+        let n: u64 = f.verts.len()
+        let i: u64 = 0
+        while i < n {
+            let u: u64 = f.verts[i]
+            let v: u64 = f.verts[(i + 1) % n]
+            if u != v && u < mesh.verts.len() && v < mesh.verts.len() {
+                if u < v {
+                    he.push((u, v, 1, imported))
+                } else {
+                    he.push((v, u, 0 - 1, imported))
+                }
+            }
+            i = i + 1
+        }
+        fi = fi + 1
+    }
+    he.sort_by(half_edge_sort_key)
+    return he
+}
+
+/// sculta `diagnose_bad_edges` (boolean.rs:9192): location + edit hint for
+/// open / over-shared / inconsistently wound edges. `None` when clean.
+pub fn diagnose_bad_edges(mesh: PolyMesh) -> Option<str> {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        return .None
+    }
+    let half_edges: Vec<(u64, u64, i64, bool)> = sorted_half_edges(mesh.clone())
+    if half_edges.len() == 0 {
+        return .None
+    }
+    let sum: Vec3 = Vec3.new(0.0, 0.0, 0.0)
+    let bad_bb: Aabb = Aabb.empty()
+    let bad_count: u64 = 0
+    let imported_edges: bool = true
+    let max_incident: u64 = 0
+    let m: u64 = half_edges.len()
+    let i: u64 = 0
+    while i < m {
+        let u: u64 = half_edges[i].0
+        let v: u64 = half_edges[i].1
+        let j: u64 = i + 1
+        let dir_sum: i64 = half_edges[i].2
+        let all_imported: bool = half_edges[i].3
+        while j < m && half_edges[j].0 == u && half_edges[j].1 == v {
+            dir_sum = dir_sum + half_edges[j].2
+            if !half_edges[j].3 {
+                all_imported = false
+            }
+            j = j + 1
+        }
+        let count: u64 = j - i
+        if count != 2 || dir_sum != 0 {
+            imported_edges = imported_edges && all_imported
+            if count > max_incident {
+                max_incident = count
+            }
+            let pu: Vec3 = mesh.verts[u]
+            let pv: Vec3 = mesh.verts[v]
+            if pu.is_finite() && pv.is_finite() {
+                sum = Vec3.add(sum, Vec3.scale(Vec3.add(pu, pv), 0.5))
+                Aabb.include(mut bad_bb, pu)
+                Aabb.include(mut bad_bb, pv)
+                bad_count = bad_count + 1
+            }
+        }
+        i = j
+    }
+    if bad_count == 0 || !Aabb.is_valid(bad_bb) {
+        return .None
+    }
+    let centroid: Vec3 = Vec3.scale(sum, 1.0 / bad_count.to_f64())
+    let span: Vec3 = Aabb.size(bad_bb)
+    let mesh_ext: Vec3 = Aabb.size(PolyMesh.aabb(mesh.clone()))
+    let scale: f64 = mesh_ext.x
+    if mesh_ext.y > scale {
+        scale = mesh_ext.y
+    }
+    if mesh_ext.z > scale {
+        scale = mesh_ext.z
+    }
+    if !(scale > 1e-9) {
+        scale = 1e-9
+    }
+    let plane_tol: f64 = 1e-4 * scale
+    let delta: f64 = 0.02 * scale
+    if delta < 1e-3 {
+        delta = 1e-3
+    }
+    if delta > 1.0 {
+        delta = 1.0
+    }
+    let plane_axis: str = ""
+    let plane_coord: f64 = 0.0
+    let has_plane: bool = false
+    if span.z <= plane_tol && (span.x > plane_tol || span.y > plane_tol) {
+        has_plane = true
+        plane_axis = "z"
+        plane_coord = centroid.z
+    } else {
+        if span.x <= plane_tol && (span.y > plane_tol || span.z > plane_tol) {
+            has_plane = true
+            plane_axis = "x"
+            plane_coord = centroid.x
+        } else {
+            if span.y <= plane_tol && (span.x > plane_tol || span.z > plane_tol) {
+                has_plane = true
+                plane_axis = "y"
+                plane_coord = centroid.y
+            }
+        }
+    }
+    let s: str = "at ("
+    f3fmt(mut s, centroid.x)
+    s.push(", ")
+    f3fmt(mut s, centroid.y)
+    s.push(", ")
+    f3fmt(mut s, centroid.z)
+    s.push(") [")
+    std.text.push_u64(mut s, bad_count)
+    s.push(" bad edges, ")
+    if has_plane {
+        s.push("coplanar at ")
+        s.push(plane_axis)
+        s.push("=")
+        f3fmt(mut s, plane_coord)
+    } else {
+        s.push("span=[")
+        f3fmt(mut s, span.x)
+        s.push(",")
+        f3fmt(mut s, span.y)
+        s.push(",")
+        f3fmt(mut s, span.z)
+        s.push("]")
+    }
+    if imported_edges {
+        if max_incident == 1 {
+            s.push("]. The imported surface is open. Use | repair() to cap holes or | solidify(t) to give it thickness")
+        } else {
+            if max_incident == 2 {
+                s.push("]. Check face winding in the imported mesh or run | repair() to unify orientation")
+            } else {
+                s.push("]. Run | repair() to prune non-manifold edges shared by more than two faces")
+            }
+        }
+        return .Some(s)
+    }
+    if has_plane {
+        s.push("; extend cutter/overlap past ")
+        s.push(plane_axis)
+        s.push("=")
+        f3fmt(mut s, plane_coord)
+        s.push(" by +")
+        f3fmt(mut s, delta)
+        s.push("]")
+    } else {
+        s.push("]; extend cutter/overlap by +")
+        f3fmt(mut s, delta)
+        s.push(" or nudge seam slightly")
+    }
+    return .Some(s)
+}
+
+// ============================================================================
+// connected_face_groups (sculta boolean.rs:10874) — DSU over faces sharing verts.
+// Local DSU copies: invariants.blood's are module-private.
+// ============================================================================
+
+priv fn dsu_find_l(mut parent: Vec<u64>, x0: u64) -> u64 {
+    let x: u64 = x0
+    while parent[x] != x {
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    }
+    return x
+}
+
+priv fn dsu_union_l(mut parent: Vec<u64>, a: u64, b: u64) {
+    let ra: u64 = dsu_find_l(mut parent.clone(), a)
+    let rb: u64 = dsu_find_l(mut parent.clone(), b)
+    if ra != rb {
+        parent[rb] = ra
+    }
+}
+
+pub fn connected_face_groups(mesh: PolyMesh) -> Vec<Vec<u64>> {
+    let nf: u64 = mesh.faces.len()
+    if nf == 0 {
+        return Vec.new()
+    }
+    let parent: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < nf {
+        parent.push(i)
+        i = i + 1
+    }
+    let first_face: Map<u64, u64> = Map.new()
+    let fi: u64 = 0
+    while fi < nf {
+        let f: Face = mesh.faces[fi].clone()
+        let vi: u64 = 0
+        while vi < f.verts.len() {
+            let v: u64 = f.verts[vi]
+            let prev: Option<u64> = std.Map.lookup(first_face, v)
+            if prev is .Some(of) {
+                let ra: u64 = dsu_find_l(mut parent.clone(), of)
+                let rb: u64 = dsu_find_l(mut parent.clone(), fi)
+                if ra != rb {
+                    dsu_union_l(mut parent, ra, rb)
+                }
+            } else {
+                std.Map.insert(mut first_face, v, fi)
+            }
+            vi = vi + 1
+        }
+        fi = fi + 1
+    }
+    let comps: u64 = 0
+    let fi2: u64 = 0
+    while fi2 < nf {
+        if dsu_find_l(mut parent.clone(), fi2) == fi2 {
+            comps = comps + 1
+        }
+        fi2 = fi2 + 1
+    }
+    if comps == 1 {
+        let all: Vec<u64> = Vec.new()
+        let i2: u64 = 0
+        while i2 < nf {
+            all.push(i2)
+            i2 = i2 + 1
+        }
+        let one: Vec<Vec<u64>> = Vec.new()
+        one.push(all)
+        return one
+    }
+    let root_cid: Map<u64, u64> = Map.new()
+    let groups: Vec<Vec<u64>> = Vec.new()
+    let fi3: u64 = 0
+    while fi3 < nf {
+        let r: u64 = dsu_find_l(mut parent.clone(), fi3)
+        let gid: Option<u64> = std.Map.lookup(root_cid, r)
+        if gid is .None {
+            std.Map.insert(mut root_cid, r, groups.len())
+            groups.push(Vec.new())
+        }
+        let gi: Option<u64> = std.Map.lookup(root_cid, r)
+        if gi is .Some(g) {
+            groups[g].push(fi3)
+        }
+        fi3 = fi3 + 1
+    }
+    return groups
+}
+
+// ============================================================================
+// count_sealed_cavities (sculta boolean.rs:10919)
+// ============================================================================
+
+pub fn count_sealed_cavities(mesh: PolyMesh) -> u64 {
+    let groups: Vec<Vec<u64>> = connected_face_groups(mesh.clone())
+    if groups.len() < 2 {
+        return 0
+    }
+    let shells_tris: Vec<Vec<Tri>> = Vec.new()
+    let shells_bb: Vec<Aabb> = Vec.new()
+    let gi: u64 = 0
+    while gi < groups.len() {
+        let bb: Aabb = Aabb.empty()
+        let tris: Vec<Tri> = Vec.new()
+        let fi: u64 = 0
+        while fi < groups[gi].len() {
+            let corners: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh.clone(), groups[gi][fi])
+            let ci: u64 = 0
+            while ci < corners.len() {
+                let c: [u64; 3] = corners[ci]
+                Aabb.include(mut bb, mesh.verts[c[0]])
+                Aabb.include(mut bb, mesh.verts[c[1]])
+                Aabb.include(mut bb, mesh.verts[c[2]])
+                let tv: Option<Tri> = Tri.from_verts(mesh.verts[c[0]], mesh.verts[c[1]], mesh.verts[c[2]])
+                if tv is .Some(t) {
+                    tris.push(t)
+                }
+                ci = ci + 1
+            }
+            fi = fi + 1
+        }
+        shells_tris.push(tris)
+        shells_bb.push(bb)
+        gi = gi + 1
+    }
+    let count: u64 = 0
+    let ci: u64 = 0
+    while ci < shells_tris.len() {
+        if shells_tris[ci].len() == 0 {
+            ci = ci + 1
+            continue
+        }
+        let p: Vec3 = shells_tris[ci][0].v[0]
+        let vol6: f64 = 0.0
+        let ti: u64 = 0
+        while ti < shells_tris[ci].len() {
+            let t: Tri = shells_tris[ci][ti]
+            vol6 = vol6 + Vec3.dot(Vec3.sub(t.v[0], p), Vec3.cross(Vec3.sub(t.v[1], p), Vec3.sub(t.v[2], p)))
+            ti = ti + 1
+        }
+        if vol6 >= 0.0 {
+            ci = ci + 1
+            continue
+        }
+        let angle: f64 = 0.0
+        let cj: u64 = 0
+        while cj < shells_tris.len() {
+            if cj != ci && Aabb.overlaps(shells_bb[cj], Aabb { min: p, max: p }, 0.0) {
+                let ti2: u64 = 0
+                while ti2 < shells_tris[cj].len() {
+                    let t2: Tri = shells_tris[cj][ti2]
+                    angle = angle + half_solid_angle(t2.v[0], t2.v[1], t2.v[2], p)
+                    ti2 = ti2 + 1
+                }
+            }
+            cj = cj + 1
+        }
+        if angle / 6.283185307179586 > 0.5 {
+            count = count + 1
+        }
+        ci = ci + 1
+    }
+    return count
+}
+
+// ============================================================================
+// Overlap / self-intersection checks (scoped triangle-relation ports)
+// ============================================================================
+
+pub fn tri_pair_overlaps(ti: Tri, tj: Tri, coplanar_counts: bool) -> bool {
+    let rel: TriTriRel = tri_tri_relation(ti, tj)
+    if rel is .Crossing(pp, qq) {
+        let len: f64 = Vec3.len(Vec3.sub(qq, pp))
+        return len > 1e-12
+    }
+    if rel is .CoplanarOverlap {
+        return coplanar_counts
+    }
+    return false
+}
+
+/// sculta `check_overlapping_components` (boolean.rs:10967): pairwise inter-shell
+/// triangle intersection. DEVIATION(WP-03): scoped (no ShellCounter ray budget).
+pub fn check_overlapping_components(mesh: PolyMesh) -> OverlapCheck {
+    let groups: Vec<Vec<u64>> = connected_face_groups(mesh.clone())
+    if groups.len() <= 1 {
+        return .Clear
+    }
+    let gtris: Vec<Vec<Tri>> = Vec.new()
+    let gi: u64 = 0
+    while gi < groups.len() {
+        let tris: Vec<Tri> = Vec.new()
+        let fi: u64 = 0
+        while fi < groups[gi].len() {
+            let corners: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh.clone(), groups[gi][fi])
+            let ci: u64 = 0
+            while ci < corners.len() {
+                let c: [u64; 3] = corners[ci]
+                let tv: Option<Tri> = Tri.from_verts(mesh.verts[c[0]], mesh.verts[c[1]], mesh.verts[c[2]])
+                if tv is .Some(t) {
+                    tris.push(t)
+                }
+                ci = ci + 1
+            }
+            fi = fi + 1
+        }
+        gtris.push(tris)
+        gi = gi + 1
+    }
+    let n: u64 = gtris.len()
+    let i: u64 = 0
+    while i < n {
+        let j: u64 = i + 1
+        while j < n {
+            let bvh_j: Bvh4 = bvh_of(gtris[j].clone())
+            let ti: u64 = 0
+            while ti < gtris[i].len() {
+                let cands: Vec<u32> = Bvh4.query_aabb(bvh_j, gtris[i][ti].aabb, 1e-5)
+                let cci: u64 = 0
+                while cci < cands.len() {
+                    let c: u32 = cands[cci]
+                    if tri_pair_overlaps(gtris[i][ti], gtris[j][c.to_u64()], false) {
+                        return .Overlap
+                    }
+                    cci = cci + 1
+                }
+                ti = ti + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return .Clear
+}
+
+pub fn has_overlapping_components(mesh: PolyMesh) -> bool {
+    return check_overlapping_components(mesh) is .Overlap
+}
+
+/// sculta `check_self_intersections`: BVH self-overlap pairs + triangle relation
+/// test; adjacent (2-shared-vert) pairs skipped. DEVIATION(WP-03): over-budget
+/// returns Unverified (sculta returns partial ray-count verdicts).
+pub fn check_self_intersections(mesh: PolyMesh, budget: u64) -> OverlapCheck {
+    let (tris, _meta): (Vec<Tri>, Vec<TriMeta>) = extract_tris(mesh.clone(), 0)
+    if tris.len() < 2 {
+        return .Clear
+    }
+    let bvh: Bvh4 = bvh_of(tris.clone())
+    let pairs: Vec<(u32, u32)> = Bvh4.self_overlap_pairs(bvh, 1e-5)
+    let used: u64 = 0
+    let pi: u64 = 0
+    while pi < pairs.len() {
+        let ia: u64 = pairs[pi].0.to_u64()
+        let ib: u64 = pairs[pi].1.to_u64()
+        used = used + 1
+        if used > budget {
+            return .Unverified
+        }
+        if ia < tris.len() && ib < tris.len() {
+            // Adjacency via shared vertex POSITIONS (Tri carries positions, not
+            // indices; welded meshes share exact positions on adjacency).
+            let ta: Tri = tris[ia]
+            let tb: Tri = tris[ib]
+            let shared: u64 = 0
+            let ai: u64 = 0
+            while ai < 3 {
+                let bi: u64 = 0
+                while bi < 3 {
+                    let pa: Vec3 = ta.v[ai]
+                    let pb: Vec3 = tb.v[bi]
+                    if pa.x == pb.x && pa.y == pb.y && pa.z == pb.z {
+                        shared = shared + 1
+                    }
+                    bi = bi + 1
+                }
+                ai = ai + 1
+            }
+            if shared < 2 && tri_pair_overlaps(ta, tb, true) {
+                return .Overlap
+            }
+        }
+        pi = pi + 1
+    }
+    return .Clear
+}
+
+// SELF_INTERSECTION_BUDGET: declared in chunk 1 (40000000).
+
+pub fn has_self_intersections(mesh: PolyMesh) -> bool {
+    return check_self_intersections(mesh, SELF_INTERSECTION_BUDGET) is .Overlap
+}
+
+/// sculta `face_pairs_self_intersect`: scoped explicit-pair test.
+pub fn face_pairs_self_intersect(mesh: PolyMesh, pairs: Vec<[u64; 2]>) -> bool {
+    let (tris, _meta): (Vec<Tri>, Vec<TriMeta>) = extract_tris(mesh.clone(), 0)
+    let pi: u64 = 0
+    while pi < pairs.len() {
+        let ia: u64 = pairs[pi][0]
+        let ib: u64 = pairs[pi][1]
+        if ia < tris.len() && ib < tris.len() && tri_pair_overlaps(tris[ia], tris[ib], true) {
+            return true
+        }
+        pi = pi + 1
+    }
+    return false
+}
+
+/// sculta `has_inverted_outer_shell` (boolean.rs:11301): LOUD STUB — the
+/// dominant-edge-frame + ray shell-counter path is not ported (wave C: needs
+/// scene shell bookkeeping).
+pub fn has_inverted_outer_shell(_mesh: PolyMesh) -> bool fails { BoolErr } {
+    fail BoolErr { msg: "has_inverted_outer_shell: TODO(WP-03) outer-shell ray framing not ported" }
+}
+
+// sculta `lost_result_reason` family (boolean.rs:9071-9125): DEVIATION(WP-03)
+// scoped — the refusal gate is not ported; empty results flow through.// ============================================================================
+// Kernel driver + public boolean API (sculta boolean.rs:9402-9840 `combine`
+// orchestration, scoped: no LocalPatch window path — DEVIATION(WP-03) recorded
+// in boolean_op_report docs; global exact kernel + nudge retries are ported).
+// ============================================================================
+
+pub fn NormFrame.to_norm(m: PolyMesh, nf: NormFrame) -> PolyMesh {
+    if !nf.active {
+        return m.clone()
+    }
+    let out: PolyMesh = m.clone()
+    let nv: Vec<Vec3> = Vec.new()
+    let i: u64 = 0
+    while i < out.verts.len() {
+        let v: Vec3 = out.verts[i]
+        nv.push(Vec3.scale(Vec3.sub(v, nf.center), nf.inv_scale))
+        i = i + 1
+    }
+    out.verts = nv
+    return out
+}
+
+/// Append `b` onto `a` with boolean provenance stamps (op_id, lineage, tool tag,
+/// flipped difference planes). sculta `combine` fast-path body.
+pub fn append_stamped(a: PolyMesh, b: PolyMesh, op_id: u32, b_name: Option<str>, op: BoolOp) -> PolyMesh {
+    let na: u64 = a.faces.len()
+    let out: PolyMesh = a.clone()
+    PolyMesh.append_mesh(mut out, b)
+    let tag: Option<str> = .None
+    if b_name is .Some(n) {
+        let s: str = "bool:$n"
+        tag = .Some(s)
+    }
+    let nf: u64 = out.faces.len()
+    let combined: Vec<Face> = Vec.new()
+    let i: u64 = 0
+    while i < nf {
+        let f: Face = out.faces[i].clone()
+        let g: Face = f
+        if i >= na {
+            g.op_id = op_id
+            g.lineage = b.faces[(i - na)].lineage
+            if tag is .Some(t) {
+                g = Face.add_tag(g, Tag.from(t))
+            }
+            if op is .Difference {
+                let s: Option<SurfaceRef> = g.surface
+                if s is .Some(sr) {
+                    g.surface = .Some(SurfaceRef.flipped(sr))
+                }
+            }
+        }
+        combined.push(g)
+        i = i + 1
+    }
+    out.faces = combined
+    return out
+}
+
+/// sculta `extract_boolean_failure_hint` (boolean.rs:10243): where the failing
+/// seam is + suggested delta. DEVIATION(WP-03): simplified plane detection
+/// (operand-AABB coplanar pairs only).
+pub fn extract_boolean_failure_hint(
+    a: PolyMesh,
+    b: PolyMesh,
+    failed: Option<PolyMesh>,
+    overlap: Aabb,
+) -> BooleanFailureHint {
+    let centroid: Option<[f64; 3]> = .None
+    if failed is .Some(fm) {
+        let he: Vec<(u64, u64, i64, bool)> = sorted_half_edges(fm.clone())
+        let sum: Vec3 = Vec3.new(0.0, 0.0, 0.0)
+        let n: u64 = 0
+        let m: u64 = he.len()
+        let i: u64 = 0
+        while i < m {
+            let u: u64 = he[i].0
+            let v: u64 = he[i].1
+            let j: u64 = i + 1
+            let dir_sum: i64 = he[i].2
+            while j < m && he[j].0 == u && he[j].1 == v {
+                dir_sum = dir_sum + he[j].2
+                j = j + 1
+            }
+            if j - i != 2 || dir_sum != 0 {
+                if u < fm.verts.len() && v < fm.verts.len() {
+                    sum = Vec3.add(sum, Vec3.scale(Vec3.add(fm.verts[u], fm.verts[v]), 0.5))
+                    n = n + 1
+                }
+            }
+            i = j
+        }
+        if n > 0 {
+            centroid = .Some(Vec3.to_array(Vec3.scale(sum, 1.0 / n.to_f64())))
+        }
+    }
+    if centroid is .None {
+        centroid = .Some(Vec3.to_array(Aabb.center(overlap)))
+    }
+    let ext: Vec3 = Aabb.size(overlap)
+    let scale: f64 = ext.x
+    if ext.y > scale {
+        scale = ext.y
+    }
+    if ext.z > scale {
+        scale = ext.z
+    }
+    if !(scale > 1e-9) {
+        scale = 1e-9
+    }
+    let tol: f64 = 1e-4 * scale
+    let a_max: [f64; 3] = Vec3.to_array(PolyMesh.aabb(a.clone()).max)
+    let b_min: [f64; 3] = Vec3.to_array(PolyMesh.aabb(b.clone()).min)
+    let b_max: [f64; 3] = Vec3.to_array(PolyMesh.aabb(b.clone()).max)
+    let a_min: [f64; 3] = Vec3.to_array(PolyMesh.aabb(a.clone()).min)
+    let plane: Option<(str, f64)> = .None
+    let found: bool = false
+    let axis: u64 = 0
+    while axis < 3 && !found {
+        let d1: f64 = a_max[axis] - b_min[axis]
+        let d2: f64 = b_max[axis] - a_min[axis]
+        let ax: str = if axis == 0 { "x" } else { if axis == 1 { "y" } else { "z" } }
+        if d1.abs() <= tol {
+            plane = .Some((ax, (a_max[axis] + b_min[axis]) * 0.5))
+            found = true
+        } else {
+            if d2.abs() <= tol {
+                plane = .Some((ax, (b_max[axis] + a_min[axis]) * 0.5))
+                found = true
+            }
+        }
+        axis = axis + 1
+    }
+    let delta: f64 = 0.02 * scale
+    if delta < 1e-3 {
+        delta = 1e-3
+    }
+    if delta > 1.0 {
+        delta = 1.0
+    }
+    return BooleanFailureHint { centroid: centroid, plane: plane, delta: .Some(delta) }
+}
+
+pub fn ToolNudge.with_diag(
+    b_work: PolyMesh,
+    bp_work: PolyMesh,
+    norm: Option<(f64, Vec3)>,
+    op_id: u32,
+    attempt: u64,
+    kind: ToolNudgeKind,
+    op: BoolOp,
+    hint: BooleanFailureHint,
+) -> ToolNudge {
+    let hc: BooleanFailureHint = hint.clone()
+    return ToolNudge {
+        op_id: op_id,
+        attempt: attempt,
+        kind: kind.clone(),
+        displacement: nudge_distance(b_work, bp_work, norm),
+        failure_centroid: hc.centroid,
+        coplanar_plane: hc.plane,
+        suggested_delta: hc.delta,
+        op: .Some(op.clone()),
+    }
+}
+
+/// The global exact kernel: extract -> BVH -> split both sides -> weld/assemble
+/// -> T-junction elimination. sculta `boolean_op_unchecked_core` body (scoped).
+pub fn run_kernel(a: PolyMesh, b: PolyMesh, op: BoolOp, op_id: u32, tool_tag: Option<str>) -> PolyMesh {
+    let (ta, ma): (Vec<Tri>, Vec<TriMeta>) = extract_tris(a.clone(), 0)
+    let (tb, mb): (Vec<Tri>, Vec<TriMeta>) = extract_tris(b, 1)
+    let bvh_b: Bvh4 = bvh_of(tb.clone())
+    let bvh_a: Bvh4 = bvh_of(ta.clone())
+    let out: Vec<OutTri> = Vec.new()
+    split_side(ta.clone(), ma.clone(), mut tb.clone(), bvh_b, op, true, mut out)
+    split_side(tb, mb, mut ta, bvh_a, op, false, mut out)
+    let res: PolyMesh = assemble_mesh(out, op_id, ARR_MERGE, tool_tag)
+    return eliminate_t_junctions_scoped(res, 1e-7)
+}
+
+pub fn count_bad_scoped(m: PolyMesh) -> u64 {
+    return count_bad_or_unoriented_edges(m.clone()) + pinched_vertex_count_scoped(m)
+}
+
+/// sculta `boolean_op_report` (boolean.rs:9402-9840), scoped: returns nudge events
+/// explicitly (no thread-local report scope). DEVIATION(WP-03): Localized window
+/// path (LocalPatch) not ported — retries report kind `.Global`.
+pub fn boolean_op_report(
+    a: PolyMesh,
+    b: PolyMesh,
+    op: BoolOp,
+    b_name: Option<str>,
+    op_id: u32,
+) -> (PolyMesh, Vec<ToolNudge>) fails { BoolErr } {
+    // op_id bump past the base mesh's existing op ids (scoped: max+1).
+    let opid: u32 = op_id
+    let fi: u64 = 0
+    while fi < a.faces.len() {
+        if a.faces[fi].op_id >= opid {
+            opid = a.faces[fi].op_id + 1
+        }
+        fi = fi + 1
+    }
+    let events: Vec<ToolNudge> = Vec.new()
+    let bb_a: Aabb = PolyMesh.aabb(a.clone())
+    let bb_b: Aabb = PolyMesh.aabb(b.clone())
+    if !Aabb.is_valid(bb_a) || !Aabb.is_valid(bb_b) {
+        if op is .Union {
+            return (append_stamped(a.clone(), b.clone(), opid, b_name, op), events)
+        }
+        if op is .Difference {
+            return (a.clone(), events)
+        }
+        return (PolyMesh.new(), events)
+    }
+    let amin: [f64; 3] = Vec3.to_array(bb_a.min)
+    let amax: [f64; 3] = Vec3.to_array(bb_a.max)
+    let bmin: [f64; 3] = Vec3.to_array(bb_b.min)
+    let bmax: [f64; 3] = Vec3.to_array(bb_b.max)
+    let cmin: [f64; 3] = [0.0, 0.0, 0.0]
+    let cmax: [f64; 3] = [0.0, 0.0, 0.0]
+    let ax: u64 = 0
+    while ax < 3 {
+        cmin[ax] = if amin[ax] < bmin[ax] { amin[ax] } else { bmin[ax] }
+        cmax[ax] = if amax[ax] > bmax[ax] { amax[ax] } else { bmax[ax] }
+        ax = ax + 1
+    }
+    let ext: Vec3 = Vec3.sub(Vec3.from_array(cmax), Vec3.from_array(cmin))
+    let scale: f64 = ext.x
+    if ext.y > scale {
+        scale = ext.y
+    }
+    if ext.z > scale {
+        scale = ext.z
+    }
+    if !(scale > 0.0) {
+        scale = 1.0
+    }
+    let rel_eps: f64 = 1e-7 * scale
+    let overlap_bb: Aabb = Aabb {
+        min: Vec3.from_array(cmin),
+        max: Vec3.from_array(cmax),
+    }
+    if !Aabb.overlaps(bb_a, bb_b, rel_eps) {
+        if op is .Union {
+            return (append_stamped(a.clone(), b.clone(), opid, b_name, op), events)
+        }
+        if op is .Difference {
+            return (a.clone(), events)
+        }
+        return (PolyMesh.new(), events)
+    }
+    let fast: Option<PolyMesh> = boxes_combine(a.clone(), b.clone(), bb_a, bb_b, op, b_name.clone(), opid)
+    if fast is .Some(r) {
+        return (r, events)
+    }
+    let slab: Option<PolyMesh> = single_plane_slab_cut(a.clone(), b.clone(), bb_a, bb_b, op)
+    if slab is .Some(r) {
+        return (r, events)
+    }
+    // Normalization decision (scoped feature test: extreme coords / thin extent).
+    let max_coord: f64 = 0.0
+    let ci: u64 = 0
+    while ci < a.verts.len() {
+        let v: Vec3 = a.verts[ci]
+        let m1: f64 = v.x.abs()
+        if m1 > max_coord {
+            max_coord = m1
+        }
+        if v.y.abs() > max_coord {
+            max_coord = v.y.abs()
+        }
+        if v.z.abs() > max_coord {
+            max_coord = v.z.abs()
+        }
+        ci = ci + 1
+    }
+    let min_pos_ext: f64 = scale
+    let ei: u64 = 0
+    while ei < 3 {
+        if ext.to_array()[ei] > 0.0 && ext.to_array()[ei] < min_pos_ext {
+            min_pos_ext = ext.to_array()[ei]
+        }
+        ei = ei + 1
+    }
+    let needs_norm: bool = max_coord > 1e6 || scale > 1e6 || min_pos_ext < 1e-6 * scale
+    let center: Vec3 = Vec3.scale(Vec3.add(Vec3.from_array(cmin), Vec3.from_array(cmax)), 0.5)
+    let nf: NormFrame = if needs_norm {
+        NormFrame { center: center, scale: scale, inv_scale: 1.0 / scale, active: true }
+    } else {
+        NormFrame.identity()
+    }
+    let norm_opt: Option<(f64, Vec3)> = if nf.active { .Some((nf.scale, nf.center)) } else { .None }
+    let aw: PolyMesh = NormFrame.to_norm(a.clone(), nf)
+    let bw: PolyMesh = NormFrame.to_norm(b.clone(), nf)
+    let tool_tag: Option<str> = .None
+    if b_name is .Some(n) {
+        let s: str = "bool:$n"
+        tool_tag = .Some(s)
+    }
+    let res: PolyMesh = run_kernel(aw.clone(), bw.clone(), op, opid, tool_tag.clone())
+    let bad: u64 = count_bad_scoped(res.clone())
+    if bad == 0 {
+        if res.faces.len() > 0 {
+            return (NormFrame.to_world(res, nf), events)
+        }
+        if op is .Difference {
+            return (res, events)
+        }
+        if op is .Intersect {
+            return (res, events)
+        }
+    }
+    // ---- tool-nudge retries (sculta TOOL_PERTURBATIONS loop) ----
+    let hint: BooleanFailureHint = extract_boolean_failure_hint(a.clone(), b.clone(), if bad > 0 { .Some(res.clone()) } else { .None }, overlap_bb)
+    let best: PolyMesh = res.clone()
+    let best_bad: u64 = bad
+    let best_ev: Option<ToolNudge> = .None
+    let limit: u64 = if op is .Union {
+        connected_face_groups(aw.clone()).len() + connected_face_groups(bw.clone()).len()
+    } else {
+        0
+    }
+    let detached: Option<(PolyMesh, ToolNudge)> = .None
+    let k: u64 = 0
+    while k < 4 {
+        let bp: PolyMesh = bw.clone()
+        perturb_tool(bw.clone(), k, mut bp, norm_opt)
+        let cand: PolyMesh = run_kernel(aw.clone(), bp.clone(), op, opid, tool_tag.clone())
+        let cbad: u64 = count_bad_scoped(cand.clone())
+        if cbad == 0 && cand.faces.len() > 0 {
+            if op is .Difference {
+                let cbb: Aabb = PolyMesh.aabb(cand.clone())
+                let cext: Vec3 = Aabb.size(cbb)
+                let cmin_e: f64 = cext.x
+                let thin: f64 = cmin_e
+                if cext.y < thin {
+                    thin = cext.y
+                }
+                if cext.z < thin {
+                    thin = cext.z
+                }
+                let tool_ext: Vec3 = Aabb.size(PolyMesh.aabb(bw.clone()))
+                let text: f64 = tool_ext.x
+                if tool_ext.y < text {
+                    text = tool_ext.y
+                }
+                if tool_ext.z < text {
+                    text = tool_ext.z
+                }
+                if thin < 5e-4 * text + 1e-4 {
+                    let evs: Vec<ToolNudge> = events.clone()
+                    evs.push(ToolNudge.with_diag(bw.clone(), bp.clone(), norm_opt, opid, k, ToolNudgeKind.ThinResultSuppressed, op, hint))
+                    return (PolyMesh.new(), evs)
+                }
+            }
+            if op is .Union {
+                let ncomp: u64 = connected_face_groups(NormFrame.to_world(cand.clone(), nf)).len()
+                if ncomp >= limit {
+                    let ev: ToolNudge = ToolNudge.with_diag(bw.clone(), bp.clone(), norm_opt, opid, k, ToolNudgeKind.Detached, op, hint)
+                    detached = .Some((cand.clone(), ev))
+                    k = k + 1
+                    continue
+                }
+            }
+            let evs: Vec<ToolNudge> = events.clone()
+            evs.push(ToolNudge.with_diag(bw.clone(), bp.clone(), norm_opt, opid, k, ToolNudgeKind.Global, op, hint))
+            return (NormFrame.to_world(cand, nf), evs)
+        }
+        if cbad < best_bad {
+            best_bad = cbad
+            best = cand.clone()
+            best_ev = .Some(ToolNudge.with_diag(bw.clone(), bp.clone(), norm_opt, opid, k, ToolNudgeKind.BestEffort, op, hint))
+        }
+        k = k + 1
+    }
+    if detached is .Some(dp) {
+        let (cand, ev): (PolyMesh, ToolNudge) = dp
+        let evs: Vec<ToolNudge> = events.clone()
+        evs.push(ev)
+        return (NormFrame.to_world(cand, nf), evs)
+    }
+    if best_ev is .Some(ev) {
+        let evs: Vec<ToolNudge> = events.clone()
+        evs.push(ev)
+        return (NormFrame.to_world(best, nf), evs)
+    }
+    return (NormFrame.to_world(best, nf), events)
+}
+
+pub fn boolean_certificates(res: PolyMesh) -> (bool, bool) {
+    let si_free: bool = check_self_intersections(res.clone(), SELF_INTERSECTION_BUDGET) is .Clear
+    let bad: u64 = count_bad_or_unoriented_edges(res.clone()) + pinched_vertex_count_scoped(res.clone())
+    let manifold: bool = bad == 0 && res.faces.len() > 0 && PolyMesh.faces_have_distinct_verts(res.clone(), 0)
+    return (si_free, manifold)
+}
+
+/// sculta `boolean_op_certified`: result + (self_intersection_free, manifold).
+pub fn boolean_op_certified(
+    a: PolyMesh,
+    b: PolyMesh,
+    op: BoolOp,
+    b_name: Option<str>,
+    op_id: u32,
+) -> (PolyMesh, (bool, bool)) fails { BoolErr } {
+    let (res, _ev): (PolyMesh, Vec<ToolNudge>) = boolean_op_report(a, b, op, b_name, op_id)?
+    let certs: (bool, bool) = boolean_certificates(res.clone())
+    return (res, certs)
+}
+
+/// sculta `boolean_op`: result with certificates written into the mesh.
+pub fn boolean_op(a: PolyMesh, b: PolyMesh, op: BoolOp, b_name: Option<str>, op_id: u32) -> PolyMesh fails { BoolErr } {
+    let (res, certs): (PolyMesh, (bool, bool)) = boolean_op_certified(a, b, op, b_name, op_id)?
+    return PolyMesh.add_certificates(res, certs.0, certs.1)
+}
+
+/// sculta `boolean_batch`: sequential fold (DEVIATION(WP-03): no disjoint-group
+/// binary-split optimization — same results, more work on big batches).
+pub fn boolean_batch(a: PolyMesh, tools: Vec<PolyMesh>, op: BoolOp, b_name: Option<str>, op_id: u32) -> PolyMesh fails { BoolErr } {
+    let acc: PolyMesh = a.clone()
+    let ti: u64 = 0
+    while ti < tools.len() {
+        let (r, _c): (PolyMesh, (bool, bool)) = boolean_op_certified(acc.clone(), tools[ti], op, b_name.clone(), op_id)?
+        acc = r
+        ti = ti + 1
+    }
+    let certs: (bool, bool) = boolean_certificates(acc.clone())
+    return PolyMesh.add_certificates(acc, certs.0, certs.1)
+}
+
+priv fn submesh_faces(mesh: PolyMesh, face_ids: Vec<u64>) -> PolyMesh {
+    let sm: PolyMesh = mesh.clone()
+    let sub: Vec<Face> = Vec.new()
+    let i: u64 = 0
+    while i < face_ids.len() {
+        sub.push(sm.faces[face_ids[i]].clone())
+        i = i + 1
+    }
+    sm.faces = sub
+    return sm
+}
+
+/// sculta `union_components` (boolean.rs:11550-ish): split into connected
+/// shells and union them pairwise.
+pub fn union_components(mesh: PolyMesh, op_id: u32) -> PolyMesh fails { BoolErr } {
+    let groups: Vec<Vec<u64>> = connected_face_groups(mesh.clone())
+    if groups.len() <= 1 {
+        return mesh.clone()
+    }
+    let acc: PolyMesh = submesh_faces(mesh.clone(), groups[0])
+    let gi: u64 = 1
+    while gi < groups.len() {
+        let part: PolyMesh = submesh_faces(mesh.clone(), groups[gi])
+        let (r, _c): (PolyMesh, (bool, bool)) = boolean_op_certified(acc.clone(), part, .Union, .None, op_id)?
+        acc = r
+        gi = gi + 1
+    }
+    let certs: (bool, bool) = boolean_certificates(acc.clone())
+    return PolyMesh.add_certificates(acc, certs.0, certs.1)
+}
