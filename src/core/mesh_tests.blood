@@ -1,0 +1,973 @@
+/// WP-02 acceptance: ports of sculta mesh.rs `triangulation_tests` and mesh/weld_tests
+/// differential corpus as golden fixtures, plus certificate/hash determinism, adjacency
+/// report, JSON round-trip and intent tests. Sphere/bevel/boolean/gear/subsurf-dependent
+/// sculta asserts are deferred (primitives.rs/ops.rs not yet ported — WP-03+); the
+/// WeldIndex accelerator tests are deferred (accelerator omitted, deviation D-7).
+/// Stamp: worker@task/t_d5b1e45e/mesh
+namespace bsculpta
+
+// ============================================================================
+// Fixture helpers (mirror sculta primitives::make_box_raw / make_cone_impl)
+// ============================================================================
+
+priv fn make_box_raw(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
+    if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
+        return PolyMesh.new();
+    }
+    let hx: f64 = sx * 0.5;
+    let hy: f64 = sy * 0.5;
+    let hz: f64 = sz * 0.5;
+    let m0: PolyMesh = PolyMesh.new();
+    let (v0, m1): (u64, PolyMesh) = PolyMesh.add_vert(m0, Vec3.new(-hx, -hy, -hz));
+    let (v1, m2): (u64, PolyMesh) = PolyMesh.add_vert(m1, Vec3.new(hx, -hy, -hz));
+    let (v2, m3): (u64, PolyMesh) = PolyMesh.add_vert(m2, Vec3.new(hx, hy, -hz));
+    let (v3, m4): (u64, PolyMesh) = PolyMesh.add_vert(m3, Vec3.new(-hx, hy, -hz));
+    let (v4, m5): (u64, PolyMesh) = PolyMesh.add_vert(m4, Vec3.new(-hx, -hy, hz));
+    let (v5, m6): (u64, PolyMesh) = PolyMesh.add_vert(m5, Vec3.new(hx, -hy, hz));
+    let (v6, m7): (u64, PolyMesh) = PolyMesh.add_vert(m6, Vec3.new(hx, hy, hz));
+    let (v7, m8): (u64, PolyMesh) = PolyMesh.add_vert(m7, Vec3.new(-hx, hy, hz));
+    let (s_top, m9): (u32, PolyMesh) = PolyMesh.add_surface(m8, AnalyticSurface.plane(Vec3.new(0.0, 0.0, hz), V3_Z));
+    let (s_bot, m10): (u32, PolyMesh) = PolyMesh.add_surface(m9, AnalyticSurface.plane(Vec3.new(0.0, 0.0, -hz), V3_Z.neg()));
+    let (s_front, m11): (u32, PolyMesh) = PolyMesh.add_surface(m10, AnalyticSurface.plane(Vec3.new(0.0, -hy, 0.0), V3_Y.neg()));
+    let (s_back, m12): (u32, PolyMesh) = PolyMesh.add_surface(m11, AnalyticSurface.plane(Vec3.new(0.0, hy, 0.0), V3_Y));
+    let (s_left, m13): (u32, PolyMesh) = PolyMesh.add_surface(m12, AnalyticSurface.plane(Vec3.new(-hx, 0.0, 0.0), V3_X.neg()));
+    let (s_right, m14): (u32, PolyMesh) = PolyMesh.add_surface(m13, AnalyticSurface.plane(Vec3.new(hx, 0.0, 0.0), V3_X));
+    let (_, m15): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m14, [v4, v5, v6, v7], op_id, Tag.from("top"), .Some(SurfaceRef.new(s_top, true)));
+    let (_, m16): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m15, [v0, v3, v2, v1], op_id, Tag.from("bottom"), .Some(SurfaceRef.new(s_bot, true)));
+    let (_, m17): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m16, [v0, v1, v5, v4], op_id, Tag.from("front"), .Some(SurfaceRef.new(s_front, true)));
+    let (_, m18): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m17, [v2, v3, v7, v6], op_id, Tag.from("back"), .Some(SurfaceRef.new(s_back, true)));
+    let (_, m19): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m18, [v3, v0, v4, v7], op_id, Tag.from("left"), .Some(SurfaceRef.new(s_left, true)));
+    let (_, m20): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m19, [v1, v2, v6, v5], op_id, Tag.from("right"), .Some(SurfaceRef.new(s_right, true)));
+    return m20;
+}
+
+priv fn make_box(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
+    let raw: PolyMesh = make_box_raw(sx, sy, sz, op_id);
+    if raw.faces.len() == 0 {
+        return raw;
+    }
+    return PolyMesh.add_certificates(raw, true, true);
+}
+
+priv fn make_cylinder(radius: f64, height: f64, segs_in: u64, op_id: u32) -> PolyMesh {
+    let max_segs: u64 = 128;
+    let segs: u64 = if segs_in < 3 { 3 } else { if segs_in > max_segs { max_segs } else { segs_in } };
+    let hz: f64 = height * 0.5;
+    let m: PolyMesh = PolyMesh.new();
+    if !height.is_finite() || height <= 1e-9 || !radius.is_finite() || radius < 0.0 || radius <= 1e-9 {
+        return m;
+    }
+    let cur: PolyMesh = m;
+    for i in 0..segs {
+        let phi: f64 = 2.0 * std.f64.PI * i.to_f64() / segs.to_f64();
+        let (s, c): (f64, f64) = std.f64.sin_cos(phi);
+        let (_, m1): (u64, PolyMesh) = PolyMesh.add_vert(cur, Vec3.new(radius * c, radius * s, -hz));
+        let (_, m2): (u64, PolyMesh) = PolyMesh.add_vert(m1, Vec3.new(radius * c, radius * s, hz));
+        cur = m2;
+    }
+    let side_surf: Option<SurfaceRef> = .None;
+    if segs >= MIN_ANALYTIC_CURVED_SEGS {
+        let (sid, m3): (u32, PolyMesh) = PolyMesh.add_surface(cur, AnalyticSurface.cylinder(V3_ZERO, V3_Z, radius));
+        side_surf = .Some(SurfaceRef.new(sid, true));
+        cur = m3;
+    }
+    for i in 0..segs {
+        let j: u64 = if i + 1 < segs { i + 1 } else { 0 };
+        let bi: u64 = 2 * i;
+        let bj: u64 = 2 * j;
+        let (_, m4): (u64, PolyMesh) = PolyMesh.push_face_fast(mut cur, [bi, bj, bj + 1, bi + 1], op_id, Tag.from("side"), side_surf.clone());
+        cur = m4;
+    }
+    let bot: Vec<u64> = Vec.new();
+    for k in 0..segs {
+        bot.push((segs - 1 - k) * 2);
+    }
+    let (sb, m5): (u32, PolyMesh) = PolyMesh.add_surface(cur, AnalyticSurface.plane(Vec3.new(0.0, 0.0, -hz), V3_Z.neg()));
+    let (_, m6): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m5, bot, op_id, Tag.from("bottom"), .Some(SurfaceRef.new(sb, true)));
+    let top: Vec<u64> = Vec.new();
+    for k in 0..segs {
+        top.push(2 * k + 1);
+    }
+    let (st, m7): (u32, PolyMesh) = PolyMesh.add_surface(m6, AnalyticSurface.plane(Vec3.new(0.0, 0.0, hz), V3_Z));
+    let (_, m8): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m7, top, op_id, Tag.from("top"), .Some(SurfaceRef.new(st, true)));
+    return PolyMesh.add_certificates(m8, true, true);
+}
+
+// ============================================================================
+// Weld differential oracle (frozen copy of sculta weld_tests::old_remap)
+// ============================================================================
+
+priv fn ord_bits(v: f64) -> u64 {
+    let bits: u64 = v.to_bits();
+    let mask: u64 = (bits.to_i64() >> 63).to_u64();
+    return bits ^ (mask | (1 << 63));
+}
+
+priv fn fcmp(a: f64, b: f64) -> std.Ordering {
+    return std.Ord.cmp(ord_bits(a), ord_bits(b));
+}
+
+priv fn old_remap(verts: Vec<Vec3>, tol: f64) -> (Vec<Vec3>, Vec<u64>) {
+    let nv: u64 = verts.len();
+    let tol_sq: f64 = tol * tol;
+    let order: Vec<(f64, f64, f64, u64)> = Vec.new();
+    for i in 0..nv {
+        order.push((verts[i].x, verts[i].y, verts[i].z, i));
+    }
+    order.sort_by(|a: (f64, f64, f64, u64), b: (f64, f64, f64, u64)| -> std.Ordering {
+        let o: std.Ordering = fcmp(a.0, b.0);
+        if o != std.Ordering.Equal {
+            return o;
+        }
+        let o2: std.Ordering = fcmp(a.1, b.1);
+        if o2 != std.Ordering.Equal {
+            return o2;
+        }
+        let o3: std.Ordering = fcmp(a.2, b.2);
+        if o3 != std.Ordering.Equal {
+            return o3;
+        }
+        return std.Ord.cmp(a.3, b.3);
+    });
+    let remap: Vec<u64> = Vec.filled(nv, 0);
+    let new_verts: Vec<Vec3> = Vec.new();
+    for entry in order {
+        let p: Vec3 = verts[entry.3];
+        let found: Option<u64> = .None;
+        let k: u64 = new_verts.len();
+        while k > 0 {
+            k -= 1;
+            let q: Vec3 = new_verts[k];
+            if p.x - q.x > tol {
+                break;
+            }
+            if p.sub(q).len_sq() <= tol_sq {
+                found = .Some(k);
+                break;
+            }
+        }
+        if found is .Some(ni) {
+            remap[entry.3] = ni;
+        } else {
+            remap[entry.3] = new_verts.len();
+            new_verts.push(p);
+        }
+    }
+    return (new_verts, remap);
+}
+
+priv fn weld_check(verts: Vec<Vec3>, tol: f64) {
+    let (exp_v, exp_r): (Vec<Vec3>, Vec<u64>) = old_remap(verts.clone(), tol);
+    let got: WeldRemap = weld_remap(verts, tol);
+    assert got.remap == exp_r
+    assert got.verts.len() == exp_v.len()
+    for i in 0..exp_v.len() {
+        assert got.verts[i].x.to_bits() == exp_v[i].x.to_bits()
+        assert got.verts[i].y.to_bits() == exp_v[i].y.to_bits()
+        assert got.verts[i].z.to_bits() == exp_v[i].z.to_bits()
+    }
+}
+
+priv fn padded(points: Vec<Vec3>, before: u64, total: u64) -> Vec<Vec3> {
+    let verts: Vec<Vec3> = Vec.new();
+    for i in 0..before {
+        verts.push(Vec3.new(0.0, -8192.0 + 4.0 * i.to_f64(), 64.0));
+    }
+    for p in points {
+        verts.push(p);
+    }
+    while verts.len() < total {
+        verts.push(Vec3.new(1e6 + 4.0 * verts.len().to_f64(), 1e6, 0.0));
+    }
+    return verts;
+}
+
+priv fn lcg(seed: u64) -> (u64, f64) {
+    let ns: u64 = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let two53: u64 = 1 << 53;
+    let f: f64 = (ns >> 11).to_f64() / two53.to_f64() * 2.0 - 1.0;
+    return (ns, f);
+}
+
+priv fn hist_get(hist: Vec<(str, u64)>, key: str) -> Option<u64> {
+    for pair in hist {
+        if pair.0 == key {
+            return .Some(pair.1);
+        }
+    }
+    return .None;
+}
+
+priv fn f32v2(a: f64, b: f64) -> [f32; 2] {
+    return [a.to_f32(), b.to_f32()];
+}
+
+priv fn f32v4(a: f64, b: f64, c: f64, d: f64) -> [f32; 4] {
+    return [a.to_f32(), b.to_f32(), c.to_f32(), d.to_f32()];
+}
+
+// ============================================================================
+// Triangulation golden fixtures (sculta triangulation_tests)
+// ============================================================================
+
+test "mesh: concave polygon resumes clipping after the first ear" {
+    let m: PolyMesh = PolyMesh.new()
+    let xs6: [f64; 6] = [-1.0, 0.0, 2.0, 2.0, 1.0, 0.0]
+    let ys6: [f64; 6] = [0.0, 0.0, 0.0, 2.0, 0.8, 2.0]
+    for i in 0..6 {
+        let (_, m1): (u64, PolyMesh) = PolyMesh.add_vert(m, Vec3.new(xs6[i], ys6[i], 0.0))
+        m = m1
+    }
+    let (_, mf): (u64, PolyMesh) = PolyMesh.add_face(m, [0, 1, 2, 3, 4, 5], 1, .None)
+    m = mf
+    let expected: Vec<[u64; 3]> = [[5, 0, 1], [2, 3, 4], [1, 2, 4], [1, 4, 5]]
+    assert PolyMesh.triangulate_face_corners(m, 0) == expected
+    assert PolyMesh.triangulate_face(m, 0) == expected
+}
+
+test "mesh: quad triangulation dart diagonals and degenerate fallback" {
+    let dart: PolyMesh = PolyMesh.new()
+    for p in [Vec3.new(0.0, 0.0, 0.0), Vec3.new(2.0, 0.0, 0.0), Vec3.new(0.4, 0.4, 0.0), Vec3.new(0.0, 2.0, 0.0)] {
+        let (_, m1): (u64, PolyMesh) = PolyMesh.add_vert(dart, p)
+        dart = m1
+    }
+    let (_, df): (u64, PolyMesh) = PolyMesh.add_face(dart, [0, 1, 2, 3], 1, .None)
+    dart = df
+    assert PolyMesh.triangulate_face(dart, 0) == [[0, 1, 2], [0, 2, 3]]
+
+    let dart2: PolyMesh = PolyMesh.new()
+    for p in [Vec3.new(2.0, 0.0, 0.0), Vec3.new(0.4, 0.4, 0.0), Vec3.new(0.0, 2.0, 0.0), Vec3.new(0.0, 0.0, 0.0)] {
+        let (_, m1): (u64, PolyMesh) = PolyMesh.add_vert(dart2, p)
+        dart2 = m1
+    }
+    let (_, df2): (u64, PolyMesh) = PolyMesh.add_face(dart2, [0, 1, 2, 3], 1, .None)
+    dart2 = df2
+    assert PolyMesh.triangulate_face(dart2, 0) == [[1, 2, 3], [1, 3, 0]]
+
+    let tiny: PolyMesh = PolyMesh.new()
+    for p in [Vec3.new(0.0, 0.0, 0.0), Vec3.new(1e-9, 0.0, 0.0), Vec3.new(1e-9, 1e-9, 0.0), Vec3.new(0.0, 1e-9, 0.0)] {
+        let (_, m1): (u64, PolyMesh) = PolyMesh.add_vert(tiny, p)
+        tiny = m1
+    }
+    let (_, tf): (u64, PolyMesh) = PolyMesh.add_face(tiny, [0, 1, 2, 3], 1, .None)
+    tiny = tf
+    assert PolyMesh.triangulate_face(tiny, 0).len() == 2
+}
+
+test "mesh: quad fast path matches exact Newell across convex/concave/degenerate" {
+    let cases: Vec<(Vec<Vec3>, str)> = Vec.new()
+    cases.push(([Vec3.new(0.0, 0.0, 0.0), Vec3.new(2.0, 0.0, 0.0), Vec3.new(1.5, 1.0, 0.0), Vec3.new(-0.5, 1.0, 0.0)], "convex_02"))
+    cases.push(([Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.5, -0.5, 0.0), Vec3.new(3.0, 0.0, 0.0), Vec3.new(1.5, 0.5, 0.0)], "convex_13"))
+    cases.push(([Vec3.new(0.0, 0.0, 0.0), Vec3.new(2.0, 0.0, 0.0), Vec3.new(0.5, 0.5, 0.0), Vec3.new(0.0, 2.0, 0.0)], "concave_02"))
+    cases.push(([Vec3.new(2.0, 0.0, 0.0), Vec3.new(2.0, 2.0, 0.0), Vec3.new(0.0, 2.0, 0.0), Vec3.new(1.5, 1.5, 0.0)], "concave_13"))
+    cases.push(([Vec3.new(-1.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.7, 1.0, 0.2), Vec3.new(-0.7, 1.0, 0.2)], "trapezoid_tie"))
+    cases.push(([Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(2.0, 0.0, 0.0), Vec3.new(3.0, 0.0, 0.0)], "degenerate"))
+    for ci in 0..cases.len() {
+        let vs: Vec<Vec3> = cases[ci].0.clone()
+        let m: PolyMesh = PolyMesh.new()
+        m.verts = vs.clone()
+        m.faces = [Face.new([0, 1, 2, 3], 1, 1)]
+        let normal: Vec3 = PolyMesh.face_normal(m, 0)
+        let split02_ok: bool = vs[1].sub(vs[0]).cross(vs[2].sub(vs[0])).dot(normal) >= 0.0 && vs[2].sub(vs[0]).cross(vs[3].sub(vs[0])).dot(normal) >= 0.0
+        let split13_ok: bool = vs[2].sub(vs[1]).cross(vs[3].sub(vs[1])).dot(normal) >= 0.0 && vs[3].sub(vs[1]).cross(vs[0].sub(vs[1])).dot(normal) >= 0.0
+        let exp_02: bool = if split02_ok && !split13_ok {
+            true
+        } else if !split02_ok && split13_ok {
+            false
+        } else {
+            vs[0].sub(vs[2]).len_sq() <= vs[1].sub(vs[3]).len_sq()
+        }
+        let exp: Vec<[u64; 3]> = if exp_02 { [[0, 1, 2], [0, 2, 3]] } else { [[1, 2, 3], [1, 3, 0]] }
+        assert PolyMesh.triangulate_face_corners(m, 0) == exp
+        assert PolyMesh.triangulate_face(m, 0) == exp
+    }
+}
+
+test "mesh: cap fan preserves corner order through the last triangle" {
+    let cyl: PolyMesh = make_cylinder(0.5, 1.0, 128, 1)
+    assert cyl.faces.len() == 130
+    for fi in [128u64, 129] {
+        let expected: Vec<[u64; 3]> = Vec.new()
+        for i in 0..125 {
+            expected.push([127, i, i + 1])
+        }
+        expected.push([125, 126, 127])
+        assert PolyMesh.triangulate_face_corners(cyl, fi) == expected
+        let fv: Vec<u64> = cyl.faces[fi].verts.clone()
+        let mapped: Vec<[u64; 3]> = Vec.new()
+        for t in expected {
+            mapped.push([fv[t[0]], fv[t[1]], fv[t[2]]])
+        }
+        assert PolyMesh.triangulate_face(cyl, fi) == mapped
+    }
+}
+
+test "mesh: convex cap fast path and L-shaped ear fallback" {
+    for segs in [16u64, 24, 32] {
+        let cyl: PolyMesh = make_cylinder(1.5, 2.0, segs, 1)
+        for fi in 0..cyl.faces.len() {
+            let n: u64 = cyl.faces[fi].verts.len()
+            let tris: Vec<[u64; 3]> = PolyMesh.triangulate_face_corners(cyl, fi)
+            assert tris.len() == n - 2
+            if n > 4 {
+                for k in 0..tris.len() {
+                    if k + 1 < tris.len() {
+                        assert tris[k] == [n - 1, k, k + 1]
+                    } else {
+                        assert tris[k] == [n - 3, n - 2, n - 1]
+                    }
+                }
+            }
+        }
+    }
+    let m: PolyMesh = PolyMesh.new()
+    m.verts = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(2.0, 0.0, 0.0), Vec3.new(2.0, 1.0, 0.0), Vec3.new(1.0, 1.0, 0.0), Vec3.new(1.0, 2.0, 0.0), Vec3.new(0.0, 2.0, 0.0)]
+    m.faces = [Face.new([0, 1, 2, 3, 4, 5], 1, 1)]
+    let tris: Vec<[u64; 3]> = PolyMesh.triangulate_face_corners(m, 0)
+    assert tris.len() == 4
+    let area: f64 = 0.0
+    for t in tris {
+        let a: Vec3 = m.verts[t[0]]
+        let b: Vec3 = m.verts[t[1]]
+        let c: Vec3 = m.verts[t[2]]
+        area += 0.5 * b.sub(a).cross(c.sub(a)).z
+    }
+    assert (area - 3.0).abs() < 1e-12
+}
+
+// ============================================================================
+// Certificate / fingerprint determinism
+// ============================================================================
+
+test "mesh: geometry fingerprint determinism and edit sensitivity" {
+    let base: PolyMesh = PolyMesh.triangulated(make_box(2.0, 2.0, 2.0, 1))
+    let fp0: Cert128 = PolyMesh.geometry_fingerprint(base.clone())
+    assert fp0 == PolyMesh.geometry_fingerprint(base.clone())
+
+    let moved: PolyMesh = base.clone()
+    let v0: Vec3 = moved.verts[0]
+    moved.verts[0] = Vec3.new(v0.x + 1e-12, v0.y, v0.z)
+    assert fp0 != PolyMesh.geometry_fingerprint(moved.clone())
+
+    let quad_box: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let fp_q: Cert128 = PolyMesh.geometry_fingerprint(quad_box.clone())
+    assert fp_q != fp0
+
+    let moved_odd: PolyMesh = quad_box.clone()
+    let (_, mo): (u64, PolyMesh) = PolyMesh.add_vert(moved_odd, Vec3.new(9.0, 9.0, 9.0))
+    moved_odd = mo
+    let fp_odd: Cert128 = PolyMesh.geometry_fingerprint(moved_odd.clone())
+    assert fp_odd != fp_q
+    let last: u64 = moved_odd.verts.len() - 1
+    let vl: Vec3 = moved_odd.verts[last]
+    moved_odd.verts[last] = Vec3.new(vl.x, vl.y, vl.z + 1e-12)
+    assert PolyMesh.geometry_fingerprint(moved_odd.clone()) != fp_odd
+
+    let swapped: PolyMesh = quad_box.clone()
+    let f0: Face = swapped.faces[0].clone()
+    let vv: Vec<u64> = f0.verts.clone()
+    f0.verts = [vv[0], vv[3], vv[2], vv[1]]
+    swapped.faces[0] = f0
+    assert PolyMesh.geometry_fingerprint(swapped.clone()) != fp_q
+
+    let flipped: PolyMesh = base.clone()
+    let f1: Face = flipped.faces[0].clone()
+    let wv: Vec<u64> = f1.verts.clone()
+    // base is triangulated: faces carry 3 verts, so a winding flip swaps the last two only.
+    f1.verts = [wv[0], wv[2], wv[1]]
+    flipped.faces[0] = f1
+    assert PolyMesh.geometry_fingerprint(flipped.clone()) != fp0
+
+    assert fp0 != PolyMesh.geometry_fingerprint(quad_box.clone())
+}
+
+test "mesh: fingerprint face-count lanes, winding swaps and static tag order" {
+    let m6: PolyMesh = make_box(2.0, 3.0, 4.0, 1)
+    let fp6: Cert128 = PolyMesh.geometry_fingerprint(m6.clone())
+    let m5: PolyMesh = m6.clone()
+    m5.faces.truncate(m5.faces.len() - 1)
+    let fp5: Cert128 = PolyMesh.geometry_fingerprint(m5.clone())
+    assert fp6 != fp5
+
+    let m2: PolyMesh = make_box(2.0, 3.0, 4.0, 1)
+    let f5: Face = m2.faces[5].clone()
+    let wv: Vec<u64> = f5.verts.clone()
+    f5.verts = [wv[0], wv[2], wv[1], wv[3]]
+    m2.faces[5] = f5
+    assert fp6 != PolyMesh.geometry_fingerprint(m2.clone())
+
+    for i in 0..STATIC_TAGS.len() - 1 {
+        assert STATIC_TAGS[i] < STATIC_TAGS[i + 1]
+    }
+    for i in 0..STATIC_TAGS.len() {
+        let name: str = STATIC_TAGS[i]
+        let t: Tag = Tag.from(name)
+        if t is .Static(id) {
+            assert id.to_u64() == i
+        } else {
+            assert false
+        }
+        assert Tag.as_str(t) == name
+    }
+    assert Tag.is_bevel_tag(Tag.from("bevel"))
+    assert Tag.is_bevel_tag(Tag.from("bevel_corner"))
+    assert !Tag.is_bevel_tag(Tag.from("surface"))
+    assert !Tag.is_bevel_tag(Tag.from("custom_bevel"))
+}
+
+test "mesh: certificates record, query and clear" {
+    let m: PolyMesh = PolyMesh.new()
+    let (_, m1): (u64, PolyMesh) = PolyMesh.add_vert(m, V3_ZERO)
+    let (_, m2): (u64, PolyMesh) = PolyMesh.add_vert(m1, V3_X)
+    let (_, m3): (u64, PolyMesh) = PolyMesh.add_vert(m2, V3_Y)
+    let (_, m4): (u64, PolyMesh) = PolyMesh.add_face(m3, [0, 1, 2], 1, .None)
+    m = m4
+    let (c0, c1): (bool, bool) = PolyMesh.certificates(m.clone())
+    assert !c0 && !c1
+    m = PolyMesh.add_certificates(m.clone(), true, false)
+    let (si, mf): (bool, bool) = PolyMesh.certificates(m.clone())
+    assert si && !mf
+    assert m.si_cert is .Some(_)
+    assert m.manifold_cert is .None
+    m = PolyMesh.clear_certs(m.clone())
+    let (c2, c3): (bool, bool) = PolyMesh.certificates(m.clone())
+    assert !c2 && !c3
+    let (rc0, rc1): (Option<Cert128>, Option<Cert128>) = PolyMesh.raw_certificates(m.clone())
+    assert rc0 is .None && rc1 is .None
+    let fp: Cert128 = PolyMesh.geometry_fingerprint(m.clone())
+    m = PolyMesh.set_raw_certificates(m.clone(), (.Some(fp), .None))
+    let (si2, mf2): (bool, bool) = PolyMesh.certificates(m.clone())
+    assert si2 && !mf2
+}
+
+test "mesh: translate certificate retention and extreme-shift dropping" {
+    let b: PolyMesh = make_box(2.0, 3.0, 1.0, 2)
+    assert PolyMesh.self_intersection_certified(b.clone())
+    assert PolyMesh.manifold_certified(b.clone())
+    b = PolyMesh.translate(mut b, V3_ZERO)
+    assert PolyMesh.self_intersection_certified(b.clone()) && PolyMesh.manifold_certified(b.clone())
+    b = PolyMesh.translate(mut b, Vec3.new(10.0, -20.0, 5.0))
+    assert PolyMesh.self_intersection_certified(b.clone()) && PolyMesh.manifold_certified(b.clone())
+    b = PolyMesh.translate(mut b, Vec3.new(1e8, 0.0, 0.0))
+    assert !PolyMesh.self_intersection_certified(b.clone()) && PolyMesh.manifold_certified(b.clone())
+}
+
+// ============================================================================
+// Winding repair
+// ============================================================================
+
+test "mesh: ensure_outward_winding on inverted boxes and shared tags" {
+    let inverted: PolyMesh = make_box(2.0, 3.0, 4.0, 1)
+    for i in 0..inverted.faces.len() {
+        let f: Face = inverted.faces[i].clone()
+        f.verts.reverse()
+        inverted.faces[i] = f
+    }
+    assert PolyMesh.signed_volume(inverted.clone()) < 0.0
+    let (flipped, m1): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut inverted)
+    assert flipped
+    assert (PolyMesh.signed_volume(m1.clone()) - 24.0).abs() < 1e-9
+
+    let warped: PolyMesh = make_box(2.0, 2.0, 0.05, 1)
+    let w4: Vec3 = warped.verts[4]
+    warped.verts[4] = Vec3.new(w4.x, w4.y, w4.z + 0.25)
+    let w6: Vec3 = warped.verts[6]
+    warped.verts[6] = Vec3.new(w6.x, w6.y, w6.z + 0.25)
+    let orig_vol: f64 = PolyMesh.signed_volume(warped.clone())
+    assert orig_vol > 0.0
+    for i in 0..warped.faces.len() {
+        let f: Face = warped.faces[i].clone()
+        f.verts.reverse()
+        warped.faces[i] = f
+    }
+    let (_, w2): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut warped)
+    assert (PolyMesh.signed_volume(w2.clone()) - orig_vol).abs() < 1e-9
+
+    let m: PolyMesh = PolyMesh.new()
+    for p in [V3_ZERO, V3_X, V3_Y, V3_Z] {
+        let (_, mm): (u64, PolyMesh) = PolyMesh.add_vert(m, p)
+        m = mm
+    }
+    let shared: Tag = Tag.from("shared_side")
+    let (_, mt): (u64, PolyMesh) = PolyMesh.add_face_with_tag(m, [0, 2, 1], 1, .Some(shared.clone()))
+    m = mt
+    let (_, mt2): (u64, PolyMesh) = PolyMesh.add_face_with_tag(m, [0, 1, 3], 1, .Some(shared.clone()))
+    m = mt2
+    assert m.faces[0].tags.len() == 1
+    assert Tag.as_str(m.faces[0].tags[0]) == "shared_side"
+    assert Tag.as_str(m.faces[1].tags[0]) == "shared_side"
+}
+
+// ============================================================================
+// Weld differential corpus (sculta weld_tests, WeldIndex assertions omitted)
+// ============================================================================
+
+test "mesh: weld order matches total_cmp at sign and payload boundaries" {
+    let xs: [f64; 10] = [
+        std.f64.from_bits(0x7ff8_0000_0000_0002),
+        -0.0,
+        std.f64.from_bits(0xfff0_0000_0000_0000),
+        std.f64.from_bits(1),
+        std.f64.from_bits(0xfff8_0000_0000_0001),
+        0.0,
+        std.f64.from_bits(0x7ff8_0000_0000_0001),
+        0.0 - std.f64.from_bits(1),
+        std.f64.from_bits(0x7ff0_0000_0000_0000),
+        std.f64.from_bits(0xfff8_0000_0000_0002),
+    ]
+    let points: Vec<Vec3> = Vec.new()
+    for i in 0..10 {
+        points.push(Vec3.new(xs[i], i.to_f64(), 0.0))
+    }
+    weld_check(points, 1e-6)
+}
+
+test "mesh: weld representative semantics, cells, y-search and underflow" {
+    let pts3: Vec<Vec3> = [Vec3.new(0.0, -0.6, 0.0), Vec3.new(0.0, 0.6, 0.0), Vec3.new(0.1, -0.3, 0.0)]
+    let combos: [(u64, u64); 6] = [(0, 3), (63, 255), (63, 256), (64, 256), (65, 256), (2048, 2051)]
+    for ci in 0..6 {
+        let before: u64 = combos[ci].0
+        let total: u64 = combos[ci].1
+        let full: Vec<Vec3> = padded(pts3.clone(), before, total)
+        weld_check(full.clone(), 1.0)
+        let got: WeldRemap = weld_remap(full, 1.0)
+        assert got.remap[before] == before
+        assert got.remap[before + 1] == before + 1
+        assert got.remap[before + 2] == before + 1
+    }
+
+    let pts2: Vec<Vec3> = [V3_ZERO, Vec3.new(0.75, 0.0, 0.0), Vec3.new(1.5, 0.0, 0.0)]
+    let combos2: [(u64, u64); 3] = [(0, 3), (63, 256), (2048, 2051)]
+    for ci in 0..3 {
+        let before: u64 = combos2[ci].0
+        let total: u64 = combos2[ci].1
+        let full: Vec<Vec3> = padded(pts2.clone(), before, total)
+        weld_check(full.clone(), 1.0)
+        let got: WeldRemap = weld_remap(full, 1.0)
+        assert got.remap[before] == before
+        assert got.remap[before + 1] == before
+        assert got.remap[before + 2] == before + 1
+    }
+
+    let qy: [f64; 3] = [-0.125, 2.0, 4.125]
+    let py: [f64; 3] = [0.125, 2.0, 3.875]
+    let befores: [u64; 3] = [0, 64, 2048]
+    for dy in 0..3 {
+        for dz in 0..3 {
+            let points: Vec<Vec3> = [Vec3.new(0.0, qy[dy], qy[dz]), Vec3.new(0.125, py[dy], py[dz])]
+            for bi in 0..3 {
+                let before: u64 = befores[bi]
+                let total: u64 = if before == 0 { 2 } else { 300 }
+                let full: Vec<Vec3> = padded(points.clone(), before, total)
+                weld_check(full.clone(), 1.0)
+                let got: WeldRemap = weld_remap(full, 1.0)
+                assert got.remap[before] == got.remap[before + 1]
+            }
+        }
+    }
+
+    let xvals: [f64; 3] = [-0.0, 8.0, 8.0]
+    let nexts: [f64; 3] = [0.0, 8.5, 9.0]
+    for pi in 0..3 {
+        let points: Vec<Vec3> = [Vec3.new(-5.0, 0.0, 0.0), Vec3.new(xvals[pi], 0.0, 0.0), Vec3.new(xvals[pi], 100.0, 0.0), Vec3.new(nexts[pi], 0.0, 0.0)]
+        weld_check(points.clone(), 1.0)
+        let got: WeldRemap = weld_remap(points, 1.0)
+        assert got.remap[1] == got.remap[3]
+    }
+
+    let pts: Vec<Vec3> = [V3_ZERO, Vec3.new(0.0, 2e-200, 0.0)]
+    weld_check(pts.clone(), 1e-200)
+    let got: WeldRemap = weld_remap(pts, 1e-200)
+    assert got.remap[0] == got.remap[1]
+}
+
+test "mesh: weld signed-zero representative keeps last payload bits" {
+    let nz: f64 = -0.0
+    let zeros: Vec<Vec3> = [V3_ZERO, Vec3.new(nz, 0.0, 0.0), Vec3.new(nz, nz, 0.0), Vec3.new(nz, nz, nz)]
+    weld_check(zeros.clone(), 1.0)
+    let got: WeldRemap = weld_remap(zeros, 1.0)
+    assert got.verts.len() == 1
+    assert got.verts[0].x.to_bits() == zeros[3].x.to_bits()
+    assert got.verts[0].y.to_bits() == zeros[3].y.to_bits()
+    assert got.verts[0].z.to_bits() == zeros[3].z.to_bits()
+    assert got.remap.len() == 4
+    assert got.remap[0] == 0 && got.remap[1] == 0 && got.remap[2] == 0 && got.remap[3] == 0
+}
+
+test "mesh: weld differential on seeded plane/slab/volume clusters" {
+    let seed: u64 = 0x8e3c_9b71_642a_d50f
+    let ns: [u64; 7] = [0, 1, 63, 64, 255, 256, 2100]
+    let scales: [f64; 2] = [1.0, 1e-6]
+    for ni in 0..7 {
+        let n: u64 = ns[ni]
+        for shape in 0..5 {
+            for si in 0..2 {
+                let scale: f64 = scales[si]
+                let points: Vec<Vec3> = Vec.new()
+                for i in 0..n {
+                    let (s1, a): (u64, f64) = lcg(seed)
+                    seed = s1
+                    let (s2, b): (u64, f64) = lcg(seed)
+                    seed = s2
+                    let (s3, c): (u64, f64) = lcg(seed)
+                    seed = s3
+                    let p: Vec3 = if shape == 0 {
+                        Vec3.new(0.0, a * 100.0, b * 100.0)
+                    } else if shape == 1 {
+                        Vec3.new(a * 0.1, b * 100.0, c * 100.0)
+                    } else if shape == 2 {
+                        Vec3.new(a * 100.0, b * 100.0, c * 100.0)
+                    } else if shape == 3 {
+                        Vec3.new(a, b + (i % 8).to_f64() * 4.0, c)
+                    } else {
+                        Vec3.new((i % 7).to_f64(), (i % 5).to_f64(), 0.0)
+                    }
+                    points.push(p.scale(scale))
+                    if i % 11 == 0 {
+                        points.push(p.scale(scale))
+                    }
+                }
+                weld_check(points.clone(), scale)
+                points.reverse()
+                weld_check(points.clone(), scale)
+            }
+        }
+    }
+}
+
+test "mesh: weld_and_clean corner attributes, metadata, n3 fast path and empty input" {
+    let mesh: PolyMesh = PolyMesh.new()
+    mesh.verts = [V3_ZERO, V3_X, V3_X.add(V3_Y), V3_Y]
+    let face: Face = Face.new([0, 0, 1, 1, 1, 2, 3, 3, 0], 17, 0)
+    let uvs: Vec<[f32; 2]> = Vec.new()
+    for i in 0..9 {
+        uvs.push(f32v2(i.to_f64(), 0.0))
+    }
+    face.uvs = uvs
+    let colors: Vec<[f32; 4]> = Vec.new()
+    for i in 0..9 {
+        let q: f64 = i.to_f64() / 8.0
+        colors.push(f32v4(q, q, q, q))
+    }
+    face.colors = colors
+    mesh.faces = [Face.new([0, 0, 1], 16, 0), face]
+    mesh.materials = [Material.default()]
+    mesh.smooth_angle_deg = .Some(17.5)
+    mesh.weighted_normals = false
+    mesh.pivot = .Some(Pivot.Point([2.0, 3.0, 4.0]))
+    mesh.next_lineage = 9876
+    let (cleaned, _ok): (PolyMesh, bool) = PolyMesh.weld_and_clean(mesh.clone(), 1e-6)
+    assert cleaned.faces.len() == 1
+    let kept: Face = cleaned.faces[0]
+    assert kept.lineage == 17
+    assert kept.verts.len() == 4
+    assert kept.verts[0] == 0 && kept.verts[1] == 2 && kept.verts[2] == 3 && kept.verts[3] == 1
+    assert kept.uvs.len() == 4
+    assert kept.uvs[0] == [0.0, 0.0] && kept.uvs[1] == [2.0, 0.0] && kept.uvs[2] == [5.0, 0.0] && kept.uvs[3] == [6.0, 0.0]
+    assert kept.colors.len() == 4
+    assert kept.colors[0] == [0.0, 0.0, 0.0, 0.0]
+    assert kept.colors[1] == [0.25, 0.25, 0.25, 0.25]
+    assert kept.colors[2] == [0.625, 0.625, 0.625, 0.625]
+    assert kept.colors[3] == [0.75, 0.75, 0.75, 0.75]
+    assert cleaned.materials.len() == 1
+    assert cleaned.smooth_angle_deg == .Some(17.5)
+    assert !cleaned.weighted_normals
+    assert cleaned.pivot == .Some(Pivot.Point([2.0, 3.0, 4.0]))
+    assert cleaned.next_lineage == 9876
+
+    let m: PolyMesh = PolyMesh.new()
+    m.verts = [V3_ZERO, Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0), Vec3.new(1e-8, 0.0, 0.0), Vec3.new(0.5, 0.0, 0.0)]
+    m.faces = [Face.new([0, 1, 2], 1, 1), Face.new([0, 3, 2], 2, 1), Face.new([0, 4, 1], 3, 1)]
+    let (cleaned3, _): (PolyMesh, bool) = PolyMesh.weld_and_clean(m, 1e-5)
+    assert cleaned3.faces.len() == 1
+    assert cleaned3.verts.len() == 3
+
+    let e: PolyMesh = PolyMesh.new()
+    e.faces = [Face.new([0, 1, 2], 7, 9)]
+    let (cleaned_e, _): (PolyMesh, bool) = PolyMesh.weld_and_clean(e, 1.0)
+    assert cleaned_e.verts.len() == 0
+    assert cleaned_e.faces.len() == 1
+    assert cleaned_e.faces[0].verts == [0, 1, 2]
+}
+
+// ============================================================================
+// Corner normals
+// ============================================================================
+
+test "mesh: corner normals unit length on box, cylinder and triangulated cylinder" {
+    let bx: PolyMesh = make_box(2.0, 3.0, 4.0, 2)
+    bx.smooth_angle_deg = .Some(30.0)
+    bx.weighted_normals = true
+    let (bns, boffs): (Vec<Vec3>, Vec<u64>) = PolyMesh.compute_corner_normals_flat(bx.clone())
+    assert boffs.len() == bx.faces.len() + 1
+    for n in bns {
+        assert (n.len() - 1.0).abs() < 1e-12
+    }
+
+    let cyl: PolyMesh = make_cylinder(1.0, 2.0, 24, 3)
+    cyl.smooth_angle_deg = .Some(45.0)
+    cyl.weighted_normals = false
+    let (cns, coffs): (Vec<Vec3>, Vec<u64>) = PolyMesh.compute_corner_normals_flat(cyl.clone())
+    assert coffs.len() == cyl.faces.len() + 1
+    for n in cns {
+        assert (n.len() - 1.0).abs() < 1e-6
+    }
+
+    let cylt: PolyMesh = PolyMesh.triangulated(cyl.clone())
+    cylt.smooth_angle_deg = .Some(45.0)
+    cylt.weighted_normals = true
+    let (tns, toffs): (Vec<Vec3>, Vec<u64>) = PolyMesh.compute_corner_normals_flat(cylt.clone())
+    assert toffs.len() == cylt.faces.len() + 1
+    for n in tns {
+        assert (n.len() - 1.0).abs() < 1e-12
+    }
+}
+
+// ============================================================================
+// Tags and histogram
+// ============================================================================
+
+test "mesh: tag interning, static ids and histogram counts" {
+    for name in ["top", "bottom", "front", "back", "left", "right", "side", "cap", "inner", "outer"] {
+        let a: Tag = Tag.from(name)
+        let b: Tag = Tag.from(name)
+        assert a == b
+        assert Tag.as_str(a) == name
+        assert Tag.as_str(b) == name
+    }
+    let custom: Tag = Tag.from("custom_flange_tag")
+    assert Tag.as_str(custom) == "custom_flange_tag"
+
+    let cyl: PolyMesh = make_cylinder(2.0, 5.0, 32, 1)
+    let hist: Vec<(str, u64)> = PolyMesh.tag_histogram(cyl.clone())
+    assert hist_get(hist.clone(), "side") == .Some(32)
+    assert hist_get(hist.clone(), "top") == .Some(1)
+    assert hist_get(hist.clone(), "bottom") == .Some(1)
+    assert hist.len() == 3
+    for i in 0..hist.len() - 1 {
+        assert hist[i].0 < hist[i + 1].0
+    }
+}
+
+test "mesh: tag histogram matches naive count with 40 extra tags" {
+    let m: PolyMesh = make_box(1.0, 1.0, 1.0, 2)
+    let f0: Face = m.faces[0].clone()
+    for i in 0..40 {
+        f0.tags.push(Tag.from("extra_$i"))
+    }
+    m.faces[0] = f0
+    let got: Vec<(str, u64)> = PolyMesh.tag_histogram(m.clone())
+
+    let naive: Map<str, u64> = Map.new()
+    for f in m.faces {
+        for t in f.tags {
+            let s: str = Tag.as_str(t)
+            let cur: u64 = std.Map.lookup(naive, s).unwrap_or(0)
+            std.Map.insert(mut naive, s, cur + 1)
+        }
+    }
+    let keys: Vec<str> = Vec.new()
+    for k in naive.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    let expect: Vec<(str, u64)> = Vec.new()
+    for k in keys {
+        expect.push((k.clone(), std.Map.lookup(naive, k).unwrap_or(0)))
+    }
+    assert got == expect
+}
+
+// ============================================================================
+// JSON round trip
+// ============================================================================
+
+test "mesh: PolyMesh JSON round trip preserves encoded fields" {
+    let m: PolyMesh = make_box(2.0, 3.0, 4.0, 1)
+    let (mid, m2): (u16, PolyMesh) = PolyMesh.add_material(m.clone(), Material { name: "mat_a", color: [0.2, 0.4, 0.6, 0.8], metallic: 0.3, roughness: 0.7, emissive: [0.1, 0.3, 0.5], emissive_strength: 2.0, transmission: 0.6, ior: 1.4, double_sided: true, base_color_tex: .None, emissive_tex: .None })
+    m = m2
+    let f0: Face = m.faces[0].clone()
+    f0.mat_id = mid
+    m.faces[0] = f0
+    m.pivot = .Some(Pivot.Point([2.0, 3.0, 4.0]))
+    m.smooth_angle_deg = .Some(45.0)
+    m.weighted_normals = true
+    let spans: Vec<SmoothSpan> = PolyMesh.smooth_spans(m.clone())
+    m = PolyMesh.set_smooth_spans(m, spans)
+    m = PolyMesh.set_tangent_mode(m, .Some(TangentMode.Mikk))
+    let da: DecalAnchor = DecalAnchor { name: "d1", origin: V3_ZERO, normal: V3_Z, up: V3_X, size: [1.0, 2.0, 3.0], mode: .None }
+    m = PolyMesh.add_decal_anchor(m, da)
+    let (m3, err): (PolyMesh, Option<str>) = PolyMesh.add_intent(m.clone(), "Seated")
+    assert err is .None
+    m = m3
+
+    let text: str = PolyMesh.encode_json(m.clone())
+    let back: PolyMesh = PolyMesh.decode_json(text)?
+    assert back.verts.len() == m.verts.len()
+    for i in 0..m.verts.len() {
+        assert back.verts[i].x.to_bits() == m.verts[i].x.to_bits()
+        assert back.verts[i].y.to_bits() == m.verts[i].y.to_bits()
+        assert back.verts[i].z.to_bits() == m.verts[i].z.to_bits()
+    }
+    assert back.faces.len() == m.faces.len()
+    for i in 0..m.faces.len() {
+        assert back.faces[i].verts == m.faces[i].verts
+        assert back.faces[i].lineage == m.faces[i].lineage
+        assert back.faces[i].tags == m.faces[i].tags
+        assert back.faces[i].mat_id == m.faces[i].mat_id
+        assert back.faces[i].op_id == m.faces[i].op_id
+    }
+    assert back.materials.len() == 1
+    assert back.materials[0].name == "mat_a"
+    assert back.materials[0].double_sided
+    assert back.materials[0].ior == m.materials[0].ior
+    assert back.pivot == .Some(Pivot.Point([2.0, 3.0, 4.0]))
+    assert back.smooth_angle_deg == .Some(45.0)
+    assert back.weighted_normals
+    assert back.surfaces.len() == m.surfaces.len()
+    assert PolyMesh.encode_json(back.clone()) == PolyMesh.encode_json(m.clone())
+    assert back.next_lineage == m.next_lineage
+    assert back.intents.len() == 1
+    assert back.intents[0] == "seated"
+    assert back.si_cert is .None
+    assert back.placement_count == 0
+    if back.render_meta is .Some(rm) {
+        assert rm.tangent_mode == .Some(TangentMode.Mikk)
+        assert rm.decal_anchors.len() == 1
+        assert rm.decal_anchors[0].name == "d1"
+        assert rm.smooth_spans.len() == spans.len()
+    } else {
+        assert false
+    }
+}
+
+// ============================================================================
+// Adjacency / surface report
+// ============================================================================
+
+test "mesh: surface report clean on closed box, boundary on open quad" {
+    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let adj: EdgeAdjacency = PolyMesh.build_adjacency(box.clone())
+    let (rep, err): (SurfaceReport, Option<str>) = EdgeAdjacency.surface_report(adj)
+    assert err is .None
+    assert rep.boundary_edges == 0
+    assert rep.inconsistent_edges == 0
+    assert rep.overused_edges == 0
+    assert rep.disconnected_fans.len() == 0
+
+    let open: PolyMesh = PolyMesh.new()
+    open.verts = [V3_ZERO, V3_X, Vec3.new(1.0, 1.0, 0.0), V3_Y]
+    open.faces = [Face.new([0, 1, 2, 3], 1, 0)]
+    let adj2: EdgeAdjacency = PolyMesh.build_adjacency(open.clone())
+    let (rep2, err2): (SurfaceReport, Option<str>) = EdgeAdjacency.surface_report(adj2)
+    assert err2 is .None
+    assert rep2.boundary_edges == 4
+    assert rep2.inconsistent_edges == 0
+    assert rep2.overused_edges == 0
+}
+
+// ============================================================================
+// Intents
+// ============================================================================
+
+test "mesh: add_intent normalizes, dedups, sorts and rejects unknown" {
+    let m: PolyMesh = PolyMesh.new()
+    let (m1, e1): (PolyMesh, Option<str>) = PolyMesh.add_intent(m.clone(), "  Seated ")
+    assert e1 is .None
+    m = m1
+    let (m2, e2): (PolyMesh, Option<str>) = PolyMesh.add_intent(m.clone(), "reveal")
+    assert e2 is .None
+    m = m2
+    let (m3, e3): (PolyMesh, Option<str>) = PolyMesh.add_intent(m.clone(), "SEATED")
+    assert e3 is .None
+    m = m3
+    assert m.intents.len() == 2
+    assert m.intents[0] == "reveal" && m.intents[1] == "seated"
+    let (m4, e4): (PolyMesh, Option<str>) = PolyMesh.add_intent(m.clone(), "bogus")
+    assert e4 is .Some(_)
+    if e4 is .Some(msg) {
+        assert msg == "intent: unknown intent 'bogus' (accepted: seated, reveal, display, sheet)"
+    }
+    assert m4.intents.len() == 2
+}
+
+// ============================================================================
+// DirectedFaceIndex
+// ============================================================================
+
+test "mesh: DirectedFaceIndex take finds same loop, not reversed, and consumes" {
+    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let loops: Vec<Vec<u64>> = Vec.new()
+    for f in box.faces {
+        loops.push(f.verts.clone())
+    }
+    let idx: DirectedFaceIndex = DirectedFaceIndex.new(loops)
+    let f0: Vec<u64> = box.faces[0].verts.clone()
+    let (hit, idx_after): (Option<(u64, u64)>, DirectedFaceIndex) = DirectedFaceIndex.take(idx.clone(), f0.clone())
+    assert hit is .Some(_)
+    if hit is .Some(pair) {
+        assert pair.0 == 0
+        assert pair.1 == 0
+    }
+    let (hit2, _): (Option<(u64, u64)>, DirectedFaceIndex) = DirectedFaceIndex.take(idx_after, f0.clone())
+    assert hit2 is .None
+    let rev: Vec<u64> = f0.clone()
+    rev.reverse()
+    let (miss, _): (Option<(u64, u64)>, DirectedFaceIndex) = DirectedFaceIndex.take(idx.clone(), rev)
+    assert miss is .None
+}
+
+// ============================================================================
+// append_mesh
+// ============================================================================
+
+test "mesh: append_mesh disjoint union remaps materials, lineages and surfaces" {
+    let a_raw: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let (_, a): (u16, PolyMesh) = PolyMesh.add_material(a_raw.clone(), Material.default())
+    let b_raw: PolyMesh = make_box(1.0, 1.0, 1.0, 7)
+    let (_, b): (u16, PolyMesh) = PolyMesh.add_material(b_raw.clone(), Material.default())
+    let merged: PolyMesh = PolyMesh.append_mesh(mut a, b)
+    assert merged.faces.len() == 12
+    assert merged.verts.len() == 16
+    assert merged.materials.len() == 1
+    assert merged.surfaces.len() == 12
+    assert merged.placement_count == 1
+    assert merged.faces[0].lineage == 1
+    // sculta PolyMesh::new() starts next_lineage at 1 (mesh.rs) and push_face_fast/alloc_lineage
+    // hand out next_lineage then increment: box faces are 1..6, appended faces 7..12.
+    assert merged.faces[6].lineage == 7
+    assert merged.faces[6].op_id == 7
+    if merged.faces[6].surface is .Some(sr) {
+        assert sr.id == 6
+        assert sr.same_sense
+    } else {
+        assert false
+    }
+}
+
+// ============================================================================
+// planar_triangle_joins / unsubdivide helpers smoke
+// ============================================================================
+
+test "mesh: planar_triangle_joins finds disjoint angle-limited joins" {
+    let m: PolyMesh = PolyMesh.triangulated(make_box(2.0, 2.0, 2.0, 1))
+    let faces: Vec<u64> = Vec.new()
+    for i in 0..m.faces.len() {
+        faces.push(i)
+    }
+    let (joins, err): (Vec<PlanarTriangleJoin>, Option<str>) = PolyMesh.planar_triangle_joins(m, faces, 0.5)
+    assert err is .None
+    assert joins.len() > 0
+    let seen: Map<u64, bool> = Map.new()
+    for j in joins {
+        for fi in j.faces {
+            if std.Map.lookup(seen, fi) is .Some(true) {
+                assert false
+            }
+            std.Map.insert(mut seen, fi, true)
+        }
+    }
+    let (bad, err2): (Vec<PlanarTriangleJoin>, Option<str>) = PolyMesh.planar_triangle_joins(m, faces, -1.0)
+    assert err2 is .Some(_)
+    assert bad.len() == 0
+}
