@@ -52,7 +52,7 @@ COPY scripts/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY scripts/smoke-test.sh /usr/local/bin/smoke-test.sh
 COPY tests/hello.blood /opt/fixture/hello.blood
 
-RUN useradd --create-home --uid 1000 bsculta \
+RUN useradd --create-home --uid 1000 --user-group bsculta \
  && mkdir -p /work/bsculpta \
  && chown -R bsculta:bsculpta /work/bsculpta /opt/fixture \
  && chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/smoke-test.sh
