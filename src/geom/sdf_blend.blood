@@ -1,0 +1,922 @@
+/// Stamp: worker@task/t_d5b1e45e/sdf_blend
+/// Port of sculta-core `sdf_blend.rs` (835 LOC) — localized SDF smooth boolean
+/// blending ("Fillet Any Boolean": smooth union/cut/intersect) with X-scanline
+/// Jordan-curve sign rasterization, Bvh4 exact triangle distances, C¹ polynomial
+/// smooth-min/max, Q_3 manifold topology repair, Surface Nets dual vertices with
+/// Newton-Raphson projection onto the exact smooth SDF zero-isosurface.
+/// Public items ported: `SmoothBoolOp` (Union/Difference/Intersection),
+/// `smooth_boolean`.
+/// Dependency notes / deviations (all behaviour-preserving unless stated):
+///  - `spatial::closest_pt_on_tri` (spatial.rs = WP-07, NOT ported) -> local priv
+///    copy `sdf_closest_pt_on_tri` below (exact algorithm read from sculta
+///    spatial.rs). TODO(WP-07:spatial): dedupe-when-spatial-lands. Precedent:
+///    primitives.blood duplicated curves helpers the same way.
+///  - `RowDistance<'a>` (lifetime-struct) -> explicit row state (prev_x, prev_dist)
+///    threaded through the grid loop; `at()` inlined (same reach allowance formula).
+///  - `const MANIFOLD_MASK: [bool; 256]` table -> on-demand predicate
+///    `sdf_manifold_ok(mask)` == the table entry (same `is_connected_q3` logic;
+///    blood has no const-eval table). Same answers, negligible cost at grid scale.
+///  - `is_connected_q3` u8 ops: `count_ones` -> `std.u8.popcount`,
+///    `trailing_zeros` -> `std.u8.trailing_zeros`, `!x` -> `x ^ 0xffu8`
+///    (cdt.blood precedent).
+///  - closures `eval_exact`/`pick_mat`/`emit_quad`/`has_neighbor_flip`/`proj` ->
+///    free priv fns (no capturing closures in blood).
+///  - `usize` -> `u64`, `i32` winding -> `i64`, `isize` clamp -> `sdf_clamp_i64`
+///    (u64/i64 lack .min/.max/.clamp in blood).
+///  - `Result<PolyMesh, String>` -> `PolyMesh fails { MeshErr }` (mesh precedent);
+///    messages keep sculta's text with `$radius`-style interpolation (blood f64
+///    text may differ from Rust's `{}` shortest repr — observable only in the
+///    error string, not in geometry).
+///  - read params are borrows in blood 0.0.26, so `SdfMesh`/`Bvh4`/`PolyMesh`
+///    args are not copied per call — Rust reference semantics preserved.
+///  - `scanlines.sort_unstable_by(total_cmp x)` ties keep an arbitrary order in
+///    sculta too; winding sums are exact integers, so tie order cannot change
+///    the filled set for generic-position fixtures.
+namespace bsculpta
+
+/// Smooth SDF boolean operation kind.
+@derive(Copy, Eq) pub enum SmoothBoolOp {
+    /// Smooth filleted union (`smin(da, db, radius)`).
+    Union,
+    /// Smooth filleted difference (`smax(da, -db, radius)`).
+    Difference,
+    /// Smooth filleted intersection (`smax(da, db, radius)`).
+    Intersection,
+}
+
+// ============================================================================
+// Local closest-point helper (sculta spatial.rs — WP-07)
+// ============================================================================
+
+/// TODO(WP-07:spatial): dedupe-when-spatial-lands — local copy of sculta
+/// `spatial::closest_pt_on_tri` (exact op order, Ericson closest-point-on-tri).
+priv fn sdf_closest_pt_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab: Vec3 = Vec3.sub(b, a);
+    let ac: Vec3 = Vec3.sub(c, a);
+    let ap: Vec3 = Vec3.sub(p, a);
+    let d1: f64 = Vec3.dot(ab, ap);
+    let d2: f64 = Vec3.dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp: Vec3 = Vec3.sub(p, b);
+    let d3: f64 = Vec3.dot(ab, bp);
+    let d4: f64 = Vec3.dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc: f64 = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v: f64 = d1 / (d1 - d3);
+        return Vec3.add(a, Vec3.scale(ab, v));
+    }
+    let cp: Vec3 = Vec3.sub(p, c);
+    let d5: f64 = Vec3.dot(ab, cp);
+    let d6: f64 = Vec3.dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb: f64 = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w: f64 = d2 / (d2 - d6);
+        return Vec3.add(a, Vec3.scale(ac, w));
+    }
+    let va: f64 = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w: f64 = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return Vec3.add(b, Vec3.scale(Vec3.sub(c, b), w));
+    }
+    let denom: f64 = 1.0 / (va + vb + vc);
+    let v: f64 = vb * denom;
+    let w: f64 = vc * denom;
+    return Vec3.add(Vec3.add(a, Vec3.scale(ab, v)), Vec3.scale(ac, w));
+}
+
+// ============================================================================
+// Small helpers
+// ============================================================================
+
+/// Sculta `aabb_contains` (component-wise inclusive bounds test).
+priv fn sdf_aabb_contains(bb: Aabb, p: Vec3) -> bool {
+    return p.x >= bb.min.x
+        && p.x <= bb.max.x
+        && p.y >= bb.min.y
+        && p.y <= bb.max.y
+        && p.z >= bb.min.z
+        && p.z <= bb.max.z;
+}
+
+/// Integer clamp (blood u64/i64 lack `.clamp`; Rust `isize::clamp` parity).
+priv fn sdf_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        return lo;
+    }
+    if v > hi {
+        return hi;
+    }
+    return v;
+}
+
+/// u64 max (blood u64 lacks `.max`).
+priv fn sdf_max_u64(a: u64, b: u64) -> u64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+/// Sculta `idx3` closure: `(z * ny + y) * nx + x`.
+priv fn sdf_idx3(x: u64, y: u64, z: u64, ny: u64, nx: u64) -> u64 {
+    return (z * ny + y) * nx + x;
+}
+
+/// Sculta `has_neighbor_flip` closure: any 26-neighbour sign flip (clamped indices).
+priv fn sdf_has_neighbor_flip(grid: Vec<bool>, nx: u64, ny: u64, nz: u64, x: u64, y: u64, z: u64) -> bool {
+    let c: bool = grid[sdf_idx3(x, y, z, ny, nx)];
+    let dz: i64 = -1;
+    while dz <= 1 {
+        let dy: i64 = -1;
+        while dy <= 1 {
+            let dx: i64 = -1;
+            while dx <= 1 {
+                let nx_i: u64 = sdf_clamp_i64(x.to_i64() + dx, 0, (nx - 1).to_i64()).to_u64();
+                let ny_i: u64 = sdf_clamp_i64(y.to_i64() + dy, 0, (ny - 1).to_i64()).to_u64();
+                let nz_i: u64 = sdf_clamp_i64(z.to_i64() + dz, 0, (nz - 1).to_i64()).to_u64();
+                if grid[sdf_idx3(nx_i, ny_i, nz_i, ny, nx)] != c {
+                    return true;
+                }
+                dx = dx + 1;
+            }
+            dy = dy + 1;
+        }
+        dz = dz + 1;
+    }
+    return false;
+}
+
+// ============================================================================
+// SdfMesh (sculta private `struct SdfMesh`)
+// ============================================================================
+
+/// Triangle list + per-triangle AABBs + BVH + combined bounds (sculta `SdfMesh`).
+pub struct SdfMesh {
+    priv tris: Vec<[Vec3; 3]>,
+    priv tri_aabbs: Vec<Aabb>,
+    priv bvh: Bvh4,
+    priv bounds: Aabb,
+}
+
+/// Sculta `SdfMesh::build`: triangulate the mesh, grow bounds, build the BVH.
+priv fn sdf_build(mesh: PolyMesh) -> SdfMesh fails { MeshErr } {
+    let tris: Vec<[Vec3; 3]> = Vec.with_capacity(mesh.faces.len() * 2);
+    let tri_aabbs: Vec<Aabb> = Vec.with_capacity(mesh.faces.len() * 2);
+    let bounds: Aabb = Aabb.empty();
+    for fi in 0..mesh.faces.len() {
+        let tris_i: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh, fi);
+        for tri in tris_i {
+            let a: Vec3 = mesh.verts[tri[0]];
+            let b: Vec3 = mesh.verts[tri[1]];
+            let c: Vec3 = mesh.verts[tri[2]];
+            let ab: Aabb = Aabb { min: Vec3.min(Vec3.min(a, b), c), max: Vec3.max(Vec3.max(a, b), c) };
+            bounds.min = Vec3.min(bounds.min, ab.min);
+            bounds.max = Vec3.max(bounds.max, ab.max);
+            tris.push([a, b, c]);
+            tri_aabbs.push(ab);
+        }
+    }
+    if tris.len() == 0 {
+        fail MeshErr { msg: "smooth boolean: empty mesh" };
+    }
+    let ckeys: Vec<Vec3> = Vec.with_capacity(tri_aabbs.len());
+    for i in 0..tri_aabbs.len() {
+        ckeys.push(Aabb.center(tri_aabbs[i]));
+    }
+    let bvh: Bvh4 = Bvh4.build(tri_aabbs, ckeys);
+    return SdfMesh { tris: tris, tri_aabbs: tri_aabbs, bvh: bvh, bounds: bounds };
+}
+
+/// Sculta `SdfMesh::unsigned_dist` (unbounded).
+priv fn sdf_unsigned_dist(mesh: SdfMesh, p: Vec3) -> f64 {
+    return sdf_unsigned_dist_within(mesh, p, std.f64.INFINITY);
+}
+
+/// Sculta `SdfMesh::unsigned_dist_within`: BVH-truncated exact triangle distance.
+/// blood `traverse_closest` prunes against a fixed `best_init` and returns the
+/// candidate set; exact per-candidate distances (with the same running-best AABB
+/// precheck) give the identical minimum — pruning order is performance-only.
+priv fn sdf_unsigned_dist_within(mesh: SdfMesh, p: Vec3, bound: f64) -> f64 {
+    let pbb: Aabb = Aabb { min: p, max: p };
+    let bound_d2: f64 = bound * bound;
+    let best_d2: f64 = bound_d2;
+    let cands: Vec<u32> = Bvh4.traverse_closest(mesh.bvh, pbb, false, bound_d2);
+    for ti in cands {
+        let t_idx: u64 = ti.to_u64();
+        let ab: Aabb = mesh.tri_aabbs[t_idx];
+        let dx: f64 = (ab.min.x - p.x).max(p.x - ab.max.x).max(0.0);
+        let dy: f64 = (ab.min.y - p.y).max(p.y - ab.max.y).max(0.0);
+        let dz: f64 = (ab.min.z - p.z).max(p.z - ab.max.z).max(0.0);
+        if dx * dx + dy * dy + dz * dz >= best_d2 {
+            continue;
+        }
+        let t: [Vec3; 3] = mesh.tris[t_idx];
+        let q: Vec3 = sdf_closest_pt_on_tri(p, t[0], t[1], t[2]);
+        let d2: f64 = Vec3.len_sq(Vec3.sub(q, p));
+        if d2 < best_d2 {
+            best_d2 = d2;
+        }
+    }
+    if best_d2 >= bound_d2 && bound_d2.is_finite() {
+        return sdf_unsigned_dist(mesh, p);
+    }
+    return best_d2.sqrt();
+}
+
+/// Sculta `SdfMesh::is_inside_point`: +X raycast parity against the BVH
+/// (jittered to avoid vertex/edge grazes).
+priv fn sdf_is_inside_point(mesh: SdfMesh, p: Vec3) -> bool {
+    let py: f64 = p.y + 1.137e-9;
+    let pz: f64 = p.z + 2.713e-9;
+    if !sdf_aabb_contains(mesh.bounds, p) {
+        return false;
+    }
+    let ray_bb: Aabb = Aabb {
+        min: Vec3.new(p.x, py, pz),
+        max: Vec3.new(mesh.bounds.max.x + 1e-6, py, pz),
+    };
+    let cands: Vec<u32> = Bvh4.query_aabb(mesh.bvh, ray_bb, 0.0);
+    let winding: i64 = 0;
+    for ti in cands {
+        let t: [Vec3; 3] = mesh.tris[ti.to_u64()];
+        let v0: Vec3 = t[0];
+        let v1: Vec3 = t[1];
+        let v2: Vec3 = t[2];
+        let d1y: f64 = v1.y - v0.y;
+        let d1z: f64 = v1.z - v0.z;
+        let d2y: f64 = v2.y - v0.y;
+        let d2z: f64 = v2.z - v0.z;
+        let det: f64 = d1y * d2z - d1z * d2y;
+        if det.abs() < 1e-18 {
+            continue;
+        }
+        let ry: f64 = py - v0.y;
+        let rz: f64 = pz - v0.z;
+        let inv: f64 = 1.0 / det;
+        let u: f64 = (ry * d2z - rz * d2y) * inv;
+        let v: f64 = (d1y * rz - d1z * ry) * inv;
+        if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+            let x_hit: f64 = v0.x + u * (v1.x - v0.x) + v * (v2.x - v0.x);
+            if x_hit > p.x {
+                let delta: i64 = if det < 0.0 { 1 } else { -1 };
+                winding = winding + delta;
+            }
+        }
+    }
+    return winding != 0;
+}
+
+/// Sculta `SdfMesh::signed_dist`.
+priv fn sdf_signed_dist(mesh: SdfMesh, p: Vec3) -> f64 {
+    let d: f64 = sdf_unsigned_dist(mesh, p);
+    if sdf_is_inside_point(mesh, p) {
+        return -d;
+    }
+    return d;
+}
+
+// ============================================================================
+// Inside-grid rasterization (sculta `rasterize_inside_grid`)
+// ============================================================================
+
+/// Fast X-scanline Jordan-curve inside/outside grid for a triangle list.
+priv fn sdf_rasterize_inside_grid(tris: Vec<[Vec3; 3]>, origin: Vec3, nx: u64, ny: u64, nz: u64, h: f64) -> Vec<bool> {
+    let inv_h: f64 = 1.0 / h;
+    let eps_y: f64 = 1.137e-7 * h;
+    let eps_z: f64 = 2.713e-7 * h;
+    let scanlines: Vec<Vec<(f64, i64)>> = Vec.with_capacity(ny * nz);
+    for i in 0..(ny * nz) {
+        scanlines.push(Vec.new());
+    }
+    for tri in tris {
+        let v0: Vec3 = tri[0];
+        let v1: Vec3 = tri[1];
+        let v2: Vec3 = tri[2];
+        let min_y: f64 = v0.y.min(v1.y).min(v2.y);
+        let max_y: f64 = v0.y.max(v1.y).max(v2.y);
+        let min_z: f64 = v0.z.min(v1.z).min(v2.z);
+        let max_z: f64 = v0.z.max(v1.z).max(v2.z);
+        let y_lo: u64 = sdf_clamp_i64(((min_y - origin.y) * inv_h).floor().to_i64(), 0, (ny - 1).to_i64()).to_u64();
+        let y_hi: u64 = sdf_clamp_i64(((max_y - origin.y) * inv_h).ceil().to_i64(), 0, (ny - 1).to_i64()).to_u64();
+        let z_lo: u64 = sdf_clamp_i64(((min_z - origin.z) * inv_h).floor().to_i64(), 0, (nz - 1).to_i64()).to_u64();
+        let z_hi: u64 = sdf_clamp_i64(((max_z - origin.z) * inv_h).ceil().to_i64(), 0, (nz - 1).to_i64()).to_u64();
+        let d1y: f64 = v1.y - v0.y;
+        let d1z: f64 = v1.z - v0.z;
+        let d2y: f64 = v2.y - v0.y;
+        let d2z: f64 = v2.z - v0.z;
+        let det: f64 = d1y * d2z - d1z * d2y;
+        if det.abs() < 1e-18 {
+            continue;
+        }
+        let inv_det: f64 = 1.0 / det;
+        let d1x: f64 = v1.x - v0.x;
+        let d2x: f64 = v2.x - v0.x;
+        let delta: i64 = if det < 0.0 { 1 } else { -1 };
+        let a_u: f64 = d2z * inv_det;
+        let b_u: f64 = -d2y * inv_det;
+        let a_v: f64 = -d1z * inv_det;
+        let b_v: f64 = d1y * inv_det;
+        let du_dy: f64 = a_u * h;
+        let dv_dy: f64 = a_v * h;
+        let ry0: f64 = (origin.y + eps_y - v0.y) + y_lo.to_f64() * h;
+        let rz_base: f64 = origin.z + eps_z - v0.z;
+        let u_base: f64 = ry0 * a_u;
+        let v_base: f64 = ry0 * a_v;
+        for iz in z_lo..(z_hi + 1) {
+            let rz: f64 = rz_base + iz.to_f64() * h;
+            let u: f64 = u_base + rz * b_u;
+            let v: f64 = v_base + rz * b_v;
+            let row: u64 = iz * ny;
+            for iy in y_lo..(y_hi + 1) {
+                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 {
+                    let x_hit: f64 = v0.x + u * d1x + v * d2x;
+                    scanlines[row + iy].push((x_hit, delta));
+                }
+                u = u + du_dy;
+                v = v + dv_dy;
+            }
+        }
+    }
+    let inside: Vec<bool> = Vec.with_capacity(nx * ny * nz);
+    for i in 0..(nx * ny * nz) {
+        inside.push(false);
+    }
+    for iz in 1..(nz - 1) {
+        let row_off: u64 = iz * ny;
+        for iy in 1..(ny - 1) {
+            let xs: Vec<(f64, i64)> = scanlines[row_off + iy].clone();
+            if xs.len() < 2 {
+                continue;
+            }
+            // sculta sort_unstable_by(total_cmp x); ties arbitrary in both impls.
+            let sxs: Vec<(f64, i64)> = xs.clone();
+            sxs.sort_by(|a: (f64, i64), b: (f64, i64)| -> std.Ordering {
+                return std.Ord.cmp(f64_ord_u64(a.0), f64_ord_u64(b.0));
+            });
+            let base: u64 = (iz * ny + iy) * nx;
+            let winding: i64 = 0;
+            for k in 0..(sxs.len() - 1) {
+                let wsum: i64 = winding + sxs[k].1;
+                winding = wsum;
+                if wsum != 0 {
+                    let ix0: u64 = sdf_clamp_i64(((sxs[k].0 - origin.x) * inv_h).ceil().to_i64(), 1, (nx - 2).to_i64()).to_u64();
+                    let ix1: u64 = sdf_clamp_i64(((sxs[k + 1].0 - origin.x) * inv_h).floor().to_i64(), 1, (nx - 2).to_i64()).to_u64();
+                    if ix0 <= ix1 {
+                        for ix in ix0..(ix1 + 1) {
+                            inside[base + ix] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return inside;
+}
+
+// ============================================================================
+// Smooth-min blending + Q_3 manifold predicate (sculta `smin_poly` / `MANIFOLD_MASK`)
+// ============================================================================
+
+/// C¹ quadratic polynomial smooth-min with exact finite support `|a - b| < k`.
+priv fn sdf_smin_poly(a: f64, b: f64, k: f64) -> f64 {
+    if k <= 1e-12 {
+        return a.min(b);
+    }
+    let h: f64 = (k - (a - b).abs()).max(0.0) / k;
+    return a.min(b) - h * h * k * 0.25;
+}
+
+/// Sculta `combine_sdf`.
+priv fn sdf_combine(da: f64, db: f64, op: SmoothBoolOp, k: f64) -> f64 {
+    return match op {
+        .Union => sdf_smin_poly(da, db, k),
+        .Difference => -sdf_smin_poly(-da, db, k),
+        .Intersection => -sdf_smin_poly(-da, -db, k),
+    };
+}
+
+/// Sculta `is_connected_q3`: flood the u8 mask from its lowest set bit over the
+/// Q_3 axis-neighbor relation (c^1, c^2, c^4); true iff the flood covers `sub`.
+priv fn sdf_is_connected_q3(sub: u8) -> bool {
+    if sub == 0u8 {
+        return true;
+    }
+    let start: u8 = std.u8.trailing_zeros(sub);
+    let vis: u8 = 1u8 << start;
+    let frontier: u8 = vis;
+    while frontier != 0u8 {
+        let next: u8 = 0u8;
+        let f: u8 = frontier;
+        while f != 0u8 {
+            let c: u8 = std.u8.trailing_zeros(f);
+            f = f & (f - 1u8);
+            next = next | (1u8 << (c ^ 1u8)) | (1u8 << (c ^ 2u8)) | (1u8 << (c ^ 4u8));
+        }
+        frontier = next & sub & (vis ^ 0xffu8);
+        vis = vis | frontier;
+    }
+    return vis == sub;
+}
+
+/// Sculta `MANIFOLD_MASK[m]`: 0/255 always ok; else both `m` and `!m` Q_3-connected.
+priv fn sdf_manifold_ok(mask: u8) -> bool {
+    if mask == 0u8 || mask == 255u8 {
+        return true;
+    }
+    return sdf_is_connected_q3(mask) && sdf_is_connected_q3(mask ^ 0xffu8);
+}
+
+/// Sculta `eval_exact` closure: combined signed SDF at `p`.
+priv fn sdf_eval_exact(sdf_a: SdfMesh, sdf_b: SdfMesh, op: SmoothBoolOp, k: f64, p: Vec3) -> f64 {
+    let da: f64 = sdf_signed_dist(sdf_a, p);
+    let db: f64 = sdf_signed_dist(sdf_b, p);
+    return sdf_combine(da, db, op, k);
+}
+
+/// Sculta `pick_mat` closure: material id for a dual quad centroid (closer mesh wins).
+priv fn sdf_pick_mat(verts: Vec<Vec3>, quad: Vec<u64>, sdf_a: SdfMesh, sdf_b: SdfMesh, has_mats: bool, b_has_mats: bool, b_mat_offset: u16) -> u16 {
+    if !has_mats {
+        return 0;
+    }
+    let c: Vec3 = Vec3.scale(Vec3.add(Vec3.add(Vec3.add(verts[quad[0]], verts[quad[1]]), verts[quad[2]]), verts[quad[3]]), 0.25);
+    let da: f64 = sdf_unsigned_dist(sdf_a, c);
+    let db: f64 = sdf_unsigned_dist(sdf_b, c);
+    if db < da && b_has_mats {
+        return b_mat_offset;
+    }
+    return 0;
+}
+
+/// Sculta `emit_quad` closure: one Surface Nets dual quad (skip if any corner unresolved).
+priv fn sdf_emit_quad(out: PolyMesh, q: [u32; 4], flip: bool, sdf_a: SdfMesh, sdf_b: SdfMesh, has_mats: bool, b_has_mats: bool, b_mat_offset: u16, op_id: u32) -> PolyMesh {
+    for k in 0..4 {
+        if q[k] == 0xffff_ffff {
+            return out.clone();
+        }
+    }
+    let ring: Vec<u64> = if flip {
+        [q[0].to_u64(), q[3].to_u64(), q[2].to_u64(), q[1].to_u64()]
+    } else {
+        [q[0].to_u64(), q[1].to_u64(), q[2].to_u64(), q[3].to_u64()]
+    };
+    let mid: u16 = sdf_pick_mat(out.verts, ring, sdf_a, sdf_b, has_mats, b_has_mats, b_mat_offset);
+    let (fi, ow): (u64, PolyMesh) = PolyMesh.add_face(out, ring, op_id, .Some("smooth"));
+    ow.faces[fi].mat_id = mid;
+    return ow;
+}
+
+/// Sculta `CUBE_EDGES` (cube corner pairs with a sign change -> dual vertex edge).
+pub const SDF_CUBE_EDGES: [[u64; 2]; 12] = [
+    [0u64, 1u64],
+    [2u64, 3u64],
+    [4u64, 5u64],
+    [6u64, 7u64],
+    [0u64, 2u64],
+    [1u64, 3u64],
+    [4u64, 6u64],
+    [5u64, 7u64],
+    [0u64, 4u64],
+    [1u64, 5u64],
+    [2u64, 6u64],
+    [3u64, 7u64],
+];
+
+// ============================================================================
+// smooth_boolean (sculta `pub fn smooth_boolean`)
+// ============================================================================
+
+/// Execute a smooth SDF boolean (`Union`, `Difference`, or `Intersection`) between
+/// `a` and `b` with smooth fillet radius `radius`. `voxel_size: 0.0` selects an
+/// automatic resolution from `radius` and bounding-box scale. Returns a guaranteed
+/// watertight, zero-non-manifold (`WT=ok NM=0 B=0`) `PolyMesh`; fails `MeshErr` if
+/// `radius < 0`, `voxel_size < 0`, either mesh is empty, or the result is empty.
+pub fn smooth_boolean(a: PolyMesh, b: PolyMesh, op: SmoothBoolOp, radius: f64, voxel_size: f64, op_id: u32) -> PolyMesh fails { MeshErr } {
+    if !radius.is_finite() || radius < 0.0 {
+        fail MeshErr { msg: "smooth boolean: radius must be finite and >= 0 (got $radius)" };
+    }
+    if !voxel_size.is_finite() || voxel_size < 0.0 {
+        fail MeshErr { msg: "smooth boolean: voxel_size must be finite and >= 0 (got $voxel_size)" };
+    }
+    let sdf_a: SdfMesh = sdf_build(a)?;
+    let sdf_b: SdfMesh = sdf_build(b)?;
+
+    // Domain bounds depend on the operation: Difference and Intersection live inside A's bounds!
+    let pad: f64 = radius * 1.25;
+    let domain: Aabb = match op {
+        .Union => Aabb {
+            min: Vec3.sub(Vec3.min(sdf_a.bounds.min, sdf_b.bounds.min), Vec3.splat(pad)),
+            max: Vec3.add(Vec3.max(sdf_a.bounds.max, sdf_b.bounds.max), Vec3.splat(pad)),
+        },
+        .Difference => Aabb {
+            min: Vec3.sub(sdf_a.bounds.min, Vec3.splat(pad * 0.5)),
+            max: Vec3.add(sdf_a.bounds.max, Vec3.splat(pad * 0.5)),
+        },
+        .Intersection => Aabb {
+            min: Vec3.sub(Vec3.max(sdf_a.bounds.min, sdf_b.bounds.min), Vec3.splat(pad)),
+            max: Vec3.add(Vec3.min(sdf_a.bounds.max, sdf_b.bounds.max), Vec3.splat(pad)),
+        },
+    };
+    let sz: Vec3 = Aabb.size(domain);
+    if sz.x <= 1e-12 || sz.y <= 1e-12 || sz.z <= 1e-12 {
+        fail MeshErr { msg: "smooth boolean: empty domain" };
+    }
+    let max_axis: f64 = sz.x.max(sz.y).max(sz.z);
+    let diag: f64 = Vec3.len(sz);
+
+    let h: f64 = if voxel_size > 1e-6 {
+        voxel_size
+    } else if radius > 1e-6 {
+        (radius / 2.5).clamp(max_axis / 72.0, diag / 28.0)
+    } else {
+        diag / 32.0
+    };
+    let h_cap: f64 = if max_axis / h > 96.0 { max_axis / 96.0 } else { h };
+    let nx: u64 = sdf_max_u64((sz.x / h_cap).ceil().to_u64() + 5, 6);
+    let ny: u64 = sdf_max_u64((sz.y / h_cap).ceil().to_u64() + 5, 6);
+    let nz: u64 = sdf_max_u64((sz.z / h_cap).ceil().to_u64() + 5, 6);
+    let center: Vec3 = Aabb.center(domain);
+    let origin: Vec3 = Vec3.new(
+        center.x - 0.5 * (nx - 1).to_f64() * h_cap,
+        center.y - 0.5 * (ny - 1).to_f64() * h_cap,
+        center.z - 0.5 * (nz - 1).to_f64() * h_cap,
+    );
+
+    // 1. Fast exact sign grids via X-scanline parity.
+    let in_a: Vec<bool> = sdf_rasterize_inside_grid(sdf_a.tris, origin, nx, ny, nz, h_cap);
+    let in_b: Vec<bool> = sdf_rasterize_inside_grid(sdf_b.tris, origin, nx, ny, nz, h_cap);
+
+    // 2. Evaluate exact combined SDF on grid points that can affect the zero-isosurface:
+    //    any point adjacent to a sign boundary OR inside the smooth blend overlap band.
+    let k: f64 = radius * 2.0; // so `smin_poly` fillet radius matches intuitive geometric radius `radius`
+    let total: u64 = nx * ny * nz;
+    let phi: Vec<f64> = Vec.with_capacity(total);
+    for i in 0..total {
+        phi.push(0.0);
+    }
+    let inside: Vec<bool> = Vec.with_capacity(total);
+    for i in 0..total {
+        inside.push(false);
+    }
+
+    let blend_box: Aabb = Aabb {
+        min: Vec3.sub(Vec3.max(sdf_a.bounds.min, sdf_b.bounds.min), Vec3.splat(k + 2.0 * h_cap)),
+        max: Vec3.add(Vec3.min(sdf_a.bounds.max, sdf_b.bounds.max), Vec3.splat(k + 2.0 * h_cap)),
+    };
+    let near_a_box: Aabb = Aabb {
+        min: Vec3.sub(sdf_a.bounds.min, Vec3.splat(2.0 * h_cap)),
+        max: Vec3.add(sdf_a.bounds.max, Vec3.splat(2.0 * h_cap)),
+    };
+    let near_b_box: Aabb = Aabb {
+        min: Vec3.sub(sdf_b.bounds.min, Vec3.splat(2.0 * h_cap)),
+        max: Vec3.add(sdf_b.bounds.max, Vec3.splat(2.0 * h_cap)),
+    };
+
+    for z in 1..(nz - 1) {
+        let pz: f64 = origin.z + z.to_f64() * h_cap;
+        for y in 1..(ny - 1) {
+            let py: f64 = origin.y + y.to_f64() * h_cap;
+            // RowDistance state (sculta `RowDistance::new`: x=0, dist=INFINITY).
+            let row_a_x: f64 = 0.0;
+            let row_a_dist: f64 = std.f64.INFINITY;
+            let row_b_x: f64 = 0.0;
+            let row_b_dist: f64 = std.f64.INFINITY;
+            for x in 1..(nx - 1) {
+                let px: f64 = origin.x + x.to_f64() * h_cap;
+                let p: Vec3 = Vec3.new(px, py, pz);
+                let id: u64 = sdf_idx3(x, y, z, ny, nx);
+                let ia: bool = in_a[id];
+                let ib: bool = in_b[id];
+                let in_blend: bool = sdf_aabb_contains(blend_box, p);
+                let near_surf: bool = in_blend
+                    || (sdf_aabb_contains(near_a_box, p) && sdf_has_neighbor_flip(in_a, nx, ny, nz, x, y, z))
+                    || (sdf_aabb_contains(near_b_box, p) && sdf_has_neighbor_flip(in_b, nx, ny, nz, x, y, z));
+                let val: f64 = if near_surf {
+                    let reach_a: f64 = row_a_dist + (p.x - row_a_x);
+                    let da_u: f64 = sdf_unsigned_dist_within(sdf_a, p, reach_a * (1.0 + 1e-9) + 1e-9 * h_cap);
+                    row_a_x = p.x;
+                    row_a_dist = da_u;
+                    let da: f64 = if ia { -da_u } else { da_u };
+                    let reach_b: f64 = row_b_dist + (p.x - row_b_x);
+                    let db_u: f64 = sdf_unsigned_dist_within(sdf_b, p, reach_b * (1.0 + 1e-9) + 1e-9 * h_cap);
+                    row_b_x = p.x;
+                    row_b_dist = db_u;
+                    let db: f64 = if ib { -db_u } else { db_u };
+                    sdf_combine(da, db, op, k)
+                } else {
+                    let raw_in: bool = match op {
+                        .Union => ia || ib,
+                        .Difference => ia && !ib,
+                        .Intersection => ia && ib,
+                    };
+                    if raw_in {
+                        -10.0 * h_cap
+                    } else {
+                        10.0 * h_cap
+                    }
+                };
+                phi[id] = val;
+                inside[id] = val <= 0.0;
+            }
+        }
+    }
+    // Keep outer boundary strictly outside (`phi > 0`, `inside = false`) so B=0 is guaranteed.
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                if x == 0 || y == 0 || z == 0 || x == nx - 1 || y == ny - 1 || z == nz - 1 {
+                    let id: u64 = sdf_idx3(x, y, z, ny, nx);
+                    phi[id] = 10.0 * h_cap;
+                    inside[id] = false;
+                }
+            }
+        }
+    }
+
+    // 3. Monotone Q_3 manifold topology repair (guarantees 0 non-manifold edges & 0 pinch verts).
+    let max_passes: u64 = sdf_max_u64(nx + ny + nz, 64);
+    for pass_i in 0..max_passes {
+        let changed: bool = false;
+        for z in 0..(nz - 1) {
+            let z0_in: bool = z >= 1 && z <= nz - 2;
+            let z1_in: bool = z < nz - 2;
+            for y in 0..(ny - 1) {
+                let y0_in: bool = y >= 1 && y <= ny - 2;
+                let y1_in: bool = y < ny - 2;
+                for x in 0..(nx - 1) {
+                    let mask: u8 = 0u8;
+                    if inside[sdf_idx3(x, y, z, ny, nx)] {
+                        mask = mask | 1u8;
+                    }
+                    if inside[sdf_idx3(x + 1, y, z, ny, nx)] {
+                        mask = mask | 2u8;
+                    }
+                    if inside[sdf_idx3(x, y + 1, z, ny, nx)] {
+                        mask = mask | 4u8;
+                    }
+                    if inside[sdf_idx3(x + 1, y + 1, z, ny, nx)] {
+                        mask = mask | 8u8;
+                    }
+                    if inside[sdf_idx3(x, y, z + 1, ny, nx)] {
+                        mask = mask | 16u8;
+                    }
+                    if inside[sdf_idx3(x + 1, y, z + 1, ny, nx)] {
+                        mask = mask | 32u8;
+                    }
+                    if inside[sdf_idx3(x, y + 1, z + 1, ny, nx)] {
+                        mask = mask | 64u8;
+                    }
+                    if inside[sdf_idx3(x + 1, y + 1, z + 1, ny, nx)] {
+                        mask = mask | 128u8;
+                    }
+                    if sdf_manifold_ok(mask) {
+                        continue;
+                    }
+                    let x0_in: bool = x >= 1 && x <= nx - 2;
+                    let x1_in: bool = x < nx - 2;
+                    let interior: u8 = 0u8;
+                    if x0_in && y0_in && z0_in {
+                        interior = interior | 1u8;
+                    }
+                    if x1_in && y0_in && z0_in {
+                        interior = interior | 2u8;
+                    }
+                    if x0_in && y1_in && z0_in {
+                        interior = interior | 4u8;
+                    }
+                    if x1_in && y1_in && z0_in {
+                        interior = interior | 8u8;
+                    }
+                    if x0_in && y0_in && z1_in {
+                        interior = interior | 16u8;
+                    }
+                    if x1_in && y0_in && z1_in {
+                        interior = interior | 32u8;
+                    }
+                    if x0_in && y1_in && z1_in {
+                        interior = interior | 64u8;
+                    }
+                    if x1_in && y1_in && z1_in {
+                        interior = interior | 128u8;
+                    }
+                    let avail: u8 = interior & (mask ^ 0xffu8);
+                    let best_add: u8 = avail;
+                    let best_cnt: u64 = std.u8.popcount(avail).to_u64() + 1;
+                    let sub: u8 = avail;
+                    while sub != 0u8 {
+                        let cnt: u64 = std.u8.popcount(sub).to_u64();
+                        if cnt <= best_cnt && sdf_manifold_ok(mask | sub) && (cnt < best_cnt || sub < best_add) {
+                            best_cnt = cnt;
+                            best_add = sub;
+                        }
+                        sub = (sub - 1u8) & avail;
+                    }
+                    if best_add != 0u8 {
+                        if best_add & 1u8 != 0u8 {
+                            inside[sdf_idx3(x, y, z, ny, nx)] = true;
+                        }
+                        if best_add & 2u8 != 0u8 {
+                            inside[sdf_idx3(x + 1, y, z, ny, nx)] = true;
+                        }
+                        if best_add & 4u8 != 0u8 {
+                            inside[sdf_idx3(x, y + 1, z, ny, nx)] = true;
+                        }
+                        if best_add & 8u8 != 0u8 {
+                            inside[sdf_idx3(x + 1, y + 1, z, ny, nx)] = true;
+                        }
+                        if best_add & 16u8 != 0u8 {
+                            inside[sdf_idx3(x, y, z + 1, ny, nx)] = true;
+                        }
+                        if best_add & 32u8 != 0u8 {
+                            inside[sdf_idx3(x + 1, y, z + 1, ny, nx)] = true;
+                        }
+                        if best_add & 64u8 != 0u8 {
+                            inside[sdf_idx3(x, y + 1, z + 1, ny, nx)] = true;
+                        }
+                        if best_add & 128u8 != 0u8 {
+                            inside[sdf_idx3(x + 1, y + 1, z + 1, ny, nx)] = true;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 4. Surface Nets dual vertex placement + Newton projection onto exact smooth SDF f(p)=0!
+    let out: PolyMesh = PolyMesh.new();
+    out.materials = a.materials.clone();
+    let b_mat_offset: u16 = out.materials.len().to_u16();
+    for mi in 0..b.materials.len() {
+        out.materials.push(b.materials[mi].clone());
+    }
+    out.smooth_angle_deg = a.smooth_angle_deg.clone();
+    out.weighted_normals = a.weighted_normals;
+
+    let cell_vert: Vec<u32> = Vec.with_capacity(total);
+    for i in 0..total {
+        cell_vert.push(0xffff_ffff);
+    }
+
+    for z in 0..(nz - 1) {
+        let pz0: f64 = origin.z + z.to_f64() * h_cap;
+        for y in 0..(ny - 1) {
+            let py0: f64 = origin.y + y.to_f64() * h_cap;
+            for x in 0..(nx - 1) {
+                let c_ids: [u64; 8] = [
+                    sdf_idx3(x, y, z, ny, nx),
+                    sdf_idx3(x + 1, y, z, ny, nx),
+                    sdf_idx3(x, y + 1, z, ny, nx),
+                    sdf_idx3(x + 1, y + 1, z, ny, nx),
+                    sdf_idx3(x, y, z + 1, ny, nx),
+                    sdf_idx3(x + 1, y, z + 1, ny, nx),
+                    sdf_idx3(x, y + 1, z + 1, ny, nx),
+                    sdf_idx3(x + 1, y + 1, z + 1, ny, nx),
+                ];
+                let mask: u8 = 0u8;
+                for bit in 0..8 {
+                    if inside[c_ids[bit]] {
+                        mask = mask | (1u8 << bit.to_u8());
+                    }
+                }
+                if mask == 0u8 || mask == 255u8 {
+                    continue;
+                }
+                let px0: f64 = origin.x + x.to_f64() * h_cap;
+                let corners: [Vec3; 8] = [
+                    Vec3.new(px0, py0, pz0),
+                    Vec3.new(px0 + h_cap, py0, pz0),
+                    Vec3.new(px0, py0 + h_cap, pz0),
+                    Vec3.new(px0 + h_cap, py0 + h_cap, pz0),
+                    Vec3.new(px0, py0, pz0 + h_cap),
+                    Vec3.new(px0 + h_cap, py0, pz0 + h_cap),
+                    Vec3.new(px0, py0 + h_cap, pz0 + h_cap),
+                    Vec3.new(px0 + h_cap, py0 + h_cap, pz0 + h_cap),
+                ];
+                let sum: Vec3 = V3_ZERO;
+                let cnt: u64 = 0;
+                for e in SDF_CUBE_EDGES {
+                    let ea: u64 = e[0];
+                    let eb: u64 = e[1];
+                    if ((mask >> ea.to_u8()) & 1u8) != ((mask >> eb.to_u8()) & 1u8) {
+                        let fa: f64 = phi[c_ids[ea]];
+                        let fb: f64 = phi[c_ids[eb]];
+                        let denom: f64 = fa - fb;
+                        let t: f64 = if denom.abs() > 1e-12 { (fa / denom).clamp(0.05, 0.95) } else { 0.5 };
+                        sum = Vec3.add(sum, Vec3.lerp(corners[ea], corners[eb], t));
+                        cnt = cnt + 1;
+                    }
+                }
+                let p: Vec3 = Vec3.scale(sum, 1.0 / cnt.to_f64());
+
+                // 2 Newton-Raphson projection steps onto exact smooth SDF zero-isosurface (clamped to cell).
+                let eps_g: f64 = h_cap * 0.05;
+                let inv_2eps: f64 = 0.5 / eps_g;
+                for newton_i in 0..2 {
+                    let f0: f64 = sdf_eval_exact(sdf_a, sdf_b, op, k, p);
+                    if f0.abs() < h_cap * 1e-4 {
+                        break;
+                    }
+                    let gx: f64 = (sdf_eval_exact(sdf_a, sdf_b, op, k, Vec3.add(p, Vec3.new(eps_g, 0.0, 0.0)))
+                        - sdf_eval_exact(sdf_a, sdf_b, op, k, Vec3.sub(p, Vec3.new(eps_g, 0.0, 0.0))))
+                        * inv_2eps;
+                    let gy: f64 = (sdf_eval_exact(sdf_a, sdf_b, op, k, Vec3.add(p, Vec3.new(0.0, eps_g, 0.0)))
+                        - sdf_eval_exact(sdf_a, sdf_b, op, k, Vec3.sub(p, Vec3.new(0.0, eps_g, 0.0))))
+                        * inv_2eps;
+                    let gz: f64 = (sdf_eval_exact(sdf_a, sdf_b, op, k, Vec3.add(p, Vec3.new(0.0, 0.0, eps_g)))
+                        - sdf_eval_exact(sdf_a, sdf_b, op, k, Vec3.sub(p, Vec3.new(0.0, 0.0, eps_g))))
+                        * inv_2eps;
+                    let g: Vec3 = Vec3.new(gx, gy, gz);
+                    let g2: f64 = Vec3.len_sq(g);
+                    if g2 < 1e-12 {
+                        break;
+                    }
+                    let step: Vec3 = Vec3.scale(g, f0 / g2);
+                    let max_step: f64 = h_cap * 0.45;
+                    let sl: f64 = Vec3.len(step);
+                    let clamped_step: Vec3 = if sl > max_step { Vec3.scale(step, max_step / sl) } else { step };
+                    let cand: Vec3 = Vec3.sub(p, clamped_step);
+                    p = Vec3.new(
+                        cand.x.clamp(px0 + h_cap * 0.02, px0 + h_cap * 0.98),
+                        cand.y.clamp(py0 + h_cap * 0.02, py0 + h_cap * 0.98),
+                        cand.z.clamp(pz0 + h_cap * 0.02, pz0 + h_cap * 0.98),
+                    );
+                }
+
+                let (vi, ow): (u64, PolyMesh) = PolyMesh.add_vert(out, p);
+                out = ow;
+                cell_vert[c_ids[0]] = vi.to_u32();
+            }
+        }
+    }
+
+    // 5. Emit Surface Nets dual quads across every interior sign-change grid edge.
+    let has_mats: bool = out.materials.len() > 0;
+    let b_has_mats: bool = b.materials.len() > 0;
+
+    for z in 1..(nz - 1) {
+        for y in 1..(ny - 1) {
+            for x in 1..(nx - 1) {
+                let c0: bool = inside[sdf_idx3(x, y, z, ny, nx)];
+                // +X edge
+                if x + 1 < nx - 1 {
+                    let c1: bool = inside[sdf_idx3(x + 1, y, z, ny, nx)];
+                    if c0 != c1 {
+                        let q: [u32; 4] = [
+                            cell_vert[sdf_idx3(x, y - 1, z - 1, ny, nx)],
+                            cell_vert[sdf_idx3(x, y, z - 1, ny, nx)],
+                            cell_vert[sdf_idx3(x, y, z, ny, nx)],
+                            cell_vert[sdf_idx3(x, y - 1, z, ny, nx)],
+                        ];
+                        out = sdf_emit_quad(out, q, !c0, sdf_a, sdf_b, has_mats, b_has_mats, b_mat_offset, op_id);
+                    }
+                }
+                // +Y edge
+                if y + 1 < ny - 1 {
+                    let c1: bool = inside[sdf_idx3(x, y + 1, z, ny, nx)];
+                    if c0 != c1 {
+                        let q: [u32; 4] = [
+                            cell_vert[sdf_idx3(x - 1, y, z - 1, ny, nx)],
+                            cell_vert[sdf_idx3(x - 1, y, z, ny, nx)],
+                            cell_vert[sdf_idx3(x, y, z, ny, nx)],
+                            cell_vert[sdf_idx3(x, y, z - 1, ny, nx)],
+                        ];
+                        out = sdf_emit_quad(out, q, !c0, sdf_a, sdf_b, has_mats, b_has_mats, b_mat_offset, op_id);
+                    }
+                }
+                // +Z edge
+                if z + 1 < nz - 1 {
+                    let c1: bool = inside[sdf_idx3(x, y, z + 1, ny, nx)];
+                    if c0 != c1 {
+                        let q: [u32; 4] = [
+                            cell_vert[sdf_idx3(x - 1, y - 1, z, ny, nx)],
+                            cell_vert[sdf_idx3(x, y - 1, z, ny, nx)],
+                            cell_vert[sdf_idx3(x, y, z, ny, nx)],
+                            cell_vert[sdf_idx3(x - 1, y, z, ny, nx)],
+                        ];
+                        out = sdf_emit_quad(out, q, !c0, sdf_a, sdf_b, has_mats, b_has_mats, b_mat_offset, op_id);
+                    }
+                }
+            }
+        }
+    }
+
+    if out.faces.len() == 0 {
+        fail MeshErr { msg: "smooth boolean produced an empty mesh" };
+    }
+    let inv: MeshInvariants = MeshInvariants.compute(out);
+    if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
+        out = PolyMesh.flip_winding(out);
+    }
+    return out;
+}

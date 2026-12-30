@@ -1,0 +1,134 @@
+/// Stamp: worker@task/t_d5b1e45e/sdf_blend
+/// WP-03 acceptance tests for sdf_blend.blood: ports of sculta
+/// tests/core_modeling_gaps.rs `test_smooth_boolean_union_cut_intersect_and_materials`
+/// and `fuzz_smooth_boolean_always_watertight` (XorShift64 seed 0x5DF0_B1E4_D00D_1234,
+/// 10 seeds). Goldens are sculta's own asserted contract (real sculta runs): the
+/// module's documented `WT=ok NM=0 B=0` guarantee plus its volume/material bounds.
+/// Deviation: sculta's union test compares against `boolean_op` sharp-union volume;
+/// boolean.rs is the parallel sibling's excluded file, so the union lower bound is
+/// derived geometrically instead: smooth union solid ⊇ box (2^3 = 8.0) plus the
+/// cylinder caps sticking out of the box (r=0.6, h=3.6 vs box h=2.0 -> ≈1.8 of
+/// cylinder outside) plus fillet material -> strictly > 8.0. Grid error at the
+/// automatic resolution cannot close a ≈2.8 margin.
+namespace bsculpta
+
+/// sculta test helper `is_wt`: watertight && 0 non-manifold && 0 boundary.
+priv fn sdf_test_is_wt(inv: MeshInvariants) -> bool {
+    return inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+}
+
+/// sculta test material: `Material { name, color, ..Material::default() }` — blood
+/// has no struct-update syntax, so default fields are spelled out (mesh.blood
+/// `Material.default()` values).
+priv fn sdf_test_material(name: str, color: [f32; 4]) -> Material {
+    return Material {
+        name: name.clone(),
+        color: color,
+        metallic: 0.0f32,
+        roughness: 0.55f32,
+        emissive: [0.0f32, 0.0, 0.0],
+        emissive_strength: 1.0f32,
+        transmission: 0.0f32,
+        ior: 1.5f32,
+        double_sided: false,
+        base_color_tex: .None,
+        emissive_tex: .None,
+    };
+}
+
+/// sculta test XorShift64 (state threaded through calls — blood has no lifetimes).
+priv fn sdf_fuzz_next(state: u64) -> u64 {
+    let x: u64 = state;
+    let x1: u64 = x ^ (x << 13);
+    let x2: u64 = x1 ^ (x1 >> 7);
+    let x3: u64 = x2 ^ (x2 << 17);
+    return x3;
+}
+
+/// sculta `f64_range`: `(next >> 11) as f64 / (1u64 << 53) as f64`, then `lo + u*(hi-lo)`.
+/// `1u64 << 53` = 9007199254740992 = 2^53, exact as f64.
+priv fn sdf_fuzz_f64_range(state: u64, lo: f64, hi: f64) -> (u64, f64) {
+    let ns: u64 = sdf_fuzz_next(state);
+    let u: f64 = (ns >> 11).to_f64() / 9007199254740992.0;
+    return (ns, lo + u * (hi - lo));
+}
+
+test "sdf_blend: union/cut/intersect + materials golden (sculta core_modeling_gaps)" {
+    let a0: PolyMesh = make_box(2.0, 2.0, 2.0, 1);
+    let (rid, a1): (u16, PolyMesh) = PolyMesh.add_material(a0, sdf_test_material("red", [0.9f32, 0.2, 0.2, 1.0]));
+    let a: PolyMesh = a1;
+    for fi in 0..a.faces.len() {
+        let f: Face = a.faces[fi].clone();
+        f.mat_id = rid;
+        a.faces[fi] = f;
+    }
+    let b0: PolyMesh = make_cylinder(0.6, 3.6, 24, 2);
+    let (bid, b1): (u16, PolyMesh) = PolyMesh.add_material(b0, sdf_test_material("blue", [0.2f32, 0.4, 0.9, 1.0]));
+    let b: PolyMesh = b1;
+    for fi in 0..b.faces.len() {
+        let f: Face = b.faces[fi].clone();
+        f.mat_id = bid;
+        b.faces[fi] = f;
+    }
+    // Smooth union: watertight + fillet material added (derived bound > 8.0, see header).
+    let smooth_u: PolyMesh = smooth_boolean(a, b, .Union, 0.35, 0.0, 4)?;
+    // Derived: out.materials = a.materials (1: red) ++ b.materials (1: blue) = 2.
+    assert smooth_u.materials.len() >= 2
+    let inv_u: MeshInvariants = MeshInvariants.compute(smooth_u);
+    assert sdf_test_is_wt(inv_u)
+    assert inv_u.signed_volume.abs() > 8.0
+    // Smooth cut: watertight + volume strictly between 1 and 8 (sculta golden).
+    let smooth_c: PolyMesh = smooth_boolean(a, b, .Difference, 0.2, 0.0, 5)?;
+    let inv_c: MeshInvariants = MeshInvariants.compute(smooth_c);
+    assert sdf_test_is_wt(inv_c)
+    assert inv_c.signed_volume.abs() > 1.0 && inv_c.signed_volume.abs() < 8.0
+    // Smooth intersect of offset spheres: watertight + volume > 0.5 (sculta golden).
+    let s1: PolyMesh = make_sphere(1.2, 24, 16, 6);
+    let s2_0: PolyMesh = make_sphere(1.2, 24, 16, 7);
+    let s2: PolyMesh = PolyMesh.translate(mut s2_0, Vec3.new(0.8, 0.0, 0.0));
+    let smooth_i: PolyMesh = smooth_boolean(s1, s2, .Intersection, 0.2, 0.0, 8)?;
+    let inv_i: MeshInvariants = MeshInvariants.compute(smooth_i);
+    assert sdf_test_is_wt(inv_i)
+    assert inv_i.signed_volume.abs() > 0.5
+}
+
+test "sdf_blend: fuzz always watertight (sculta core_modeling_gaps, 10 seeds)" {
+    let st: u64 = 0x5DF0_B1E4_D00D_1234;
+    for seed in 0..10 {
+        let (s1, sx): (u64, f64) = sdf_fuzz_f64_range(st, 1.6, 2.6);
+        let (s2, sy): (u64, f64) = sdf_fuzz_f64_range(s1, 1.6, 2.6);
+        let (s3, szv): (u64, f64) = sdf_fuzz_f64_range(s2, 1.6, 2.6);
+        let a: PolyMesh = make_box(sx, sy, szv, (seed * 3 + 1).to_u32());
+        let (s4, rb): (u64, f64) = if seed % 2 == 0 { sdf_fuzz_f64_range(s3, 0.45, 0.8) } else { sdf_fuzz_f64_range(s3, 0.8, 1.2) };
+        let b0: PolyMesh = if seed % 2 == 0 {
+            make_cylinder(rb, 3.4, 20, (seed * 3 + 2).to_u32())
+        } else {
+            make_sphere(rb, 20, 12, (seed * 3 + 2).to_u32())
+        };
+        let (s5, tx): (u64, f64) = sdf_fuzz_f64_range(s4, -0.35, 0.35);
+        let (s6, ty): (u64, f64) = sdf_fuzz_f64_range(s5, -0.35, 0.35);
+        let (s7, tz): (u64, f64) = sdf_fuzz_f64_range(s6, -0.2, 0.2);
+        let b: PolyMesh = PolyMesh.translate(mut b0, Vec3.new(tx, ty, tz));
+        let op: SmoothBoolOp = match seed % 3 {
+            0 => .Union,
+            1 => .Difference,
+            _ => .Intersection,
+        };
+        let (s8, r): (u64, f64) = sdf_fuzz_f64_range(s7, 0.1, 0.3);
+        let out: PolyMesh = smooth_boolean(a, b, op, r, 0.0, (seed * 3 + 3).to_u32())?;
+        let inv: MeshInvariants = MeshInvariants.compute(out);
+        assert sdf_test_is_wt(inv) && inv.signed_volume.abs() > 0.05
+    }
+}
+
+test "sdf_blend: negative radius / voxel_size / empty mesh fail MeshErr" {
+    let a: PolyMesh = make_box(1.0, 1.0, 1.0, 1);
+    let b: PolyMesh = make_sphere(0.5, 8, 6, 2);
+    let ok1: bool = try { let _m1: PolyMesh = smooth_boolean(a, b, .Union, -1.0, 0.0, 1)?; false } catch { MeshErr { .. } => true };
+    assert ok1
+    let ok2: bool = try { let _m2: PolyMesh = smooth_boolean(a, b, .Union, 0.1, -1.0, 1)?; false } catch { MeshErr { .. } => true };
+    assert ok2
+    let e: PolyMesh = PolyMesh.new();
+    let ok3: bool = try { let _m3: PolyMesh = smooth_boolean(e, b, .Union, 0.1, 0.0, 1)?; false } catch { MeshErr { .. } => true };
+    assert ok3
+}
