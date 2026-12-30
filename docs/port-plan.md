@@ -103,7 +103,7 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
      strings; budget exhaustion = violation, not pass. BH-GEOM-04.
   5. Winding auto-flip when B=0 ∧ vol<0 verified. BH-GEOM-04.
 
-## WP-03 — Geometry kernels: BVH, CDT, boolean, sdf blend, remesh, repair
+## WP-03 — Geometry kernels: BVH, CDT, boolean, sdf blend, remesh, repair — DONE (b392373, 0ad3b5e, 238b864, 2df0647, e98a0a5, 900de24, abd0c3f; recorded debts: tangent micro-seam pipeline, LocalPatch nudge window, SiFrame unit remap, batch disjoint-split opt — all pinned in boolean_tests.blood)
 
 - **Ports**: `bvh4.rs` → `src/geom/bvh4.blood` (SoA f32 nodes, u32 indices, outward rounding,
   SIMD via `std.simd.f32x4`, G-04/G-08), `cdt.rs` → `cdt.blood`, `boolean.rs` →
