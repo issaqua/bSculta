@@ -47,13 +47,43 @@ sha256sum -c archive.sha256   # must print OK
 
 - Host-side (Debian 13, glibc 2.41, AVX2 CPU): archive downloaded, `sha256sum -c`
   OK, extracted, `blood --version` printed the pin above with no network access.
-- Container-side (`make image` + `make run`): NOT yet executed — the build host
-  for this task had no container runtime (no docker daemon, no root, user
-  namespaces blocked). Run on any docker host: `make image && make run`.
-  See the task card comment for the full evidence trail.
+- Container-side (EXECUTED 2026-12-30, estate k3s ns `dev`, daemonless kaniko
+  build — the authoring host has no docker daemon): image built from the
+  scaffold context and pushed to the estate registry as
+  `192.168.1.201:30500/estate/bsculpta-toolchain:0.0.26` ==
+  `@sha256:a0dbc75b63c5cc56c4ebc64fc5c1a7c3598d05c929b8aaeb9924fcff8b1a49f5`
+  (tag `scaffold-5273938` carries the same digest; its label predates the two
+  ownership-fix commits `a2d9ad7`/`957047e` — the digest is the identity).
+  The builder-stage fail-closed verification ran in-container and passed
+  (release SHA256SUMS.txt AND the `BLOOD_SHA256` build arg). The acceptance
+  pod (digest-pinned; `imageID` cross-checked against the push digest) ran
+  the baked smoke test and printed:
+  `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` then
+  `PASS: smoke test emitted 'hello, world'`.
+  This is a builder pre-test per D-064; the independent acceptance stamp is
+  qa-tester's. Full evidence + re-verification recipe: task t_033f4ff0 comment.
 
 ## Deviations
 
+- Runtime ownership is numeric (`chown -R 1000:1000`), not `bsculpta:bsculpta`:
+  kaniko's exec environment on trixie-slim resolves no same-name group for
+  `useradd` — named chown fails even with `--user-group` (measured 2026-12-30
+  via diagnostic build: `useradd_rc=0`, `CHOWN-NAMED-FAILED`,
+  `CHOWN-NUMERIC-OK`). The runtime contract is unchanged: non-root uid 1000.
+- The `--network none` contract maps to a deny-egress NetworkPolicy in the
+  cluster acceptance harness. This estate's k3s carries no NetworkPolicy
+  enforcement agent (no kube-router/cilium/calico in kube-system; measured
+  2026-12-30: a policy-matched pod's egress to 1.1.1.1:53 stayed open, rc=0),
+  so the no-network property is demonstrated behaviourally — the smoke path
+  makes no network calls (local clang compile of the baked fixture; the blood
+  cache fell back to `/tmp/blood-cache-1000`) — not policy-enforced. The
+  netpol manifest ships with the task evidence for re-verification on an
+  enforcing cluster.
+- The blood cache directory falls back to `/tmp/blood-cache-<uid>` because
+  `/home` is not writable by uid 1000 in the built image (graceful upstream
+  fallback, measured in the acceptance run). Cache is ephemeral across pod
+  recreation — fine for a test image; consumers wanting a warm cache should
+  mount one.
 - Base image `debian:trixie-slim` is pinned by tag, not digest (hadolint
   DL3006/DL3007 ignored): a digest pin was attempted on 2026-12-30 but the
   registry manifest fetch returned 401 from this host; tag + trixie suite is

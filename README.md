@@ -66,10 +66,15 @@ docs/               toolchain pin + architecture analysis, gap register, port pl
 
 - Toolchain pin proven host-side (download, `sha256sum -c` OK, extract,
   `blood --version` offline): see [docs/toolchain.md](docs/toolchain.md).
-- `make image` + `make run` inside a container: pending execution on a docker
-  host — the authoring host had no container runtime. Tracked on task
-  t_033f4ff0; k3s daemonless-build route (kaniko/buildah pod -> internal
-  registry) proposed 2026-12-30.
+- Container build + run EXECUTED 2026-12-30 on the estate k3s (daemonless
+  kaniko build — the authoring host has no docker daemon): image
+  `192.168.1.201:30500/estate/bsculpta-toolchain:0.0.26` ==
+  `@sha256:a0dbc75b63c5cc56c4ebc64fc5c1a7c3598d05c929b8aaeb9924fcff8b1a49f5`;
+  acceptance pod (digest-pinned, imageID cross-checked) ran the baked smoke
+  test: `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` then
+  `PASS: smoke test emitted 'hello, world'`. Builder pre-test per D-064;
+  the independent acceptance stamp is qa-tester's. Details + deviations:
+  [docs/toolchain.md](docs/toolchain.md).
 
 ## Upstream
 
