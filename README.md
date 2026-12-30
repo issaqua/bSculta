@@ -37,17 +37,32 @@ SHA256SUMS.txt and the pinned SHA-256 build arg; a mismatch fails the build.
 
 ## Quickstart
 
+Container-internal targets (run inside the pinned blood toolchain image — the
+acceptance path; no host toolchain needed):
+
 ```sh
-make image   # build the toolchain image (pinned blood 0.0.26)
-make run     # compile + run the hello-world smoke fixture inside the image, no network
-make test    # smoke test with this repo mounted (test harness container)
-make shell   # interactive shell with this repo mounted at /work/bsculpta
+make check   # blood check on the package (WP-00 gate)
+make test    # acceptance suite entrypoint (delegates to tests/Makefile;
+             # red-from-birth until ported binaries exist)
+make run     # compile+run the bSculta CLI entry (src/main.blood, from WP-09)
 ```
 
-`make run` is the acceptance path: it compiles and executes `tests/hello.blood`
-(a byte-identical copy of blood's own verified example) inside the container
-and asserts the output. The runtime container has no network access
-(`--network none`).
+Host-side docker entry points (where a docker daemon exists):
+
+```sh
+make image   # build the toolchain image (pinned blood 0.0.26)
+make smoke   # compile + run the hello-world smoke fixture inside the image, no network
+make shell   # interactive shell with the repo mounted at /work/bsculpta
+```
+
+`make smoke` is the toolchain acceptance path: it compiles and executes
+`tests/hello.blood` (a byte-identical copy of blood's own verified example)
+inside the container and asserts the output. The runtime container has no
+network access (`--network none`).
+
+Where no docker daemon exists (estate hosts), the same image runs as a
+digest-pinned cluster pod (`estate/bsculpta-toolchain:0.0.26`,
+`@sha256:a0dbc75b…`); compile/test runs happen there, never on the host.
 
 ## Layout
 
@@ -55,10 +70,13 @@ and asserts the output. The runtime container has no network access
 Dockerfile          multi-stage: builder fetches+verifies the pinned blood archive; runtime is minimal
 .dockerignore       minimal build context
 docker-compose.yml  test harness: toolchain + repo mounted, network_mode none
-Makefile            image / build / run / test / shell / clean
+Makefile            image / smoke / shell (docker host side) + check / test / run (container side)
+workspace.blood     workspace manifest; pins the blood compiler (0.0.26, G-11)
+package.blood       package metadata (name: bsculpta); entry lands with WP-09
+assets/             data assets: sculta_pipe.gbnf byte-copy (BH-LANG-11)
 scripts/            entrypoint.sh (CI-friendly), smoke-test.sh
-src/                ported blood modules land here (port plan pending)
-tests/              hello.blood smoke fixture + provenance; module tests land here
+src/                ported blood modules land here (port plan order)
+tests/              hello.blood smoke fixture + acceptance suite (t_11ce9bbc) + port tests
 docs/               toolchain pin + architecture analysis, gap register, port plan (see Documents)
 ```
 

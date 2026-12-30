@@ -1,0 +1,6 @@
+/// bSculta workspace — single package at the repo root (port plan WP-00).
+/// Compiler pinned per G-11 disposition (pin + snapshot; blood @ c816a99-era analysis).
+Workspace {
+    members: ["."]
+    toolchain: "0.0.26"
+}

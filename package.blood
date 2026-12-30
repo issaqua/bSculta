@@ -1,0 +1,7 @@
+/// bSculta — top-to-bottom rewrite of Sculta in blood (port plan WP-00).
+/// Compiler pin lives in workspace.blood (`toolchain` is root-only).
+/// `entry` lands with the CLI port (WP-09); caps stay open until the surfaces
+/// that need them are ported, then narrow (docs/guide/packages.md).
+Package {
+    name: "bsculpta"
+}
