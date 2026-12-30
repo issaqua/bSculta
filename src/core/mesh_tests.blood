@@ -7,10 +7,10 @@
 namespace bsculpta
 
 // ============================================================================
-// Fixture helpers (mirror sculta primitives::make_box_raw / make_cone_impl)
+// Fixture helpers (mirror sculta primitives::mesh_fx_box_raw / make_cone_impl)
 // ============================================================================
 
-priv fn make_box_raw(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
+priv fn mesh_fx_box_raw(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
     if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
         return PolyMesh.new();
     }
@@ -41,15 +41,15 @@ priv fn make_box_raw(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
     return m20;
 }
 
-priv fn make_box(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
-    let raw: PolyMesh = make_box_raw(sx, sy, sz, op_id);
+priv fn mesh_fx_box(sx: f64, sy: f64, sz: f64, op_id: u32) -> PolyMesh {
+    let raw: PolyMesh = mesh_fx_box_raw(sx, sy, sz, op_id);
     if raw.faces.len() == 0 {
         return raw;
     }
     return PolyMesh.add_certificates(raw, true, true);
 }
 
-priv fn make_cylinder(radius: f64, height: f64, segs_in: u64, op_id: u32) -> PolyMesh {
+priv fn mesh_fx_cylinder(radius: f64, height: f64, segs_in: u64, op_id: u32) -> PolyMesh {
     let max_segs: u64 = 128;
     let segs: u64 = if segs_in < 3 { 3 } else { if segs_in > max_segs { max_segs } else { segs_in } };
     let hz: f64 = height * 0.5;
@@ -284,7 +284,7 @@ test "mesh: quad fast path matches exact Newell across convex/concave/degenerate
 }
 
 test "mesh: cap fan preserves corner order through the last triangle" {
-    let cyl: PolyMesh = make_cylinder(0.5, 1.0, 128, 1)
+    let cyl: PolyMesh = mesh_fx_cylinder(0.5, 1.0, 128, 1)
     assert cyl.faces.len() == 130
     for fi in [128u64, 129] {
         let expected: Vec<[u64; 3]> = Vec.new()
@@ -304,7 +304,7 @@ test "mesh: cap fan preserves corner order through the last triangle" {
 
 test "mesh: convex cap fast path and L-shaped ear fallback" {
     for segs in [16u64, 24, 32] {
-        let cyl: PolyMesh = make_cylinder(1.5, 2.0, segs, 1)
+        let cyl: PolyMesh = mesh_fx_cylinder(1.5, 2.0, segs, 1)
         for fi in 0..cyl.faces.len() {
             let n: u64 = cyl.faces[fi].verts.len()
             let tris: Vec<[u64; 3]> = PolyMesh.triangulate_face_corners(cyl, fi)
@@ -340,7 +340,7 @@ test "mesh: convex cap fast path and L-shaped ear fallback" {
 // ============================================================================
 
 test "mesh: geometry fingerprint determinism and edit sensitivity" {
-    let base: PolyMesh = PolyMesh.triangulated(make_box(2.0, 2.0, 2.0, 1))
+    let base: PolyMesh = PolyMesh.triangulated(mesh_fx_box(2.0, 2.0, 2.0, 1))
     let fp0: Cert128 = PolyMesh.geometry_fingerprint(base.clone())
     assert fp0 == PolyMesh.geometry_fingerprint(base.clone())
 
@@ -349,7 +349,7 @@ test "mesh: geometry fingerprint determinism and edit sensitivity" {
     moved.verts[0] = Vec3.new(v0.x + 1e-12, v0.y, v0.z)
     assert fp0 != PolyMesh.geometry_fingerprint(moved.clone())
 
-    let quad_box: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let quad_box: PolyMesh = mesh_fx_box(2.0, 2.0, 2.0, 1)
     let fp_q: Cert128 = PolyMesh.geometry_fingerprint(quad_box.clone())
     assert fp_q != fp0
 
@@ -382,14 +382,14 @@ test "mesh: geometry fingerprint determinism and edit sensitivity" {
 }
 
 test "mesh: fingerprint face-count lanes, winding swaps and static tag order" {
-    let m6: PolyMesh = make_box(2.0, 3.0, 4.0, 1)
+    let m6: PolyMesh = mesh_fx_box(2.0, 3.0, 4.0, 1)
     let fp6: Cert128 = PolyMesh.geometry_fingerprint(m6.clone())
     let m5: PolyMesh = m6.clone()
     m5.faces.truncate(m5.faces.len() - 1)
     let fp5: Cert128 = PolyMesh.geometry_fingerprint(m5.clone())
     assert fp6 != fp5
 
-    let m2: PolyMesh = make_box(2.0, 3.0, 4.0, 1)
+    let m2: PolyMesh = mesh_fx_box(2.0, 3.0, 4.0, 1)
     let f5: Face = m2.faces[5].clone()
     let wv: Vec<u64> = f5.verts.clone()
     f5.verts = [wv[0], wv[2], wv[1], wv[3]]
@@ -441,7 +441,7 @@ test "mesh: certificates record, query and clear" {
 }
 
 test "mesh: translate certificate retention and extreme-shift dropping" {
-    let b: PolyMesh = make_box(2.0, 3.0, 1.0, 2)
+    let b: PolyMesh = mesh_fx_box(2.0, 3.0, 1.0, 2)
     assert PolyMesh.self_intersection_certified(b.clone())
     assert PolyMesh.manifold_certified(b.clone())
     b = PolyMesh.translate(mut b, V3_ZERO)
@@ -457,7 +457,7 @@ test "mesh: translate certificate retention and extreme-shift dropping" {
 // ============================================================================
 
 test "mesh: ensure_outward_winding on inverted boxes and shared tags" {
-    let inverted: PolyMesh = make_box(2.0, 3.0, 4.0, 1)
+    let inverted: PolyMesh = mesh_fx_box(2.0, 3.0, 4.0, 1)
     for i in 0..inverted.faces.len() {
         let f: Face = inverted.faces[i].clone()
         f.verts.reverse()
@@ -468,7 +468,7 @@ test "mesh: ensure_outward_winding on inverted boxes and shared tags" {
     assert flipped
     assert (PolyMesh.signed_volume(m1.clone()) - 24.0).abs() < 1e-9
 
-    let warped: PolyMesh = make_box(2.0, 2.0, 0.05, 1)
+    let warped: PolyMesh = mesh_fx_box(2.0, 2.0, 0.05, 1)
     let w4: Vec3 = warped.verts[4]
     warped.verts[4] = Vec3.new(w4.x, w4.y, w4.z + 0.25)
     let w6: Vec3 = warped.verts[6]
@@ -695,7 +695,7 @@ test "mesh: weld_and_clean corner attributes, metadata, n3 fast path and empty i
 // ============================================================================
 
 test "mesh: corner normals unit length on box, cylinder and triangulated cylinder" {
-    let bx: PolyMesh = make_box(2.0, 3.0, 4.0, 2)
+    let bx: PolyMesh = mesh_fx_box(2.0, 3.0, 4.0, 2)
     bx.smooth_angle_deg = .Some(30.0)
     bx.weighted_normals = true
     let (bns, boffs): (Vec<Vec3>, Vec<u64>) = PolyMesh.compute_corner_normals_flat(bx.clone())
@@ -704,7 +704,7 @@ test "mesh: corner normals unit length on box, cylinder and triangulated cylinde
         assert (n.len() - 1.0).abs() < 1e-12
     }
 
-    let cyl: PolyMesh = make_cylinder(1.0, 2.0, 24, 3)
+    let cyl: PolyMesh = mesh_fx_cylinder(1.0, 2.0, 24, 3)
     cyl.smooth_angle_deg = .Some(45.0)
     cyl.weighted_normals = false
     let (cns, coffs): (Vec<Vec3>, Vec<u64>) = PolyMesh.compute_corner_normals_flat(cyl.clone())
@@ -738,7 +738,7 @@ test "mesh: tag interning, static ids and histogram counts" {
     let custom: Tag = Tag.from("custom_flange_tag")
     assert Tag.as_str(custom) == "custom_flange_tag"
 
-    let cyl: PolyMesh = make_cylinder(2.0, 5.0, 32, 1)
+    let cyl: PolyMesh = mesh_fx_cylinder(2.0, 5.0, 32, 1)
     let hist: Vec<(str, u64)> = PolyMesh.tag_histogram(cyl.clone())
     assert hist_get(hist.clone(), "side") == .Some(32)
     assert hist_get(hist.clone(), "top") == .Some(1)
@@ -750,7 +750,7 @@ test "mesh: tag interning, static ids and histogram counts" {
 }
 
 test "mesh: tag histogram matches naive count with 40 extra tags" {
-    let m: PolyMesh = make_box(1.0, 1.0, 1.0, 2)
+    let m: PolyMesh = mesh_fx_box(1.0, 1.0, 1.0, 2)
     let f0: Face = m.faces[0].clone()
     for i in 0..40 {
         f0.tags.push(Tag.from("extra_$i"))
@@ -783,7 +783,7 @@ test "mesh: tag histogram matches naive count with 40 extra tags" {
 // ============================================================================
 
 test "mesh: PolyMesh JSON round trip preserves encoded fields" {
-    let m: PolyMesh = make_box(2.0, 3.0, 4.0, 1)
+    let m: PolyMesh = mesh_fx_box(2.0, 3.0, 4.0, 1)
     let (mid, m2): (u16, PolyMesh) = PolyMesh.add_material(m.clone(), Material { name: "mat_a", color: [0.2, 0.4, 0.6, 0.8], metallic: 0.3, roughness: 0.7, emissive: [0.1, 0.3, 0.5], emissive_strength: 2.0, transmission: 0.6, ior: 1.4, double_sided: true, base_color_tex: .None, emissive_tex: .None })
     m = m2
     let f0: Face = m.faces[0].clone()
@@ -846,7 +846,7 @@ test "mesh: PolyMesh JSON round trip preserves encoded fields" {
 // ============================================================================
 
 test "mesh: surface report clean on closed box, boundary on open quad" {
-    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let box: PolyMesh = mesh_fx_box(2.0, 2.0, 2.0, 1)
     let adj: EdgeAdjacency = PolyMesh.build_adjacency(box.clone())
     let (rep, err): (SurfaceReport, Option<str>) = EdgeAdjacency.surface_report(adj)
     assert err is .None
@@ -896,7 +896,7 @@ test "mesh: add_intent normalizes, dedups, sorts and rejects unknown" {
 // ============================================================================
 
 test "mesh: DirectedFaceIndex take finds same loop, not reversed, and consumes" {
-    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let box: PolyMesh = mesh_fx_box(2.0, 2.0, 2.0, 1)
     let loops: Vec<Vec<u64>> = Vec.new()
     for f in box.faces {
         loops.push(f.verts.clone())
@@ -922,9 +922,9 @@ test "mesh: DirectedFaceIndex take finds same loop, not reversed, and consumes" 
 // ============================================================================
 
 test "mesh: append_mesh disjoint union remaps materials, lineages and surfaces" {
-    let a_raw: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let a_raw: PolyMesh = mesh_fx_box(2.0, 2.0, 2.0, 1)
     let (_, a): (u16, PolyMesh) = PolyMesh.add_material(a_raw.clone(), Material.default())
-    let b_raw: PolyMesh = make_box(1.0, 1.0, 1.0, 7)
+    let b_raw: PolyMesh = mesh_fx_box(1.0, 1.0, 1.0, 7)
     let (_, b): (u16, PolyMesh) = PolyMesh.add_material(b_raw.clone(), Material.default())
     let merged: PolyMesh = PolyMesh.append_mesh(mut a, b)
     assert merged.faces.len() == 12
@@ -950,7 +950,7 @@ test "mesh: append_mesh disjoint union remaps materials, lineages and surfaces" 
 // ============================================================================
 
 test "mesh: planar_triangle_joins finds disjoint angle-limited joins" {
-    let m: PolyMesh = PolyMesh.triangulated(make_box(2.0, 2.0, 2.0, 1))
+    let m: PolyMesh = PolyMesh.triangulated(mesh_fx_box(2.0, 2.0, 2.0, 1))
     let faces: Vec<u64> = Vec.new()
     for i in 0..m.faces.len() {
         faces.push(i)

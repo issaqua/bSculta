@@ -1,0 +1,464 @@
+/// WP-04 (first half) acceptance: golden V/F counts, watertightness (via
+/// MeshInvariants.compute), tag histograms and fingerprint determinism for
+/// every ported sculta-core `primitives.rs` generator at default parameters.
+/// Goldens derived by mirroring sculta's generator arithmetic (segment
+/// counts, cap fans, ring counts) in Python and cross-checked against the
+/// ported mesh output structure.
+/// Stamp: worker@task/t_d5b1e45e/primitives
+namespace bsculpta
+
+// ============================================================================
+// Sizing helpers
+// ============================================================================
+
+test "primitives: segs_for_chord_tol golden table" {
+    assert segs_for_chord_tol(1.0, 0.1, 8, 128) == (8, false)
+    assert segs_for_chord_tol(1.0, 0.001, 8, 128) == (71, false)
+    assert segs_for_chord_tol(2.0, 5.0, 8, 128) == (8, false)
+    assert segs_for_chord_tol(1.0, 0.0, 8, 128) == (8, false)
+    assert segs_for_chord_tol(1.0, 0.1, 2, 128) == (7, false)
+    assert segs_for_chord_tol(0.5, 0.05, 1000, 128) == (128, false)
+    assert segs_for_chord_tol(1.0, 1e-16, 8, 128) == (128, true)
+}
+
+test "primitives: thread_ring_count and icosphere_face_count tables" {
+    assert thread_ring_count(1.0) == 8
+    assert thread_ring_count(0.5) == 8
+    assert thread_ring_count(100.0) == 800
+    assert thread_ring_count(300.0) == 2048
+    assert icosphere_face_count(0) == 20
+    assert icosphere_face_count(1) == 80
+    assert icosphere_face_count(2) == 320
+    assert icosphere_face_count(3) == 1280
+    assert icosphere_face_count(4) == 5120
+    assert icosphere_face_count(5) == 20480
+}
+
+test "primitives: LoftInterp parse variants" {
+    let li: LoftInterp = LoftInterp.parse("linear")?
+    assert li == LoftInterp.Linear
+    let lp: LoftInterp = LoftInterp.parse("PCHIP")?
+    assert lp == LoftInterp.Pchip
+    let ls: LoftInterp = LoftInterp.parse("spline")?
+    assert ls == LoftInterp.Spline
+}
+
+// ============================================================================
+// Box / cylinder / cone family
+// ============================================================================
+
+test "primitives: box golden V=8 F=6 watertight tagged" {
+    let m: PolyMesh = make_box(1.0, 1.0, 1.0, 1)
+    assert m.verts.len() == 8
+    assert m.faces.len() == 6
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("back", 1), ("bottom", 1), ("front", 1), ("left", 1), ("right", 1), ("top", 1)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: cylinder golden V=64 F=34 watertight tagged" {
+    let m: PolyMesh = make_cylinder(1.0, 2.0, 32, 1)
+    assert m.verts.len() == 64
+    assert m.faces.len() == 34
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("bottom", 1), ("side", 32), ("top", 1)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: cone apex golden V=33 F=33 watertight tagged" {
+    let m: PolyMesh = make_cone(1.0, 0.0, 2.0, 32, 1)
+    assert m.verts.len() == 33
+    assert m.faces.len() == 33
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("bottom", 1), ("side", 32)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+// ============================================================================
+// Sphere / icosphere / torus / pipe
+// ============================================================================
+
+test "primitives: sphere golden V=482 F=512 watertight" {
+    let m: PolyMesh = make_sphere(1.0, 32, 16, 1)
+    assert m.verts.len() == 482
+    assert m.faces.len() == 512
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("surface", 512)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: icosphere subdiv2 golden V=162 F=320 watertight" {
+    let m: PolyMesh = make_icosphere(1.0, 2, 1)
+    assert m.verts.len() == 162
+    assert m.faces.len() == 320
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("surface", 320)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: torus golden V=288 F=288 watertight" {
+    let m: PolyMesh = make_torus(2.0, 0.5, 24, 12, 1)
+    assert m.verts.len() == 288
+    assert m.faces.len() == 288
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("surface", 288)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: pipe golden V=96 F=96 watertight tagged" {
+    let m: PolyMesh = make_pipe(2.0, 1.0, 3.0, 24, 1)?
+    assert m.verts.len() == 96
+    assert m.faces.len() == 96
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("bore", 24), ("bottom", 24), ("side", 24), ("top", 24)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+// ============================================================================
+// Revolve / extrude / loft
+// ============================================================================
+
+test "primitives: revolve golden V=66 F=96 watertight tagged" {
+    let m: PolyMesh = make_revolve([(1.0, 0.0), (1.0, 1.0)], 32, 1)?
+    assert m.verts.len() == 66
+    assert m.faces.len() == 96
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("cap", 64), ("profile", 32)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: extrude_2d golden V=8 F=6 watertight tagged" {
+    let m: PolyMesh = make_extrude_2d([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)], 0.0, 2.0, 1)?
+    assert m.verts.len() == 8
+    assert m.faces.len() == 6
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("bottom", 1), ("side", 4), ("top", 1)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: extrude_2d_with_holes watertight V=24 hole-tagged" {
+    let hole: Vec<(f64, f64)> = Vec.new()
+    for i in 0..8 {
+        let a: f64 = (2.0 * std.f64.PI * i.to_f64()) / 8.0
+        let (s, c): (f64, f64) = a.sin_cos()
+        hole.push((0.5 + 0.2 * c, 0.5 + 0.2 * s))
+    }
+    let m: PolyMesh = make_extrude_2d_with_holes([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)], [hole], 0.0, 2.0, 1)?
+    assert m.verts.len() == 24
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let hist: Vec<(str, u64)> = PolyMesh.tag_histogram(m)
+    // Cap triangle counts depend on ear-clip bridge handling; pin the loop walls.
+    assert hist[1] == ("hole", 8)
+    assert hist[2] == ("side", 4)
+}
+
+test "primitives: loft golden V=8 F=6 watertight tagged" {
+    let sq: Vec<(f64, f64)> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    let m: PolyMesh = make_loft([(0.0, sq.clone()), (2.0, sq)], 4, 1)?
+    assert m.verts.len() == 8
+    assert m.faces.len() == 6
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("bottom", 1), ("loft", 4), ("top", 1)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: loft_ext thickness golden V=16 F=16 watertight tagged" {
+    let sq: Vec<(f64, f64)> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    let m: PolyMesh = make_loft_ext([(0.0, sq.clone()), (2.0, sq)], 4, 0.2, true, 1)?
+    assert m.verts.len() == 16
+    assert m.faces.len() == 16
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("bottom", 4), ("inner", 4), ("loft", 4), ("top", 4)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: loft_interp pchip steps=2 golden V=12 F=10 watertight" {
+    let sq: Vec<(f64, f64)> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    let m: PolyMesh = make_loft_interp([(0.0, sq.clone()), (2.0, sq)], 4, 0.0, true, LoftInterp.Pchip, 2, 1)?
+    assert m.verts.len() == 12
+    assert m.faces.len() == 10
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+}
+
+// ============================================================================
+// Sheet family
+// ============================================================================
+
+test "primitives: sheet golden V=18 F=16 watertight tagged" {
+    let grid: Vec<Vec<Vec3>> = Vec.new()
+    for r in 0..3 {
+        let row: Vec<Vec3> = Vec.new()
+        for c in 0..3 {
+            row.push(Vec3.new(c.to_f64(), r.to_f64(), 0.0))
+        }
+        grid.push(row)
+    }
+    let m: PolyMesh = make_sheet(grid, 0.2, false, 1)?
+    assert m.verts.len() == 18
+    assert m.faces.len() == 16
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("back", 4), ("front", 4), ("rim", 8)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: sheet_open golden V=9 F=4 not watertight" {
+    let grid: Vec<Vec<Vec3>> = Vec.new()
+    for r in 0..3 {
+        let row: Vec<Vec3> = Vec.new()
+        for c in 0..3 {
+            row.push(Vec3.new(c.to_f64(), r.to_f64(), 0.0))
+        }
+        grid.push(row)
+    }
+    let m: PolyMesh = make_sheet_open(grid, false, 1)?
+    assert m.verts.len() == 9
+    assert m.faces.len() == 4
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert !inv.watertight
+}
+
+// ============================================================================
+// Thread / worm / sweep
+// ============================================================================
+
+test "primitives: thread golden V=216 F=194 watertight tagged" {
+    let m: PolyMesh = make_thread(1.0, 2.0, 1.0, 1.0, 24, 1)?
+    assert m.verts.len() == 216
+    assert m.faces.len() == 194
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("bottom", 1), ("thread", 192), ("top", 1)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: worm golden V=648 F=626 watertight" {
+    let m: PolyMesh = make_worm(1.0, 1, 10.0, 0.0, 1)?
+    assert m.verts.len() == 648
+    assert m.faces.len() == 626
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+}
+
+test "primitives: sweep golden V=12 F=10 watertight tagged" {
+    let prof: Vec<(f64, f64)> = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    let path: Vec<Vec3> = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(2.0, 0.0, 0.0)]
+    let m: PolyMesh = make_sweep(prof, path, false, 1)?
+    assert m.verts.len() == 12
+    assert m.faces.len() == 10
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("cap_end", 1), ("cap_start", 1), ("sweep", 8)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+// ============================================================================
+// text3d / gears
+// ============================================================================
+
+test "primitives: text3d 'A' golden V=96 F=72 watertight tagged" {
+    let m: PolyMesh = make_text_3d("A", 1.0, 0.2, 1)?
+    assert m.verts.len() == 96
+    assert m.faces.len() == 72
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [
+        ("back", 12),
+        ("bottom", 12),
+        ("front", 12),
+        ("left", 12),
+        ("right", 12),
+        ("text", 72),
+        ("top", 12),
+    ]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: gear12 golden V=288 F=146 watertight tagged" {
+    let m: PolyMesh = make_gear(12, 1.0, 2.0, 20.0, 0.0, 1)?
+    assert m.verts.len() == 288
+    assert m.faces.len() == 146
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("bottom", 1), ("side", 144), ("top", 1)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: gear_helical 30deg golden V=720 watertight" {
+    let m: PolyMesh = make_gear_helical(12, 1.0, 2.0, 20.0, 0.0, 30.0, .None, 1)?
+    assert m.verts.len() == 720
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let hist: Vec<(str, u64)> = PolyMesh.tag_histogram(m)
+    let exp: Vec<(str, u64)> = [("bottom", 142), ("side", 1152), ("top", 142)]
+    assert hist == exp
+}
+
+test "primitives: gear_internal golden V=208 watertight tagged" {
+    let m: PolyMesh = make_gear_internal(12, 1.0, 2.0, 20.0, 0.5, 1)?
+    assert m.verts.len() == 208
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let hist: Vec<(str, u64)> = PolyMesh.tag_histogram(m)
+    assert hist[1] == ("hole", 72)
+    assert hist[2] == ("side", 32)
+}
+
+test "primitives: bevel_gear golden V=288 F=146 watertight" {
+    let m: PolyMesh = make_bevel_gear(12, 1.0, 30.0, 2.0, 20.0, 0.0, 1)?
+    assert m.verts.len() == 288
+    assert m.faces.len() == 146
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+}
+
+// ============================================================================
+// Ellipsoid / capsule / facets / nurbs / heightfield
+// ============================================================================
+
+test "primitives: ellipsoid golden V=482 F=512 watertight" {
+    let m: PolyMesh = make_ellipsoid(1.0, 2.0, 3.0, 32, 16, 1)?
+    assert m.verts.len() == 482
+    assert m.faces.len() == 512
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+}
+
+test "primitives: capsule golden V=514 F=544 watertight tagged" {
+    let m: PolyMesh = make_capsule(1.0, 2.0, 32, 122, 1)?
+    assert m.verts.len() == 514
+    assert m.faces.len() == 544
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("cap", 64), ("profile", 480)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: facets thin cube golden V=8 F=6 watertight" {
+    let pts: Vec<Vec3> = [
+        Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(1.0, 1.0, 0.0), Vec3.new(0.0, 1.0, 0.0),
+        Vec3.new(0.0, 0.0, 1.0), Vec3.new(1.0, 0.0, 1.0), Vec3.new(1.0, 1.0, 1.0), Vec3.new(0.0, 1.0, 1.0),
+    ]
+    let faces: Vec<Vec<u64>> = [
+        [0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7],
+    ]
+    let m: PolyMesh = make_facets(pts, faces, .None, 0.0, .None, 1)?
+    assert m.verts.len() == 8
+    assert m.faces.len() == 6
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    assert PolyMesh.tag_histogram(m).len() == 0
+}
+
+test "primitives: facets thick golden V=16 F=12 watertight outer/inner" {
+    let pts: Vec<Vec3> = [
+        Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(1.0, 1.0, 0.0), Vec3.new(0.0, 1.0, 0.0),
+        Vec3.new(0.0, 0.0, 1.0), Vec3.new(1.0, 0.0, 1.0), Vec3.new(1.0, 1.0, 1.0), Vec3.new(0.0, 1.0, 1.0),
+    ]
+    let faces: Vec<Vec<u64>> = [
+        [0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7],
+    ]
+    let m: PolyMesh = make_facets(pts, faces, .Some(0.2), 0.0, .None, 1)?
+    assert m.verts.len() == 16
+    assert m.faces.len() == 12
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("inner", 6), ("outer", 6)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: nurbs planar 3x3 golden V=18 F=16 watertight" {
+    let ctrl: Vec<Vec<Vec3>> = Vec.new()
+    for r in 0..3 {
+        let row: Vec<Vec3> = Vec.new()
+        for c in 0..3 {
+            row.push(Vec3.new(c.to_f64(), r.to_f64(), 0.0))
+        }
+        ctrl.push(row)
+    }
+    let m: PolyMesh = make_nurbs_surface(ctrl, .None, 2, 2, 10.0, 0.2, false, 1)?
+    assert m.verts.len() == 18
+    assert m.faces.len() == 16
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+}
+
+test "primitives: esri parse + heightfield golden V=8 F=8 watertight" {
+    let text: str = "ncols 2\nnrows 2\ncellsize 0.5\n0 1\n2 3\n"
+    let (rows, cs): (Vec<Vec<f64>>, f64) = parse_esri_ascii_grid(text)?
+    assert rows.len() == 2
+    assert rows[0].len() == 2
+    assert rows[0][0] == 0.0
+    assert rows[1][1] == 3.0
+    assert cs == 0.5
+    let m: PolyMesh = make_heightfield_from_grid(rows, cs, cs, -1.0, 1.0, 1)?
+    assert m.verts.len() == 8
+    assert m.faces.len() == 8
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("back", 1), ("bottom", 2), ("front", 1), ("left", 1), ("right", 1), ("top", 2)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+// ============================================================================
+// Determinism: repeated runs byte-identical fingerprints
+// ============================================================================
+
+test "primitives: fingerprint determinism across repeated generator runs" {
+    let b1: PolyMesh = make_box(1.0, 2.0, 3.0, 9)
+    let b2: PolyMesh = make_box(1.0, 2.0, 3.0, 9)
+    assert PolyMesh.geometry_fingerprint(b1) == PolyMesh.geometry_fingerprint(b2)
+
+    let s1: PolyMesh = make_sphere(1.5, 24, 12, 9)
+    let s2: PolyMesh = make_sphere(1.5, 24, 12, 9)
+    assert PolyMesh.geometry_fingerprint(s1) == PolyMesh.geometry_fingerprint(s2)
+
+    let g1: PolyMesh = make_gear(12, 1.0, 2.0, 20.0, 0.0, 9)?
+    let g2: PolyMesh = make_gear(12, 1.0, 2.0, 20.0, 0.0, 9)?
+    assert PolyMesh.geometry_fingerprint(g1) == PolyMesh.geometry_fingerprint(g2)
+
+    let t1: PolyMesh = make_thread(1.0, 2.0, 1.0, 1.0, 24, 9)?
+    let t2: PolyMesh = make_thread(1.0, 2.0, 1.0, 1.0, 24, 9)?
+    assert PolyMesh.geometry_fingerprint(t1) == PolyMesh.geometry_fingerprint(t2)
+
+    let c1: PolyMesh = make_capsule(1.0, 2.0, 32, 122, 9)?
+    let c2: PolyMesh = make_capsule(1.0, 2.0, 32, 122, 9)?
+    assert PolyMesh.geometry_fingerprint(c1) == PolyMesh.geometry_fingerprint(c2)
+
+    let r1: PolyMesh = make_revolve([(1.0, 0.0), (1.0, 1.0)], 32, 9)?
+    let r2: PolyMesh = make_revolve([(1.0, 0.0), (1.0, 1.0)], 32, 9)?
+    assert PolyMesh.geometry_fingerprint(r1) == PolyMesh.geometry_fingerprint(r2)
+}
+test "primitives: tube golden V=24 F=18 watertight tagged" {
+    let pts: Vec<Vec3> = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(4.0, 0.0, 0.0), Vec3.new(4.0, 4.0, 0.0)]
+    let m: PolyMesh = make_tube(pts, 1.0, 8, false, 1)?
+    assert m.verts.len() == 24
+    assert m.faces.len() == 18
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("cap_end", 1), ("cap_start", 1), ("tube", 16)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
+
+test "primitives: arc_tube golden V=72 F=66 watertight tagged" {
+    let m: PolyMesh = make_arc_tube(Vec3.new(0.0, 0.0, 0.0), 4.0, 4.0, 0.0, 90.0, 1.0, 8, 8, 1)?
+    assert m.verts.len() == 72
+    assert m.faces.len() == 66
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight
+    let exp: Vec<(str, u64)> = [("cap_end", 1), ("cap_start", 1), ("tube", 64)]
+    assert PolyMesh.tag_histogram(m) == exp
+}
