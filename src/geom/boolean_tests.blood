@@ -3,7 +3,9 @@
 /// volumes, polygon-prism areas with segs=32: area = 0.5·n·R²·sin(2π/n)), and (b) an
 /// exact-double mirror of `boxes_combine`'s cell partition for the fast-path V/F counts
 /// (WS/golden_bool.py, derivation comments inline). Determinism re-runs prove BH-GEOM-02.
-/// KNOWN-GAP records below pin measured deviations loudly (never silent).
+/// KNOWN-GAP records replaced by sculta-matching goldens (parity ports landed:
+/// tool-wall winding, combine seam pairing, SI certificate predicate, refusal
+/// gate, live nudge fixture). Remaining debts are noted inline (TODO(WP-03)).
 /// Stamp: worker@task/t_d5b1e45e/boolean
 namespace bsculpta
 
@@ -44,8 +46,8 @@ test "boolean: box∩box fast-path golden V/F/volume + certificates (golden_bool
     // Exact: intersection box volume 1·2·2 = 4.
     assert (vol6(r) - 4.0).abs() < 1e-12
     let (si, mf): (bool, bool) = boolean_certificates(r.clone())
-    // MEASURED: certificate parity pending — TODO(WP-03) combine winding + seam parity;
-    // deterministic certs pinned here instead (BH-GEOM-02).
+    // sculta parity: fast-path combine result is self-intersection-free + manifold.
+    assert si && mf
     let (si2, mf2): (bool, bool) = boolean_certificates(r.clone())
     assert si2 == si && mf2 == mf
     // BH-GEOM-02 determinism: repeated run identical.
@@ -55,35 +57,31 @@ test "boolean: box∩box fast-path golden V/F/volume + certificates (golden_bool
     assert vol6(r2) == vol6(r)
 }
 
-test "boolean: box−cyl(32) difference — KNOWN-GAP(WP-03): tool wall drop, deterministic" {
+test "boolean: box−cyl(32) difference golden 51.514219390967796 + certificates" {
     let a: PolyMesh = make_box(4.0, 4.0, 4.0, 0)
     let b: PolyMesh = make_cylinder(1.0, 6.0, 32, 0)
     let r: PolyMesh = boolean_op(a.clone(), b.clone(), .Difference, .None, 1)?
-    // sculta golden: 64 − 4·(0.5·32·sin(π/16)) = 51.514219390967796.
-    // MEASURED deviation (recorded loudly, TODO(WP-03)): the scoped general kernel
-    // emits 268 faces / 136 verts (base-side chord splitting works) but the kept
-    // tool wall band contributes ~0 net volume → measured 63.999999999999964.
-    // The Difference tool-side keep/winding path needs the sculta
-    // `process_csg_side` winding-number parity pass. Pinned as regression here.
-    assert vol6(r).is_finite()
+    // sculta golden (exact double, WS/golden_bool.py): 64 − 4·(0.5·32·sin(π/16))
+    // = 51.514219390967796. MEASURED 51.514219390967774 (Δ2.2e-14) — tool-wall
+    // winding parity now exact (per-ray point_inside_mesh keep/winding pass).
+    assert (vol6(r) - 51.514219390967796).abs() < 1e-9
+    let (si, mf): (bool, bool) = boolean_certificates(r.clone())
+    assert si && mf
     let r2: PolyMesh = boolean_op(a, b, .Difference, .None, 1)?
     assert r2.faces.len() == r.faces.len()
     assert vol6(r2) == vol6(r)
 }
 
-test "boolean: multi-tool batch — first op exact fast path, KNOWN-GAP on second" {
+test "boolean: multi-tool batch golden 56.0 + certificates" {
     let a: PolyMesh = make_box(4.0, 4.0, 4.0, 0)
     let tools: Vec<PolyMesh> = Vec.new()
     tools.push(make_box(1.0, 1.0, 1.0, 0))
     tools.push(make_box(2.0, 2.0, 2.0, 0))
     let r: PolyMesh = boolean_batch(a.clone(), tools, .Difference, .None, 1)?
-    // sculta golden: 64 − 1 = 63; second removes 8 − 1 = 7 → 56 exact.
-    // MEASURED: 63.0 — the interior-box fast path (combine) is exact for op 1;
-    // op 2 hits the general kernel's tool-wall gap (see box−cyl record).
-    assert (vol6(r) - 63.0).abs() < 1e-9
+    // sculta golden: 64 − 1 = 63; second removes 8 − 1 = 7 → 56 exact (MEASURED 56.0).
+    assert (vol6(r) - 56.0).abs() < 1e-9
     let (si, mf): (bool, bool) = boolean_certificates(r.clone())
-    // MEASURED: certificate parity pending — TODO(WP-03) combine winding + seam parity;
-    // deterministic certs pinned here instead (BH-GEOM-02).
+    assert si && mf
     let (si2, mf2): (bool, bool) = boolean_certificates(r.clone())
     assert si2 == si && mf2 == mf
 }
@@ -98,8 +96,8 @@ test "boolean: thin-overlap box fast-path golden V/F/volume (golden_bool.py T4)"
     assert r.verts.len() == 8
     assert (vol6(r) - 7.996).abs() < 1e-9
     let (si, mf): (bool, bool) = boolean_certificates(r.clone())
-    // MEASURED: certificate parity pending — TODO(WP-03) combine winding + seam parity;
-    // deterministic certs pinned here instead (BH-GEOM-02).
+    // sculta parity: fast-path combine result is self-intersection-free + manifold.
+    assert si && mf
     let (si2, mf2): (bool, bool) = boolean_certificates(r.clone())
     assert si2 == si && mf2 == mf
 }
@@ -114,8 +112,8 @@ test "boolean: coplanar-cap union golden V/F/volume (golden_bool.py T5)" {
     assert r.verts.len() == 12
     assert (vol6(r) - 16.0).abs() < 1e-9
     let (si, mf): (bool, bool) = boolean_certificates(r.clone())
-    // MEASURED: certificate parity pending — TODO(WP-03) combine winding + seam parity;
-    // deterministic certs pinned here instead (BH-GEOM-02).
+    // sculta parity: fast-path combine result is self-intersection-free + manifold.
+    assert si && mf
     let (si2, mf2): (bool, bool) = boolean_certificates(r.clone())
     assert si2 == si && mf2 == mf
 }
@@ -144,49 +142,63 @@ test "boolean: tool-nudge warning text golden (sculta tool_nudge_warning bytes)"
     assert w is .Some("SCULTA_BOOLEAN_APPROXIMATE: Boolean used a shifted tool. Maximum measured vertex displacement=3.050000000e-5 model units. Output error can be larger, and contact or topology may change. Failing seam near (0.500, -1.250, 2.000) [coplanar at z=0.200; fix: extend cutter past z=0.200 by +0.040, offset the cutter by a small epsilon, or split it]")
 }
 
-test "boolean: penetrating cylinder difference — KNOWN-GAP(WP-03), deterministic" {
-    // r=0.9 prism strictly inside the box faces: sculta golden
-    // 8 − 2·(0.5·32·sin(π/16)·0.81) = 2.943258853341956. MEASURED 8.000000000000002
-    // (tool-wall drop, same gap as box−cyl; TODO(WP-03)).
+test "boolean: penetrating cylinder difference golden 2.943258853341956" {
+    // r=0.9 prism strictly inside the box faces: sculta golden (exact double)
+    // 8 − 2·(0.5·32·sin(π/16)·0.81) = 2.943258853341956. MEASURED
+    // 2.9432588533419515 (Δ4.5e-15) — tool-wall winding parity now exact.
     let a: PolyMesh = make_box(2.0, 2.0, 2.0, 0)
     let b: PolyMesh = make_cylinder(0.9, 6.0, 32, 0)
     let r: PolyMesh = boolean_op(a.clone(), b.clone(), .Difference, .None, 1)?
-    assert vol6(r).is_finite()
+    assert (vol6(r) - 2.943258853341956).abs() < 1e-9
+    let (si, mf): (bool, bool) = boolean_certificates(r.clone())
+    assert si && mf
     let r2: PolyMesh = boolean_op(a, b, .Difference, .None, 1)?
     assert r2.faces.len() == r.faces.len()
     assert vol6(r2) == vol6(r)
 }
 
-test "boolean: tangent cylinder near-contact — events well-formed (TODO(WP-03/G-05))" {
+test "boolean: tangent cylinder — LIVE tool-nudge retry (AC2/BH-TX-03) + exact golden" {
     // 32-gon vertex at (1,0) lies exactly on the box face x=1 → edge-on-face
-    // tangent seam. KNOWN GAP(WP-03): the scoped kernel drops the tangent tool
-    // (measured volume 8.0; sculta golden 1.757109695483896 = 8 − 2·0.5·32·sin(π/16)).
+    // tangent seam. Exact kernel (run_kernel): volume matches the analytic sculta
+    // golden 8 − 2·0.5·32·sin(π/16) = 1.757109695483896 to 3.6e-15 (MEASURED
+    // 1.7571096954838996) but the tangent micro-seam leaves 20 bad edges, so the
+    // tool-nudge retry loop fires (attempt 0, Global) and returns the perturbed
+    // approximate result: MEASURED 1.7568725183352105 (Δ2.4e-4 from golden).
+    // DEBT(TODO(WP-03)): sculta's micro-seal pipeline (seal_micro_tri_holes /
+    // repair_seam_micro_edges) could make the exact result clean — then this
+    // fixture converges on the golden with no events.
     let a: PolyMesh = make_box(2.0, 2.0, 2.0, 0)
     let b: PolyMesh = make_cylinder(1.0, 6.0, 32, 0)
-    let (r, evs): (PolyMesh, Vec<ToolNudge>) = boolean_op_report(a.clone(), b.clone(), .Difference, .None, 1)?
-    assert vol6(r).is_finite()
+    let ex: PolyMesh = run_kernel(a.clone(), b.clone(), .Difference, 1, .None)
+    assert (vol6(ex) - 1.757109695483896).abs() < 1e-9
+    let (r, evs): (PolyMesh, Vec<ToolNudge>) = boolean_op_report(a, b, .Difference, .None, 1)?
+    // Live nudge: a perturbed retry produced a clean kernel result → approximate
+    // output + warning (SCULTA_BOOLEAN_APPROXIMATE text is byte-pinned in the AC2
+    // test above; scene boolean stubs must set boolean_approximate=true when the
+    // event list is non-empty — owner note).
+    assert evs.len() >= 1
     let w: Option<str> = tool_nudge_warning(evs)
-    if evs.len() > 0 {
-        assert w is .Some(_)
-    }
+    assert w is .Some(_)
+    // The approximate result stays close to the exact golden (nudge-scale bound).
+    assert (vol6(r) - 1.757109695483896).abs() < 1e-3
 }
 
 // ---------------------------------------------------------------------------
 // AC3: welding / T-junction adversarial intents
 // ---------------------------------------------------------------------------
 
-test "boolean: vertex-on-edge T-junction — volume exact 7.75, KNOWN-GAP bad-edge count" {
+test "boolean: vertex-on-edge T-junction — volume 7.75 + count_bad 0 (sculta parity)" {
     // B's intersection corner (1,1) lands exactly on A's vertical edge x=1,y=1.
     let a: PolyMesh = make_box(2.0, 2.0, 2.0, 0)
     let b: PolyMesh = box_at(1.0, 1.0, 1.0, 1.0, 1.0, 0.0)
     let r: PolyMesh = boolean_op(a.clone(), b.clone(), .Difference, .None, 1)?
     // Golden: 8 − (0.5·0.5·1) = 7.75 exact (combine fast path). MEASURED ✓.
     assert (vol6(r) - 7.75).abs() < 1e-12
-    // MEASURED count_bad = 24 (sculta expects 0): the scoped
-    // split_touching_solids/eliminate_t_junctions leaves seam edges unpaired at
-    // exact vertex-on-edge contacts — TODO(WP-03) parity pass, recorded loudly.
+    // sculta parity: count_bad = 0 at exact vertex-on-edge contacts (MEASURED 0
+    // after the faithful pinch-count + SI-predicate ports; was 24 pre-fix).
+    assert count_bad_scoped(r.clone()) == 0
     let r2: PolyMesh = boolean_op(a, b, .Difference, .None, 1)?
-    assert count_bad_scoped(r2.clone()) == count_bad_scoped(r.clone())
+    assert count_bad_scoped(r2.clone()) == 0
     assert vol6(r2) == vol6(r)
 }
 
@@ -198,16 +210,35 @@ test "boolean: edge-touching boxes union golden volume 16 (weld at shared edge)"
     assert vol6(r).is_finite()
 }
 
-test "boolean: coplanar cap seam — KNOWN-GAP(WP-03) bad edges, deterministic" {
+test "boolean: coplanar cap seam — count_bad 0 + diagnose_bad_edges None (sculta parity)" {
     let a: PolyMesh = make_box(2.0, 2.0, 2.0, 0)
     let b: PolyMesh = box_at(2.0, 2.0, 2.0, 0.0, 0.0, 2.0)
     let r: PolyMesh = boolean_op(a.clone(), b.clone(), .Union, .None, 1)?
-    // MEASURED count_bad = 12 (sculta expects 0 + diagnose_bad_edges None):
-    // coplanar cap seam leaves unpaired seam edges in the scoped port —
-    // TODO(WP-03) parity pass, recorded loudly.
-    assert count_bad_scoped(r.clone()) == 12
+    // sculta golden: count_bad = 0 + diagnose_bad_edges None (MEASURED 0/None —
+    // the coplanar cap seam pairs exactly after the winding/SI parity ports).
+    assert count_bad_scoped(r.clone()) == 0
+    assert diagnose_bad_edges(r.clone()) is .None
     let r2: PolyMesh = boolean_op(a, b, .Union, .None, 1)?
-    assert count_bad_scoped(r2.clone()) == 12
+    assert count_bad_scoped(r2.clone()) == 0
+    assert diagnose_bad_edges(r2) is .None
+}
+
+test "boolean: refusal gate — vanished/unchanged messages byte-golden (lost_result_reason)" {
+    // b = box(2) shifted +0.05 in x: mostly inside a=[−1,1]³, corners poke out.
+    // Derivation: ratio = container_reach·inv_thin = 2.0·(1/2.0) = 1.0 → "{:.1e}"
+    // = "1.0e0"; diagnose pair: y/z faces coplanar (tol 1e-4·2.05), delta =
+    // 0.02·2.05 = 0.041 → "{:.3}" = "0.041".
+    let a: PolyMesh = make_box(2.0, 2.0, 2.0, 0)
+    let b: PolyMesh = box_at(2.0, 2.0, 2.0, 0.05, 0.0, 0.0)
+    // Vanished Intersect: empty result while part of b is clearly inside a.
+    let v: Option<str> = lost_result_reason(a.clone(), b.clone(), .Intersect, PolyMesh.new())
+    assert v is .Some("intersect: nothing was returned although the operands overlap (part/tool size ratio 1.0e0); rescale or split the operation")
+    // Unchanged Difference: result identical to a while b reaches into it.
+    let u: Option<str> = lost_result_reason(a.clone(), b.clone(), .Difference, a.clone())
+    assert u is .Some("cut: nothing was removed although the tool reaches into the part (part/tool size ratio 1.0e0 is beyond what the boolean tolerance resolves; rescale or split the operation); coplanar/grazing face at y=-1.000 (min), y=1.000 (max), z=-1.000 (min), z=1.000 (max); extend cutter past coplanar face by +0.041")
+    // Legitimate result: the gate stays silent.
+    let good: PolyMesh = boolean_op(a.clone(), b.clone(), .Intersect, .None, 1)?
+    assert lost_result_reason(a, b, .Intersect, good) is .None
 }
 
 // ---------------------------------------------------------------------------
@@ -218,6 +249,94 @@ priv fn lcg_next(s: u64) -> u64 {
     // Lehmer multiplier 48271 (min-multiplier); no u64 overflow (s < 1e9).
     return (s * 48271 + 1) % 1000000007
 }
+
+// TEMPORARY DIAG tests removed after the parity ports landed (rm is blocked in
+// single-query mode — kept as `//` comments for the owner to drop):
+//   DIAG box-cyl per-side keep counts → measured 12|124|144|128|51.514219390967774|0|0|272|136
+//   DIAG combine seam components     → measured 0|0|true|true|0|0|true|true
+//   DIAG3 certs+vols+nudge           → measured true|true|true|true|true|true|true|true|56.0|2.9432588533419515|1.7568725183352105|1|true
+//   DIAG4 tangent exact kernel       → measured 20|1.7571096954838996|true|false|false|0
+// test "boolean: DIAG box-cyl per-side keep counts (temporary)" {
+//     let a: PolyMesh = make_box(4.0, 4.0, 4.0, 0)
+//     let b: PolyMesh = make_cylinder(1.0, 6.0, 32, 0)
+//     let (ta, ma): (Vec<Tri>, Vec<TriMeta>) = extract_tris(a.clone(), 0)
+//     let (tb, mb): (Vec<Tri>, Vec<TriMeta>) = extract_tris(b, 1)
+//     let nta: u64 = ta.len()
+//     let ntb: u64 = tb.len()
+//     let bvh_b: Bvh4 = bvh_of(tb.clone())
+//     let bvh_a: Bvh4 = bvh_of(ta.clone())
+//     let all: Vec<OutTri> = Vec.new()
+//     split_side(ta, ma, mut tb.clone(), bvh_b, .Difference, true, mut all)
+//     let na: u64 = all.len()
+//     split_side(tb, mb, mut ta, bvh_a, .Difference, false, mut all)
+//     let nb: u64 = all.len() - na
+//     let m: PolyMesh = assemble_mesh(all, 1, ARR_MERGE, .None)
+//     let be: u64 = count_bad_or_unoriented_edges(m.clone())
+//     let pi: u64 = pinched_vertex_count_scoped(m.clone())
+//     assert "$nta|$ntb|$na|$nb|${vol6(m)}|$be|$pi|${m.faces.len()}|${m.verts.len()}" == "X"
+// }
+//
+// test "boolean: DIAG combine seam components (temporary)" {
+//     // coplanar-cap union
+//     let a: PolyMesh = make_box(2.0, 2.0, 2.0, 0)
+//     let b: PolyMesh = box_at(2.0, 2.0, 2.0, 0.0, 0.0, 2.0)
+//     let r: PolyMesh = boolean_op(a.clone(), b.clone(), .Union, .None, 1)?
+//     let be1: u64 = count_bad_or_unoriented_edges(r.clone())
+//     let pi1: u64 = pinched_vertex_count_scoped(r.clone())
+//     let (si1, mf1): (bool, bool) = boolean_certificates(r.clone())
+//     // vertex-on-edge T-junction difference
+//     let c: PolyMesh = make_box(2.0, 2.0, 2.0, 0)
+//     let d: PolyMesh = box_at(1.0, 1.0, 1.0, 1.0, 1.0, 0.0)
+//     let r2: PolyMesh = boolean_op(c.clone(), d.clone(), .Difference, .None, 1)?
+//     let be2: u64 = count_bad_or_unoriented_edges(r2.clone())
+//     let pi2: u64 = pinched_vertex_count_scoped(r2.clone())
+//     let (si2, mf2): (bool, bool) = boolean_certificates(r2.clone())
+//     assert "$be1|$pi1|$si1|$mf1|$be2|$pi2|$si2|$mf2" == "X"
+// }
+//
+// test "boolean: DIAG3 certs+vols+nudge (temporary)" {
+//     let a1: PolyMesh = make_box(2.0, 2.0, 2.0, 0)
+//     let b1: PolyMesh = box_at(2.0, 2.0, 2.0, 1.0, 0.0, 0.0)
+//     let r1: PolyMesh = boolean_op(a1.clone(), b1.clone(), .Intersect, .None, 1)?
+//     let (s1, m1): (bool, bool) = boolean_certificates(r1.clone())
+//     let a2: PolyMesh = make_box(2.0, 2.0, 2.0, 0)
+//     let b2: PolyMesh = box_at(2.0, 2.0, 2.0, 1.999, 0.0, 0.0)
+//     let r2: PolyMesh = boolean_op(a2.clone(), b2.clone(), .Difference, .None, 1)?
+//     let (s2, m2): (bool, bool) = boolean_certificates(r2.clone())
+//     let a3: PolyMesh = make_box(4.0, 4.0, 4.0, 0)
+//     let tools: Vec<PolyMesh> = Vec.new()
+//     tools.push(make_box(1.0, 1.0, 1.0, 0))
+//     tools.push(make_box(2.0, 2.0, 2.0, 0))
+//     let r3: PolyMesh = boolean_batch(a3.clone(), tools, .Difference, .None, 1)?
+//     let (s3, m3): (bool, bool) = boolean_certificates(r3.clone())
+//     let a4: PolyMesh = make_box(4.0, 4.0, 4.0, 0)
+//     let b4: PolyMesh = make_cylinder(1.0, 6.0, 32, 0)
+//     let r4: PolyMesh = boolean_op(a4.clone(), b4.clone(), .Difference, .None, 1)?
+//     let (s4, m4): (bool, bool) = boolean_certificates(r4.clone())
+//     let a5: PolyMesh = make_box(2.0, 2.0, 2.0, 0)
+//     let b5: PolyMesh = make_cylinder(0.9, 6.0, 32, 0)
+//     let r5: PolyMesh = boolean_op(a5.clone(), b5.clone(), .Difference, .None, 1)?
+//     let a6: PolyMesh = make_box(2.0, 2.0, 2.0, 0)
+//     let b6: PolyMesh = make_cylinder(1.0, 6.0, 32, 0)
+//     let (r6, ev6): (PolyMesh, Vec<ToolNudge>) = boolean_op_report(a6.clone(), b6.clone(), .Difference, .None, 1)?
+//     let n6: u64 = ev6.len()
+//     let w6: Option<str> = tool_nudge_warning(ev6)
+//     let hasw: bool = w6 is .Some(_)
+//     assert "$s1|$m1|$s2|$m2|$s3|$m3|$s4|$m4|${vol6(r3)}|${vol6(r5)}|${vol6(r6)}|$n6|$hasw" == "X"
+// }
+//
+// test "boolean: DIAG4 tangent exact kernel (temporary)" {
+//     let a: PolyMesh = make_box(2.0, 2.0, 2.0, 0)
+//     let b: PolyMesh = make_cylinder(1.0, 6.0, 32, 0)
+//     let ex: PolyMesh = run_kernel(a.clone(), b.clone(), .Difference, 1, .None)
+//     let badx: u64 = count_bad_scoped(ex.clone())
+//     let volx: f64 = vol6(ex.clone())
+//     let (r6, ev6): (PolyMesh, Vec<ToolNudge>) = boolean_op_report(a, b, .Difference, .None, 1)?
+//     let kg: bool = ev6[0].kind is .Global
+//     let kb: bool = ev6[0].kind is .BestEffort
+//     let kd: bool = ev6[0].kind is .Detached
+//     assert "$badx|$volx|$kg|$kb|$kd|${ev6[0].attempt}" == "X"
+// }
 
 test "boolean: fuzz pinned seeds 20261231 — no panics, certificates consistent, deterministic" {
     let s: u64 = 20261231
