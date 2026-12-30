@@ -1,0 +1,1148 @@
+/// Stamp: worker@task/t_d5b1e45e/cdt
+///
+/// cdt.blood — port of sculta-core `cdt.rs` (WP-03): small constrained Delaunay
+/// triangulation of one triangle with interior points and segments, used by the
+/// boolean split step. Depends only on math.blood (Vec3, for CdtScratch fields);
+/// the triangulation kernel itself works on 2D `[f64; 2]` points exactly like
+/// sculta (`cdt.rs` uses only `crate::math::Vec3` + `std::collections::VecDeque`).
+///
+/// G-01 disposition: no operator overloading — method arithmetic with sculta
+/// operation order preserved for bit-parity (orient/incircle/edge_side keep the
+/// exact Rust expression shapes).
+///
+/// Deviations (recorded in the port report):
+///  - `usize` -> `u64`; `u32::MAX` -> `0xffff_ffffu32`; `x as usize` -> `x.to_u64()`.
+///  - `std::collections::VecDeque` -> `std.VecDeque<(u32, u32)>` (blood std deque,
+///    v0.0.26 std/vec/deque.blood — same FIFO contract as Rust).
+///  - The `#[cfg(target_arch = "aarch64")]` NEON fast path in `constrain_with_queue`
+///    is NOT ported: it is a performance-only re-evaluation of the scalar path
+///    (same `far` test, same index-order `consider` calls, same strict-`<` tie-break,
+///    documented in sculta as "baseline scalar IEEE-754 mul/sub order (no FMA)").
+///    The scalar `#[cfg(not(aarch64))]` path is the canonical semantics and is
+///    ported 1:1, so results are bit-identical on every target. TODO(G-04) if a
+///    future WP wants the NEON vectorisation.
+///  - `tol_sq.is_normal()` -> `tol_sq >= std.f64.MIN_POSITIVE && tol_sq < std.f64.INFINITY`
+///    (exact for the non-negative `tol * tol`; `edge_side` already uses sculta's own
+///    `bound < f64::INFINITY` form).
+///  - `u8::trailing_ones(on)` -> `std.u8.trailing_zeros(on ^ 0xffu8)` (bit-identical).
+///  - Labeled loops (`'walk:`/`'scan:`) -> `while`/`for` + `continue`/`return`
+///    restructures with identical iteration counts and exit order.
+///  - `consider` closure (captures on_seg + segment frame) -> free `cdt_consider`
+///    folding `cur: Option<(f64, u32)>` through the call; same strict-`<` selection.
+///  - Visibility widened for test access: `nb` field, `pt`/`is_fixed`/`find_edge`/
+///    `opposite_corner`/`locate`/`edge_test_value`/`area2*` methods (Rust priv or
+///    `#[cfg(test)]`, same-module tests). Free helpers `cdt_orient`/`cdt_incircle`/
+///    `cdt_slot_of` are pub (priv free fn is file-only in blood 0.0.26).
+///  - `with_capacity` hints are kept but capacities are unobservable.
+namespace bsculpta
+
+// ============================================================================
+// Module constants and free helpers (sculta `cdt.rs` top-level)
+// ============================================================================
+
+/// Sculta `const NONE: u32 = u32::MAX`.
+pub const CDT_NONE: u32 = 0xffff_ffffu32
+/// Sculta `const NEXT3: [usize; 3] = [1, 2, 0]`.
+pub const CDT_NEXT3: [u64; 3] = [1u64, 2u64, 0u64]
+/// Sculta `const PREV3: [usize; 3] = [2, 0, 1]`.
+pub const CDT_PREV3: [u64; 3] = [2u64, 0u64, 1u64]
+
+/// Sculta `fixed_mask`: bit i of the result marks edge slot i as fixed.
+priv fn cdt_fixed_mask(f0: bool, f1: bool, f2: bool) -> u8 {
+    let m0: u8 = if f0 { 1u8 } else { 0u8 }
+    let m1: u8 = if f1 { 2u8 } else { 0u8 }
+    let m2: u8 = if f2 { 4u8 } else { 0u8 }
+    return m0 | m1 | m2
+}
+
+/// Sculta `orient`: twice the signed area of triangle a-b-c (exact op order).
+pub fn cdt_orient(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// Sculta `incircle`: exact 4x4 determinant expansion (op order preserved).
+pub fn cdt_incircle(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
+    let adx: f64 = a[0] - d[0]
+    let ady: f64 = a[1] - d[1]
+    let bdx: f64 = b[0] - d[0]
+    let bdy: f64 = b[1] - d[1]
+    let cdx: f64 = c[0] - d[0]
+    let cdy: f64 = c[1] - d[1]
+    let ad: f64 = adx * adx + ady * ady
+    let bd: f64 = bdx * bdx + bdy * bdy
+    let cd: f64 = cdx * cdx + cdy * cdy
+    return adx * (bdy * cd - bd * cdy) - ady * (bdx * cd - bd * cdx) + ad * (bdx * cdy - bdy * cdx)
+}
+
+/// Sculta `slot_of`: first slot equal to `target`, testing all three slots together.
+pub fn cdt_slot_of(slots: [u32; 3], target: u32) -> Option<u64> {
+    let a: u32 = slots[0]
+    let b: u32 = slots[1]
+    let c: u32 = slots[2]
+    let tail: u64 = if b == target { 1 } else { 2 }
+    if a == target || b == target || c == target {
+        if a == target {
+            return .Some(0)
+        }
+        return .Some(tail)
+    }
+    return .None
+}
+
+// ============================================================================
+// Cdt (sculta `pub(crate) struct Cdt`)
+// ============================================================================
+
+/// Counter-clockwise triangles over `p`; `nb[t][i]` is the triangle across the edge opposite
+/// vertex `i` of `t`, and bit `i` of `fixed[t]` marks that edge as a constraint (or outer boundary).
+pub struct Cdt {
+    pub p: Vec<[f64; 2]>,
+    pub t: Vec<[u32; 3]>,
+    pub nb: Vec<[u32; 3]>,
+    pub fixed: Vec<u8>,
+    /// One currently valid incident triangle index per vertex `0..p.len()`.
+    priv v_tri: Vec<u32>,
+    priv legalize_stack: Vec<(u32, u8)>,
+    /// Distance below which a point counts as on a line.
+    priv tol: f64,
+    priv tol_sq: f64,
+    priv last: u64,
+}
+
+pub fn Cdt.with_capacity(points: u64, tris: u64) -> Cdt {
+    let out: Cdt = Cdt {
+        p: Vec.with_capacity(points),
+        t: Vec.with_capacity(tris),
+        nb: Vec.with_capacity(tris),
+        fixed: Vec.with_capacity(tris),
+        v_tri: Vec.with_capacity(points),
+        legalize_stack: Vec.with_capacity(32),
+        tol: 0.0,
+        tol_sq: 0.0,
+        last: 0,
+    }
+    return out
+}
+
+/// Reset in-place from one counter-clockwise triangle; its edges are the fixed outer boundary.
+pub fn Cdt.reset(mut cdt: Cdt, corners: [[f64; 2]; 3], tol: f64) -> bool {
+    let o: f64 = cdt_orient(corners[0], corners[1], corners[2])
+    if o <= 0.0 || std.f64.is_nan(o) {
+        return false
+    }
+    cdt.p = Vec.with_capacity(3)
+    cdt.p.push([corners[0][0], corners[0][1]])
+    cdt.p.push([corners[1][0], corners[1][1]])
+    cdt.p.push([corners[2][0], corners[2][1]])
+    cdt.t = Vec.with_capacity(1)
+    cdt.t.push([0u32, 1u32, 2u32])
+    cdt.nb = Vec.with_capacity(1)
+    cdt.nb.push([CDT_NONE, CDT_NONE, CDT_NONE])
+    cdt.fixed = Vec.with_capacity(1)
+    cdt.fixed.push(7u8)
+    cdt.v_tri = Vec.with_capacity(3)
+    cdt.v_tri.push(0u32)
+    cdt.v_tri.push(0u32)
+    cdt.v_tri.push(0u32)
+    std.Vec.clear(mut cdt.legalize_stack)
+    cdt.tol = tol
+    // A zero bound disables the squared comparison for unusual tolerances.
+    let tol_sq: f64 = tol * tol
+    // sculta `tol_sq.is_normal()`; exact for non-negative tol*tol (deviation note above).
+    cdt.tol_sq = if tol > 0.0 && tol_sq >= std.f64.MIN_POSITIVE && tol_sq < std.f64.INFINITY { tol_sq } else { 0.0 }
+    cdt.last = 0
+    return true
+}
+
+pub fn Cdt.pt(cdt: Cdt, v: u32) -> [f64; 2] {
+    return cdt.p[v.to_u64()]
+}
+
+pub fn Cdt.is_fixed(cdt: Cdt, t: u64, k: u64) -> bool {
+    return (cdt.fixed[t] & (1u8 << k.to_u8())) != 0u8
+}
+
+/// Classify `q` relative to directed edge `a -> b`:
+/// `-1` = strictly outside (`d < -tol`), `0` = on edge (`|d| <= tol`),
+/// `1` = strictly inside (`d > tol`), `2` = NaN / degenerate edge.
+priv fn Cdt.edge_side(cdt: Cdt, a: [f64; 2], b: [f64; 2], q: [f64; 2]) -> i8 {
+    let dx: f64 = b[0] - a[0]
+    let dy: f64 = b[1] - a[1]
+    let len_sq: f64 = dx * dx + dy * dy
+    let det: f64 = dx * (q[1] - a[1]) - dy * (q[0] - a[0])
+    // Compare det² to tol² × length² without normalizing the edge. Leave a
+    // factor of two on both sides so rounding cannot decide a close call.
+    // `bound >= f64::MIN_POSITIVE` stays in FP registers (no FP->GPR crossing);
+    // `sq > 2.0 * bound` is false on `+inf`/`NaN`, and `bound < f64::INFINITY`
+    // matches `bound.is_normal()` for all IEEE-754 bit patterns.
+    let bound: f64 = len_sq * cdt.tol_sq
+    let sq: f64 = det * det
+    if bound >= std.f64.MIN_POSITIVE {
+        if sq > 2.0 * bound {
+            if det < 0.0 {
+                return -1
+            }
+            return 1
+        }
+        if bound < std.f64.INFINITY && sq < 0.5 * bound {
+            return 0
+        }
+    }
+    if len_sq <= 0.0 {
+        return 2
+    }
+    let d: f64 = det / len_sq.sqrt()
+    if std.f64.is_nan(d) {
+        return 2
+    }
+    if d < -cdt.tol {
+        return -1
+    }
+    if d <= cdt.tol {
+        return 0
+    }
+    return 1
+}
+
+/// Sculta `#[cfg(test)] edge_test_value`: side of the edge opposite corner `i` of `t`,
+/// reported as `-inf / 0 / +inf / NaN`.
+pub fn Cdt.edge_test_value(cdt: Cdt, t: u64, i: u64, q: [f64; 2]) -> f64 {
+    let tri: [u32; 3] = cdt.t[t]
+    let pa: [f64; 2] = Cdt.pt(cdt, tri[CDT_NEXT3[i]])
+    let pb: [f64; 2] = Cdt.pt(cdt, tri[CDT_PREV3[i]])
+    let side: i8 = Cdt.edge_side(cdt, pa, pb, q)
+    if side == -1 {
+        return std.f64.NEG_INFINITY
+    }
+    if side == 0 {
+        return 0.0
+    }
+    if side == 1 {
+        return std.f64.INFINITY
+    }
+    return std.f64.NAN
+}
+
+/// Return the containing triangle and a bit for each edge within tolerance.
+/// Retain the walk's edge classifications for insertion, including corner snaps.
+pub fn Cdt.locate(mut cdt: Cdt, q: [f64; 2]) -> Option<(u64, u8)> {
+    let tlen: u64 = cdt.t.len()
+    let t: u64 = if cdt.last > tlen - 1 { tlen - 1 } else { cdt.last }
+    let limit: u64 = 4 * tlen + 8
+    let step: u64 = 0
+    while step < limit {
+        step = step + 1
+        let tri: [u32; 3] = cdt.t[t]
+        let u0: u32 = tri[0]
+        let u1: u32 = tri[1]
+        let u2: u32 = tri[2]
+        let s0: i8 = Cdt.edge_side(cdt, cdt.p[u1.to_u64()], cdt.p[u2.to_u64()], q)
+        if s0 < 0 {
+            let n: u32 = cdt.nb[t][0]
+            if n == CDT_NONE {
+                return .None
+            }
+            t = n.to_u64()
+            continue
+        }
+        if s0 == 2 {
+            return .None
+        }
+        let s1: i8 = Cdt.edge_side(cdt, cdt.p[u2.to_u64()], cdt.p[u0.to_u64()], q)
+        if s1 < 0 {
+            let n: u32 = cdt.nb[t][1]
+            if n == CDT_NONE {
+                return .None
+            }
+            t = n.to_u64()
+            continue
+        }
+        if s1 == 2 {
+            return .None
+        }
+        let s2: i8 = Cdt.edge_side(cdt, cdt.p[u0.to_u64()], cdt.p[u1.to_u64()], q)
+        if s2 < 0 {
+            let n: u32 = cdt.nb[t][2]
+            if n == CDT_NONE {
+                return .None
+            }
+            t = n.to_u64()
+            continue
+        }
+        if s2 == 2 {
+            return .None
+        }
+        let b0: u8 = if s0 == 0 { 1u8 } else { 0u8 }
+        let b1: u8 = if s1 == 0 { 2u8 } else { 0u8 }
+        let b2: u8 = if s2 == 0 { 4u8 } else { 0u8 }
+        cdt.last = t
+        return .Some((t, b0 | b1 | b2))
+    }
+    // A walk can cycle on near-degenerate input: scan instead.
+    for ts in 0..tlen {
+        let tri: [u32; 3] = cdt.t[ts]
+        let u0: u32 = tri[0]
+        let u1: u32 = tri[1]
+        let u2: u32 = tri[2]
+        let s0: i8 = Cdt.edge_side(cdt, cdt.p[u1.to_u64()], cdt.p[u2.to_u64()], q)
+        if s0 < 0 || s0 == 2 {
+            continue
+        }
+        let s1: i8 = Cdt.edge_side(cdt, cdt.p[u2.to_u64()], cdt.p[u0.to_u64()], q)
+        if s1 < 0 || s1 == 2 {
+            continue
+        }
+        let s2: i8 = Cdt.edge_side(cdt, cdt.p[u0.to_u64()], cdt.p[u1.to_u64()], q)
+        if s2 < 0 || s2 == 2 {
+            continue
+        }
+        let b0: u8 = if s0 == 0 { 1u8 } else { 0u8 }
+        let b1: u8 = if s1 == 0 { 2u8 } else { 0u8 }
+        let b2: u8 = if s2 == 0 { 4u8 } else { 0u8 }
+        cdt.last = ts
+        return .Some((ts, b0 | b1 | b2))
+    }
+    return .None
+}
+
+/// The neighbour across a shared edge points back to us in the slot
+/// opposite that edge. No need to compare the vertices of both triangles.
+pub fn Cdt.opposite_corner(cdt: Cdt, neighbour: u32, t: u64) -> Option<u64> {
+    return cdt_slot_of(cdt.nb[neighbour.to_u64()], t.to_u32())
+}
+
+priv fn Cdt.replace_nb(mut cdt: Cdt, t: u32, old: u32, new: u32) {
+    if t == CDT_NONE {
+        return
+    }
+    let slot: Option<u64> = cdt_slot_of(cdt.nb[t.to_u64()], old)
+    if slot is .Some(i) {
+        let row: [u32; 3] = cdt.nb[t.to_u64()]
+        row[i] = new
+        cdt.nb[t.to_u64()] = row
+    }
+}
+
+/// Insert `q`; returns its vertex index (an existing one if `q` coincides with a vertex).
+pub fn Cdt.insert(mut cdt: Cdt, q: [f64; 2]) -> Option<u32> {
+    let loc: Option<(u64, u8)> = Cdt.locate(mut cdt, q)
+    if loc is .Some(lp) {
+        let t: u64 = lp.0
+        let on: u8 = lp.1
+        let v: u32 = cdt.p.len().to_u32()
+        let ones: u8 = std.u8.popcount(on)
+        if ones == 0 {
+            cdt.p.push([q[0], q[1]])
+            Cdt.split_tri(mut cdt, t, v)
+        } else {
+            if ones == 1 {
+                cdt.p.push([q[0], q[1]])
+                let se: Option<()> = Cdt.split_edge(mut cdt, t, std.u8.trailing_zeros(on).to_u64(), v)
+                if se is .None {
+                    return .None
+                }
+            } else {
+                // The shared corner is opposite the one edge that is off the point.
+                if ones == 2 {
+                    return .Some(cdt.t[t][std.u8.trailing_zeros(on ^ 0xffu8).to_u64()])
+                }
+                return .None
+            }
+        }
+        return .Some(v)
+    }
+    return .None
+}
+
+// Pending edges are opposite the newly inserted vertex. A flip expands
+// its fan into a triangle outside the fan, so it cannot repurpose another
+// pending triangle. Fixed edges can be omitted at the time of the split.
+priv fn Cdt.queue_if_free(mut cdt: Cdt, t: u32, k: u8, fixed: bool) {
+    if !fixed {
+        cdt.legalize_stack.push((t, k))
+    }
+}
+
+priv fn Cdt.split_tri(mut cdt: Cdt, t: u64, v: u32) {
+    let tri: [u32; 3] = cdt.t[t]
+    let a: u32 = tri[0]
+    let b: u32 = tri[1]
+    let c: u32 = tri[2]
+    let nbr: [u32; 3] = cdt.nb[t]
+    let na: u32 = nbr[0]
+    let nbb: u32 = nbr[1]
+    let nc: u32 = nbr[2]
+    let fx: u8 = cdt.fixed[t]
+    let fa: bool = (fx & 1u8) != 0u8
+    let fb: bool = (fx & 2u8) != 0u8
+    let fc: bool = (fx & 4u8) != 0u8
+    let t0: u32 = t.to_u32()
+    let t1: u32 = cdt.t.len().to_u32()
+    let t2: u32 = t1 + 1u32
+    cdt.t[t] = [a, b, v]
+    cdt.nb[t] = [t1, t2, nc]
+    cdt.fixed[t] = if fc { 4u8 } else { 0u8 }
+    cdt.t.push([b, c, v])
+    cdt.nb.push([t2, t0, na])
+    cdt.fixed.push(if fa { 4u8 } else { 0u8 })
+    cdt.t.push([c, a, v])
+    cdt.nb.push([t0, t1, nbb])
+    cdt.fixed.push(if fb { 4u8 } else { 0u8 })
+    Cdt.replace_nb(mut cdt, na, t0, t1)
+    Cdt.replace_nb(mut cdt, nbb, t0, t2)
+    cdt.v_tri[a.to_u64()] = t0
+    cdt.v_tri[b.to_u64()] = t0
+    cdt.v_tri[c.to_u64()] = t1
+    cdt.v_tri.push(t0)
+    // On the first insertion all edges opposite v are fixed outer edges.
+    if t1 == 1u32 {
+        return
+    }
+    std.Vec.clear(mut cdt.legalize_stack)
+    Cdt.queue_if_free(mut cdt, t0, 2u8, fc)
+    Cdt.queue_if_free(mut cdt, t1, 2u8, fa)
+    Cdt.queue_if_free(mut cdt, t2, 2u8, fb)
+    Cdt.legalize(mut cdt)
+}
+
+priv fn Cdt.split_edge(mut cdt: Cdt, t: u64, i: u64, v: u32) -> Option<()> {
+    let tri: [u32; 3] = cdt.t[t]
+    let i1: u64 = CDT_NEXT3[i]
+    let i2: u64 = CDT_PREV3[i]
+    let a: u32 = tri[i]
+    let b: u32 = tri[i1]
+    let c: u32 = tri[i2]
+    let u: u32 = cdt.nb[t][i]
+    let u_info: Option<(u32, u64)> = .None
+    if u != CDT_NONE {
+        let jo: Option<u64> = Cdt.opposite_corner(cdt, u, t)
+        if jo is .Some(j) {
+            let ut: [u32; 3] = cdt.t[u.to_u64()]
+            if ut[CDT_NEXT3[j]] != c || ut[CDT_PREV3[j]] != b {
+                return .None
+            }
+            u_info = .Some((ut[j], j))
+        } else {
+            return .None
+        }
+    }
+    let fx: u8 = cdt.fixed[t]
+    let f: bool = (fx & (1u8 << i.to_u8())) != 0u8
+    let n_ab: u32 = cdt.nb[t][i2]
+    let f_ab: bool = (fx & (1u8 << i2.to_u8())) != 0u8
+    let n_ca: u32 = cdt.nb[t][i1]
+    let f_ca: bool = (fx & (1u8 << i1.to_u8())) != 0u8
+    let t0: u32 = t.to_u32()
+    let t1: u32 = cdt.t.len().to_u32()
+    let u0: u32 = if u == CDT_NONE { CDT_NONE } else { u }
+    let u1: u32 = if u == CDT_NONE { CDT_NONE } else { t1 + 1u32 }
+    // T0 = [a, b, v], T1 = [a, v, c]
+    cdt.t[t] = [a, b, v]
+    cdt.nb[t] = [u1, t1, n_ab]
+    cdt.fixed[t] = cdt_fixed_mask(f, false, f_ab)
+    cdt.t.push([a, v, c])
+    cdt.nb.push([u0, n_ca, t0])
+    cdt.fixed.push(cdt_fixed_mask(f, f_ca, false))
+    Cdt.replace_nb(mut cdt, n_ca, t0, t1)
+    cdt.v_tri[a.to_u64()] = t0
+    cdt.v_tri[b.to_u64()] = t0
+    cdt.v_tri[c.to_u64()] = t1
+    cdt.v_tri.push(t0)
+    // On the first insertion all edges opposite v are fixed outer edges.
+    if t1 == 1u32 {
+        return .Some(())
+    }
+    std.Vec.clear(mut cdt.legalize_stack)
+    Cdt.queue_if_free(mut cdt, t0, 2u8, f_ab)
+    Cdt.queue_if_free(mut cdt, t1, 1u8, f_ca)
+    if u_info is .Some(up) {
+        let d: u32 = up.0
+        let j: u64 = up.1
+        let j1: u64 = CDT_NEXT3[j]
+        let j2: u64 = CDT_PREV3[j]
+        let ui: u64 = u.to_u64()
+        let ufx: u8 = cdt.fixed[ui]
+        let n_dc: u32 = cdt.nb[ui][j2]
+        let f_dc: bool = (ufx & (1u8 << j2.to_u8())) != 0u8
+        let n_bd: u32 = cdt.nb[ui][j1]
+        let f_bd: bool = (ufx & (1u8 << j1.to_u8())) != 0u8
+        // U0 = [d, c, v], U1 = [d, v, b]
+        cdt.t[ui] = [d, c, v]
+        cdt.nb[ui] = [t1, u1, n_dc]
+        cdt.fixed[ui] = cdt_fixed_mask(f, false, f_dc)
+        cdt.t.push([d, v, b])
+        cdt.nb.push([t0, n_bd, u0])
+        cdt.fixed.push(cdt_fixed_mask(f, f_bd, false))
+        Cdt.replace_nb(mut cdt, n_bd, u0, u1)
+        cdt.v_tri[d.to_u64()] = u0
+        Cdt.queue_if_free(mut cdt, u0, 2u8, f_dc)
+        Cdt.queue_if_free(mut cdt, u1, 1u8, f_bd)
+    }
+    Cdt.legalize(mut cdt)
+    return .Some(())
+}
+
+/// Flip the edge opposite vertex `k` of `t`: `t = [w, b, c]`, neighbour `[d, c, b]` become
+/// `t = [w, b, d]` and `u = [w, d, c]`. Reuse the neighbour and its
+/// opposite corner `j` from the caller's geometric check. Return the fixed
+/// flags for the edges opposite `w` in the two resulting triangles.
+priv fn Cdt.flip(mut cdt: Cdt, t: u64, k: u64, u: u32, j: u64) -> (bool, bool) {
+    let tri: [u32; 3] = cdt.t[t]
+    let k1: u64 = CDT_NEXT3[k]
+    let k2: u64 = CDT_PREV3[k]
+    let w: u32 = tri[k]
+    let b: u32 = tri[k1]
+    let c: u32 = tri[k2]
+    let ui: u64 = u.to_u64()
+    let j1: u64 = CDT_NEXT3[j]
+    let j2: u64 = CDT_PREV3[j]
+    let d: u32 = cdt.t[ui][j]
+    let tfx: u8 = cdt.fixed[t]
+    let ufx: u8 = cdt.fixed[ui]
+    let x1: u32 = cdt.nb[t][k1]
+    let fx1: bool = (tfx & (1u8 << k1.to_u8())) != 0u8
+    let x2: u32 = cdt.nb[t][k2]
+    let fx2: bool = (tfx & (1u8 << k2.to_u8())) != 0u8
+    let y1: u32 = cdt.nb[ui][j1]
+    let fy1: bool = (ufx & (1u8 << j1.to_u8())) != 0u8
+    let y2: u32 = cdt.nb[ui][j2]
+    let fy2: bool = (ufx & (1u8 << j2.to_u8())) != 0u8
+    cdt.t[t] = [w, b, d]
+    cdt.nb[t] = [y1, u, x2]
+    cdt.fixed[t] = cdt_fixed_mask(fy1, false, fx2)
+    cdt.t[ui] = [w, d, c]
+    cdt.nb[ui] = [y2, x1, t.to_u32()]
+    cdt.fixed[ui] = cdt_fixed_mask(fy2, fx1, false)
+    Cdt.replace_nb(mut cdt, x1, t.to_u32(), u)
+    Cdt.replace_nb(mut cdt, y1, u, t.to_u32())
+    cdt.v_tri[w.to_u64()] = t.to_u32()
+    cdt.v_tri[b.to_u64()] = t.to_u32()
+    cdt.v_tri[d.to_u64()] = t.to_u32()
+    cdt.v_tri[c.to_u64()] = u
+    return (fy1, fy2)
+}
+
+priv fn Cdt.legalize(mut cdt: Cdt) {
+    let guard: u64 = 0
+    while true {
+        let item: Option<(u32, u8)> = cdt.legalize_stack.try_pop()
+        if item is .Some(pair) {
+            let next: u32 = pair.0
+            let k_u8: u8 = pair.1
+            while true {
+                guard = guard + 1
+                if guard > 64 * cdt.t.len() + 64 {
+                    std.Vec.clear(mut cdt.legalize_stack)
+                    return
+                }
+                let t: u64 = next.to_u64()
+                let k: u64 = k_u8.to_u64()
+                if Cdt.is_fixed(cdt, t, k) {
+                    break
+                }
+                let u: u32 = cdt.nb[t][k]
+                if u == CDT_NONE {
+                    break
+                }
+                let tri: [u32; 3] = cdt.t[t]
+                let b: u32 = tri[CDT_NEXT3[k]]
+                let c: u32 = tri[CDT_PREV3[k]]
+                let jo: Option<u64> = Cdt.opposite_corner(cdt, u, t)
+                if jo is .Some(j) {
+                    let ut: [u32; 3] = cdt.t[u.to_u64()]
+                    let d: [f64; 2] = Cdt.pt(cdt, ut[j])
+                    let pw: [f64; 2] = Cdt.pt(cdt, tri[k])
+                    let pb: [f64; 2] = Cdt.pt(cdt, b)
+                    let pc: [f64; 2] = Cdt.pt(cdt, c)
+                    // Flip only into two strictly positive triangles.
+                    if cdt_incircle(pw, pb, pc, d) > 0.0 && cdt_orient(pw, pb, d) > 0.0 && cdt_orient(pw, d, pc) > 0.0 {
+                        let fr: (bool, bool) = Cdt.flip(mut cdt, t, k, u, j)
+                        Cdt.queue_if_free(mut cdt, t.to_u32(), 0u8, fr.0)
+                        // The second edge would be popped immediately. Visit it
+                        // directly, preserving the depth-first order and guard.
+                        if !fr.1 {
+                            next = u
+                            k_u8 = 0u8
+                            continue
+                        }
+                    }
+                    break
+                }
+                break
+            }
+            continue
+        }
+        break
+    }
+}
+
+priv fn Cdt.corner_of(cdt: Cdt, t: u64, v: u32) -> Option<u64> {
+    return cdt_slot_of(cdt.t[t], v)
+}
+
+/// Locate undirected edge `(a, b)` in O(degree(a)) by walking the triangle fan around `a`.
+pub fn Cdt.find_edge(cdt: Cdt, a: u32, b: u32) -> Option<(u64, u64)> {
+    if a.to_u64() < cdt.v_tri.len() {
+        let t0: u64 = cdt.v_tri[a.to_u64()].to_u64()
+        if t0 < cdt.t.len() {
+            let pos0_opt: Option<u64> = Cdt.corner_of(cdt, t0, a)
+            if pos0_opt is .Some(pos0) {
+                let cap: u64 = cdt.t.len()
+                let cur: u64 = t0
+                let pos: u64 = pos0
+                let hit_boundary: bool = false
+                let clean_walk: bool = true
+                for step in 0..=cap {
+                    if step > 0 {
+                        if cur == t0 {
+                            return .None
+                        }
+                    }
+                    if step == cap {
+                        clean_walk = false
+                        break
+                    }
+                    let tri: [u32; 3] = cdt.t[cur]
+                    let n1: u64 = CDT_NEXT3[pos]
+                    let n2: u64 = CDT_PREV3[pos]
+                    if tri[n1] == b {
+                        return .Some((cur, n2))
+                    }
+                    if tri[n2] == b {
+                        return .Some((cur, n1))
+                    }
+                    let next_t: u32 = cdt.nb[cur][n2]
+                    if next_t == CDT_NONE {
+                        hit_boundary = true
+                        break
+                    }
+                    cur = next_t.to_u64()
+                    let np_opt: Option<u64> = Cdt.corner_of(cdt, cur, a)
+                    if np_opt is .Some(np) {
+                        pos = np
+                    } else {
+                        clean_walk = false
+                        break
+                    }
+                }
+                if clean_walk && hit_boundary {
+                    let cur2: u32 = cdt.nb[t0][CDT_NEXT3[pos0]]
+                    let steps: u64 = 0
+                    while cur2 != CDT_NONE {
+                        if cur2.to_u64() == t0 || steps >= cap {
+                            clean_walk = false
+                            break
+                        }
+                        steps = steps + 1
+                        let ci: u64 = cur2.to_u64()
+                        let cpos_opt: Option<u64> = Cdt.corner_of(cdt, ci, a)
+                        if cpos_opt is .Some(cpos) {
+                            let tri: [u32; 3] = cdt.t[ci]
+                            let n1: u64 = CDT_NEXT3[cpos]
+                            let n2: u64 = CDT_PREV3[cpos]
+                            if tri[n1] == b {
+                                return .Some((ci, n2))
+                            }
+                            if tri[n2] == b {
+                                return .Some((ci, n1))
+                            }
+                            cur2 = cdt.nb[ci][n1]
+                        } else {
+                            clean_walk = false
+                            break
+                        }
+                    }
+                    if clean_walk {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    return Cdt.find_edge_scan(cdt, a, b)
+}
+
+priv fn Cdt.find_edge_scan(cdt: Cdt, a: u32, b: u32) -> Option<(u64, u64)> {
+    for ti in 0..cdt.t.len() {
+        let tri: [u32; 3] = cdt.t[ti]
+        for k in 0..3 {
+            let u: u32 = tri[CDT_NEXT3[k]]
+            let v: u32 = tri[CDT_PREV3[k]]
+            if (u == a && v == b) || (u == b && v == a) {
+                return .Some((ti, k))
+            }
+        }
+    }
+    return .None
+}
+
+priv fn Cdt.mark_fixed(mut cdt: Cdt, t: u64, k: u64) {
+    cdt.fixed[t] = cdt.fixed[t] | (1u8 << k.to_u8())
+    let u: u32 = cdt.nb[t][k]
+    if u != CDT_NONE {
+        let jo: Option<u64> = Cdt.opposite_corner(cdt, u, t)
+        if jo is .Some(j) {
+            cdt.fixed[u.to_u64()] = cdt.fixed[u.to_u64()] | (1u8 << j.to_u8())
+        }
+    }
+}
+
+/// Strict crossing of segment `a-b` and segment `u-v` (no shared or touching endpoints).
+priv fn Cdt.crosses(cdt: Cdt, a: u32, b: u32, u: u32, v: u32) -> bool {
+    if u == a || u == b || v == a || v == b {
+        return false
+    }
+    let pa: [f64; 2] = Cdt.pt(cdt, a)
+    let pb: [f64; 2] = Cdt.pt(cdt, b)
+    let pu: [f64; 2] = Cdt.pt(cdt, u)
+    let pv: [f64; 2] = Cdt.pt(cdt, v)
+    let o1: f64 = cdt_orient(pa, pb, pu)
+    let o2: f64 = cdt_orient(pa, pb, pv)
+    let o3: f64 = cdt_orient(pu, pv, pa)
+    let o4: f64 = cdt_orient(pu, pv, pb)
+    return ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0))
+        && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))
+}
+
+/// Collect crossing edges along `a -> b` by walking from `a`'s fan across `nb` to `b` in O(crossings).
+/// Returns `Some(false)` if a fixed crossing edge is encountered (constraint recovery impossible),
+/// `Some(true)` if the walk reached `b` cleanly, or `None` if a degenerate geometry requires full scan fallback.
+priv fn Cdt.collect_crossings_walk(cdt: Cdt, a: u32, b: u32, mut q: std.VecDeque<(u32, u32)>) -> Option<bool> {
+    if a.to_u64() >= cdt.v_tri.len() {
+        return .None
+    }
+    let t0: u64 = cdt.v_tri[a.to_u64()].to_u64()
+    if t0 >= cdt.t.len() {
+        return .None
+    }
+    let pos0_opt: Option<u64> = Cdt.corner_of(cdt, t0, a)
+    if pos0_opt is .None {
+        return .None
+    }
+    if pos0_opt is .Some(pos0) {
+        let cap: u64 = cdt.t.len()
+        // Find the unique triangle in `a`'s fan whose opposite edge crosses `a -> b`.
+        let start_hit: Option<(u64, u64)> = .None
+        let cur: u64 = t0
+        let pos: u64 = pos0
+        let hit_boundary: bool = false
+        for step in 0..=cap {
+            if step > 0 {
+                if cur == t0 {
+                    break
+                }
+            }
+            if step == cap {
+                return .None
+            }
+            let tri: [u32; 3] = cdt.t[cur]
+            let u: u32 = tri[CDT_NEXT3[pos]]
+            let v: u32 = tri[CDT_PREV3[pos]]
+            if Cdt.crosses(cdt, a, b, u, v) {
+                start_hit = .Some((cur, pos))
+                break
+            }
+            let next_t: u32 = cdt.nb[cur][CDT_PREV3[pos]]
+            if next_t == CDT_NONE {
+                hit_boundary = true
+                break
+            }
+            cur = next_t.to_u64()
+            let np_opt: Option<u64> = Cdt.corner_of(cdt, cur, a)
+            if np_opt is .Some(np) {
+                pos = np
+            } else {
+                return .None
+            }
+        }
+        if start_hit is .None && hit_boundary {
+            let c: u32 = cdt.nb[t0][CDT_NEXT3[pos0]]
+            let steps: u64 = 0
+            while c != CDT_NONE {
+                if c.to_u64() == t0 || steps >= cap {
+                    return .None
+                }
+                steps = steps + 1
+                let ci: u64 = c.to_u64()
+                let cpos_opt: Option<u64> = Cdt.corner_of(cdt, ci, a)
+                if cpos_opt is .None {
+                    return .None
+                }
+                if cpos_opt is .Some(cpos) {
+                    let tri: [u32; 3] = cdt.t[ci]
+                    let u: u32 = tri[CDT_NEXT3[cpos]]
+                    let v: u32 = tri[CDT_PREV3[cpos]]
+                    if Cdt.crosses(cdt, a, b, u, v) {
+                        start_hit = .Some((ci, cpos))
+                        break
+                    }
+                    c = cdt.nb[ci][CDT_NEXT3[cpos]]
+                } else {
+                    return .None
+                }
+            }
+        }
+        if start_hit is .None {
+            return .None
+        }
+        if start_hit is .Some(sh) {
+            let tri_idx: u64 = sh.0
+            let exit_k: u64 = sh.1
+            std.VecDeque.clear(mut q)
+            for step in 0..=cap {
+                if Cdt.is_fixed(cdt, tri_idx, exit_k) {
+                    return .Some(false)
+                }
+                let tri: [u32; 3] = cdt.t[tri_idx]
+                let u: u32 = tri[CDT_NEXT3[exit_k]]
+                let v: u32 = tri[CDT_PREV3[exit_k]]
+                std.VecDeque.push_back(mut q, (u, v))
+                let next_u32: u32 = cdt.nb[tri_idx][exit_k]
+                if next_u32 == CDT_NONE {
+                    std.VecDeque.clear(mut q)
+                    return .None
+                }
+                let next_idx: u64 = next_u32.to_u64()
+                let ntri: [u32; 3] = cdt.t[next_idx]
+                let ek_opt: Option<u64> = Cdt.opposite_corner(cdt, next_u32, tri_idx)
+                if ek_opt is .None {
+                    return .None
+                }
+                if ek_opt is .Some(enter_k) {
+                    let opp_v: u32 = ntri[enter_k]
+                    if opp_v == b {
+                        return .Some(true)
+                    }
+                    let k1: u64 = CDT_NEXT3[enter_k]
+                    let k2: u64 = CDT_PREV3[enter_k]
+                    let c1: bool = Cdt.crosses(cdt, a, b, ntri[CDT_NEXT3[k1]], ntri[CDT_PREV3[k1]])
+                    let c2: bool = Cdt.crosses(cdt, a, b, ntri[CDT_NEXT3[k2]], ntri[CDT_PREV3[k2]])
+                    if c1 && !c2 {
+                        tri_idx = next_idx
+                        exit_k = k1
+                    } else {
+                        if !c1 && c2 {
+                            tri_idx = next_idx
+                            exit_k = k2
+                        } else {
+                            std.VecDeque.clear(mut q)
+                            return .None
+                        }
+                    }
+                }
+            }
+            std.VecDeque.clear(mut q)
+            return .None
+        }
+    }
+    return .None
+}
+
+/// Fold one `consider(w, pw)` call of sculta's closure: keep the on-segment
+/// candidate with the strictly smallest projection `s` (index-order ties keep
+/// the first vertex), exactly as the Rust closure's `s < s0` test.
+priv fn cdt_consider(
+    w: u32,
+    pwx: f64,
+    pwy: f64,
+    pax: f64,
+    pay: f64,
+    dx: f64,
+    dy: f64,
+    inv_len_sq: f64,
+    s_eps: f64,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    cur: Option<(f64, u32)>,
+) -> Option<(f64, u32)> {
+    if pwx < min_x || pwx > max_x || pwy < min_y || pwy > max_y {
+        return cur
+    }
+    let s: f64 = ((pwx - pax) * dx + (pwy - pay) * dy) * inv_len_sq
+    if s > s_eps && (1.0 - s) > s_eps {
+        if cur is .None {
+            return .Some((s, w))
+        }
+        if cur is .Some(old) {
+            let s0: f64 = old.0
+            if s < s0 {
+                return .Some((s, w))
+            }
+        }
+    }
+    return cur
+}
+
+/// Make `a-b` an edge of the triangulation by edge flips (no new vertices) and fix it.
+pub fn Cdt.constrain_with_queue(
+    mut cdt: Cdt,
+    a: u32,
+    b: u32,
+    mut q: std.VecDeque<(u32, u32)>,
+) -> Option<()> {
+    if a == b {
+        return .Some(())
+    }
+    let pax: f64 = cdt.p[a.to_u64()][0]
+    let pay: f64 = cdt.p[a.to_u64()][1]
+    let pbx: f64 = cdt.p[b.to_u64()][0]
+    let pby: f64 = cdt.p[b.to_u64()][1]
+    let dx: f64 = pbx - pax
+    let dy: f64 = pby - pay
+    let len_sq: f64 = dx * dx + dy * dy
+    let len: f64 = len_sq.sqrt()
+    if len <= cdt.tol {
+        return .None
+    }
+    let tol_cross: f64 = cdt.tol * len
+    let inv_len_sq: f64 = 1.0 / len_sq
+    let s_eps: f64 = cdt.tol / len
+    let min_x: f64 = pax.min(pbx) - cdt.tol
+    let max_x: f64 = pax.max(pbx) + cdt.tol
+    let min_y: f64 = pay.min(pby) - cdt.tol
+    let max_y: f64 = pay.max(pby) + cdt.tol
+    // A vertex lying on the segment splits it. Scalar `chunks_exact(4)` path of
+    // sculta (the aarch64 NEON branch is a performance-only duplicate; see header).
+    let on_seg: Option<(f64, u32)> = .None
+    let np: u64 = cdt.p.len()
+    let ngroups: u64 = np / 4
+    let gi: u64 = 0
+    while gi < ngroups {
+        let start: u32 = (gi * 4).to_u32()
+        let mask: u32 = 0
+        let i: u64 = 0
+        while i < 4 {
+            let w: u32 = start + i.to_u32()
+            let pwx: f64 = cdt.p[gi * 4 + i][0]
+            let pwy: f64 = cdt.p[gi * 4 + i][1]
+            let far: bool = (dx * (pwy - pay) - dy * (pwx - pax)).abs() > tol_cross
+            if w != a && w != b && !far {
+                mask = mask | (1u32 << i.to_u32())
+            }
+            i = i + 1
+        }
+        while mask != 0 {
+            let bit: u32 = std.u32.trailing_zeros(mask)
+            let w: u32 = start + bit
+            let pwx: f64 = cdt.p[start.to_u64() + bit.to_u64()][0]
+            let pwy: f64 = cdt.p[start.to_u64() + bit.to_u64()][1]
+            on_seg = cdt_consider(w, pwx, pwy, pax, pay, dx, dy, inv_len_sq, s_eps, min_x, max_x, min_y, max_y, on_seg)
+            mask = mask & (mask - 1u32)
+        }
+        gi = gi + 1
+    }
+    let w: u32 = (np - np % 4).to_u32()
+    let np32: u32 = np.to_u32()
+    while w < np32 {
+        let pwx: f64 = cdt.p[w.to_u64()][0]
+        let pwy: f64 = cdt.p[w.to_u64()][1]
+        if (w == a) || (w == b) || ((dx * (pwy - pay) - dy * (pwx - pax)).abs() > tol_cross) {
+            w = w + 1
+            continue
+        }
+        on_seg = cdt_consider(w, pwx, pwy, pax, pay, dx, dy, inv_len_sq, s_eps, min_x, max_x, min_y, max_y, on_seg)
+        w = w + 1
+    }
+    if on_seg is .Some(op) {
+        let ow: u32 = op.1
+        let r1: Option<()> = Cdt.constrain_with_queue(mut cdt, a, ow, mut q)
+        if r1 is .None {
+            return .None
+        }
+        return Cdt.constrain_with_queue(mut cdt, ow, b, mut q)
+    }
+    let fe: Option<(u64, u64)> = Cdt.find_edge(cdt, a, b)
+    if fe is .Some(fp) {
+        Cdt.mark_fixed(mut cdt, fp.0, fp.1)
+        return .Some(())
+    }
+    let cw: Option<bool> = Cdt.collect_crossings_walk(cdt, a, b, mut q)
+    if cw is .Some(flag) {
+        if !flag {
+            return .None
+        }
+    } else {
+        std.VecDeque.clear(mut q)
+        for ti in 0..cdt.t.len() {
+            let tri: [u32; 3] = cdt.t[ti]
+            for k in 0..3 {
+                let n: u32 = cdt.nb[ti][k]
+                if n != CDT_NONE && n.to_u64() < ti {
+                    continue
+                }
+                let u: u32 = tri[CDT_NEXT3[k]]
+                let v: u32 = tri[CDT_PREV3[k]]
+                if Cdt.crosses(cdt, a, b, u, v) {
+                    if Cdt.is_fixed(cdt, ti, k) {
+                        return .None
+                    }
+                    std.VecDeque.push_back(mut q, (u, v))
+                }
+            }
+        }
+    }
+    let stall: u64 = 0
+    let cap: u64 = 64 * (cdt.t.len() + 4)
+    let steps: u64 = 0
+    while true {
+        let item: Option<(u32, u32)> = std.VecDeque.pop_front(mut q)
+        if item is .Some(pair) {
+            let u: u32 = pair.0
+            let v: u32 = pair.1
+            steps = steps + 1
+            if steps > cap || stall > std.VecDeque.len(q) + 1 {
+                return .None
+            }
+            let fe2: Option<(u64, u64)> = Cdt.find_edge(cdt, u, v)
+            if fe2 is .Some(fp) {
+                let t: u64 = fp.0
+                let k: u64 = fp.1
+                let tri: [u32; 3] = cdt.t[t]
+                let fw: u32 = tri[k]
+                let eb: u32 = tri[CDT_NEXT3[k]]
+                let ec: u32 = tri[CDT_PREV3[k]]
+                let n: u32 = cdt.nb[t][k]
+                if n == CDT_NONE {
+                    return .None
+                }
+                let jo: Option<u64> = Cdt.opposite_corner(cdt, n, t)
+                if jo is .Some(j) {
+                    let ut: [u32; 3] = cdt.t[n.to_u64()]
+                    let d: u32 = ut[j]
+                    let pw: [f64; 2] = Cdt.pt(cdt, fw)
+                    let peb: [f64; 2] = Cdt.pt(cdt, eb)
+                    let pec: [f64; 2] = Cdt.pt(cdt, ec)
+                    let pd: [f64; 2] = Cdt.pt(cdt, d)
+                    if !(cdt_orient(pw, peb, pd) > 0.0 && cdt_orient(pw, pd, pec) > 0.0) {
+                        std.VecDeque.push_back(mut q, (u, v))
+                        stall = stall + 1
+                        continue
+                    }
+                    stall = 0
+                    Cdt.flip(mut cdt, t, k, n, j)
+                    if Cdt.crosses(cdt, a, b, fw, d) {
+                        std.VecDeque.push_back(mut q, (fw, d))
+                    }
+                    continue
+                }
+                return .None
+            }
+            return .None
+        }
+        break
+    }
+    let fe3: Option<(u64, u64)> = Cdt.find_edge(cdt, a, b)
+    if fe3 is .Some(fp) {
+        Cdt.mark_fixed(mut cdt, fp.0, fp.1)
+        return .Some(())
+    }
+    return .None
+}
+
+/// Twice the area of the starting triangle (its three corners are points 0, 1, 2).
+pub fn Cdt.area2_of_corners(cdt: Cdt) -> f64 {
+    return cdt_orient(cdt.p[0], cdt.p[1], cdt.p[2])
+}
+
+/// Twice the area of triangle `t` (positive for a valid triangulation).
+pub fn Cdt.area2(cdt: Cdt, t: u64) -> f64 {
+    let tri: [u32; 3] = cdt.t[t]
+    return cdt_orient(Cdt.pt(cdt, tri[0]), Cdt.pt(cdt, tri[1]), Cdt.pt(cdt, tri[2]))
+}
+
+// ============================================================================
+// CdtScratch (sculta `pub(crate) struct CdtScratch`)
+// ============================================================================
+
+/// Reusable working memory for [`Cdt`] and the boolean arrangement split stage.
+pub struct CdtScratch {
+    pub cdt: Cdt,
+    pub pts3: Vec<Vec3>,
+    // Insertion order, delayed endpoints and the resolved indices of each segment.
+    pub ends: Vec<(Vec3, u32)>,
+    pub end_u: Vec<f64>,
+    /// Generation-stamped 512-slot exact-bit lookup table (`(gen << 16) | ends_idx`) for O(1)
+    /// deduplication of shared segment endpoints without clearing between triangles.
+    pub end_hash: [u32; 512],
+    pub end_hash_gen: u16,
+    pub interior: Vec<(u64, Vec3)>,
+    pub seg_idx: Vec<u32>,
+    pub deg: Vec<u32>,
+    pub label: Vec<u32>,
+    pub rep: Vec<(f64, u64)>,
+    pub keep: Vec<Option<bool>>,
+    priv region_stack: Vec<u64>,
+    priv constrain_queue: std.VecDeque<(u32, u32)>,
+}
+
+pub fn CdtScratch.with_capacity(points: u64, tris: u64) -> CdtScratch {
+    let out: CdtScratch = CdtScratch {
+        cdt: Cdt.with_capacity(points, tris),
+        pts3: Vec.with_capacity(points),
+        ends: Vec.with_capacity(points),
+        end_u: Vec.with_capacity(points),
+        end_hash: [0u32; 512],
+        end_hash_gen: 0,
+        interior: Vec.with_capacity(points),
+        seg_idx: Vec.with_capacity(tris),
+        deg: Vec.with_capacity(points),
+        label: Vec.with_capacity(tris),
+        rep: Vec.with_capacity(16),
+        keep: Vec.with_capacity(16),
+        region_stack: Vec.with_capacity(tris),
+        constrain_queue: std.VecDeque.with_capacity(32),
+    }
+    return out
+}
+
+/// Label connected triangle regions separated by `fixed` edges into `self.label`,
+/// returning the number of distinct regions (`0..n_regions`).
+pub fn CdtScratch.compute_regions(mut s: CdtScratch) -> u64 {
+    let nt: u64 = s.cdt.t.len()
+    s.label = Vec.filled(nt, CDT_NONE)
+    s.region_stack = Vec.new()
+    let next: u32 = 0
+    for ts in 0..nt {
+        if s.label[ts] != CDT_NONE {
+            continue
+        }
+        s.label[ts] = next
+        s.region_stack.push(ts)
+        while true {
+            let item: Option<u64> = s.region_stack.try_pop()
+            if item is .Some(t) {
+                let nb: [u32; 3] = s.cdt.nb[t]
+                let fx: u8 = s.cdt.fixed[t]
+                for k in 0..3 {
+                    let n: u32 = nb[k]
+                    if n != CDT_NONE && (fx & (1u8 << k.to_u8())) == 0u8 && s.label[n.to_u64()] == CDT_NONE {
+                        s.label[n.to_u64()] = next
+                        s.region_stack.push(n.to_u64())
+                    }
+                }
+                continue
+            }
+            break
+        }
+        next = next + 1
+    }
+    return next.to_u64()
+}
+
+pub fn CdtScratch.constrain(mut s: CdtScratch, a: u32, b: u32) -> Option<()> {
+    return Cdt.constrain_with_queue(mut s.cdt, a, b, mut s.constrain_queue)
+}
+
+pub fn CdtScratch.constrain_segments(mut s: CdtScratch) -> Option<()> {
+    let i: u64 = 0
+    while i + 1 < s.seg_idx.len() {
+        let r: Option<()> = Cdt.constrain_with_queue(mut s.cdt, s.seg_idx[i], s.seg_idx[i + 1], mut s.constrain_queue)
+        if r is .None {
+            return .None
+        }
+        i = i + 2
+    }
+    return .Some(())
+}

@@ -1,0 +1,456 @@
+/// Stamp: worker@task/t_d5b1e45e/cdt
+///
+/// cdt_tests.blood — ports of sculta-core `cdt.rs` `#[cfg(test)] mod tests`
+/// (7 test fns in the source @ 36d0cfe; the task brief said 9 — the file has 7)
+/// plus triangulation goldens: triangle counts + area-sum preservation,
+/// constraint edges honored (fixed on both incident triangles), region labeling,
+/// and point-in-triangle locate queries on fixture point sets.
+///
+/// Option payloads are compared through sentinel helpers (`CDT_SENT64` = none)
+/// because blood 0.0.26 `==` dispatch on `Option<T>`/tuples is not guaranteed.
+/// Rust `assert_eq!(x, Some(v))` -> `assert cdt_opt32(x) == v`;
+/// `panic!(...)` paths -> `assert false`.
+namespace bsculpta
+
+priv const CDT_SENT64: u64 = 0xffff_ffff_ffff_ffffu64
+
+priv fn cdt_opt32(o: Option<u32>) -> u64 {
+    if o is .Some(v) {
+        return v.to_u64()
+    }
+    return CDT_SENT64
+}
+
+priv fn cdt_req32(o: Option<u32>) -> u32 {
+    if o is .Some(v) {
+        return v
+    }
+    assert false
+    return 0u32
+}
+
+priv fn cdt_optedge(o: Option<(u64, u64)>) -> (u64, u64) {
+    if o is .Some(p) {
+        return p
+    }
+    return (CDT_SENT64, CDT_SENT64)
+}
+
+priv fn cdt_optloc(o: Option<(u64, u8)>) -> (u64, u64) {
+    if o is .Some(p) {
+        return (p.0, p.1.to_u64())
+    }
+    return (CDT_SENT64, CDT_SENT64)
+}
+
+/// Sculta test-local `class(d) = (d.is_nan(), d < -tol, d <= tol)`.
+priv fn cdt_class(d: f64, tol: f64) -> (bool, bool, bool) {
+    return (std.f64.is_nan(d), d < -tol, d <= tol)
+}
+
+/// Sculta test-local `check(&cdt)`: neighbour slots, mutual fixed flags.
+priv fn cdt_check_nb(cdt: Cdt) {
+    for t in 0..cdt.t.len() {
+        let tri: [u32; 3] = cdt.t[t]
+        let nbr: [u32; 3] = cdt.nb[t]
+        for k in 0..3 {
+            let u: u32 = nbr[k]
+            if u == CDT_NONE {
+                continue
+            }
+            let jo: Option<u64> = cdt.opposite_corner(u, t)
+            if jo is .Some(j) {
+                let other: [u32; 3] = cdt.t[u.to_u64()]
+                assert other[(j + 1) % 3] == tri[(k + 2) % 3]
+                assert other[(j + 2) % 3] == tri[(k + 1) % 3]
+                assert cdt.is_fixed(t, k) == cdt.is_fixed(u.to_u64(), j)
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "cdt edge classification matches signed distance at tolerance and extreme scales" {
+    let cdt: Cdt = Cdt.with_capacity(3, 1)
+    let tols: [f64; 5] = [1e-9, 1e-200, 1e200, 0.0, 1e-9]
+    for tol in tols {
+        let above: f64 = std.f64.from_bits(tol.to_bits() + 1u64)
+        let tb: u64 = tol.to_bits()
+        let below: f64 = std.f64.from_bits(if tb > 0u64 { tb - 1u64 } else { 0u64 })
+        let lens: [f64; 7] = [1e-200, 1e-155, 0.3, 1.0, 3.0, 1e150, 1e200]
+        for len in lens {
+            assert cdt.reset([[0.0, 0.0], [len, 0.0], [0.0, 1.0]], tol)
+            let ys: [f64; 8] = [0.0, below, tol, above, 1e-12, 1.0, std.f64.INFINITY, std.f64.NAN]
+            for y in ys {
+                let sy: [f64; 2] = [y, -y]
+                for signed in sy {
+                    let q: [f64; 2] = [len * 0.5, signed]
+                    let len_sq: f64 = len * len
+                    let expected: f64 = if len_sq <= 0.0 {
+                        std.f64.NAN
+                    } else {
+                        cdt_orient(cdt.p[0], cdt.p[1], q) / len_sq.sqrt()
+                    }
+                    let got: (bool, bool, bool) = cdt_class(cdt.edge_test_value(0u64, 2u64, q), tol)
+                    let exp: (bool, bool, bool) = cdt_class(expected, tol)
+                    assert got.0 == exp.0
+                    assert got.1 == exp.1
+                    assert got.2 == exp.2
+                }
+            }
+        }
+    }
+}
+
+test "cdt slot lookup preserves first match and missing neighbors" {
+    let values: [u32; 4] = [0u32, 1u32, 2u32, CDT_NONE]
+    for a in values {
+        for b in values {
+            for c in values {
+                let slots: [u32; 3] = [a, b, c]
+                for target in values {
+                    let expected: Option<u64> = .None
+                    let i: u64 = 0
+                    while i < 3 {
+                        if slots[i] == target {
+                            expected = .Some(i)
+                            break
+                        }
+                        i = i + 1
+                    }
+                    let got: Option<u64> = cdt_slot_of(slots, target)
+                    let g: u64 = if got is .Some(v) { v } else { CDT_SENT64 }
+                    let e: u64 = if expected is .Some(v) { v } else { CDT_SENT64 }
+                    assert g == e
+                }
+            }
+        }
+    }
+}
+
+test "cdt constraints split at collinear vertices in groups and tail" {
+    let cdt: Cdt = Cdt.with_capacity(12, 24)
+    let pts5: [[f64; 2]; 5] = [[1.0, 1.0], [5.0, 5.0], [3.0, 3.0], [2.0, 2.0], [6.0, 6.0]]
+    let xs3: [f64; 3] = [4.0, 7.0, 1.5]
+    // Insert in a different order from the walk along the segment.
+    for extra in 0..4 {
+        assert cdt.reset([[0.0, 0.0], [16.0, 0.0], [0.0, 16.0]], 1e-9)
+        for p in pts5 {
+            assert cdt_opt32(cdt.insert(p)) != CDT_SENT64
+        }
+        let take: u64 = if extra < 3 { extra } else { 3 }
+        for xi in 0..take {
+            let x: f64 = xs3[xi]
+            assert cdt_opt32(cdt.insert([x, x])) != CDT_SENT64
+        }
+        let q: std.VecDeque<(u32, u32)> = std.VecDeque.new<(u32, u32)>()
+        let r: Option<()> = Cdt.constrain_with_queue(mut cdt, 3u32, 7u32, mut q)
+        if r is .None {
+            assert false
+        }
+        let path: Vec<u32> = Vec.new()
+        path.push(3u32)
+        path.push(6u32)
+        path.push(5u32)
+        path.push(4u32)
+        path.push(7u32)
+        if extra >= 1 {
+            std.Vec.insert(mut path, 3u64, 8u32)?
+        }
+        if extra == 3 {
+            std.Vec.insert(mut path, 1u64, 10u32)?
+        }
+        for i in 0..path.len() - 1 {
+            let u: u32 = path[i]
+            let v: u32 = path[i + 1]
+            let fe: Option<(u64, u64)> = cdt.find_edge(u, v)
+            if fe is .Some(fk) {
+                assert cdt.is_fixed(fk.0, fk.1)
+            } else {
+                assert false
+            }
+        }
+        if extra >= 2 {
+            let fe: Option<(u64, u64)> = cdt.find_edge(7u32, 9u32)
+            if fe is .Some(fk) {
+                assert !cdt.is_fixed(fk.0, fk.1)
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "cdt neighbour slots follow flips and fixed edge splits" {
+    let cdt: Cdt = Cdt.with_capacity(8, 12)
+    assert cdt.reset([[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]], 1e-9)
+    let pts: [[f64; 2]; 3] = [[2.0, 0.0], [0.0, 2.0], [2.0, 2.0]]
+    for i in 0..3 {
+        assert cdt_opt32(cdt.insert(pts[i])) == i + 3
+        cdt_check_nb(cdt)
+    }
+    // Force a flip by constraining the missing diagonal of the square.
+    let fe0: Option<(u64, u64)> = cdt.find_edge(0u32, 5u32)
+    let ab: (u32, u32) = if fe0 is .None { (0u32, 5u32) } else { (3u32, 4u32) }
+    let a: u32 = ab.0
+    let b: u32 = ab.1
+    let fbe: (u64, u64) = cdt_optedge(cdt.find_edge(a, b))
+    assert fbe.0 == CDT_SENT64
+    assert fbe.1 == CDT_SENT64
+    let q: std.VecDeque<(u32, u32)> = std.VecDeque.new<(u32, u32)>()
+    let r: Option<()> = Cdt.constrain_with_queue(mut cdt, a, b, mut q)
+    if r is .None {
+        assert false
+    }
+    cdt_check_nb(cdt)
+    assert cdt_opt32(cdt.insert([1.0, 1.0])) == 6
+    cdt_check_nb(cdt)
+    let vbs: [u32; 2] = [a, b]
+    for v in vbs {
+        let fe: Option<(u64, u64)> = cdt.find_edge(v, 6u32)
+        if fe is .Some(fk) {
+            assert cdt.is_fixed(fk.0, fk.1)
+        } else {
+            assert false
+        }
+    }
+}
+
+test "cdt legalization respects a fixed diagonal and checks both sides" {
+    let cdt: Cdt = Cdt.with_capacity(16, 32)
+    assert cdt.reset([[0.0, 0.0], [16.0, 0.0], [0.0, 16.0]], 1e-9)
+    assert cdt_opt32(cdt.insert([2.0, 4.0])) == 3
+    assert cdt_opt32(cdt.insert([10.0, 4.0])) == 4
+    let q: std.VecDeque<(u32, u32)> = std.VecDeque.new<(u32, u32)>()
+    let r: Option<()> = Cdt.constrain_with_queue(mut cdt, 3u32, 4u32, mut q)
+    if r is .None {
+        assert false
+    }
+    // The first two points would make the diagonal illegal without the
+    // constraint. Later insertions split boundary and interior triangles.
+    let points: [[f64; 2]; 6] = [[5.0, 5.0], [6.0, 3.0], [7.0, 0.0], [0.0, 6.0], [8.0, 6.0], [3.0, 2.0]]
+    for i in 0..6 {
+        assert cdt_opt32(cdt.insert(points[i])) == 5 + i
+        let fe: Option<(u64, u64)> = cdt.find_edge(3u32, 4u32)
+        if fe is .Some(fk) {
+            let t: u64 = fk.0
+            let k: u64 = fk.1
+            assert cdt.is_fixed(t, k)
+            let u: u32 = cdt.nb[t][k]
+            assert u != CDT_NONE
+            let jo: Option<u64> = cdt.opposite_corner(u, t)
+            if jo is .Some(j) {
+                assert cdt.is_fixed(u.to_u64(), j)
+                for ti in 0..cdt.t.len() {
+                    let tri: [u32; 3] = cdt.t[ti]
+                    let pa: [f64; 2] = cdt.pt(tri[0])
+                    let pb: [f64; 2] = cdt.pt(tri[1])
+                    let pc: [f64; 2] = cdt.pt(tri[2])
+                    let nbr: [u32; 3] = cdt.nb[ti]
+                    for kk in 0..3 {
+                        let un: u32 = nbr[kk]
+                        if un != CDT_NONE && !cdt.is_fixed(ti, kk) {
+                            let jo2: Option<u64> = cdt.opposite_corner(un, ti)
+                            if jo2 is .Some(j2) {
+                                let d: [f64; 2] = cdt.pt(cdt.t[un.to_u64()][j2])
+                                assert cdt_incircle(pa, pb, pc, d) <= 0.0
+                            } else {
+                                assert false
+                            }
+                        }
+                    }
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "cdt insertion distinguishes corners edges and interior" {
+    let cdt: Cdt = Cdt.with_capacity(8, 8)
+    let corners: [[f64; 2]; 3] = [[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]]
+    for i in 0..3 {
+        let p: [f64; 2] = corners[i]
+        assert cdt.reset(corners, 1e-9)
+        assert cdt_opt32(cdt.insert(p)) == i
+        assert cdt.t.len() == 1
+    }
+    let edge_pts: [[f64; 2]; 4] = [[0.0, 1.0], [1.0, 0.0], [1.0, 1.0], [0.5, -1e-9]]
+    for p in edge_pts {
+        assert cdt.reset(corners, 1e-9)
+        assert cdt_opt32(cdt.insert(p)) == 3
+        assert cdt.t.len() == 2
+    }
+    assert cdt.reset(corners, 1e-9)
+    assert cdt_opt32(cdt.insert([0.5, -1.1e-9])) == CDT_SENT64
+    assert cdt_opt32(cdt.insert([0.5, 1.1e-9])) == 3
+    assert cdt.t.len() == 3
+    assert cdt_opt32(cdt.insert([0.5, 1.1e-9])) == 3
+}
+
+test "cdt constrain scalar path matches across group remainders" {
+    let cdt: Cdt = Cdt.with_capacity(32, 64)
+    // Exercise the `chunks_exact(4)` groups with remainders 0..3 and multiple
+    // off-line + collinear vertices (sculta named this test "simd_matches...";
+    // the NEON branch is not ported — see cdt.blood header, deviation note).
+    for extra in 0..8 {
+        assert cdt.reset([[0.0, 0.0], [32.0, 0.0], [0.0, 32.0]], 1e-9)
+        let a: u32 = cdt_req32(cdt.insert([2.0, 2.0]))
+        let b: u32 = cdt_req32(cdt.insert([14.0, 14.0]))
+        let collinear: Vec<[f64; 2]> = Vec.new()
+        collinear.push([6.0, 6.0])
+        collinear.push([10.0, 10.0])
+        if extra >= 4 {
+            collinear.push([4.0, 4.0])
+        }
+        for p in collinear {
+            assert cdt_opt32(cdt.insert(p)) != CDT_SENT64
+        }
+        // Add off-diagonal points across all remainder counts.
+        for k in 0..extra {
+            let x: f64 = 1.0 + k.to_f64() * 1.3
+            let y: f64 = 18.0 - k.to_f64() * 0.7
+            assert cdt_opt32(cdt.insert([x, y])) != CDT_SENT64
+        }
+        let q: std.VecDeque<(u32, u32)> = std.VecDeque.new<(u32, u32)>()
+        let r: Option<()> = Cdt.constrain_with_queue(mut cdt, a, b, mut q)
+        if r is .None {
+            assert false
+        }
+        let expected: Vec<u32> = Vec.new()
+        expected.push(a)
+        expected.push(5u32)
+        expected.push(6u32)
+        expected.push(b)
+        if extra >= 4 {
+            std.Vec.insert(mut expected, 1u64, 7u32)?
+        }
+        for i in 0..expected.len() - 1 {
+            let u: u32 = expected[i]
+            let v: u32 = expected[i + 1]
+            let fe: Option<(u64, u64)> = cdt.find_edge(u, v)
+            if fe is .None {
+                assert false
+            }
+            if fe is .Some(fk) {
+                assert cdt.is_fixed(fk.0, fk.1)
+                let un: u32 = cdt.nb[fk.0][fk.1]
+                assert un != CDT_NONE
+                let jo: Option<u64> = cdt.opposite_corner(un, fk.0)
+                if jo is .Some(j) {
+                    assert cdt.is_fixed(un.to_u64(), j)
+                } else {
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Goldens (parity-critical numbers on fixture point sets)
+// ============================================================================
+
+test "cdt golden triangle counts and area-sum preservation" {
+    let cdt: Cdt = Cdt.with_capacity(16, 32)
+    let corners: [[f64; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]
+    assert cdt.reset(corners, 1e-9)
+    let area0: f64 = cdt.area2_of_corners()
+    // 3 strictly interior points and 2 points exactly on fixed outer edges.
+    let interior: [[f64; 2]; 3] = [[0.25, 0.25], [0.6, 0.1], [0.1, 0.6]]
+    for p in interior {
+        assert cdt_opt32(cdt.insert(p)) != CDT_SENT64
+    }
+    let on_edge: [[f64; 2]; 2] = [[0.5, 0.5], [0.5, 0.0]]
+    for p in on_edge {
+        assert cdt_opt32(cdt.insert(p)) != CDT_SENT64
+    }
+    assert cdt.p.len() == 8
+    // 1 + 2 per interior split + 1 per boundary edge split; flips keep the count.
+    assert cdt.t.len() == 9
+    let sum: f64 = 0.0
+    for ti in 0..cdt.t.len() {
+        let a2: f64 = cdt.area2(ti)
+        assert a2 > 0.0
+        sum = sum + a2
+    }
+    assert (sum - area0).abs() < 1e-12
+}
+
+test "cdt golden constraint chord fixes edges, splits regions, contains queries" {
+    let cdt: Cdt = Cdt.with_capacity(8, 16)
+    let corners: [[f64; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]
+    assert cdt.reset(corners, 1e-9)
+    assert cdt_opt32(cdt.insert([0.5, 0.5])) == 3
+    let q: std.VecDeque<(u32, u32)> = std.VecDeque.new<(u32, u32)>()
+    let r: Option<()> = Cdt.constrain_with_queue(mut cdt, 0u32, 3u32, mut q)
+    if r is .None {
+        assert false
+    }
+    // The constrained chord exists and is fixed on both incident triangles.
+    let fe: Option<(u64, u64)> = cdt.find_edge(0u32, 3u32)
+    if fe is .Some(fk) {
+        let t: u64 = fk.0
+        let k: u64 = fk.1
+        assert cdt.is_fixed(t, k)
+        let u: u32 = cdt.nb[t][k]
+        assert u != CDT_NONE
+        let jo: Option<u64> = cdt.opposite_corner(u, t)
+        if jo is .Some(j) {
+            assert cdt.is_fixed(u.to_u64(), j)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // Point-in-triangle query above the chord: located triangle contains it.
+    let lq: (u64, u64) = cdt_optloc(cdt.locate([0.3, 0.5]))
+    assert lq.0 != CDT_SENT64
+    if lq.0 != CDT_SENT64 {
+        let tri: [u32; 3] = cdt.t[lq.0]
+        let pa: [f64; 2] = cdt.pt(tri[0])
+        let pb: [f64; 2] = cdt.pt(tri[1])
+        let pc: [f64; 2] = cdt.pt(tri[2])
+        let qq: [f64; 2] = [0.3, 0.5]
+        assert cdt_orient(pa, pb, qq) >= 0.0
+        assert cdt_orient(pb, pc, qq) >= 0.0
+        assert cdt_orient(pc, pa, qq) >= 0.0
+    }
+    // Region labeling on a scratch rebuilt identically through constrain_segments.
+    let s: CdtScratch = CdtScratch.with_capacity(8, 16)
+    assert s.cdt.reset(corners, 1e-9)
+    assert cdt_opt32(s.cdt.insert([0.5, 0.5])) == 3
+    s.seg_idx.push(0u32)
+    s.seg_idx.push(3u32)
+    let r2: Option<()> = s.constrain_segments()
+    if r2 is .None {
+        assert false
+    }
+    assert s.compute_regions() == 2
+    assert s.label.len() == s.cdt.t.len()
+}
+
+test "cdt golden locate masks corner edge outside" {
+    let cdt: Cdt = Cdt.with_capacity(8, 8)
+    let corners: [[f64; 2]; 3] = [[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]]
+    assert cdt.reset(corners, 1e-9)
+    // Corner 0: edges 1 and 2 are on the point (mask 0b110).
+    let l0: (u64, u64) = cdt_optloc(cdt.locate([0.0, 0.0]))
+    assert l0.0 == 0
+    assert l0.1 == 6
+    // Bottom-edge midpoint: only edge 2 is on the point (mask 0b100).
+    let l1: (u64, u64) = cdt_optloc(cdt.locate([1.0, 0.0]))
+    assert l1.0 == 0
+    assert l1.1 == 4
+    // Outside the triangle: no containing triangle.
+    let lo: (u64, u64) = cdt_optloc(cdt.locate([3.0, 3.0]))
+    assert lo.0 == CDT_SENT64
+    // The edge query splits into a new vertex on the next insertion.
+    assert cdt_opt32(cdt.insert([1.0, 0.0])) == 3
+    assert cdt.t.len() == 2
+}
