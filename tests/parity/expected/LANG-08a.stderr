@@ -1,0 +1,1 @@
+ERR: line 1: box(): unknown keyword argument 'widht' — did you mean 'width'? (valid: sx, x, w, width, sy, y, d, depth, sz, z, h, height, rot, rotate, at, center, z0); fix: a = box(1,1,1, width=2)

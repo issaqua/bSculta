@@ -1,0 +1,4 @@
+OK [T] parts=1
+- a: V=24 F=18 WT=ok NM=0 B=0 g=0 vol=3.392 bbox=[-1.00,-1.00,-1.00]..[1.00,1.00,1.00] size=[2.00,2.00,2.00]
+  tags: back(1) bool:cavity(5) bottom(2) front(1) left(1) right(1) side(4) top(8)
+diff: +a (vol=3.392)

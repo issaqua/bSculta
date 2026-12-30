@@ -1,0 +1,8 @@
+TOKEN LEDGER | calls=3 errors=0 retries=0 lint_fixes=0 images=0 strict_verified=FAIL
+TOTAL: direct=903 tok | est_cumulative=3606 tok (cached_90pct=1174 tok) | largest=skill_docs (99.7%)
+  skill_docs                 900 tok ( 99.7%)
+  script_source                0 tok (  0.0%)
+  retries_after_errors         0 tok (  0.0%)
+  diagnostics_renders          3 tok (  0.3%)
+  exports                      0 tok (  0.0%)
+tools: unknown=3

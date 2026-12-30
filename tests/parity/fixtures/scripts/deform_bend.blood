@@ -1,0 +1,1 @@
+a = box(2,0.2,2) | deform("bend", axis=x, angle=90)

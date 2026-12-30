@@ -1,0 +1,4 @@
+Package {
+    name: "acceptance"
+    version: "0.1.0"
+}

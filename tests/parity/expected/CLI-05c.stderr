@@ -1,0 +1,1 @@
+ERR: line 1: invariant violation on 'a': self-intersecting surface on result (faces of one shell pass through each other) near (0.563, 0.039, 0.833); reduce bevel/shell/solidify thickness or widen overlap/clearance (auto-rolled back)

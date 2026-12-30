@@ -1,0 +1,1 @@
+ERR: line 1: Sculta-Pipe has no 'for' statement. Build a list with [expr for x in range(n)] or [expr for x in list], e.g. row = union([box(1, 1, 1, at=(2*i, 0, 0)) for i in range(4)])

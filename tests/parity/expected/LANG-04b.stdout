@@ -1,0 +1,7 @@
+OK [T] parts=2
+- a: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=1.000 bbox=[-0.50,-0.50,-0.50]..[0.50,0.50,0.50] size=[1.00,1.00,1.00]
+  tags: back(1) bottom(1) front(1) left(1) right(1) top(1)
+- b: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=1.000 bbox=[2.50,-0.50,-0.50]..[3.50,0.50,0.50] size=[1.00,1.00,1.00]
+  tags: back(1) bottom(1) front(1) left(1) right(1) top(1)
+diff: +a (vol=1.000); +b (vol=1.000)
+query: clearance(a, b): CLEAR min_dist=2.0000 closest_a=[0.500,-0.500,0.500] closest_b=[2.500,-0.500,0.500]

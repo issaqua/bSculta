@@ -1,0 +1,4 @@
+OK [T] parts=1
+- a: V=514 F=544 WT=ok NM=0 B=0 g=0 vol=2.076 bbox=[-0.50,-0.50,-1.50]..[0.50,0.50,1.50] size=[1.00,1.00,3.00]
+  tags: cap(64) profile(480)
+diff: +a (vol=2.076)

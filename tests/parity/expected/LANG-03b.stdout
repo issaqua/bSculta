@@ -1,0 +1,4 @@
+OK [T] parts=1
+- a: V=32 F=24 WT=ok NM=0 B=0 g=0 vol=4.000 bbox=[-0.50,-0.50,-0.50]..[6.50,0.50,0.50] size=[7.00,1.00,1.00]
+  tags: back(4) bottom(4) front(4) left(4) right(4) top(4)
+diff: +a (vol=4.000)

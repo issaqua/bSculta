@@ -1,0 +1,2 @@
+def bx(x) = box(x,x,x)
+a = bx(2)

@@ -1,0 +1,4 @@
+{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"prompts":{},"resources":{},"tools":{}},"protocolVersion":"2024-11-05","serverInfo":{"name":"sculta-mcp","version":"V"}}}
+{"error":{"code":-32700,"message":"parse error: expected ident at line 1 column 2"},"id":null,"jsonrpc":"2.0"}
+{"error":{"code":-32601,"message":"method not found: no/such"},"id":3,"jsonrpc":"2.0"}
+{"id":4,"jsonrpc":"2.0","result":{"content":[{"text":"ERR: unknown tool '' (valid: eval, inspect, tx, export)","type":"text"}],"isError":true}}

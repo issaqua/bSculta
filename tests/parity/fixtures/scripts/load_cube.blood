@@ -1,0 +1,1 @@
+a = load("../parity/fixtures/meshes/cube.obj")

@@ -1,0 +1,4 @@
+OK [T] parts=1
+- a: V=64 F=64 WT=ok NM=0 B=0 g=1 vol=32.000 bbox=[-3.00,-3.00,-1.00]..[3.00,3.00,1.00] size=[6.00,6.00,2.00]
+  tags: surface(64)
+diff: +a (vol=32.000)

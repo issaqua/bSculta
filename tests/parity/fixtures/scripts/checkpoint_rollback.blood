@@ -1,0 +1,4 @@
+a = box(2,2,2)
+checkpoint("c1")
+a = box(1,1,1)
+rollback("c1")

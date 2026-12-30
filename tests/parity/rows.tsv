@@ -1,0 +1,118 @@
+id	bh	surface	driver	bin_env	mask	cmp_stdout	exit_spec	stdin_fix	env_add	argv	files_out	files_absent	repeat	control	http	notes
+CLI-01	BH-CLI-01	cli	blood	BSCULTA_BIN	none	0	0	-	-	-	-	-	0	green	-	bare invocation exit 0 (banner recorded; identity string not compared)
+CLI-01b	BH-CLI-01	cli	blood	BSCULTA_BIN	none	0	0	-	-	--version	-	-	0	green	-	--version exit 0 (version string not compared)
+CLI-01c	BH-CLI-01	cli	blood	BSCULTA_BIN	none	0	0	-	-	-V	-	-	0	green	-	-V exit 0 (version string not compared)
+CLI-02a	BH-CLI-02	cli	blood	BSCULTA_BIN	none	1	0	-	-	--help	-	-	0	green	-	--help usage incl exit-code legend
+CLI-02b	BH-CLI-02	cli	blood	BSCULTA_BIN	none	1	2	-	-	bogus	-	-	0	green	-	unknown subcommand -> exit 2 + ERR stderr
+CLI-02c	BH-CLI-02	cli	blood	BSCULTA_BIN	none	1	0	-	-	helpeval	-	-	0	green	-	help eval subcommand usage
+CLI-03a	BH-CLI-03	cli	blood	BSCULTA_BIN	none	1	0	-	-	spec	-	-	0	green	-	spec prints SPEC_PIPE
+CLI-03b	BH-CLI-03	cli	blood	BSCULTA_BIN	none	1	0	-	-	spec-dcompact	-	-	0	green	-	spec -d compact -> SPEC_COMPACT
+CLI-03c	BH-CLI-03	cli	blood	BSCULTA_BIN	none	1	0	-	-	spec--topiclimits	-	-	0	green	-	spec --topic limits
+CLI-03d	BH-CLI-03	cli	blood	BSCULTA_BIN	none	1	0	-	-	spec--gbnf	-	-	0	green	-	spec --gbnf (byte-parity asset; see SUITE.md drift note)
+CLI-03e	BH-CLI-03	cli	blood	BSCULTA_BIN	none	1	2	-	-	spec--topicbogus	-	-	0	green	-	spec unknown topic -> exit 2
+CLI-03f	BH-CLI-03	cli	blood	BSCULTA_BIN	none	1	2	-	-	spec-dbogus	-	-	0	green	-	spec unknown dialect -> exit 2
+CLI-04a	BH-CLI-04	cli	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/box.blood	-	-	0	green	-	eval file arg -> Observation.text
+CLI-04b	BH-CLI-04	cli	blood	BSCULTA_BIN	timing	1	0	-	-	eval--json{FIX}/scripts/floor_div.blood	-	-	0	green	-	eval --json -> Observation JSON
+CLI-04c	BH-CLI-04	cli	shell-stdin	BSCULTA_BIN	timing	1	0	scripts/box.blood	-	eval-	-	-	0	green	-	eval '-' reads stdin
+CLI-05a	BH-CLI-05	cli	blood	BSCULTA_BIN	none	1	1	-	-	eval{FIX}/scripts/syntax_err.blood	-	-	0	green	-	syntax error -> exit 1 + ERR stderr
+CLI-05c	BH-CLI-05	cli	blood	BSCULTA_BIN	none	1	3	-	-	eval--strict{FIX}/scripts/bowtie.blood	-	-	0	green	-	strict invariant violation -> exit 3
+CLI-05d	BH-CLI-05	cli	blood	BSCULTA_BIN	timing	1	3	-	-	eval--strict--json{FIX}/scripts/overlap_array.blood	-	-	0	green	-	--json strict invariant -> exit 3 + ok:false stdout
+CLI-06a	BH-CLI-06	cli	blood	BSCULTA_BIN	timing	1	0	-	-	eval--out{TMP}/p.obj,{TMP}/p.png{FIX}/scripts/box.blood	p.objp.png	-	0	green	-	--out comma list: obj+png dispatched by extension
+CLI-06b	BH-CLI-06	cli	blood	BSCULTA_BIN	paths	1	1	-	-	eval--out{TMP}/g.obj,{TMP}/b.xyz{FIX}/scripts/box.blood	-	g.obj	0	green	-	bad extension in list: pre-validated, nothing written
+CLI-07	BH-CLI-07	cli	blood	BSCULTA_BIN	timing	1	0	-	-	eval--out{TMP}/lp.obj{FIX}/scripts/two_parts.blood	lp.obj	-	0	green	-	no --scene: last-part NOTE on stderr + JSON warnings family
+CLI-08	BH-CLI-08	cli	blood	BSCULTA_BIN	timing	1	0	-	-	eval--scene--out{TMP}/s.obj{FIX}/scripts/consumed_cut.blood	s.obj	-	0	green	-	--scene consumed-helper NOTE on stderr
+CLI-09a	BH-CLI-09	cli	blood	BSCULTA_BIN	none	1	3	-	-	eval{FIX}/scripts/shifted_tool.blood	-	-	0	green	-	strict refuses nudged boolean (exit 3, SCULTA_BOOLEAN_APPROXIMATE)
+CLI-09b	BH-CLI-09	cli	blood	BSCULTA_BIN	timing	1	0	-	-	eval--no-strict--json{FIX}/scripts/shifted_tool.blood	-	-	0	green	-	--no-strict accepts nudged boolean + boolean_approximate=true
+CLI-10a	BH-CLI-10	cli	blood	BSCULTA_BIN	none	1	0	-	-	lint{FIX}/scripts/box.blood	-	-	0	green	-	lint clean scene: OK lint: 0 findings
+CLI-10b	BH-CLI-10	cli	blood	BSCULTA_BIN	timing	1	0	-	-	lint--json{FIX}/scripts/box.blood	-	-	0	green	-	lint --json report shape
+CLI-11a	BH-CLI-11	cli	blood	BSCULTA_BIN	timing	1	0	-	-	lint--critique--profilemechanical{FIX}/scripts/box.blood	-	-	0	green	-	--critique --profile mechanical
+CLI-11b	BH-CLI-11	cli	blood	BSCULTA_BIN	none	1	0	-	-	lint--critique{FIX}/scripts/box.blood	-	-	0	green	-	--critique clean build: no lint[...] lines (golden asserts absence)
+CLI-12a	BH-CLI-12	cli	blood	BSCULTA_BIN	timing	1	0	-	-	render--out{TMP}/r.png--size192{FIX}/scripts/box.blood	r.png	-	0	green	-	render --size 192 png written
+CLI-12b	BH-CLI-12	cli	blood	BSCULTA_BIN	none	1	2	-	-	render--out{TMP}/tt.png--turntable0{FIX}/scripts/box.blood	-	-	0	green	-	--turntable 0 -> exit 2 (range 1..=3600)
+CLI-12c	BH-CLI-12	cli	blood	BSCULTA_BIN	timing	1	0	-	-	render--out{TMP}/tt--turntable2{FIX}/scripts/box.blood	tt/frame_0000.pngtt/frame_0001.png	-	0	green	-	--turntable 2 -> frame files
+CLI-12d	BH-CLI-12	cli	blood	BSCULTA_BIN	timing	1	0	-	-	render--out{TMP}/s.png--size64{FIX}/scripts/box.blood	s.png	-	0	green	-	--size 64 outside 128..2048 -> WARN
+CLI-12e	BH-CLI-12	cli	blood	BSCULTA_BIN	none	1	2	-	-	render--out{TMP}/c.png--camera{FIX}/camera.json--viewiso{FIX}/scripts/box.blood	-	-	0	green	-	--camera + --view conflict -> exit 2
+CLI-12f	BH-CLI-12	cli	blood	BSCULTA_BIN	timing	1	0	-	-	render--out{TMP}/c.png--camera{FIX}/camera.json{FIX}/scripts/box.blood	c.png	-	0	green	-	--camera JSON frame render
+CLI-13a	BH-CLI-13	cli	blood	BSCULTA_BIN	timing	1	0	-	-	draw--out{TMP}/d.svg{FIX}/scripts/box.blood	d.svg	-	0	green	-	draw svg blueprint
+CLI-13b	BH-CLI-13	cli	blood	BSCULTA_BIN	timing	1	0	-	-	draw--out{TMP}/f.svg--fitH7{FIX}/scripts/box.blood	f.svg	-	0	green	-	draw --fit H7 implies callouts
+CLI-13c	BH-CLI-13	cli	blood	BSCULTA_BIN	paths	1	2	-	-	draw--out{TMP}/x.png{FIX}/scripts/box.blood	-	-	0	green	-	draw rejects .png output -> exit 2
+CLI-14a	BH-CLI-14	cli	blood	BSCULTA_BIN	timing	1	0	-	-	eval--unitmm{FIX}/scripts/box.blood	-	-	0	green	-	--unit mm sets scene unit (unit=mm in observation)
+CLI-14b	BH-CLI-14	cli	blood	BSCULTA_BIN	none	1	2	-	-	eval--chord-tol-1{FIX}/scripts/box.blood	-	-	0	green	-	--chord-tol -1 -> exit 2
+CLI-14c	BH-CLI-14	cli	blood	BSCULTA_BIN	timing	1	0	-	-	eval--smooth200{FIX}/scripts/box.blood	-	-	0	green	-	--smooth 200 clamped <=180 (exit 0 golden)
+CLI-15a	BH-CLI-15	cli	blood	BSCULTA_BIN	none	1	1	-	-	eval--no-fs{FIX}/scripts/load_cube.blood	-	-	0	green	-	--no-fs disables filesystem imports
+CLI-15b	BH-CLI-15	cli	blood	BSCULTA_BIN	none	1	1	-	-	eval--max-faces2{FIX}/scripts/torus_ok.blood	-	-	0	green	-	--max-faces 2 override enforced
+CLI-16a	BH-CLI-16	cli	blood	BSCULTA_BIN	timing	1	0	-	-	inspect{FIX}/meshes/cube.obj	-	-	0	green	-	inspect obj: OK line + summary_line + features
+CLI-16b	BH-CLI-16	cli	blood	BSCULTA_BIN	timing	1	0	-	-	inspect--json{FIX}/meshes/cube.obj	-	-	0	green	-	inspect --json
+CLI-16c	BH-CLI-16	cli	blood	BSCULTA_BIN	timing	1	0	-	-	inspect--yup{FIX}/meshes/cube.obj	-	-	0	green	-	inspect --yup
+CLI-16d	BH-CLI-16	cli	blood	BSCULTA_BIN	timing	1	0	-	-	inspect--unitmm{FIX}/meshes/cube.obj	-	-	0	green	-	inspect --unit mm rescale
+CLI-17	BH-CLI-17	cli	blood	BSCULTA_BIN	timing+paths	1	0	-	-	convert{FIX}/meshes/cube.obj{TMP}/c.glb	c.glb	-	0	green	-	convert report golden (formats, units, up-axis, stats, bytes)
+CLI-18	BH-CLI-18	cli	blood	BSCULTA_BIN	none	1	0	-	-	ledger{FIX}/ledger/ledger.jsonl	-	-	0	green	-	ledger JSONL report
+CLI-18b	BH-CLI-18	cli	blood	BSCULTA_BIN	none	1	0	-	-	ledger--json{FIX}/ledger/ledger.jsonl	-	-	0	green	-	ledger --json
+CLI-19	BH-CLI-19	cli	blood	BSCULTA_BIN	none	0	any:0,1	-	-	-	-	-	0	exempt	-	doctor --json: env-sensitive (exe path/node/wasm presence); exit contract only
+CLI-20	BH-CLI-20	cli	shell-pipe	BSCULTA_BIN	none	0	0	-	-	eval--json{FIX}/scripts/three_part_edit.blood	-	-	0	green	-	broken pipe (| head -1): quiet exit 0, no ERR
+CLI-21	BH-CLI-21	cli	blood	BSCULTA_BIN	none	1	1	-	SCULTA_MAX_FACES=4	eval{FIX}/scripts/torus_ok.blood	-	-	0	green	-	SCULTA_MAX_FACES env limit at startup
+LANG-01	BH-LANG-01	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/pipe_syntax.blood	-	-	0	green	-	pipe syntax: comments, continuation, floor div
+LANG-02a	BH-LANG-02	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/cyl.blood	-	-	0	green	-	primitive cyl golden V/F
+LANG-02b	BH-LANG-02	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/sphere.blood	-	-	0	green	-	primitive sphere golden
+LANG-02c	BH-LANG-02	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/torus_ok.blood	-	-	0	green	-	primitive torus golden
+LANG-02d	BH-LANG-02	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/gear.blood	-	-	0	green	-	primitive gear golden (provisional args)
+LANG-02e	BH-LANG-02	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/capsule.blood	-	-	0	green	-	primitive capsule golden (provisional args)
+LANG-03a	BH-LANG-03	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/cut_simple.blood	-	-	0	green	-	op cut golden
+LANG-03b	BH-LANG-03	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/array_ok.blood	-	-	0	green	-	op array(union) golden
+LANG-03c	BH-LANG-03	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/shell_op.blood	-	-	0	green	-	op shell golden (provisional args)
+LANG-03d	BH-LANG-03	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/bevel_op.blood	-	-	0	green	-	op bevel golden (edges=all w=0.2 segs=2)
+LANG-04a	BH-LANG-04	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/deform_bend.blood	-	-	0	green	-	topic op deform(bend) golden (provisional args)
+LANG-04b	BH-LANG-04	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/clearance.blood	-	-	0	green	-	topic query clearance golden (query: line)
+LANG-05a	BH-LANG-05	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/floor_div.blood	-	-	0	green	-	python floor-div semantics (1.0//0.3 == 3)
+LANG-05b	BH-LANG-05	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/comprehension.blood	-	-	0	green	-	comprehension golden
+LANG-05c	BH-LANG-05	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/macro.blood	-	-	0	green	-	macro def/call golden
+LANG-05d	BH-LANG-05	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/rand_seed.blood	-	-	0	green	-	rand(i,seed) deterministic golden
+LANG-06a	BH-LANG-06	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/scalar_persist.blood	-	-	0	green	-	scalar persists across statements
+LANG-06b	BH-LANG-06	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/underscore_local.blood	-	-	0	green	-	_-prefixed name stays local (not a part)
+LANG-06c	BH-LANG-06	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/del_part.blood	-	-	0	green	-	del(name) removes part
+LANG-07a	BH-LANG-07	lang	blood	BSCULTA_BIN	none	1	1	-	-	eval{FIX}/scripts/stmt_limit.blood	-	-	0	green	-	4096-statement cap actionable error
+LANG-07b	BH-LANG-07	lang	blood	BSCULTA_BIN	none	1	1	-	-	eval{FIX}/scripts/array_limit.blood	-	-	0	green	-	array(300) > 256 limit error
+LANG-07c	BH-LANG-07	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/torus_clamp.blood	-	-	0	green	-	torus segs clamp + WARN golden
+LANG-08a	BH-LANG-08	lang	blood	BSCULTA_BIN	none	1	1	-	-	eval{FIX}/scripts/kwarg_typo.blood	-	-	0	green	-	unknown kwarg did-you-mean + fix
+LANG-08b	BH-LANG-08	lang	blood	BSCULTA_BIN	none	1	1	-	-	eval{FIX}/scripts/nonfinite.blood	-	-	0	green	-	non-finite rejected
+LANG-08c	BH-LANG-08	lang	blood	BSCULTA_BIN	none	1	1	-	-	eval{FIX}/scripts/for_stmt.blood	-	-	0	green	-	no 'for' statement actionable error
+LANG-08d	BH-LANG-08	lang	blood	BSCULTA_BIN	none	1	1	-	-	eval{FIX}/scripts/if_stmt.blood	-	-	0	green	-	no imperative 'if' block actionable error
+LANG-08e	BH-LANG-08	lang	blood	BSCULTA_BIN	none	1	1	-	-	eval{FIX}/scripts/slash_comment.blood	-	-	0	green	-	'//' floor-div-not-comment fix family
+LANG-09a	BH-LANG-09	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval-dcompact{FIX}/scripts/compact_box.dsl	-	-	0	green	-	compact dialect: new f box
+LANG-09b	BH-LANG-09	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval-dcompact{FIX}/scripts/compact_ratio.dsl	-	-	0	green	-	compact ratio literal 2.0/3
+LANG-09c	BH-LANG-09	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval-dcompact{FIX}/scripts/compact_ops.dsl	-	-	0	green	-	compact ops add @ placements
+LANG-10	BH-LANG-10	lang	blood	BSCULTA_BIN	none	1	1	-	-	eval{FIX}/scripts/cube_openscad.blood	-	-	0	green	-	repair: OpenSCAD cube -> verified '; fix: box(...)'
+LANG-11	BH-LANG-11	lang	blood	BSCULTA_BIN	none	1	1	-	-	eval{FIX}/scripts/topic_op_hint.blood	-	-	0	green	-	op_usage_hint / accepted-ops inline in topic-op error
+LANG-12	BH-LANG-12	lang	blood	BSCULTA_BIN	none	1	1	-	-	eval{FIX}/scripts/syntax_after.blood	-	-	0	green	-	failing script: ERR + rollback (scene identity = LIB kernel row)
+LANG-13	BH-LANG-13	lang	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/units_mm.blood	-	-	0	green	-	units(mm) -> unit=mm + metadata WARN
+GEOM-02	BH-GEOM-02	geom	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/exact_bool.blood	-	-	1	green	-	boolean determinism: repeated run byte-identical stdout
+GEOM-06	BH-GEOM-06	geom	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/three_part_edit.blood	-	-	0	green	-	observation diff lines (+a +b +c +d...)
+TX-01a	BH-TX-01	tx	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/ckpt_rollback.blood	-	-	0	green	-	checkpoint/rollback via script ops
+TX-01b	BH-TX-01	tx	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/checkpoint_rollback.blood	-	-	0	green	-	checkpoint/rollback restores scene to checkpoint
+IO-01	BH-IO-01	io	blood	BSCULTA_BIN	timing	1	0	-	-	eval{FIX}/scripts/load_cube.blood	-	-	0	green	-	load() imports obj with limits
+IO-02	BH-IO-02	io	blood	BSCULTA_BIN	timing	1	0	-	-	eval--scene--out{TMP}/o.obj,{TMP}/o.stl,{TMP}/o.ply,{TMP}/o.off,{TMP}/o.3mf,{TMP}/o.glb{FIX}/scripts/two_parts.blood	o.objo.stlo.plyo.offo.3mfo.glb	-	0	green	-	export extension dispatch: obj/stl/ply/off/3mf/glb
+IO-06a	BH-IO-06	io	blood	BSCULTA_BIN	none	1	1	-	-	inspect{FIX}/meshes/bad.3mf	-	-	0	green	-	malformed 3mf zip rejected (codec cap)
+IO-06b	BH-IO-06	io	blood	BSCULTA_BIN	none	1	1	-	-	inspect{FIX}/meshes/bad.glb	-	-	0	green	-	malformed glb rejected
+REN-01	BH-REN-01	ren	blood	BSCULTA_BIN	timing	1	0	-	-	render--out{TMP}/r.png--size192{FIX}/scripts/box.blood	r.png	-	1	green	-	render determinism: repeated run identical stdout + png
+REN-02a	BH-REN-02	ren	blood	BSCULTA_BIN	timing	1	0	-	-	render--out{TMP}/v.png--viewfront--size128{FIX}/scripts/box.blood	v.png	-	0	green	-	render --view front --size 128
+REN-02b	BH-REN-02	ren	blood	BSCULTA_BIN	timing	1	0	-	-	render--out{TMP}/w.png--modewire--size128{FIX}/scripts/box.blood	w.png	-	0	green	-	render --mode wire
+REN-04	BH-REN-04	ren	blood	BSCULTA_BIN	timing	1	0	-	-	draw--out{TMP}/x.dxf{FIX}/scripts/box.blood	x.dxf	-	0	green	-	draw dxf section output
+MCP-01a	BH-MCP-01	mcp	shell-mcp	BSCUL_MCP_BIN	timing	1	0	mcp/lists.jsonl	-	-	-	-	0	green	-	initialize/tools/list/resources/list/prompts/list golden
+MCP-03a	BH-MCP-03	mcp	shell-mcp	BSCUL_MCP_BIN	timing	1	0	mcp/inspect_tool.jsonl	-	-	-	-	0	green	-	inspect tool (topic spec, non-mutating)
+MCP-01b	BH-MCP-01	mcp	shell-mcp	BSCUL_MCP_BIN	timing	1	0	mcp/errors.jsonl	-	-	-	-	0	green	-	error codes -32700/-32601/-32602
+MCP-02a	BH-MCP-02	mcp	shell-mcp	BSCUL_MCP_BIN	timing	1	0	mcp/eval_tool.jsonl	-	-	-	-	0	green	-	eval tool call golden
+MCP-04a	BH-MCP-04	mcp	shell-mcp	BSCUL_MCP_BIN	timing	1	0	mcp/tx_tool.jsonl	-	-	-	-	0	green	-	tx checkpoint/rollback/undo/reset golden
+MCP-05a	BH-MCP-05	mcp	shell-mcp	BSCUL_MCP_BIN	timing	1	0	mcp/export_tool.jsonl	-	-	out.png	-	0	green	-	export tool paths[] batching
+MCP-06a	BH-MCP-06	mcp	shell-mcp	BSCUL_MCP_BIN	timing	1	0	mcp/sandbox_export.jsonl	SCULTA_MCP_ROOT={TMP}/root	-	-	-	0	green	-	roots sandbox: out-of-root export rejected
+SRV-01a	BH-SRV-01	srv	shell-srv	BSCUL_SRV_BIN	none	1	0	-	-	-	-	-	0	green	health	GET /health golden (--workers 2 fixed)
+SRV-01b	BH-SRV-01	srv	shell-srv	BSCUL_SRV_BIN	timing	1	0	-	-	-	-	-	0	green	spec	GET /spec?topic=limits golden
+SRV-01c	BH-SRV-01	srv	shell-srv	BSCUL_SRV_BIN	timing	1	0	-	-	-	-	-	0	green	eval	POST /v1/eval golden
+SRV-02a	BH-SRV-02	srv	shell-srv	BSCUL_SRV_BIN	none	1	0	-	-	-	-	-	0	green	eval-big	17MB body rejected (reference rejection path recorded)
+SRV-02b	BH-SRV-02	srv	shell-srv	BSCUL_SRV_BIN	none	1	0	-	-	-	-	-	0	green	header-big	17KB header line rejected (16KB cap)
+SAT-03	BH-SAT-03	sat	blocked	-	none	0	-	-	-	-	-	-	0	exempt	-	sheet CLI bend/materials/unfold/fold: no sculta release binary for satellites; bSculta surface pending WP-12
+SAT-04	BH-SAT-04	sat	blocked	-	none	0	-	-	-	-	-	-	0	exempt	-	fem CLI materials/check: same disposition as SAT-03
+LIB-GEOM-03	BH-GEOM-03	lib	blocked	-	none	0	-	-	-	-	-	-	0	exempt	-	certificate void-on-edit: tests/library/certs_tests.blood
+LIB-TX-01	BH-TX-01	lib	blocked	-	none	0	-	-	-	-	-	-	0	exempt	-	64-entry undo/checkpoint FIFO caps: tests/library/tx_tests.blood
+LIB-TX-03	BH-TX-03	lib	blocked	-	none	0	-	-	-	-	-	-	0	exempt	-	nudge gating require_unperturbed_session: tests/library/tx_tests.blood
+LIB-WP01	BH-LANG-02	lib	blocked	-	none	0	-	-	-	-	-	-	0	exempt	-	Vec3/Aabb/analytic golden numbers: tests/library/math_golden_tests.blood
+LIB-KERNEL	BH-IO-03	lib	blocked	-	none	0	-	-	-	-	-	-	0	exempt	-	unit/axis byte policy + winding auto-flip + WT=BAD summary + lint findings: tests/library/kernel_tests.blood

@@ -1,0 +1,4 @@
+OK [T] parts=1
+- a: V=48 F=62 WT=ok NM=0 B=0 g=0 vol=7.735 bbox=[-1.00,-1.00,-1.00]..[1.00,1.00,1.00] size=[2.00,2.00,2.00]
+  tags: back(1) bevel(24) bevel_corner(32) bottom(1) front(1) left(1) right(1) top(1)
+diff: +a (vol=7.735)

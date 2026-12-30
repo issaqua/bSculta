@@ -1,0 +1,6 @@
+{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"prompts":{},"resources":{},"tools":{}},"protocolVersion":"2024-11-05","serverInfo":{"name":"sculta-mcp","version":"V"}}}
+{"id":2,"jsonrpc":"2.0","result":{"content":[{"text":"OK [T] parts=1\n- a: V=8 F=6 WT=ok NM=0 B=0 g=0 vol=1.000 bbox=[-0.50,-0.50,-0.50]..[0.50,0.50,0.50] size=[1.00,1.00,1.00]\n  tags: back(1) bottom(1) front(1) left(1) right(1) top(1)\ndiff: +a (vol=1.000)","type":"text"}],"isError":false}}
+{"id":3,"jsonrpc":"2.0","result":{"content":[{"text":"ERR: tx: unknown argument 'op' (valid: action, tag)","type":"text"}],"isError":true}}
+{"id":4,"jsonrpc":"2.0","result":{"content":[{"text":"ERR: tx: unknown argument 'op' (valid: action, tag)","type":"text"}],"isError":true}}
+{"id":5,"jsonrpc":"2.0","result":{"content":[{"text":"ERR: tx: unknown argument 'op' (valid: action, tag)","type":"text"}],"isError":true}}
+{"id":6,"jsonrpc":"2.0","result":{"content":[{"text":"ERR: tx: unknown argument 'op' (valid: action, tag)","type":"text"}],"isError":true}}

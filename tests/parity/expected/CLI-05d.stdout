@@ -1,0 +1,1 @@
+{"error":"line 1: invariant violation on 'a': overlapping/self-intersecting multi-shell result (2 components overlap). Split the shells into separate parts or use union=true with mirror, array or radial. (auto-rolled back)","ok":false}

@@ -1,0 +1,1 @@
+ERR: line 1: operation failed: part 'a' has 64 faces, exceeding safety budget (2). Lower segs/subsurf levels, decimate(), or split into separate parts / inst()

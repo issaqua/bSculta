@@ -1,0 +1,1 @@
+ERR: line 1: Sculta-Pipe has no imperative 'if' block; use a conditional expression (a if cond else b) or a comprehension filter ([expr for x in xs if cond])

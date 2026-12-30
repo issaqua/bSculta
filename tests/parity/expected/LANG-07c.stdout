@@ -1,0 +1,5 @@
+OK [T] parts=1
+- a: V=24 F=24 WT=ok NM=0 B=0 g=1 vol=14.697 bbox=[-1.50,-2.60,-1.00]..[3.00,2.60,1.00] size=[4.50,5.20,2.00]
+  tags: surface(24)
+diff: +a (vol=14.697)
+WARN: torus: segs=2 clamped to 3 (supported range 3..=96)

@@ -1,0 +1,3 @@
+{"role":"user","message":{"content":[{"type":"text","text":"make a box"}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"a = box(1,2,3)"}],"usage":{"input_tokens":12,"output_tokens":7}}}
+{"role":"tool","message":{"content":[{"type":"text","text":"OK parts=1"}]}}

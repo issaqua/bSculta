@@ -1,0 +1,309 @@
+// Suite driver for the bSculta acceptance rows — hand-written (NOT generated).
+// The generated *_tests.blood files (tests/tools/gen_suite.py from parity/rows.tsv)
+// call run_row with row data. Capture-side normalization (run_acceptance.sh --capture)
+// applies the SAME masks as normalize_timing/normalize_paths here; a mask change is a
+// quality-lane edit (suite bytes move -> verdicts void -> re-pin with cause, SUITE.md).
+//
+// Bin resolution order: $BSCULTA_BIN, then ./target/release/bscult a, ./bscult a, bscult a
+// on PATH. Absent binary -> RowError "binary absent" (clean red-from-birth, never a crash).
+namespace suite
+
+@derive(std.Show)
+pub struct RowError { id: str, reason: str }
+
+pub struct Row {
+    id: str,
+    argv: Vec<str>,
+    env_add: Vec<str>,
+    mask_timing: bool,
+    mask_paths: bool,
+    cmp_stdout: bool,
+    exp_exit: u64,
+    exit_any: Vec<u64>,
+    files_out: Vec<str>,
+    files_absent: Vec<str>,
+    repeat: bool,
+}
+
+// ---------------------------------------------------------------- utilities --
+
+fn find_at(s: str, needle: str, from: u64) -> Option<u64> {
+    let n = std.text.len(s)
+    let m = std.text.len(needle)
+    if m > n { return Option.None }
+    loop (i: u64 = from) {
+        if i + m > n { break Option.None }
+        if std.text.matches_at(s, i, needle) { break Option.Some(i) }
+        continue(i + 1)
+    }
+}
+
+fn subst(s: str, needle: str, with: str) -> str {
+    let o = std.text.with_capacity(s.len)
+    let r = s
+    loop {
+        match find_at(r, needle, 0) {
+            .None => break o,
+            .Some(p) => {
+                o = std.text.concat(std.text.concat(o, r[0..p].clone()), with.clone())
+                r = r[p + std.text.len(needle) ..]
+            },
+        }
+    }
+}
+
+fn split_lines(s: str) -> Vec<str> {
+    let o: Vec<str> = Vec.new()
+    let r = s
+    loop {
+        match find_at(r, "\n", 0) {
+            .None => {
+                if std.text.len(r) > 0 { o.push(r.clone()) }
+                break o
+            },
+            .Some(p) => {
+                o.push(r[0..p].clone())
+                r = r[p + 1 ..]
+            },
+        }
+    }
+}
+
+fn diff_msg(want: Vec<str>, got: Vec<str>) -> str {
+    let wl = want.len()
+    let gl = got.len()
+    if wl != gl {
+        return "line count want=$wl got=$gl"
+    }
+    loop (i: u64 = 0) {
+        if i >= wl { break "content differs" }
+        let w = want[i]
+        let g = got[i]
+        if w != g {
+            break "line $i want [$w] got [$g]"
+        }
+        continue(i + 1)
+    }
+}
+
+// timing masks — mirror the capture-side sed patterns exactly:
+//   s/\[[0-9]+\.[0-9]+ms\]/[T]/g        -> "[0.08ms]" becomes "[T]"
+//   s/"elapsed_ms":[-0-9.eE+]+/"elapsed_ms":T/g
+fn timing_start(s: str, ms_at: u64) -> Option<u64> {
+    loop (q: u64 = ms_at) {
+        if q == 0 { break Option.None }
+        let b = std.text.byte(s, q - 1)
+        if (b >= 48 && b <= 57) || b == 46 { continue(q - 1) }
+        if b == 91 { break Option.Some(q - 1) }
+        break Option.None
+    }
+}
+
+fn elapsed_json_end(s: str, at: u64) -> u64 {
+    let n = std.text.len(s)
+    loop (j: u64 = at + 13) {
+        if j >= n { break j }
+        let b = std.text.byte(s, j)
+        if (b >= 48 && b <= 57) || b == 46 || b == 45 || b == 43 || b == 69 || b == 101 {
+            continue(j + 1)
+        }
+        break j
+    }
+}
+
+fn normalize_timing(s: str) -> str {
+    let o = std.text.with_capacity(s.len)
+    let r = s
+    loop {
+        let ms_at = find_at(r, "ms]", 0)
+        let el_at = find_at(r, "\"elapsed_ms\":", 0)
+        let hit: Option<(u64, bool)> = match (ms_at, el_at) {
+            (.Some(a), .Some(b)) => if a <= b { Option.Some((a, true)) } else { Option.Some((b, false)) },
+            (.Some(a), .None) => Option.Some((a, true)),
+            (.None, .Some(b)) => Option.Some((b, false)),
+            (.None, .None) => Option.None,
+        }
+        match hit {
+            .None => break o,
+            .Some((p, is_ms)) => {
+                if is_ms {
+                    match timing_start(r, p) {
+                        .Some(st) => {
+                            o = std.text.concat(std.text.concat(o, r[0..st].clone()), "[T]")
+                            r = r[p + 3 ..]
+                        },
+                        .None => {
+                            o = std.text.concat(std.text.concat(o, r[0..p].clone()), "ms]")
+                            r = r[p + 3 ..]
+                        },
+                    }
+                } else {
+                    let e = elapsed_json_end(r, p)
+                    o = std.text.concat(std.text.concat(o, r[0..p].clone()), "\"elapsed_ms\":T")
+                    r = r[e..]
+                }
+            },
+        }
+    }
+    o
+}
+
+fn normalize_paths(s: str, tmp: str) -> str {
+    subst(s, tmp, "{T}")
+}
+
+fn mask_out(row: Row, s: str, tmp: str) -> str {
+    let r = s.clone()
+    if row.mask_timing { r = normalize_timing(r) }
+    if row.mask_paths { r = normalize_paths(r, tmp) }
+    r
+}
+
+fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+fn exit_code(out: std.sys.Output, id: str) -> u64 fails { RowError } {
+    match out.status {
+        std.sys.Exit.Code { code } => code.to_u64(),
+        std.sys.Exit.Signal { number } => fail RowError { id: id.clone(), reason: "killed by signal $number" },
+        std.sys.Exit.Unknown => fail RowError { id: id.clone(), reason: "exit status unknown" },
+    }
+}
+
+// ------------------------------------------------------------------ runner ---
+
+fn build_env(row: Row, tmp: str) -> Option<Vec<str>> needs { std.sys.Env } fails { std.Malformed } {
+    if row.env_add.len() == 0 { return Option.None }
+    let e: Vec<str> = Vec.new()
+    for ent in std.sys.Env.vars_bytes() {
+        let k = std.bytes.Bytes.to_str(ent.key)?
+        let v = std.bytes.Bytes.to_str(ent.value)?
+        e.push(std.text.concat(std.text.concat(k, "="), v))
+    }
+    for x in row.env_add { e.push(subst(x, "{TMP}", tmp)) }
+    Option.Some(e)
+}
+
+fn build_cmd(row: Row, bin: str, tmp: str, env_opt: Option<Vec<str>>) -> std.sys.Command {
+    let a: Vec<str> = Vec.new()
+    for x in row.argv { a.push(subst(subst(x, "{TMP}", tmp), "{FIX}", "../parity/fixtures")) }
+    std.sys.Command {
+        program: bin.clone(),
+        args: a,
+        cwd: "".clone(),
+        env: env_opt.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 120000000000u64,
+    }
+}
+
+fn run_with_candidates(row: Row, tmp: str, env_opt: Option<Vec<str>>) -> (std.sys.Output, str) needs { std.sys.Process, std.sys.Env } fails { RowError } {
+    let cands: Vec<str> = Vec.new()
+    match env_value("BSCULTA_BIN") {
+        .Some(v) => cands.push(v),
+        .None => (),
+    }
+    if cands.len() == 0 {
+        cands.push("./target/release/bscult a")
+        cands.push("./bscult a")
+        cands.push("bscult a")
+    }
+    let n = cands.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            fail RowError { id: row.id.clone(), reason: "binary absent: no candidate spawned (set BSCULTA_BIN); clean red until the port lands a build" }
+        }
+        let cmd = build_cmd(row, cands[i].clone(), tmp, env_opt.clone())
+        let res: std.Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+        match res {
+            .Ok(o) => break (o, cands[i].clone()),
+            .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => continue(i + 1),
+            .Err(std.sys.IoError { kind, path }) => fail RowError { id: row.id.clone(), reason: "spawn io: $kind $path" },
+        }
+    }
+}
+
+fn run_bin(row: Row, bin: str, tmp: str, env_opt: Option<Vec<str>>) -> std.sys.Output needs { std.sys.Process } fails { RowError } {
+    let cmd = build_cmd(row, bin, tmp, env_opt)
+    try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, path } => fail RowError { id: row.id.clone(), reason: "spawn io: $kind $path" },
+    }
+}
+
+fn check_row(row: Row, out: std.sys.Output, tmp: str, td: std.r#test.TempDir) needs { std.sys.Fs } fails { RowError, std.sys.IoError, std.Malformed } {
+    let code: u64 = exit_code(out, row.id)?
+    if row.exit_any.len() > 0 {
+        let okk = false
+        for e in row.exit_any { if code == e { okk = true } }
+        if !okk { fail RowError { id: row.id.clone(), reason: "exit $code not in allowed set" } }
+    } else if code != row.exp_exit {
+        fail RowError { id: row.id.clone(), reason: "exit mismatch: got $code" }
+    }
+    let pre = "../parity/expected/"
+    if row.cmp_stdout {
+        let want = std.sys.Fs.read_text(std.text.concat(pre.clone(), std.text.concat(row.id.clone(), ".stdout")))?
+        let got = mask_out(row, out.stdout, tmp)
+        if got != want {
+            fail RowError { id: row.id.clone(), reason: std.text.concat("stdout mismatch: ", diff_msg(split_lines(want), split_lines(got))) }
+        }
+    }
+    let want_err = std.sys.Fs.read_text(std.text.concat(pre.clone(), std.text.concat(row.id.clone(), ".stderr")))?
+    let got_err = mask_out(row, out.stderr, tmp)
+    if got_err != want_err {
+        fail RowError { id: row.id.clone(), reason: std.text.concat("stderr mismatch: ", diff_msg(split_lines(want_err), split_lines(got_err))) }
+    }
+    for rel in row.files_out {
+        let p = std.r#test.TempDir.join(td, rel)?
+        let probe: Option<()> = try { std.sys.Fs.read_text(p)?; Option.Some(()) } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Option.None,
+            std.Malformed { .. } => Option.Some(()),
+            std.sys.IoError { .. } => fail RowError { id: row.id.clone(), reason: "output probe io for $rel" },
+        }
+        match probe {
+            .Some(_) => (),
+            .None => fail RowError { id: row.id.clone(), reason: "missing output file $rel" },
+        }
+    }
+    for rel in row.files_absent {
+        let p = std.r#test.TempDir.join(td, rel)?
+        let probe: Option<()> = try { std.sys.Fs.read_text(p)?; Option.Some(()) } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Option.None,
+            std.Malformed { .. } => Option.Some(()),
+            std.sys.IoError { .. } => fail RowError { id: row.id.clone(), reason: "absence probe io for $rel" },
+        }
+        match probe {
+            .None => (),
+            .Some(_) => fail RowError { id: row.id.clone(), reason: "unexpected file written: $rel" },
+        }
+    }
+    ()
+}
+
+fn run_row_inner(row: Row) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RowError, std.sys.IoError, std.Malformed } {
+    let td1: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bscult_a_")?
+    defer std.r#test.TempDir.close_quiet(move td1)
+    let tmp1: str = std.r#test.TempDir.path(td1)
+    let env_opt = build_env(row, tmp1)?
+    let (out1, bin1) = run_with_candidates(row, tmp1, env_opt.clone())?
+    if row.repeat {
+        let td2: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bscult_a_")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let tmp2: str = std.r#test.TempDir.path(td2)
+        let out2 = run_bin(row, bin1, tmp2, env_opt.clone())?
+        let m1 = mask_out(row, out1.stdout, tmp1)
+        let m2 = mask_out(row, out2.stdout, tmp2)
+        let c1 = exit_code(out1, row.id)?
+        let c2 = exit_code(out2, row.id)?
+        if m1 != m2 || out1.stderr != out2.stderr || c1 != c2 {
+            fail RowError { id: row.id.clone(), reason: "repeat run differs: output is not deterministic" }
+        }
+    }
+    check_row(row, out1, tmp1, td1)?
+    ()
+}
+
+pub fn run_row(row: Row) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { RowError, std.sys.IoError, std.Malformed } {
+    run_row_inner(row)?
+}
