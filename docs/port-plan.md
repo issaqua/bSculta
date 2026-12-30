@@ -46,7 +46,7 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
 
 ---
 
-## WP-00 — Scaffold, pin, container hook-up
+## WP-00 — Scaffold, pin, container hook-up — DONE (e5b69e9)
 
 - **Ports**: nothing (repo skeleton). Creates `workspace.blood`, `package.blood`, `Makefile`
   (`make test`, `make run`, `make check`), `assets/sculta_pipe.gbnf` (byte-copy), empty
@@ -60,7 +60,7 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   3. `make test` entrypoint exists and exits non-zero on an empty/failing suite (red-from-birth
      compatible with t_11ce9bbc).
 
-## WP-01 — Core data types, math, units, analytic surfaces
+## WP-01 — Core data types, math, units, analytic surfaces — DONE (5cbbb1a)
 
 - **Ports**: `core/math.rs` → `src/core/math.blood` (Vec3/Aabb over `pkg/math` DVec3/DAabb +
   v3 helper layer, G-01), `core/units.rs` → `units.blood` (Unit enum, parse, meters_per_unit,
@@ -77,7 +77,7 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
      (plane/cylinder/cone/sphere/torus intersections).
   4. `@budget(max_heap_allocs: 0)` test on the Vec3 hot paths where sculta is allocation-free.
 
-## WP-02 — Mesh, scene storage, invariants, transactions, selectors, op cache
+## WP-02 — Mesh, scene storage, invariants, transactions, selectors, op cache — DONE (49105d6, 7191245, 1c74a10)
 
 - **Ports**: `mesh.rs` → `src/core/mesh.blood` (PolyMesh, Face, Tag, lineage, materials,
   u128 certificates + GeomHasher-equivalent platform-independent fingerprint, adjacency,
