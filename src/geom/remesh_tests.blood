@@ -1,0 +1,175 @@
+/// Stamp: worker@task/t_d5b1e45e/remesh
+///
+/// remesh_tests.blood — fixtures for src/geom/remesh.blood (WP-03 tail).
+/// Golden derivations are recorded in comments per test (sculta semantics,
+/// exact-double hand arithmetic; no Rust toolchain in this environment).
+namespace bsculpta
+
+// ============================================================================
+// BH-REMESH-01: bisect_mesh / bisect_plane_direct golden on a certified box
+//
+// Fixture: make_box(2,2,2, op 7) — certified closed solid (add_certificates
+// (true,true) in make_box), so bisect_plane_direct takes the cap path
+// (has_retained_boundary = false).
+// Cut: plane z = 0.5, keep z <= 0.5 (dir = +Z, d_plane = 0.5, clear_inner =
+// false). eps = 1e-9 * len(2,2,2) ~ 3.46e-9; every z is exactly -1/1/0.5 so
+// no on-plane vertices exist.
+//
+// Exact-double derivation (all coordinates are exact binary halves/integers;
+// every emitted vertex coordinate and the divergence-theorem volume sum are
+// exact in f64, so the golden below is exact, not approximate):
+//  - bottom face (z=-1, tag "bottom"): quad, all kept -> 2 triangles.
+//  - each side face (tags front/back/left/right): quad with 2 kept (z=-1) +
+//    2 cut (z=+1) vertices. triangulate_face splits the quad into 2 tris:
+//    one 2-kept+1-cut -> n_kept=2 branch -> 2 emitted tris; one 1-kept+2-cut
+//    -> n_kept=1 branch -> 1 emitted tri. => 3 tris per side face.
+//  - cut vertices: 4 vertical-edge crossings (z=0.5 at the 4 corners) +
+//    4 face-diagonal crossings (each side diagonal crosses z=0.5 at its
+//    midpoint: (+-0.5,+-1,0.5) / (+-1,+-0.5,0.5)) => 8 distinct cap-loop
+//    vertices, all exactly on the plane.
+//  - V = 4 bottom + 8 cap = 12.
+//  - cap: one CCW 8-gon loop (bu x bv = +dir), convex -> ear-clip n-2 = 6
+//    triangles tagged "bisect_cap".
+//  - F = 2 + 4*3 + 6 = 20. Closed orientable: E = 3F/2 = 30, chi = 12-30+20
+//    = 2 (sphere sanity check), components 1, genus 0, watertight, consistent
+//    winding, NM=0, B=0.
+//  - volume: box [-1,1]x[-1,1]x[-1,0.5] = 2*2*1.5 = 6.0 exactly.
+//  - bbox [-1,-1,-1]..[1,1,0.5], size [2,2,1.5].
+//  - tag histogram (sorted): back(3) bisect_cap(6) bottom(2) front(3)
+//    left(3) right(3)  ("top" face fully cut away; "back" < "bisect_cap" <
+//    "bottom" < ... lexicographically).
+// ============================================================================
+
+test "remesh: bisect_mesh box z<=0.5 golden (BH-REMESH-01)" {
+    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 7)
+    let r: PolyMesh = bisect_mesh(box.clone(), Vec3.new(0.0, 0.0, 1.0), 0.5, false, 7)?
+    let inv: MeshInvariants = MeshInvariants.compute(r.clone())
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+    assert inv.signed_volume > 0.0
+    assert inv.summary_line("bis") == "- bis: V=12 F=20 WT=ok NM=0 B=0 g=0 vol=6.000 bbox=[-1.00,-1.00,-1.00]..[1.00,1.00,0.50] size=[2.00,2.00,1.50]\n  tags: back(3) bisect_cap(6) bottom(2) front(3) left(3) right(3)"
+}
+
+test "remesh: bisect_plane_direct seals the certified box cap path (BH-REMESH-02)" {
+    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 7)
+    let direct: Option<PolyMesh> = bisect_plane_direct(box.clone(), Vec3.new(0.0, 0.0, 1.0), 0.5, 7)
+    let sealed: bool = false
+    if direct is .Some(_) {
+        sealed = true
+    }
+    assert sealed
+    // bisect_mesh must agree with the direct path bit-for-bit on this fixture.
+    let r: PolyMesh = bisect_mesh(box, Vec3.new(0.0, 0.0, 1.0), 0.5, false, 7)?
+    if direct is .Some(d) {
+        assert d.verts.len() == r.verts.len()
+        assert d.faces.len() == r.faces.len()
+        let same: bool = true
+        let i: u64 = 0
+        while i < d.verts.len() {
+            if d.verts[i] != r.verts[i] {
+                same = false
+            }
+            i += 1
+        }
+        assert same
+        let line_d: str = MeshInvariants.compute(d.clone()).summary_line("x")
+        let line_r: str = MeshInvariants.compute(r.clone()).summary_line("x")
+        assert line_d == line_r
+    }
+}
+
+test "remesh: bisect_mesh clear_inner golden (BH-REMESH-03)" {
+    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 7)
+    let r: PolyMesh = bisect_mesh(box, Vec3.new(0.0, 0.0, 1.0), 0.5, true, 7)?
+    let inv: MeshInvariants = MeshInvariants.compute(r.clone())
+    // Mirrors BH-REMESH-01 through dir=-Z, d_plane=-0.5 (keep z >= 0.5):
+    // V=12, F=20, the kept face is "top" (2 tris) instead of "bottom",
+    // bbox z in [0.5, 1.0], kept slab height 0.5 -> volume exactly 2.0.
+    assert inv.summary_line("bis_up") == "- bis_up: V=12 F=20 WT=ok NM=0 B=0 g=0 vol=2.000 bbox=[-1.00,-1.00,0.50]..[1.00,1.00,1.00] size=[2.00,2.00,0.50]\n  tags: back(3) bisect_cap(6) front(3) left(3) right(3) top(2)"
+}
+
+test "remesh: bisect_mesh zero normal fails with the sculta message (BH-REMESH-04)" {
+    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 7)
+    let res: Result<PolyMesh, MeshErr> = try { bisect_mesh(box, V3_ZERO, 0.5, false, 7)? }
+    match res {
+        Result.Ok(_) => { assert false }
+        Result.Err(e) => { assert e.msg == "bisect plane normal cannot be zero" }
+    }
+}
+
+// ============================================================================
+// BH-REMESH-05: remesh_voxel structural + determinism on a certified box
+// (voxel_size 0.5 -> h = 0.5; retry ladder must land on a valid solid at the
+// first scale; two runs are bit-identical).
+// ============================================================================
+
+test "remesh: remesh_voxel box watertight + deterministic (BH-REMESH-05)" {
+    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 7)
+    let r1: PolyMesh = remesh_voxel(box, 0.5, 10)?
+    let r2: PolyMesh = remesh_voxel(box, 0.5, 10)?
+    let inv: MeshInvariants = MeshInvariants.compute(r1.clone())
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+    assert inv.signed_volume > 0.0
+    assert inv.non_manifold_verts == 0 && inv.nan_verts == 0
+    assert r1.faces.len() == r2.faces.len()
+    let same: bool = true
+    let i: u64 = 0
+    while i < r1.verts.len() {
+        if r1.verts[i] != r2.verts[i] {
+            same = false
+        }
+        i += 1
+    }
+    assert same
+}
+
+// ============================================================================
+// BH-REMESH-07: remesh_voxel EXACT golden on the same fixture, derived by an
+// exact-double Python mirror of the full blood pipeline (triangulate_face quad
+// rule, scanline flood, sliding-mask repair, Surface Nets dual verts + snapped
+// crossings, Taubin 2x(0.2863,-0.3008), ensure_outward_winding quads path,
+// 2-pass volume calibration, compute_full quad vol6 accumulation; Python
+// floats are IEEE doubles, every op mirrored 1:1 in operation order).
+// Mirror result: first ladder scale (1.0) lands a valid solid; V=98 F=96
+// E=192 chi=2 comps=1 g=0, watertight, NM=0 B=0, no degenerate/NaN verts,
+// signed volume 7.996039231898325 -> display 7.996; bbox +-(1+0.07) from the
+// dual surface extending past the box faces (h*0.6 snap tolerance), deterministic.
+// ============================================================================
+
+test "remesh: remesh_voxel box exact golden (BH-REMESH-07)" {
+    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 7)
+    let r: PolyMesh = remesh_voxel(box, 0.5, 10)?
+    let inv: MeshInvariants = MeshInvariants.compute(r)
+    assert inv.summary_line("rm") == "- rm: V=98 F=96 WT=ok NM=0 B=0 g=0 vol=7.996 bbox=[-1.07,-1.07,-1.07]..[1.07,1.07,1.07] size=[2.14,2.14,2.14]\n  tags: remesh(96)"
+}
+
+// ============================================================================
+// BH-REMESH-06: port of sculta's own remesh #[test]
+// `remesh_voxel_smallvec_scanlines_and_sliding_mask_preserve_manifoldness`
+// (remesh.rs:939). PINNED: the fixture builds the drilled plate through
+// boolean_op Difference — the general-kernel Difference parity debt is being
+// fixed by a sibling (WP-03 task context). The assertions below are the
+// structural ones sculta makes (watertight, manifold, positive volume,
+// determinism); they hold for any closed input solid and do not depend on
+// Difference's exact output bytes.
+// ============================================================================
+
+test "remesh: sculta #760 drilled-plate fixture (pinned: Difference parity) (BH-REMESH-06)" {
+    let plate: PolyMesh = make_box(3.0, 2.0, 0.5, 1)
+    let hole: PolyMesh = make_cylinder(0.45, 1.0, 24, 2)
+    let part: PolyMesh = boolean_op(plate, hole, .Difference, .None, 3)?
+    let r1: PolyMesh = remesh_voxel(part.clone(), 0.14, 10)?
+    let r2: PolyMesh = remesh_voxel(part, 0.14, 10)?
+    let inv: MeshInvariants = MeshInvariants.compute(r1.clone())
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+    assert inv.signed_volume > 0.0
+    assert r1.faces.len() == r2.faces.len()
+    let same: bool = true
+    let i: u64 = 0
+    while i < r1.verts.len() {
+        if r1.verts[i] != r2.verts[i] {
+            same = false
+        }
+        i += 1
+    }
+    assert same
+}
