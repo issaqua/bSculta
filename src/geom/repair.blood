@@ -1,0 +1,1033 @@
+/// Stamp: worker@task/t_d5b1e45e/repair
+/// Port of sculta-core `repair.rs` (653 LOC) — topology-preserving mesh healing
+/// (`repair_mesh`): 6-stage deterministic pipeline (sanitize/weld, T-junction split,
+/// non-manifold prune, winding propagation, Newell ear-clip hole fill, compact).
+/// Public items ported: `RepairOptions` (+default, +std.json codec), `RepairReport`
+/// (+default, +summary, +std.json codec), `repair_mesh`.
+/// Dependency notes / deviations (all behaviour-preserving unless stated):
+///  - serde derive -> explicit std.json encode/decode (mesh.blood precedent: lenient
+///    field fallbacks instead of sculta's strict serde errors; malformed JSON still
+///    fails with `std.json.Bad`).
+///  - `crate::boundary::compute_best_effort_winding` (boundary.rs, NOT ported; no WP
+///    id assigned) -> local priv copy `repair_best_effort_winding` below, algorithm
+///    faithful to boundary.rs `build_winding_plan(loops, strict=false)`.
+///    TODO(dedupe-when-boundary-lands): delete the local copy when boundary.rs ports.
+///  - `SmallVec<[usize; 4]>` -> `Vec<u64>`; `usize` -> `u64`; HashMap/HashSet ->
+///    `std.Map` (insertion-ordered). sculta iterates HashMaps then sorts or only
+///    tests membership; every sculta-sorted order (bnd_verts, nm_edges, start_keys,
+///    splits, live sort) is re-sorted explicitly here — deterministic output.
+///  - `'search:` labeled loop -> priv `repair_find_weld` (same 27-cell scan order).
+///  - by-value params copy the caller's value (bvh4_tests precedent: repeated
+///    `query_aabb(bvh, ...)` on one local); views into `out` are cloned at call sites.
+///  - Face metadata: sculta's `add_face(ring, 0, None)` then lineage/tags/mat_id copy
+///    is reproduced exactly (uvs/colors/surface stay Face.new defaults, as in sculta,
+///    whose Face carries no surface/uvs on this path).
+///  - `live.sort_by` stability: sculta's Rust stable sort over `fs` (ascending fi) is
+///    reproduced with a total-order comparator keyed (free_count asc, area desc, fi asc).
+namespace bsculpta
+
+// ============================================================================
+// RepairOptions (sculta `pub struct RepairOptions` + Default + serde)
+// ============================================================================
+
+/// Configuration for `repair_mesh`.
+pub struct RepairOptions {
+    /// Vertex weld tolerance (`0.0` = automatic `1e-6 * bbox_diag`).
+    pub weld_tol: f64,
+    /// Cap open boundary loops with ear-clipped triangles.
+    pub fill_holes: bool,
+    /// Propagate consistent winding per connected component and orient closed shells outward.
+    pub fix_winding: bool,
+}
+
+/// Sculta `RepairOptions::default()`.
+pub fn RepairOptions.default() -> RepairOptions {
+    return RepairOptions { weld_tol: 0.0, fill_holes: true, fix_winding: true };
+}
+
+priv fn rep_jf(n: f64) -> std.json.Value {
+    return std.json.Value.from_f64(n);
+}
+
+priv fn rep_ju(n: u64) -> std.json.Value {
+    return std.json.Value.from_u64(n);
+}
+
+priv fn rep_jb(b: bool) -> std.json.Value {
+    return .Bool { value: b };
+}
+
+priv fn rep_jobj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object();
+    for p in pairs {
+        o.push(p.0, p.1);
+    }
+    return std.json.ObjectBuilder.finish(o);
+}
+
+priv fn rep_jget(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    return match v {
+        .Object { keys, values } => {
+            let i: u64 = 0;
+            let found: Option<std.json.Value> = .None;
+            while i < keys.len() && found is .None {
+                if keys[i] == k {
+                    found = .Some(values[i].clone());
+                }
+                i = i + 1;
+            }
+            return found;
+        }
+        _ => .None,
+    };
+}
+
+/// sculta-compatible JSON encode (field order matches the struct declaration).
+pub fn RepairOptions.encode_json(o: RepairOptions) -> str {
+    let pairs: Vec<(str, std.json.Value)> = Vec.new();
+    pairs.push(("weld_tol", rep_jf(o.weld_tol)));
+    pairs.push(("fill_holes", rep_jb(o.fill_holes)));
+    pairs.push(("fix_winding", rep_jb(o.fix_winding)));
+    return std.json.Value.encode(rep_jobj(pairs));
+}
+
+/// Decode with lenient field fallbacks (mesh precedent); malformed JSON fails `std.json.Bad`.
+pub fn RepairOptions.decode_json(text: str) -> RepairOptions fails { std.json.Bad } {
+    let v: std.json.Value = std.json.Value.parse(text)?;
+    let out: RepairOptions = RepairOptions.default();
+    if rep_jget(v, "weld_tol") is .Some(x) {
+        out.weld_tol = x.as_f64().unwrap_or(0.0);
+    }
+    if rep_jget(v, "fill_holes") is .Some(x) {
+        out.fill_holes = x.as_bool().unwrap_or(true);
+    }
+    if rep_jget(v, "fix_winding") is .Some(x) {
+        out.fix_winding = x.as_bool().unwrap_or(true);
+    }
+    return out;
+}
+
+// ============================================================================
+// RepairReport (sculta `pub struct RepairReport` + Default + summary + serde)
+// ============================================================================
+
+/// Structured summary of repairs performed by `repair_mesh`.
+pub struct RepairReport {
+    pub welded_verts: u64,
+    pub removed_degenerate_faces: u64,
+    pub removed_duplicate_faces: u64,
+    pub split_t_junctions: u64,
+    pub pruned_non_manifold_faces: u64,
+    pub flipped_faces: u64,
+    pub holes_filled: u64,
+    pub fill_triangles: u64,
+    pub watertight_before: bool,
+    pub watertight_after: bool,
+    pub non_manifold_before: u64,
+    pub non_manifold_after: u64,
+    pub boundary_before: u64,
+    pub boundary_after: u64,
+}
+
+/// Sculta `RepairReport::default()`.
+pub fn RepairReport.default() -> RepairReport {
+    return RepairReport {
+        welded_verts: 0,
+        removed_degenerate_faces: 0,
+        removed_duplicate_faces: 0,
+        split_t_junctions: 0,
+        pruned_non_manifold_faces: 0,
+        flipped_faces: 0,
+        holes_filled: 0,
+        fill_triangles: 0,
+        watertight_before: false,
+        watertight_after: false,
+        non_manifold_before: 0,
+        non_manifold_after: 0,
+        boundary_before: 0,
+        boundary_after: 0,
+    };
+}
+
+/// Compact 1-line summary (sculta `RepairReport::summary`, exact format string).
+pub fn RepairReport.summary(rep: RepairReport, name: str) -> str {
+    let wt_a: str = if rep.watertight_after { "ok" } else { "OPEN" };
+    let nb: u64 = rep.non_manifold_before;
+    let na: u64 = rep.non_manifold_after;
+    let bb: u64 = rep.boundary_before;
+    let ba: u64 = rep.boundary_after;
+    let wv: u64 = rep.welded_verts;
+    let rd: u64 = rep.removed_degenerate_faces;
+    let rdf: u64 = rep.removed_duplicate_faces;
+    let stj: u64 = rep.split_t_junctions;
+    let ff: u64 = rep.flipped_faces;
+    let hf: u64 = rep.holes_filled;
+    let ft: u64 = rep.fill_triangles;
+    return "repair($name): WT=$wt_a NM=$nb->$na B=$bb->$ba (welded=$wv degen=$rd dup=$rdf tjunc=$stj flipped=$ff holes=$hf fill_tris=$ft)";
+}
+
+/// sculta-compatible JSON encode (field order matches the struct declaration).
+pub fn RepairReport.encode_json(rep: RepairReport) -> str {
+    let pairs: Vec<(str, std.json.Value)> = Vec.new();
+    pairs.push(("welded_verts", rep_ju(rep.welded_verts)));
+    pairs.push(("removed_degenerate_faces", rep_ju(rep.removed_degenerate_faces)));
+    pairs.push(("removed_duplicate_faces", rep_ju(rep.removed_duplicate_faces)));
+    pairs.push(("split_t_junctions", rep_ju(rep.split_t_junctions)));
+    pairs.push(("pruned_non_manifold_faces", rep_ju(rep.pruned_non_manifold_faces)));
+    pairs.push(("flipped_faces", rep_ju(rep.flipped_faces)));
+    pairs.push(("holes_filled", rep_ju(rep.holes_filled)));
+    pairs.push(("fill_triangles", rep_ju(rep.fill_triangles)));
+    pairs.push(("watertight_before", rep_jb(rep.watertight_before)));
+    pairs.push(("watertight_after", rep_jb(rep.watertight_after)));
+    pairs.push(("non_manifold_before", rep_ju(rep.non_manifold_before)));
+    pairs.push(("non_manifold_after", rep_ju(rep.non_manifold_after)));
+    pairs.push(("boundary_before", rep_ju(rep.boundary_before)));
+    pairs.push(("boundary_after", rep_ju(rep.boundary_after)));
+    return std.json.Value.encode(rep_jobj(pairs));
+}
+
+/// Decode with lenient field fallbacks (mesh precedent); malformed JSON fails `std.json.Bad`.
+pub fn RepairReport.decode_json(text: str) -> RepairReport fails { std.json.Bad } {
+    let v: std.json.Value = std.json.Value.parse(text)?;
+    let out: RepairReport = RepairReport.default();
+    out.welded_verts = rep_ju_u64(rep_jget(v, "welded_verts"));
+    out.removed_degenerate_faces = rep_ju_u64(rep_jget(v, "removed_degenerate_faces"));
+    out.removed_duplicate_faces = rep_ju_u64(rep_jget(v, "removed_duplicate_faces"));
+    out.split_t_junctions = rep_ju_u64(rep_jget(v, "split_t_junctions"));
+    out.pruned_non_manifold_faces = rep_ju_u64(rep_jget(v, "pruned_non_manifold_faces"));
+    out.flipped_faces = rep_ju_u64(rep_jget(v, "flipped_faces"));
+    out.holes_filled = rep_ju_u64(rep_jget(v, "holes_filled"));
+    out.fill_triangles = rep_ju_u64(rep_jget(v, "fill_triangles"));
+    out.watertight_before = rep_jget_bool(rep_jget(v, "watertight_before"), false);
+    out.watertight_after = rep_jget_bool(rep_jget(v, "watertight_after"), false);
+    out.non_manifold_before = rep_ju_u64(rep_jget(v, "non_manifold_before"));
+    out.non_manifold_after = rep_ju_u64(rep_jget(v, "non_manifold_after"));
+    out.boundary_before = rep_ju_u64(rep_jget(v, "boundary_before"));
+    out.boundary_after = rep_ju_u64(rep_jget(v, "boundary_after"));
+    return out;
+}
+
+priv fn rep_ju_u64(o: Option<std.json.Value>) -> u64 {
+    if o is .Some(x) {
+        return x.as_u64().unwrap_or(0);
+    }
+    return 0;
+}
+
+priv fn rep_jget_bool(o: Option<std.json.Value>, dflt: bool) -> bool {
+    if o is .Some(x) {
+        return x.as_bool().unwrap_or(dflt);
+    }
+    return dflt;
+}
+
+// ============================================================================
+// Small free helpers (sculta `undir_edge` / `face_area_vec` / `canonical_face_key` / `clean_ring`)
+// ============================================================================
+
+/// Sculta `undir_edge`.
+priv fn repair_undir_edge(a: u64, b: u64) -> (u64, u64) {
+    if a < b {
+        return (a, b);
+    }
+    return (b, a);
+}
+
+/// Sculta `face_area_vec` (exact op order: fan from p0, cross sums, * 0.5).
+priv fn repair_face_area_vec(verts: Vec<Vec3>, ring: Vec<u64>) -> Vec3 {
+    if ring.len() < 3 {
+        return V3_ZERO;
+    }
+    let p0: Vec3 = verts[ring[0]];
+    let sum: Vec3 = V3_ZERO;
+    for i in 1..(ring.len() - 1) {
+        let e1: Vec3 = Vec3.sub(verts[ring[i]], p0);
+        let e2: Vec3 = Vec3.sub(verts[ring[i + 1]], p0);
+        sum = Vec3.add(sum, Vec3.cross(e1, e2));
+    }
+    return Vec3.scale(sum, 0.5);
+}
+
+/// Sculta `canonical_face_key`: sorted copy of the ring (dedup-equal multiset key).
+priv fn repair_canonical_face_key(ring: Vec<u64>) -> Vec<u64> {
+    let k: Vec<u64> = ring.clone();
+    k.sort();
+    return k;
+}
+
+/// Sculta `clean_ring`: drop consecutive repeats, then pop while first == last.
+priv fn repair_clean_ring(ring: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(ring.len());
+    for v in ring {
+        let dup: bool = out.len() > 0 && out[out.len() - 1] == v;
+        if !dup {
+            out.push(v);
+        }
+    }
+    while out.len() >= 2 && out[0] == out[out.len() - 1] {
+        let _dp: u64 = out.pop() ?? 0;
+    }
+    return out;
+}
+
+// ============================================================================
+// Best-effort winding plan (sculta boundary.rs `compute_best_effort_winding`, local copy)
+// ============================================================================
+
+/// One edge-connected component (sculta boundary.rs `WindingComponent`).
+pub struct RepairWindingComponent {
+    /// Original face indices belonging to this component (discovery order).
+    pub faces: Vec<u64>,
+    /// True iff every undirected edge in this component is shared by exactly two faces.
+    pub closed: bool,
+}
+
+/// Relative flip plan + components (sculta boundary.rs `WindingPlan`).
+pub struct RepairWindingPlan {
+    /// Per-face flip flag relative to the first face of its component.
+    pub flip: Vec<bool>,
+    /// Edge-connected components in ascending anchor-face order.
+    pub components: Vec<RepairWindingComponent>,
+}
+
+/// TODO(dedupe-when-boundary-lands): local copy of sculta boundary.rs
+/// `compute_best_effort_winding` == `build_winding_plan(loops, false)`: skips
+/// non-manifold edges (len != 2), ignores contradictory back-edges, sorts edges by
+/// key for determinism, BFS per component in anchor order.
+priv fn repair_best_effort_winding(loops: Vec<Vec<u64>>) -> RepairWindingPlan {
+    let nf: u64 = loops.len();
+    let adj_edges: Map<(u64, u64), Vec<(u64, u64)>> = Map.new();
+    for fi in 0..nf {
+        let verts: Vec<u64> = loops[fi].clone();
+        let n: u64 = verts.len();
+        for i in 0..n {
+            let u: u64 = verts[i];
+            let v: u64 = verts[(i + 1) % n];
+            let key: (u64, u64) = repair_undir_edge(u, v);
+            let forward: u64 = if u < v { 1 } else { 0 };
+            let lst: Vec<(u64, u64)> = std.Map.lookup(adj_edges, key).unwrap_or(Vec.new());
+            lst.push((fi, forward));
+            std.Map.insert(mut adj_edges, key, lst);
+        }
+    }
+    // sculta fixes edge-iteration order by sorting on the edge key.
+    let edges: Vec<(u64, u64)> = std.Map.keys(adj_edges);
+    edges.sort();
+    let face_adj: Vec<Vec<(u64, u64)>> = Vec.with_capacity(nf);
+    for i in 0..nf {
+        face_adj.push(Vec.new());
+    }
+    for ek in edges {
+        let list: Vec<(u64, u64)> = std.Map.lookup(adj_edges, ek).unwrap_or(Vec.new());
+        if list.len() > 2 {
+            continue;
+        }
+        if list.len() == 2 {
+            let f0: u64 = list[0].0;
+            let d0: u64 = list[0].1;
+            let f1: u64 = list[1].0;
+            let d1: u64 = list[1].1;
+            if f0 == f1 {
+                continue;
+            }
+            // Consistently oriented neighbours traverse the shared edge oppositely.
+            let need: u64 = if d0 == d1 { 1 } else { 0 };
+            face_adj[f0].push((f1, need));
+            face_adj[f1].push((f0, need));
+        }
+    }
+    let visited: Vec<bool> = Vec.with_capacity(nf);
+    let flip: Vec<bool> = Vec.with_capacity(nf);
+    for i in 0..nf {
+        visited.push(false);
+        flip.push(false);
+    }
+    let components: Vec<RepairWindingComponent> = Vec.new();
+    let start: u64 = 0;
+    while start < nf {
+        if visited[start] {
+            start = start + 1;
+            continue;
+        }
+        let comp_faces: Vec<u64> = Vec.new();
+        let q: Vec<u64> = Vec.new();
+        visited[start] = true;
+        q.push(start);
+        let head: u64 = 0;
+        while head < q.len() {
+            let u: u64 = q[head];
+            head = head + 1;
+            comp_faces.push(u);
+            let adj: Vec<(u64, u64)> = face_adj[u].clone();
+            for ki in 0..adj.len() {
+                let v: u64 = adj[ki].0;
+                let need_flip_rel: bool = adj[ki].1 == 1;
+                let expected: bool = if flip[u] { !need_flip_rel } else { need_flip_rel };
+                if !visited[v] {
+                    visited[v] = true;
+                    flip[v] = expected;
+                    q.push(v);
+                }
+                // strict=false: contradictory cycles are ignored (sculta best-effort).
+            }
+        }
+        let comp_edges: Map<(u64, u64), u64> = Map.new();
+        for ki in 0..comp_faces.len() {
+            let verts: Vec<u64> = loops[comp_faces[ki]].clone();
+            let n: u64 = verts.len();
+            for i in 0..n {
+                let key: (u64, u64) = repair_undir_edge(verts[i], verts[(i + 1) % n]);
+                let cur: u64 = std.Map.lookup(comp_edges, key).unwrap_or(0);
+                std.Map.insert(mut comp_edges, key, cur + 1);
+            }
+        }
+        let closed: bool = std.Map.len(comp_edges) > 0;
+        for e in std.Map.keys(comp_edges) {
+            if std.Map.lookup(comp_edges, e).unwrap_or(0) != 2 {
+                closed = false;
+            }
+        }
+        components.push(RepairWindingComponent { faces: comp_faces, closed: closed });
+        start = start + 1;
+    }
+    return RepairWindingPlan { flip, components };
+}
+
+// ============================================================================
+// Ear clipping (sculta `ear_clip_hole_3d`)
+// ============================================================================
+
+/// Sculta `pt_in_tri` (2D cross products against all three edges, >= -1e-10 inclusive).
+priv fn repair_pt_in_tri(pu: f64, pv: f64, au: f64, av: f64, bu: f64, bv: f64, cu: f64, cv: f64) -> bool {
+    let c1: f64 = (bu - au) * (pv - av) - (bv - av) * (pu - au);
+    let c2: f64 = (cu - bu) * (pv - bv) - (cv - bv) * (pu - bu);
+    let c3: f64 = (au - cu) * (pv - cv) - (av - cv) * (pu - cu);
+    return c1 >= -1e-10 && c2 >= -1e-10 && c3 >= -1e-10;
+}
+
+/// Sculta `ear_clip_hole_3d`: Newell-plane projection, best-ear selection (convex,
+/// unblocked diagonal, no other vertex inside, shortest diagonal wins), folded-loop
+/// fallback, guard n*n iterations.
+priv fn repair_ear_clip_hole_3d(
+    verts: Vec<Vec3>,
+    loop_vs: Vec<u64>,
+    blocked: Map<(u64, u64), u64>,
+) -> Vec<[u64; 3]> {
+    let n: u64 = loop_vs.len();
+    if n < 3 {
+        return Vec.new();
+    }
+    if n == 3 {
+        return [[loop_vs[0], loop_vs[1], loop_vs[2]]];
+    }
+    // Newell normal of the loop (exact component op order).
+    let normal: Vec3 = V3_ZERO;
+    for i in 0..n {
+        let a: Vec3 = verts[loop_vs[i]];
+        let b: Vec3 = verts[loop_vs[(i + 1) % n]];
+        normal.x = normal.x + (a.y - b.y) * (a.z + b.z);
+        normal.y = normal.y + (a.z - b.z) * (a.x + b.x);
+        normal.z = normal.z + (a.x - b.x) * (a.y + b.y);
+    }
+    if Vec3.len_sq(normal) < 1e-18 {
+        // Fallback fan.
+        let tris: Vec<[u64; 3]> = Vec.new();
+        for i in 1..(n - 1) {
+            tris.push([loop_vs[0], loop_vs[i], loop_vs[i + 1]]);
+        }
+        return tris;
+    }
+    let n_unit: Vec3 = Vec3.normalized(normal);
+    let ref_ax: Vec3 = if n_unit.x.abs() < 0.9 { V3_X } else { V3_Y };
+    let u_ax: Vec3 = Vec3.normalized(Vec3.cross(n_unit, ref_ax));
+    let v_ax: Vec3 = Vec3.cross(n_unit, u_ax);
+    let rem: Vec<u64> = loop_vs.clone();
+    let rem_n: u64 = n;
+    let tris: Vec<[u64; 3]> = Vec.with_capacity(n - 2);
+    let guard: u64 = n * n;
+    while rem_n > 3 && guard > 0 {
+        guard = guard - 1;
+        let m: u64 = rem_n;
+        let clipped: bool = false;
+        let best_idx: Option<u64> = .None;
+        let best_score: f64 = std.f64.INFINITY;
+        let i: u64 = 0;
+        while i < m {
+            let prev: u64 = rem[(i + m - 1) % m];
+            let curr: u64 = rem[i];
+            let next: u64 = rem[(i + 1) % m];
+            let pa: Vec3 = verts[prev];
+            let pb: Vec3 = verts[curr];
+            let pc: Vec3 = verts[next];
+            let au: f64 = Vec3.dot(pa, u_ax);
+            let av: f64 = Vec3.dot(pa, v_ax);
+            let bu: f64 = Vec3.dot(pb, u_ax);
+            let bv: f64 = Vec3.dot(pb, v_ax);
+            let cu: f64 = Vec3.dot(pc, u_ax);
+            let cv: f64 = Vec3.dot(pc, v_ax);
+            let cross_z: f64 = (bu - au) * (cv - av) - (bv - av) * (cu - au);
+            if cross_z <= 1e-12 {
+                i = i + 1;
+                continue;
+            }
+            if std.Map.contains(blocked, repair_undir_edge(prev, next)) {
+                i = i + 1;
+                continue;
+            }
+            let contains_other: bool = false;
+            for kj in 0..rem_n {
+                let vj: u64 = rem[kj];
+                if vj == prev || vj == curr || vj == next {
+                    continue;
+                }
+                let pj: Vec3 = verts[vj];
+                let pu: f64 = Vec3.dot(pj, u_ax);
+                let pv: f64 = Vec3.dot(pj, v_ax);
+                if repair_pt_in_tri(pu, pv, au, av, bu, bv, cu, cv) {
+                    contains_other = true;
+                    break;
+                }
+            }
+            if !contains_other {
+                // Prefer shortest diagonal (prev, next) to avoid skinny sliver caps.
+                let diag_len: f64 = Vec3.len(Vec3.sub(verts[next], verts[prev]));
+                if diag_len < best_score {
+                    best_score = diag_len;
+                    best_idx = .Some(i);
+                }
+            }
+            i = i + 1;
+        }
+        if best_idx is .Some(bi) {
+            let prev: u64 = rem[(bi + m - 1) % m];
+            let curr: u64 = rem[bi];
+            let next: u64 = rem[(bi + 1) % m];
+            tris.push([prev, curr, next]);
+            for k in bi..(rem_n - 1) {
+                rem[k] = rem[k + 1];
+            }
+            rem_n = rem_n - 1;
+            clipped = true;
+        }
+        if !clipped {
+            // Non-planar / folded loop fallback: prefer a vertex whose diagonal isn't degree >= 2.
+            let m2: u64 = rem_n;
+            let pick: Option<u64> = .None;
+            for k in 0..m2 {
+                let pv2: u64 = rem[(k + m2 - 1) % m2];
+                let nx2: u64 = rem[(k + 1) % m2];
+                if !std.Map.contains(blocked, repair_undir_edge(pv2, nx2)) {
+                    pick = .Some(k);
+                    break;
+                }
+            }
+            let p2: u64 = if pick is .Some(x) { x } else { 1 };
+            let prev: u64 = rem[(p2 + m2 - 1) % m2];
+            let curr: u64 = rem[p2];
+            let next: u64 = rem[(p2 + 1) % m2];
+            tris.push([prev, curr, next]);
+            for k in p2..(rem_n - 1) {
+                rem[k] = rem[k + 1];
+            }
+            rem_n = rem_n - 1;
+        }
+    }
+    if rem_n == 3 {
+        tris.push([rem[0], rem[1], rem[2]]);
+    }
+    return tris;
+}
+
+// ============================================================================
+// Weld search (sculta `'search:` labeled loop, same 27-cell order dx,dy,dz = -1..=1)
+// ============================================================================
+
+priv fn repair_find_weld(
+    new_verts: Vec<Vec3>,
+    grid: Map<(i64, i64, i64), Vec<u64>>,
+    gx: i64,
+    gy: i64,
+    gz: i64,
+    p: Vec3,
+    tol: f64,
+) -> Option<u64> {
+    let dx: i64 = -1;
+    while dx <= 1 {
+        let dy: i64 = -1;
+        while dy <= 1 {
+            let dz: i64 = -1;
+            while dz <= 1 {
+                let bucket: Option<Vec<u64>> = std.Map.lookup(grid, (gx + dx, gy + dy, gz + dz));
+                if bucket is .Some(list) {
+                    let k: u64 = 0;
+                    while k < list.len() {
+                        if Vec3.len(Vec3.sub(new_verts[list[k]], p)) <= tol {
+                            return .Some(list[k]);
+                        }
+                        k = k + 1;
+                    }
+                }
+                dz = dz + 1;
+            }
+            dy = dy + 1;
+        }
+        dx = dx + 1;
+    }
+    return .None;
+}
+
+// ============================================================================
+// repair_mesh (sculta `pub fn repair_mesh`)
+// ============================================================================
+
+/// Heal a dirty, open, inconsistently wound, or cracked `PolyMesh` while preserving sharp edges.
+pub fn repair_mesh(mesh: PolyMesh, opts: RepairOptions) -> (PolyMesh, RepairReport) {
+    let before: MeshInvariants = MeshInvariants.compute(mesh);
+    let rep: RepairReport = RepairReport.default();
+    rep.watertight_before = before.watertight;
+    rep.non_manifold_before = before.non_manifold_edges;
+    rep.boundary_before = before.boundary_edges;
+
+    if mesh.verts.len() == 0 || mesh.faces.len() == 0 {
+        rep.watertight_after = before.watertight;
+        rep.non_manifold_after = before.non_manifold_edges;
+        rep.boundary_after = before.boundary_edges;
+        return (mesh.clone(), rep);
+    }
+
+    // Determine adaptive weld tolerance.
+    let bb: Aabb = PolyMesh.aabb(mesh);
+    let diag: f64 = if Aabb.is_valid(bb) { Vec3.len(Aabb.size(bb)).max(1e-6) } else { 1.0 };
+    let tol: f64 = if opts.weld_tol > 0.0 && opts.weld_tol.is_finite() { opts.weld_tol } else { diag * 1e-6 };
+    let inv_tol: f64 = 1.0 / tol.max(1e-12);
+
+    // Stage 1 & 2: Weld finite vertices via 3D spatial hash and sanitize/dedup faces.
+    let new_verts: Vec<Vec3> = Vec.with_capacity(mesh.verts.len());
+    let v_remap: Vec<Option<u64>> = Vec.with_capacity(mesh.verts.len());
+    for vi in 0..mesh.verts.len() {
+        v_remap.push(.None);
+    }
+    let grid: Map<(i64, i64, i64), Vec<u64>> = Map.new();
+
+    for vi in 0..mesh.verts.len() {
+        let p: Vec3 = mesh.verts[vi];
+        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+            continue;
+        }
+        let gx: i64 = (p.x * inv_tol).round().to_i64();
+        let gy: i64 = (p.y * inv_tol).round().to_i64();
+        let gz: i64 = (p.z * inv_tol).round().to_i64();
+        let found: Option<u64> = repair_find_weld(new_verts, grid, gx, gy, gz, p, tol);
+        let mapped: u64 = if found is .Some(idx) {
+            rep.welded_verts = rep.welded_verts + 1;
+            idx
+        } else {
+            let idx: u64 = new_verts.len();
+            new_verts.push(p);
+            let bucket: Vec<u64> = std.Map.lookup(grid, (gx, gy, gz)).unwrap_or(Vec.new());
+            bucket.push(idx);
+            std.Map.insert(mut grid, (gx, gy, gz), bucket);
+            idx
+        };
+        v_remap[vi] = .Some(mapped);
+    }
+
+    let out: PolyMesh = PolyMesh.new();
+    out.verts = new_verts;
+    out.materials = mesh.materials.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
+
+    let area_eps: f64 = (diag * diag * 1e-14).max(1e-18);
+    let seen_faces: Map<Vec<u64>, u64> = Map.new();
+
+    for fi in 0..mesh.faces.len() {
+        let f: Face = mesh.faces[fi].clone();
+        let mapped: Vec<u64> = Vec.with_capacity(f.verts.len());
+        let valid: bool = true;
+        for k in 0..f.verts.len() {
+            let vi: u64 = f.verts[k];
+            let slot: Option<u64> = if vi < v_remap.len() { v_remap[vi] } else { .None };
+            if slot is .Some(nv) {
+                mapped.push(nv);
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if !valid {
+            rep.removed_degenerate_faces = rep.removed_degenerate_faces + 1;
+            continue;
+        }
+        let ring: Vec<u64> = repair_clean_ring(mapped);
+        let tmp: Vec<u64> = ring.clone();
+        tmp.sort();
+        tmp.dedup();
+        let unique_cnt: u64 = tmp.len();
+        if ring.len() < 3 || unique_cnt < 3 || Vec3.len(repair_face_area_vec(out.verts.clone(), ring.clone())) <= area_eps {
+            rep.removed_degenerate_faces = rep.removed_degenerate_faces + 1;
+            continue;
+        }
+        let fkey: Vec<u64> = repair_canonical_face_key(ring);
+        if std.Map.contains(seen_faces, fkey) {
+            rep.removed_duplicate_faces = rep.removed_duplicate_faces + 1;
+            continue;
+        }
+        std.Map.insert(mut seen_faces, fkey, 0);
+        let (nfi, now): (u64, PolyMesh) = PolyMesh.add_face(out, ring, 0, .None);
+        out = now;
+        out.faces[nfi].lineage = f.lineage;
+        out.faces[nfi].tags = f.tags.clone();
+        out.faces[nfi].mat_id = f.mat_id;
+    }
+
+    // Stage 3: T-junction splitting on open boundary edges.
+    let tj_tol: f64 = (tol * 4.0).max(diag * 1e-5);
+    let edge_counts: Map<(u64, u64), u64> = Map.new();
+    for fi in 0..out.faces.len() {
+        let fv: Vec<u64> = out.faces[fi].verts.clone();
+        let n: u64 = fv.len();
+        for i in 0..n {
+            let key: (u64, u64) = repair_undir_edge(fv[i], fv[(i + 1) % n]);
+            let cur: u64 = std.Map.lookup(edge_counts, key).unwrap_or(0);
+            std.Map.insert(mut edge_counts, key, cur + 1);
+        }
+    }
+    let bnd_verts: Vec<u64> = Vec.new();
+    for e in std.Map.keys(edge_counts) {
+        if std.Map.lookup(edge_counts, e).unwrap_or(0) == 1 {
+            bnd_verts.push(e.0);
+            bnd_verts.push(e.1);
+        }
+    }
+    bnd_verts.sort();
+    bnd_verts.dedup();
+
+    if bnd_verts.len() > 0 {
+        for fi in 0..out.faces.len() {
+            let n: u64 = out.faces[fi].verts.len();
+            let updated: Vec<u64> = Vec.with_capacity(n);
+            let changed: bool = false;
+            let i: u64 = 0;
+            while i < n {
+                let a: u64 = out.faces[fi].verts[i];
+                let b: u64 = out.faces[fi].verts[(i + 1) % n];
+                updated.push(a);
+                if std.Map.lookup(edge_counts, repair_undir_edge(a, b)).unwrap_or(0) != 1 {
+                    i = i + 1;
+                    continue;
+                }
+                let pa: Vec3 = out.verts[a];
+                let pb: Vec3 = out.verts[b];
+                let ab: Vec3 = Vec3.sub(pb, pa);
+                let len2: f64 = Vec3.len_sq(ab);
+                if len2 < tj_tol * tj_tol {
+                    i = i + 1;
+                    continue;
+                }
+                let splits: Vec<(f64, u64)> = Vec.new();
+                for bk in 0..bnd_verts.len() {
+                    let bv: u64 = bnd_verts[bk];
+                    if bv == a || bv == b {
+                        continue;
+                    }
+                    let p: Vec3 = out.verts[bv];
+                    let t: f64 = Vec3.dot(Vec3.sub(p, pa), ab) / len2;
+                    if t <= 1e-5 || t >= 1.0 - 1e-5 {
+                        continue;
+                    }
+                    let proj: Vec3 = Vec3.add(pa, Vec3.scale(ab, t));
+                    if Vec3.len(Vec3.sub(p, proj)) <= tj_tol {
+                        splits.push((t, bv));
+                    }
+                }
+                if splits.len() > 0 {
+                    // sculta sorts splits by t ascending (total_cmp).
+                    splits.sort_by(|x: (f64, u64), y: (f64, u64)| -> std.Ordering {
+                        return std.Ord.cmp(f64_ord_u64(x.0), f64_ord_u64(y.0));
+                    });
+                    for sp in splits {
+                        let last_eq: bool = updated.len() > 0 && updated[updated.len() - 1] == sp.1;
+                        if !last_eq {
+                            updated.push(sp.1);
+                            rep.split_t_junctions = rep.split_t_junctions + 1;
+                            changed = true;
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+            if changed {
+                let f: Face = out.faces[fi].clone();
+                f.verts = repair_clean_ring(updated);
+                out.faces[fi] = f;
+            }
+        }
+    }
+
+    // Stage 4: Prune excess faces on non-manifold edges (degree > 2), preferring to drop
+    // smallest-area fin/interior faces while keeping the outer surface intact.
+    let edge_faces: Map<(u64, u64), Vec<u64>> = Map.new();
+    for fi in 0..out.faces.len() {
+        let fv: Vec<u64> = out.faces[fi].verts.clone();
+        let n: u64 = fv.len();
+        for i in 0..n {
+            let key: (u64, u64) = repair_undir_edge(fv[i], fv[(i + 1) % n]);
+            let lst: Vec<u64> = std.Map.lookup(edge_faces, key).unwrap_or(Vec.new());
+            lst.push(fi);
+            std.Map.insert(mut edge_faces, key, lst);
+        }
+    }
+    let drop_face: Vec<bool> = Vec.with_capacity(out.faces.len());
+    for i in 0..out.faces.len() {
+        drop_face.push(false);
+    }
+    let nm_edges: Vec<(u64, u64)> = Vec.new();
+    for e in std.Map.keys(edge_faces) {
+        if std.Map.lookup(edge_faces, e).unwrap_or(Vec.new()).len() > 2 {
+            nm_edges.push(e);
+        }
+    }
+    nm_edges.sort();
+    for e in nm_edges {
+        let fs: Vec<u64> = std.Map.lookup(edge_faces, e).unwrap_or(Vec.new());
+        let live: Vec<u64> = Vec.new();
+        for x in fs {
+            if !drop_face[x] {
+                live.push(x);
+            }
+        }
+        if live.len() <= 2 {
+            continue;
+        }
+        // Prefer keeping manifold shell faces (fewest free degree-1 boundary edges) over
+        // dangling non-manifold fins; break ties by largest area. Total order adds fi asc
+        // (== sculta's stable-sort original `fs` order) for implementation-independent parity.
+        let keyed: Vec<(u64, u64, f64)> = Vec.new();
+        for x in live {
+            let ring: Vec<u64> = out.faces[x].verts.clone();
+            let n: u64 = ring.len();
+            let fc: u64 = 0;
+            for i in 0..n {
+                let k: (u64, u64) = repair_undir_edge(ring[i], ring[(i + 1) % n]);
+                let lst: Vec<u64> = std.Map.lookup(edge_faces, k).unwrap_or(Vec.new());
+                let alive: u64 = 0;
+                for y in lst {
+                    if !drop_face[y] {
+                        alive = alive + 1;
+                    }
+                }
+                if alive <= 1 {
+                    fc = fc + 1;
+                }
+            }
+            let ar: f64 = Vec3.len(repair_face_area_vec(out.verts.clone(), ring));
+            keyed.push((x, fc, ar));
+        }
+        keyed.sort_by(|a: (u64, u64, f64), b: (u64, u64, f64)| -> std.Ordering {
+            if a.1 != b.1 {
+                return std.Ord.cmp(a.1, b.1);
+            }
+            if f64_ord_u64(a.2) != f64_ord_u64(b.2) {
+                return std.Ord.cmp(f64_ord_u64(b.2), f64_ord_u64(a.2));
+            }
+            return std.Ord.cmp(a.0, b.0);
+        });
+        for k in 2..keyed.len() {
+            drop_face[keyed[k].0] = true;
+            rep.pruned_non_manifold_faces = rep.pruned_non_manifold_faces + 1;
+        }
+    }
+    if rep.pruned_non_manifold_faces > 0 {
+        let kept: Vec<Face> = Vec.with_capacity(out.faces.len() - rep.pruned_non_manifold_faces);
+        for fi in 0..out.faces.len() {
+            if !drop_face[fi] {
+                kept.push(out.faces[fi].clone());
+            }
+        }
+        out.faces = kept;
+    }
+
+    // Stage 5: Connected-component BFS winding propagation & outward shell orientation.
+    if opts.fix_winding && out.faces.len() > 0 {
+        let loops: Vec<Vec<u64>> = Vec.with_capacity(out.faces.len());
+        for fi in 0..out.faces.len() {
+            loops.push(out.faces[fi].verts.clone());
+        }
+        let plan: RepairWindingPlan = repair_best_effort_winding(loops);
+        for ci in 0..plan.components.len() {
+            let comp: RepairWindingComponent = plan.components[ci].clone();
+            for ki in 0..comp.faces.len() {
+                let fi: u64 = comp.faces[ki];
+                if plan.flip[fi] {
+                    let f: Face = out.faces[fi].clone();
+                    f.verts.reverse();
+                    out.faces[fi] = f;
+                    rep.flipped_faces = rep.flipped_faces + 1;
+                }
+            }
+            if comp.closed {
+                let vol6: f64 = 0.0;
+                for ki in 0..comp.faces.len() {
+                    let fi: u64 = comp.faces[ki];
+                    let tris: Vec<[u64; 3]> = PolyMesh.triangulate_face(out, fi);
+                    for tri in tris {
+                        vol6 = vol6 + Vec3.dot(out.verts[tri[0]], Vec3.cross(out.verts[tri[1]], out.verts[tri[2]]));
+                    }
+                }
+                if vol6 < 0.0 {
+                    for ki in 0..comp.faces.len() {
+                        let fi: u64 = comp.faces[ki];
+                        let f: Face = out.faces[fi].clone();
+                        f.verts.reverse();
+                        out.faces[fi] = f;
+                        rep.flipped_faces = rep.flipped_faces + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 6: Trace open boundary loops and fill with Newell-projected ear-clipping triangles.
+    if opts.fill_holes && out.faces.len() > 0 {
+        let he_counts: Map<(u64, u64), u64> = Map.new();
+        for fi in 0..out.faces.len() {
+            let fv: Vec<u64> = out.faces[fi].verts.clone();
+            let n: u64 = fv.len();
+            for i in 0..n {
+                let key: (u64, u64) = (fv[i], fv[(i + 1) % n]);
+                let cur: u64 = std.Map.lookup(he_counts, key).unwrap_or(0);
+                std.Map.insert(mut he_counts, key, cur + 1);
+            }
+        }
+        let blocked_edges: Map<(u64, u64), u64> = Map.new();
+        let undir_cnt: Map<(u64, u64), u64> = Map.new();
+        for e in std.Map.keys(he_counts) {
+            let cnt: u64 = std.Map.lookup(he_counts, e).unwrap_or(0);
+            let ue: (u64, u64) = repair_undir_edge(e.0, e.1);
+            let cur: u64 = std.Map.lookup(undir_cnt, ue).unwrap_or(0);
+            std.Map.insert(mut undir_cnt, ue, cur + cnt);
+        }
+        for e in std.Map.keys(undir_cnt) {
+            if std.Map.lookup(undir_cnt, e).unwrap_or(0) >= 2 {
+                std.Map.insert(mut blocked_edges, e, 0);
+            }
+        }
+        // Boundary half-edge (u -> v) without opposite (v -> u): cap faces traverse (v -> u).
+        let cap_next: Map<u64, Vec<u64>> = Map.new();
+        for fi in 0..out.faces.len() {
+            let fv: Vec<u64> = out.faces[fi].verts.clone();
+            let n: u64 = fv.len();
+            for i in 0..n {
+                let u: u64 = fv[i];
+                let v: u64 = fv[(i + 1) % n];
+                if std.Map.lookup(he_counts, (u, v)).unwrap_or(0) == 1 && !std.Map.contains(he_counts, (v, u)) {
+                    let lst: Vec<u64> = std.Map.lookup(cap_next, v).unwrap_or(Vec.new());
+                    lst.push(u);
+                    std.Map.insert(mut cap_next, v, lst);
+                }
+            }
+        }
+        let used_he: Map<(u64, u64), u64> = Map.new();
+        let start_keys: Vec<u64> = std.Map.keys(cap_next);
+        start_keys.sort();
+        for start in start_keys {
+            let outs: Option<Vec<u64>> = std.Map.lookup(cap_next, start);
+            if outs is .None {
+                continue;
+            }
+            let out_list: Vec<u64> = outs.unwrap_or(Vec.new());
+            for first_to in out_list {
+                if std.Map.contains(used_he, (start, first_to)) {
+                    continue;
+                }
+                std.Map.insert(mut used_he, (start, first_to), 0);
+                let loop_vs: Vec<u64> = Vec.new();
+                loop_vs.push(start);
+                let cur: u64 = first_to;
+                let closed: bool = false;
+                let steps: u64 = 0;
+                while steps < 4096 {
+                    steps = steps + 1;
+                    if cur == start {
+                        closed = true;
+                        break;
+                    }
+                    loop_vs.push(cur);
+                    let cands: Option<Vec<u64>> = std.Map.lookup(cap_next, cur);
+                    if cands is .None {
+                        break;
+                    }
+                    let cl: Vec<u64> = cands.unwrap_or(Vec.new());
+                    let next_v: Option<u64> = .None;
+                    for ci in 0..cl.len() {
+                        if !std.Map.contains(used_he, (cur, cl[ci])) {
+                            next_v = .Some(cl[ci]);
+                            break;
+                        }
+                    }
+                    if next_v is .Some(nv) {
+                        std.Map.insert(mut used_he, (cur, nv), 0);
+                        cur = nv;
+                    } else {
+                        break;
+                    }
+                }
+                if closed && loop_vs.len() >= 3 {
+                    let tris: Vec<[u64; 3]> = repair_ear_clip_hole_3d(out.verts.clone(), loop_vs, blocked_edges);
+                    if tris.len() > 0 {
+                        rep.holes_filled = rep.holes_filled + 1;
+                        rep.fill_triangles = rep.fill_triangles + tris.len();
+                        for tri in tris {
+                            let a: u64 = tri[0];
+                            let b: u64 = tri[1];
+                            let c: u64 = tri[2];
+                            let ekeys: Vec<(u64, u64)> = Vec.new();
+                            ekeys.push(repair_undir_edge(a, b));
+                            ekeys.push(repair_undir_edge(b, c));
+                            ekeys.push(repair_undir_edge(c, a));
+                            for ek in ekeys {
+                                std.Map.insert(mut blocked_edges, ek, 0);
+                            }
+                            let (_, now): (u64, PolyMesh) = PolyMesh.add_face(out, [a, b, c], 0, .Some("repaired"));
+                            out = now;
+                        }
+                    }
+                }
+            }
+        }
+        // Final outward check if hole filling closed the mesh.
+        let post: MeshInvariants = MeshInvariants.compute(out);
+        if post.boundary_edges == 0 && post.signed_volume < 0.0 {
+            out = PolyMesh.flip_winding(out);
+        }
+    }
+
+    // Compact out any unreferenced vertices left behind by degenerate/pruned faces.
+    if out.verts.len() > 0 {
+        let remap: Vec<u64> = Vec.with_capacity(out.verts.len());
+        for i in 0..out.verts.len() {
+            remap.push(std.u64.MAX);
+        }
+        let new_verts2: Vec<Vec3> = Vec.with_capacity(out.verts.len());
+        for fi in 0..out.faces.len() {
+            let fv: Vec<u64> = out.faces[fi].verts.clone();
+            for k in 0..fv.len() {
+                let old: u64 = fv[k];
+                if remap[old] == std.u64.MAX {
+                    remap[old] = new_verts2.len();
+                    new_verts2.push(out.verts[old]);
+                }
+                fv[k] = remap[old];
+            }
+            out.faces[fi].verts = fv;
+        }
+        out.verts = new_verts2;
+    }
+
+    let after: MeshInvariants = MeshInvariants.compute(out);
+    rep.watertight_after = after.watertight;
+    rep.non_manifold_after = after.non_manifold_edges;
+    rep.boundary_after = after.boundary_edges;
+    return (out, rep);
+}

@@ -1,0 +1,186 @@
+/// Stamp: worker@task/t_d5b1e45e/repair
+/// WP-03 acceptance tests for repair.blood: ports of sculta
+/// tests/core_modeling_gaps.rs `test_repair_mesh_heals_holes_unwelded_winding_degenerate_and_nonmanifold`
+/// (cases A-D) + tests/repeatable_results.rs determinism + std.json codec round-trips.
+/// Goldens: sculta's own asserted values (real sculta runs) plus hand-derived
+/// summary_line goldens (derivation comments inline; exact-double reasoning, no Rust).
+namespace bsculpta
+
+/// sculta test helper `is_wt`: watertight && 0 non-manifold && 0 boundary.
+priv fn rep_is_wt(inv: MeshInvariants) -> bool {
+    return inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+}
+
+/// Build sculta fixture A: make_box(2,2,2,1) with the last face (right, [v1,v2,v6,v5]) popped.
+priv fn rep_fixture_open_box() -> PolyMesh {
+    let b: PolyMesh = make_box(2.0, 2.0, 2.0, 1);
+    let faces: Vec<Face> = b.faces.clone();
+    let _dropped: Face = faces.pop() ?? Face.new(Vec.new(), 0, 0);
+    let out: PolyMesh = b;
+    out.faces = faces;
+    return out;
+}
+
+test "repair: A open-box hole fill golden (sculta core_modeling_gaps)" {
+    let open_box: PolyMesh = rep_fixture_open_box();
+    let before: MeshInvariants = MeshInvariants.compute(open_box.clone());
+    assert !before.watertight
+    let (healed, rep): (PolyMesh, RepairReport) = repair_mesh(open_box, RepairOptions.default());
+    assert rep.watertight_after
+    assert rep.holes_filled == 1
+    assert rep.fill_triangles == 2
+    let inv: MeshInvariants = MeshInvariants.compute(healed);
+    assert rep_is_wt(inv)
+    assert inv.verts == 8 && inv.faces == 7
+    assert (inv.signed_volume.abs() - 8.0).abs() < 1e-6
+    // Hand-derived golden (exact-double, recorded derivation):
+    //  - before: 5 quads, right face popped -> its 4 edges become boundary (B=4), NM=0, WT=OPEN.
+    //  - weld: 8 distinct corners, min gap 2.0 >> tol = 2*sqrt(3)*1e-6 -> welded=0.
+    //  - sanitize: 5 valid quads, no dups -> degen=0 dup=0.
+    //  - T-junction: no bnd vertex interior to a boundary edge -> tjunc=0.
+    //  - prune: no edge degree > 2 -> pruned=0.
+    //  - winding: subset of a consistent shell (invariants_tests unit-box golden:
+    //    WT=ok CW=ok) -> BFS flips nothing; component open -> no volume flip -> flipped=0.
+    //  - fill: 4 boundary half-edges (1->5,5->6,6->2,2->1) form one closed 4-loop;
+    //    ear-clip of the planar square gives n-2 = 2 triangles -> holes=1 fill_tris=2.
+    //  - after: closed box, outward caps (vol=+8) -> WT=ok NM=0 B=0; compaction keeps V=8, F=5+2=7.
+    assert rep.summary("open_box") == "repair(open_box): WT=ok NM=0->0 B=4->0 (welded=0 degen=0 dup=0 tjunc=0 flipped=0 holes=1 fill_tris=2)"
+}
+
+test "repair: B triangle soup weld/dedup/winding golden (sculta core_modeling_gaps)" {
+    let clean: PolyMesh = make_box(2.0, 2.0, 2.0, 2);
+    let soup: PolyMesh = PolyMesh.new();
+    for fi in 0..clean.faces.len() {
+        let tris: Vec<[u64; 3]> = PolyMesh.triangulate_face(clean, fi);
+        for tri in tris {
+            let (i0, s1): (u64, PolyMesh) = PolyMesh.add_vert(soup, clean.verts[tri[0]]);
+            let (i1, s2): (u64, PolyMesh) = PolyMesh.add_vert(s1, clean.verts[tri[1]]);
+            let (i2, s3): (u64, PolyMesh) = PolyMesh.add_vert(s2, clean.verts[tri[2]]);
+            // Intentionally flip half the triangles and invert the whole shell.
+            let ring: Vec<u64> = if fi % 2 == 0 { [i0, i2, i1] } else { [i0, i1, i2] };
+            let (_, s4): (u64, PolyMesh) = PolyMesh.add_face(s3, ring, 2, .None);
+            soup = s4;
+        }
+    }
+    // Add a degenerate zero-area face and a duplicate face.
+    let (d0, s5): (u64, PolyMesh) = PolyMesh.add_vert(soup, V3_ZERO);
+    let (_, s6): (u64, PolyMesh) = PolyMesh.add_face(s5, [d0, d0, d0], 2, .None);
+    let dup_verts: Vec<u64> = s6.faces[0].verts.clone();
+    let (_, s7): (u64, PolyMesh) = PolyMesh.add_face(s6, dup_verts, 2, .None);
+    let (healed_soup, rep_soup): (PolyMesh, RepairReport) = repair_mesh(s7, RepairOptions.default());
+    assert rep_soup.watertight_after
+    // sculta goldens: sharp CAD corners preserved; degen/dup/flipped present; vol ~ 8.
+    assert healed_soup.verts.len() == 8
+    assert rep_soup.welded_verts > 0
+    assert rep_soup.removed_degenerate_faces >= 1
+    assert rep_soup.removed_duplicate_faces >= 1
+    assert rep_soup.flipped_faces > 0
+    let inv_s: MeshInvariants = MeshInvariants.compute(healed_soup);
+    assert rep_is_wt(inv_s)
+    assert inv_s.signed_volume > 7.99 && inv_s.signed_volume < 8.01
+}
+
+test "repair: C non-manifold fin prune (sculta core_modeling_gaps)" {
+    let fin_box: PolyMesh = make_box(2.0, 2.0, 2.0, 3);
+    let (tip, fin1): (u64, PolyMesh) = PolyMesh.add_vert(fin_box, Vec3.new(3.0, 0.0, 0.0));
+    let v0: u64 = fin_box.faces[0].verts[0];
+    let v1: u64 = fin_box.faces[0].verts[1];
+    let (_, fin2): (u64, PolyMesh) = PolyMesh.add_face(fin1, [v0, v1, tip], 3, .None);
+    let before_fin: MeshInvariants = MeshInvariants.compute(fin2);
+    assert before_fin.non_manifold_edges > 0
+    let (healed_fin, rep_fin): (PolyMesh, RepairReport) = repair_mesh(fin2, RepairOptions.default());
+    assert rep_fin.watertight_after
+    // Derived: edge {v4,v5} gains a 3rd face (the fin); fin has free_count=2 vs 0 for
+    // top/front -> fin sorts last and live[2..] drops it -> pruned=1, box heals to WT.
+    assert rep_fin.pruned_non_manifold_faces >= 1
+    assert rep_is_wt(MeshInvariants.compute(healed_fin))
+}
+
+test "repair: D T-junction split (sculta core_modeling_gaps)" {
+    let tj: PolyMesh = PolyMesh.new();
+    let (c0, t1): (u64, PolyMesh) = PolyMesh.add_vert(tj, Vec3.new(-1.0, -1.0, -1.0));
+    let (c1, t2): (u64, PolyMesh) = PolyMesh.add_vert(t1, Vec3.new(1.0, -1.0, -1.0));
+    let (c2, t3): (u64, PolyMesh) = PolyMesh.add_vert(t2, Vec3.new(1.0, 1.0, -1.0));
+    let (c3, t4): (u64, PolyMesh) = PolyMesh.add_vert(t3, Vec3.new(-1.0, 1.0, -1.0));
+    let (c4, t5): (u64, PolyMesh) = PolyMesh.add_vert(t4, Vec3.new(-1.0, -1.0, 1.0));
+    let (c5, t6): (u64, PolyMesh) = PolyMesh.add_vert(t5, Vec3.new(1.0, -1.0, 1.0));
+    let (c6, t7): (u64, PolyMesh) = PolyMesh.add_vert(t6, Vec3.new(1.0, 1.0, 1.0));
+    let (c7, t8): (u64, PolyMesh) = PolyMesh.add_vert(t7, Vec3.new(-1.0, 1.0, 1.0));
+    let (mtf, t9): (u64, PolyMesh) = PolyMesh.add_vert(t8, Vec3.new(0.0, -1.0, 1.0));
+    let (mtb, ta): (u64, PolyMesh) = PolyMesh.add_vert(t9, Vec3.new(0.0, 1.0, 1.0));
+    let (_, t10): (u64, PolyMesh) = PolyMesh.add_face(ta, [c0, c3, c2, c1], 4, .None);
+    let (_, t11): (u64, PolyMesh) = PolyMesh.add_face(t10, [c0, c1, c5, c4], 4, .None);
+    let (_, t12): (u64, PolyMesh) = PolyMesh.add_face(t11, [c1, c2, c6, c5], 4, .None);
+    let (_, t13): (u64, PolyMesh) = PolyMesh.add_face(t12, [c2, c3, c7, c6], 4, .None);
+    let (_, t14): (u64, PolyMesh) = PolyMesh.add_face(t13, [c3, c0, c4, c7], 4, .None);
+    let (_, t15): (u64, PolyMesh) = PolyMesh.add_face(t14, [c4, mtf, mtb, c7], 4, .None);
+    let (_, tj2): (u64, PolyMesh) = PolyMesh.add_face(t15, [mtf, c5, c6, mtb], 4, .None);
+    let before_tj: MeshInvariants = MeshInvariants.compute(tj2.clone());
+    assert before_tj.boundary_edges > 0
+    let (healed_tj, rep_tj): (PolyMesh, RepairReport) = repair_mesh(tj2, RepairOptions.default());
+    assert rep_tj.watertight_after
+    assert rep_tj.split_t_junctions >= 2
+    assert rep_is_wt(MeshInvariants.compute(healed_tj))
+    // Hand-derived golden (verified against the actual run; exact-double reasoning):
+    // boundary edges = {c4,c5}(F1),{c6,c7}(F3),{c4,mtf}(F5),{c7,mtb}(F5),{mtf,c5}(F6),
+    // {mtb,c6}(F6) = 6 ({mtf,mtb} is shared by the two top faces -> degree 2); B=6, NM=0,
+    // WT=OPEN. Stage 3 splits exactly twice (mtf on c5->c4, mtb on c7->c6; every other
+    // boundary-edge scan hits t<=1e-5 / t>=1-1e-5 or off-segment candidates) -> tjunc=2.
+    // No degree>2 edge -> pruned=0. All 7 faces are a consistently wound shell ->
+    // flipped=0; after splits every edge has 2 half-edges -> no holes -> holes=0
+    // fill_tris=0; closed box volume +8 -> WT=ok NM=0 B=0.
+    assert rep_tj.summary("tj") == "repair(tj): WT=ok NM=0->0 B=6->0 (welded=0 degen=0 dup=0 tjunc=2 flipped=0 holes=0 fill_tris=0)"
+}
+
+test "repair: deterministic across runs (sculta repeatable_results)" {
+    let grid: PolyMesh = rep_fixture_open_box();
+    let (h1, r1): (PolyMesh, RepairReport) = repair_mesh(grid, RepairOptions.default());
+    let (h2, r2): (PolyMesh, RepairReport) = repair_mesh(grid, RepairOptions.default());
+    assert r1.summary("x") == r2.summary("x")
+    assert h1.verts.len() == h2.verts.len()
+    assert h1.faces.len() == h2.faces.len()
+    for i in 0..h1.faces.len() {
+        assert h1.faces[i].verts == h2.faces[i].verts
+        assert h1.faces[i].lineage == h2.faces[i].lineage
+    }
+}
+
+test "repair: empty mesh passthrough" {
+    let empty: PolyMesh = PolyMesh.new();
+    let (out, rep): (PolyMesh, RepairReport) = repair_mesh(empty, RepairOptions.default());
+    assert out.verts.len() == 0 && out.faces.len() == 0
+    assert rep.watertight_after == rep.watertight_before
+    assert rep.non_manifold_after == rep.non_manifold_before
+    assert rep.boundary_after == rep.boundary_before
+}
+
+test "repair: RepairOptions/RepairReport std.json round-trip" {
+    let o: RepairOptions = RepairOptions { weld_tol: 0.125, fill_holes: false, fix_winding: true };
+    let txt: str = RepairOptions.encode_json(o);
+    let d: RepairOptions = RepairOptions.decode_json(txt)?;
+    assert d.weld_tol == 0.125 && !d.fill_holes && d.fix_winding
+    let rep: RepairReport = RepairReport.default();
+    rep.welded_verts = 28;
+    rep.removed_degenerate_faces = 1;
+    rep.removed_duplicate_faces = 1;
+    rep.split_t_junctions = 2;
+    rep.pruned_non_manifold_faces = 0;
+    rep.flipped_faces = 7;
+    rep.holes_filled = 1;
+    rep.fill_triangles = 2;
+    rep.watertight_before = false;
+    rep.watertight_after = true;
+    rep.non_manifold_before = 0;
+    rep.non_manifold_after = 0;
+    rep.boundary_before = 4;
+    rep.boundary_after = 0;
+    let rtxt: str = RepairReport.encode_json(rep);
+    let rd: RepairReport = RepairReport.decode_json(rtxt)?;
+    assert rd.welded_verts == 28 && rd.removed_degenerate_faces == 1
+    assert rd.removed_duplicate_faces == 1 && rd.split_t_junctions == 2
+    assert rd.pruned_non_manifold_faces == 0 && rd.flipped_faces == 7
+    assert rd.holes_filled == 1 && rd.fill_triangles == 2
+    assert !rd.watertight_before && rd.watertight_after
+    assert rd.non_manifold_before == 0 && rd.non_manifold_after == 0
+    assert rd.boundary_before == 4 && rd.boundary_after == 0
+}
