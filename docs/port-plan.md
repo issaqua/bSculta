@@ -1,0 +1,329 @@
+# bSculta port plan — ordered work packages
+
+Stamp: `domain-architect@estate/standards` · 2026-12-30
+Sources: sculta @ `36d0cfe`, blood @ `c816a99`. Inputs: `docs/architecture-analysis.md` (module
+mapping §10, behaviour inventory §6, scope rulings §12), `docs/gap-register.md` (G-xx),
+`docs/sculta-core-module-map.md` (core detail). Every package names the modules it ports, its
+dependencies, the gaps it discharges, and acceptance criteria traceable to BH ids — so the port
+splits across workers without re-deciding shared questions.
+
+**Standing rules for every WP** (decided here, binding on all workers):
+- Work only inside the Docker toolchain from t_033f4ff0; every compile/test run happens in the
+  container. No host-only build steps.
+- Compiler pinned at WP-00 (blood snapshot `c816a99`-era); any bump re-runs the parity suite.
+- Rewrite idiomatically in blood; do not transliterate Rust syntax line by line. Where a gap
+  says blood cannot express a behaviour, implement the recorded workaround or stub with a loud
+  runtime error + `TODO(G-xx)`.
+- Keep the observable contract: same commands, same outputs, same exit codes unless a §12
+  ruling says otherwise. Textual outputs are parity targets; documented binary diffs go through
+  the parity harness (analysis §12 ruling 6).
+- Commit incrementally; message names the module/port WP id.
+- Golden fixtures: record expected outputs from a real sculta run (t_11ce9bbc parity harness);
+  workers under test do not edit fixtures.
+
+## Dependency graph
+
+```
+WP-00 scaffold
+  ├─ WP-01 core types/math/units/analytic
+  │    ├─ WP-02 mesh + scene + invariants + transactions
+  │    │    ├─ WP-03 geometry kernels (bvh/cdt/boolean/remesh/repair/sdf)
+  │    │    ├─ WP-04 primitives + ops + curves/sketch/deform/bevel/topology
+  │    │    ├─ WP-05 io (codecs/import/export/convert/formats/step)   [needs WP-03 for boolean-dependent exports? no — io is mesh-level; parallel with WP-03/04]
+  │    │    └─ WP-06 lang (pipeline/compact/expr/repair/spec)          [needs WP-02 scene + WP-04 ops surface]
+  │    │         └─ WP-07 diagnostics (features/spatial/instancing/lint/uv)
+  │    │              └─ WP-08 render + blueprint
+  │    │                   └─ WP-09 cli
+  │    │                        ├─ WP-10 mcp
+  │    │                        └─ WP-11 server
+  │    └─ WP-12 satellites sheet + fem   [needs WP-02; parallel with WP-03…]
+QA suite (t_11ce9bbc) runs red-from-birth in parallel from WP-00; gates every WP.
+Phase 2 (ruled deferred, §12.2): print + cad — not scheduled here.
+```
+
+Parallelism: WP-03/04/05/12 parallel after WP-02; WP-06 after WP-02+04; WP-07…11 sequential.
+WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geometry kernels.
+
+---
+
+## WP-00 — Scaffold, pin, container hook-up
+
+- **Ports**: nothing (repo skeleton). Creates `workspace.blood`, `package.blood`, `Makefile`
+  (`make test`, `make run`, `make check`), `assets/sculta_pipe.gbnf` (byte-copy), empty
+  `src/`, `tests/` per analysis §10 layout.
+- **Depends on**: t_033f4ff0 container (blood toolchain inside image).
+- **Discharges**: G-11 (pin), G-05 harness wiring (asan/tsan flags available in `make test`).
+- **Acceptance criteria**:
+  1. `make check` (blood check/lint) passes on the empty scaffold inside the container.
+  2. Compiler version pinned in the project manifest; pin + blood snapshot hash recorded in
+     README; `assets/sculta_pipe.gbnf` sha256 matches sculta's `grammar/sculta_pipe.gbnf`.
+  3. `make test` entrypoint exists and exits non-zero on an empty/failing suite (red-from-birth
+     compatible with t_11ce9bbc).
+
+## WP-01 — Core data types, math, units, analytic surfaces
+
+- **Ports**: `core/math.rs` → `src/core/math.blood` (Vec3/Aabb over `pkg/math` DVec3/DAabb +
+  v3 helper layer, G-01), `core/units.rs` → `units.blood` (Unit enum, parse, meters_per_unit,
+  threemf_name), `core/analytic.rs` → `analytic.blood` (AnalyticSurface/SurfaceRef enums,
+  solve_3x3, snap/project/intersection helpers, G-02), decision record: fasthash dropped in
+  favour of `std.Map` (insertion-ordered).
+- **Depends on**: WP-00. **Discharges**: G-01 (helpers), G-02 (enum families).
+- **Acceptance criteria**:
+  1. Unit parse/round-trip tests for all 6 units; `meters_per_unit` values match sculta's
+     `units.rs` table (golden).
+  2. Vec3/Aabb ops match sculta `math.rs` semantics on fixture vectors (golden numbers, incl.
+     aabb merge/contains/overlap).
+  3. Analytic surface constructors + solvers reproduce sculta `analytic.rs` fixture results
+     (plane/cylinder/cone/sphere/torus intersections).
+  4. `@budget(max_heap_allocs: 0)` test on the Vec3 hot paths where sculta is allocation-free.
+
+## WP-02 — Mesh, scene storage, invariants, transactions, selectors, op cache
+
+- **Ports**: `mesh.rs` → `src/core/mesh.blood` (PolyMesh, Face, Tag, lineage, materials,
+  u128 certificates + GeomHasher-equivalent platform-independent fingerprint, adjacency,
+  winding repair, triangulation, transforms), `scene.rs` (+`scene/preview.rs`) →
+  `src/scene/scene.blood` (parts BTreeMap→ordered map, Arc/Cow snapshots, transactions,
+  history 64-cap FIFO, revision discipline, Observation channel), `selector.rs` →
+  `selector.blood` (enum-based predicates, G-02), `invariants.rs` → `invariants.blood`
+  (MeshInvariants compute — sort-based zero-HashMap, summary_line, is_valid_solid,
+  compactness), `op_cache.rs` → `op_cache.blood` (content keys + op-id rank translation),
+  `features.rs`/`instancing.rs` stubs deferred to WP-07 if not needed earlier.
+- **Depends on**: WP-01. **Discharges**: G-06 (index handles), G-02 (enums), G-04 (no deep
+  recursion in adjacency/winding passes — worklists).
+- **Acceptance criteria**:
+  1. Certificate semantics test: fingerprint changes on any vertex/face edit; certs void
+     automatically; stamped certs allow skip-reproof (mirrors `adversarial_soundness.rs`
+     intent). BH-GEOM-03.
+  2. Transaction test: begin/commit/abort restores scene exactly; undo/checkpoint caps at 64
+     with FIFO eviction by saved_seq; one eval = one undo frame. BH-TX-01/02.
+  3. `summary_line` golden string matches sculta format exactly (`- name: V=… WT=ok NM=… B=…
+     g=… vol=… bbox=… size=…` + tags). BH-GEOM-05.
+  4. Strict-validation fixtures: non-watertight / NM>0 / NaN / negligible-volume / inverted
+     shell / overlapping / self-intersecting meshes all rejected with sculta-equivalent reason
+     strings; budget exhaustion = violation, not pass. BH-GEOM-04.
+  5. Winding auto-flip when B=0 ∧ vol<0 verified. BH-GEOM-04.
+
+## WP-03 — Geometry kernels: BVH, CDT, boolean, sdf blend, remesh, repair
+
+- **Ports**: `bvh4.rs` → `src/geom/bvh4.blood` (SoA f32 nodes, u32 indices, outward rounding,
+  SIMD via `std.simd.f32x4`, G-04/G-08), `cdt.rs` → `cdt.blood`, `boolean.rs` →
+  `boolean.blood` + `boolean_boxes.blood` (unit-cube normalization, flat AABB BVHs, hit/far
+  partition, ray-parity/GWN, CDT/plane splitting, winding-number classification, sort-based
+  welding, T-junction elimination, seam snapping, 2-attempt perturbation retry with visible
+  ToolNudge, overlap/self-intersection checks, cavity counting, bad-edge diagnosis; all loops
+  not recursion), `sdf_blend.rs`, `remesh.rs`, `repair.rs`.
+- **Depends on**: WP-02. **Discharges**: G-04, G-08, G-10 (hand-port), G-01 (throughout).
+- **Acceptance criteria**:
+  1. Boolean parity fixtures (box∩box, box−cyl, multi-tool batch, thin-overlap box fast path,
+     coplanar caps): resulting V/F/watertight/certificate status match sculta golden outputs;
+     deterministic across repeated runs. BH-GEOM-02.
+  2. Nudge visibility: a fixture that forces tool-nudge retry yields `boolean_approximate=true`
+     + warning text matching sculta's. BH-GEOM-02/BH-TX-03.
+  3. Welding/T-junction behaviour on the adversarial fixtures from sculta
+     `tests/adversarial_soundness.rs` intent (re-expressed as blood tests with recorded
+     expected outputs).
+  4. `--fuzz` seed runs (pinned seeds, `--replay` on failure) over random primitive pairs:
+     no panics, certificates consistent. G-05 mitigation.
+  5. Repair/remesh fixtures produce sculta-equivalent invariant summaries.
+
+## WP-04 — Primitives, ops, curves, sketch2d, ttf, deform, bevel, topology
+
+- **Ports**: `primitives.rs` → `src/geom/primitives.blood` (all generators, Z-up tagged
+  watertight, chord-tol sizing, analytic refs), `ops.rs` → `ops.blood` (extrude/inset/bevel/
+  subsurf+creases/seams/shell/mirror/array/radial/decimate/vcolor/imprint/grid/scatter/
+  convex-hull/offset/conform), `curves.rs`, `sketch2d.rs`, `ttf.rs` (G-09 Bytes parsing),
+  `deform.rs`, `bevel_pro.rs`, `bridge.rs`+`edge_split.rs`+`quad_ring.rs`+`box_grid.rs`+
+  `boundary.rs`+`influence.rs` → `topology.blood`, `print_facets.rs`.
+- **Depends on**: WP-02 (WP-03 for boolean-using ops). **Discharges**: G-01, G-03 (loops/
+  comprehensions), G-04 (subdivision worklists), G-09 (ttf), G-10.
+- **Acceptance criteria**:
+  1. Primitive golden table: V/F counts + watertight + tag histogram for every primitive at
+     default params match sculta (box, cyl, cone, sphere, icosphere, torus, pipe, capsule,
+     ellipsoid, revolve, loft, sheet, gear, thread, text3d…). BH-LANG-02/BH-GEOM-01.
+  2. Op parity fixtures: each op applied to a fixture mesh yields sculta-equivalent invariant
+     summary + face counts. BH-LANG-03/04.
+  3. 2D sketch booleans + extrude2d planes (xy/xz/yz) + holes nesting match golden.
+  4. Clamp/warn behaviours preserved: bevel segs>8 warn, loft segs clamp warn, subsurf face
+     budget error text. BH-LANG-07/08.
+  5. Determinism: repeated runs byte-identical mesh output (golden fingerprint).
+
+## WP-05 — IO: codecs, import, export, convert, formats, STEP B-Rep
+
+- **Ports**: `codecs.rs` → `src/io/codecs.blood` (base64/CRC32/raw-deflate/zlib-inflate/ZIP
+  read with bomb caps + stored write), `import.rs` → `import.blood` (OBJ/STL/GLB/GLTF parts+
+  groups+union, limits env/flags), `export.rs` + `export_opts.rs` → `export.blood`,
+  `convert.rs` → `convert.blood` (21-variant Format, ConvertReport), `formats/*` ×7 →
+  `formats/` (3mf, ply, off, obj splitter, glb→gltf, cad2d STL/DXF/SVG, fbx, usd/usdz, vox,
+  wrl, xml dae/amf/x3d), `step_brep.rs` → `step_brep.blood` (analytic AP214 lifting).
+  Blood `std.compress`/`pkg/zip` may replace hand-rolled deflate/zip **only if** output bytes
+  stay compatible or the diff is recorded (ruling 6); otherwise hand-port.
+- **Depends on**: WP-02 (parallel with WP-03/04). **Discharges**: G-09 (text formats),
+  G-10 (hand-port), G-01.
+- **Acceptance criteria**:
+  1. Per-format round-trip parity: import fixture → export → re-import yields same invariants;
+     exported bytes match sculta golden bytes for GLB/STL/OBJ/3MF/PLY/OFF/STEP where sculta is
+     deterministic, else recorded documented-diff. BH-IO-01/02.
+  2. Unit/axis policy table test: glb/gltf metres+Y-up; 3mf/step declare unit; obj/stl/ply/off
+     unitless; 3MF curved-facet refinement present. BH-IO-03.
+  3. STEP analytic B-Rep fixture (plane+cylinder solid) matches sculta `step_analytic_brep.rs`
+     expected structure. BH-IO-04.
+  4. Convert report golden vs sculta on the fixture set. BH-IO-05.
+  5. Codec caps: zip-bomb/oversize fixtures rejected with sculta-equivalent errors. BH-IO-06.
+  6. Import limits (32 MB / 200k faces / env overrides) enforced with actionable errors.
+     BH-IO-01/BH-CLI-15/21.
+
+## WP-06 — Language: Sculta-Pipe + Sculta-DSL + spec surfaces + repair
+
+- **Ports**: `pipeline.rs` → `src/lang/pipeline.blood` (Val enum — Lambda as data struct
+  (G-03), parser, ~168-op dispatch, statement runner, limits, comprehensions/macros; loop-based
+  eval, G-04), `compact.rs` → `compact.blood`, `pipe_expr.rs`+`bare_expr.rs` → `expr.blood`
+  (Python floor-div semantics, range expansion, actionable errors), `repair.rs` →
+  `repair.blood` (synonym table, verified `; fix:`, fs-import-disabled scratch, 400 ms budget),
+  `lib.rs` spec constants → `spec.blood` (SPEC_PIPE/SPEC_COMPACT/topics/usage hints; gbnf from
+  assets).
+- **Depends on**: WP-02 (scene/transaction/observe), WP-04 (op surface). **Discharges**:
+  G-02 (Val/expr enums), G-03, G-04, G-09 (text parsing).
+- **Acceptance criteria**:
+  1. Spec parity: `spec` output (pipe, compact, 8 topics, usage hints) byte-identical to
+     sculta golden; `--gbnf` byte-identical to asset. BH-LANG-11.
+  2. Script parity fixtures (from sculta `tests/` + root `.tear.ts` intent): every primitive,
+     op, topic op, expression form, comprehension, macro, conditional, lambda produces the
+     sculta golden observation text. BH-LANG-01…06.
+  3. Limits: each limit breach yields sculta-equivalent actionable error text (statement cap,
+     faces cap, 512 list/batch, 8192 comp steps, 256/64 array, macro depth/calls, segment
+     ranges). BH-LANG-07.
+  4. Error texts: unknown kwarg + did-you-mean, non-finite, no-if/no-for, `//` comment,
+     discarded expression fix. BH-LANG-08.
+  5. Compact dialect: EBNF-conformant line parsing incl. ratio/product literals; parity fixtures
+     vs sculta. BH-LANG-09.
+  6. Repair: synonym fixtures (cube/ball/donut/…) yield verified `; fix:` exactly when sculta
+     does; success paths unaffected; budget respected. BH-LANG-10.
+  7. Transactional eval: failing script leaves scene byte-identical; units() restore on failure;
+     `unit=` text behaviour. BH-LANG-12/13.
+
+## WP-07 — Diagnostics: features, spatial, instancing, lint, uv
+
+- **Ports**: `features.rs` → `src/scene/features.blood` (fact extraction + summary),
+  `spatial.rs` → `spatial.blood` (clearance/section/contact/align/place/swing/slide/connected
+  + summary() strings), `instancing.rs` → `instancing.blood` (dedup, TRS, pack strategy),
+  lint layer of `invariants.rs` → `invariants.blood` (LintOptions/Profile/Finding/Report,
+  critique/full text, intent-aware), `uv.rs` + `uv_policy.rs` → `uv.blood` (LSCM + MaxRects +
+  bandit; `thread::scope` → `par_map`).
+- **Depends on**: WP-06 (op-level access) or WP-02 for library-level; runs after WP-06 for
+  script-visible surfaces. **Discharges**: G-03 (adapter chains), G-09.
+- **Acceptance criteria**:
+  1. Feature summary golden vs sculta on fixture parts (planes, cylinders, bore axis/r,
+     symmetry, wall min/p01). BH-DIAG-02.
+  2. Observation diff behaviour: `+`/`-`/`unchanged(N)` collapse on >2-part edits; sync/stale
+     semantics. BH-GEOM-06.
+  3. Lint: fixture scenes yield sculta-equivalent findings per profile (general/mechanical/
+     print/visual); intent-aware Info/clean behaviour; contact graph + NEAR_GAP window;
+     `--report-disjoint` distances. BH-DIAG-01.
+  4. Spatial: clearance/section fixtures match sculta golden numbers (area/perim/loops/bounds,
+     contact classification). BH-DIAG-03.
+  5. UV: unwrap on fixture mesh yields TEXCOORD_0 parity within documented tolerance; bandit
+     arm choice deterministic for pinned features.
+
+## WP-08 — Render + blueprint
+
+- **Ports**: `render.rs` (+`render/camera.rs`, `projection.rs`, `blend.rs`, `checksum.rs`) →
+  `src/render/render.blood` (2×2 contact sheet + single views, GGX PBR, softbox, ACES, contact
+  shadows, feature edges, pure-blood PNG encoder — `pkg/image` PNG available as substitute only
+  if byte-parity holds, else hand-port), `render/jpeg.rs` → **not ported** (G-12), blueprint
+  SVG/PDF writers + callouts/ISO fits → `blueprint.blood`, DXF section via WP-05 cad2d.
+- **Depends on**: WP-07 (scene mesh views). **Discharges**: G-08 (SIMD raster), G-01.
+- **Acceptance criteria**:
+  1. Preview determinism: same scene+options → byte-identical PNG across runs (golden hash).
+  2. View/mode parity: quad/front/back/right/left/top/iso × shaded/section/wire/scale produce
+     structurally equivalent images (dimension, non-blank, mode-visible difference checks);
+     size clamp WARN outside 128..2048; AA 2×; transparent vs opaque. BH-REN-01/02.
+  3. Blueprint: SVG golden vs sculta on a fixture (3-view ortho, callouts, ISO fit); PDF
+     structural check (valid PDF, page count); DXF section parity. BH-REN-04.
+  4. Camera frame + turntable N frames render. BH-REN-05.
+  5. `pkg/image` JPEG probe recorded (G-12 revisit evidence) — no JPEG parity claimed.
+
+## WP-09 — CLI
+
+- **Ports**: `cli/main.rs` → `src/cli/main.blood` + `src/main.blood` (all 10 commands, hand-
+  rolled flag parser semantics incl. `option_value` refusal rules, exit codes 0/1/2/3, `--json`
+  mode, NOTE lines, turntable/camera, startup env limits, broken-pipe-tolerant writes via
+  `std.sys.Host`), `convert_cmd.rs`, `ledger.rs`, `camera.rs`, `doctor.blood` (node/npm/wasm/
+  root probes), `inspect_cmd.blood` (16-extension import + unit rescale + per-part lines).
+- **Depends on**: WP-06…08. **Discharges**: G-09 (arg/text handling), favourable std/sys usage.
+- **Acceptance criteria**:
+  1. CLI parity suite (QA t_11ce9bbc) green: every BH-CLI-01…21 check passes against recorded
+     sculta expected outputs (stdout/stderr/exit codes).
+  2. Exit-code contract: 0/1/2/3 on the fixture matrix (success, script error, usage error,
+     strict invariant violation). BH-CLI-05.
+  3. `--json` schemas match sculta Observation/LintReport/doctor/ledger/convert JSON shapes.
+     BH-CLI-04/10/16/17/18/19.
+  4. NOTE lines (implicit single export, consumed helpers) byte-match. BH-CLI-07/08.
+  5. Broken-pipe (`| head -1`) exits quietly, code 0. BH-CLI-20.
+  6. Env limits + `--max-faces`/`--max-import-bytes`/`--no-fs`/`--fs-root` enforced. BH-CLI-15/21.
+
+## WP-10 — MCP server
+
+- **Ports**: `mcp/main.rs` → `src/mcp/server.blood` over `pkg/mcp` + `pkg/mcp/stdio` (favourable:
+  sans-I/O core, typed events), `tools.blood` (eval/inspect/tx/export handlers incl. `out[]`
+  fused build+render+export, `inline=false`, base64 PNG embeds + dimension probe),
+  `guidance.blood` (8 resources + 3 prompts verbatim), roots sandbox via `fs_roots` equivalent
+  (canonical_path checks), JSONL logging (`--log`/`SCULTA_MCP_LOG`), 1,024-statement limit,
+  16 MiB frame cap, staleness/`sync:` tracking.
+- **Depends on**: WP-09 (shared CLI-level handlers). **Discharges**: none new (pkg/mcp is
+  favourable); G-05 mitigations via deterministic VM tests.
+- **Acceptance criteria**:
+  1. JSON-RPC parity: `initialize`, `tools/list` (4 tools, schemas), `tools/call` eval/inspect/
+     tx/export, `resources/list`+`read` (8), `prompts/list`+`get` (3) match sculta golden
+     responses on fixtures; error codes -32700/-32600/-32601/-32602. BH-MCP-01…04.
+  2. Roots sandbox: out-of-root paths rejected with sculta-equivalent errors; cwd check at
+     startup. BH-MCP-06.
+  3. Logging: JSONL journal lines match sculta's recorded schema on a fixture session.
+     BH-MCP-06.
+  4. `out[]` fused eval writes files + inline images identically (byte-parity PNGs from WP-08).
+     BH-MCP-02/05.
+
+## WP-11 — HTTP server
+
+- **Ports**: `server/main.rs` → `src/server/http.blood` over `pkg/http` (or `std.sys` if
+  pkg/http's server surface proves insufficient — record the choice in the commit), endpoints
+  /health, /spec, /v1/eval (base64 assets, unit), /v1/process (import→scale/center_z0/decimate→
+  export), caps (16 MB body, 16 KB header line, 15 s deadline), per-request panic isolation
+  (blood equivalent: catch/fails boundary), thread pool.
+- **Depends on**: WP-09. **Acceptance criteria**:
+  1. Endpoint parity: golden responses for /health, /spec (dialect/topic/gbnf), /v1/eval on
+     fixture scripts, /v1/process on fixture assets. BH-SRV-01.
+  2. Caps enforced: oversize body/header/deadline fixtures rejected equivalently. BH-SRV-02.
+  3. Concurrency: parallel fixture requests under `--engine vm` deterministic; no cross-request
+     state leakage.
+
+## WP-12 — Satellites: sheet + fem (phase-1 scope, §12.1)
+
+- **Ports**: `sculta-sheet` → `src/sat/sheet.blood` (SheetMaterial, compute_bend/K-factor,
+  unfold→FlatPattern+to_r12_dxf, fold→FoldedSheet+to_step_bytes, CLI bend/materials/unfold/fold),
+  `sculta-fem` → `fem.blood` (FemMaterial, solve_static_fem grid/displacement, BoundaryPlane,
+  CLI materials/check). MCP sub-surfaces ride WP-10's pkg/mcp layer if cheap; else CLI-only in
+  phase 1 (recorded).
+- **Depends on**: WP-02 (mesh/units); parallel with WP-03…05. **Discharges**: G-01, G-09.
+- **Acceptance criteria**:
+  1. sheet: bend allowance/unfold golden vs sculta (K-factor fixtures), R12 DXF + STEP outputs
+     byte- or documented-diff parity. BH-SAT-03.
+  2. fem: solve_static_fem on a fixture mesh yields sculta-equivalent report numbers. BH-SAT-04.
+  3. CLI usage/exit-code parity for both. BH-SAT-03/04.
+
+## Phase 2 — ruled deferred (not scheduled)
+
+- **sculta-print** (BH-SAT-01) and **sculta-cad** (BH-SAT-02): deferred per §12.2 ruling.
+  Mapping recorded in analysis §10 (`src/sat/print/`, `src/sat/cad/`); revisit trigger: A|B
+  test requires DFM/CAD parity or phase 1 completes green. When revived, the same WP template
+  applies (ports, depends, gaps, BH-traceable acceptance).
+
+## Out-of-scope ledger (rulings, with gap ids)
+
+| Surface | Ruling | Gap |
+|---|---|---|
+| JPEG output | out of scope; PNG parity only | G-12 |
+| Blender `.blend`/`.fbx` export | out of scope (external tool; FBX import stays) | G-13 |
+| sculta-wasm C-ABI, bin/*.mjs, lib/ JS | out of scope | G-07, G-14 |
+| python/sculta_api | out of scope | G-15 |
+| print/cad satellites | deferred phase 2 | §12.2 |
+| root `.tear.ts` tests, docs/notebooks/packaging | not ported; inform bSculta tests/container | — |
