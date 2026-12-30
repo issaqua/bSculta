@@ -4,4 +4,8 @@
 /// that need them are ported, then narrow (docs/guide/packages.md).
 Package {
     name: "bsculpta"
+    // Parity fixtures are Sculta-DSL scripts (QA suite inputs, t_11ce9bbc); they
+    // are data, never blood sources — keep them unloaded so `blood check .`
+    // does not try to parse them. Fixture bytes are untouched.
+    unloaded: ["tests/parity/fixtures/scripts/*.blood"]
 }
