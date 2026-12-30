@@ -52,9 +52,13 @@ COPY scripts/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY scripts/smoke-test.sh /usr/local/bin/smoke-test.sh
 COPY tests/hello.blood /opt/fixture/hello.blood
 
-RUN useradd --create-home --uid 1000 --user-group bsculta \
+# Numeric ownership: kaniko's exec environment on trixie-slim resolves no
+# same-name group for useradd (named chown fails even with --user-group;
+# measured via diagnostic build 2026-12-30). uid:gid 1000:1000 matches the
+# bsculta account useradd creates; runtime contract is non-root uid 1000.
+RUN useradd --create-home --uid 1000 bsculta \
  && mkdir -p /work/bsculpta \
- && chown -R bsculta:bsculpta /work/bsculpta /opt/fixture \
+ && chown -R 1000:1000 /work/bsculpta /opt/fixture \
  && chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/smoke-test.sh
 
 ENV PATH="/opt/blood:${PATH}" \
