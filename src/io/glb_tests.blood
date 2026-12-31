@@ -1,0 +1,82 @@
+// developer@task/t_d5b1e45e — bSculta import slice I3 tests (WP-05).
+// Minimal inline GLB containers exercise the GLB path end to end: header and
+// chunk scan (off = end, padding counts in clen — sculta import.rs:1929-1940),
+// document reader, weld, face emission, parts naming, and error-text parity.
+
+priv fn glb_t_u32_le(x: u32) -> [u8; 4] {
+    return [
+        (x & 0xFFu32).to_u8(),
+        ((x >> 8u32) & 0xFFu32).to_u8(),
+        ((x >> 16u32) & 0xFFu32).to_u8(),
+        ((x >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+priv fn glb_t_f32_le(x: f32) -> [u8; 4] {
+    return glb_t_u32_le(x.to_bits())
+}
+
+// One-triangle GLB: POSITION accessor over three f32 vertices, no indices
+// (sequential), one unnamed node, Y-up default.
+priv fn glb_t_one_triangle() -> Vec<u8> {
+    let json: str = "{\"accessors\":[{\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"bufferView\":0}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],\"buffers\":[{\"byteLength\":36}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}]}"
+    let bin: Vec<u8> = Vec.with_capacity(36)
+    for x in [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32] {
+        for b in glb_t_f32_le(x) {
+            bin.push(b)
+        }
+    }
+    let jlen: u64 = json.len()
+    let pad: u64 = (4 - jlen % 4) % 4
+    let total: u64 = 12 + 8 + jlen + pad + 8 + bin.len()
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for b in glb_t_u32_le(0x46546C67u32) { out.push(b) }
+    for b in glb_t_u32_le(2u32) { out.push(b) }
+    for b in glb_t_u32_le(total.to_u32()) { out.push(b) }
+    for b in glb_t_u32_le((jlen + pad).to_u32()) { out.push(b) }
+    for b in glb_t_u32_le(0x4E4F534Au32) { out.push(b) }
+    let ji: u64 = 0
+    while ji < jlen {
+        out.push(std.text.byte(json, ji))
+        ji += 1
+    }
+    let pi: u64 = 0
+    while pi < pad {
+        out.push(32u8)
+        pi += 1
+    }
+    for b in glb_t_u32_le(bin.len().to_u32()) { out.push(b) }
+    for b in glb_t_u32_le(0x004E4942u32) { out.push(b) }
+    for b in bin { out.push(b) }
+    return out
+}
+
+test "import I3: GLB one-triangle mesh imports welded" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let bytes: Vec<u8> = glb_t_one_triangle()
+        let mesh: bsculpta.PolyMesh = read_glb_bytes(bytes, imp_default_limits())?
+        assert mesh.verts.len() == 3
+        assert mesh.faces.len() == 1
+        assert mesh.faces[0].verts.len() == 3
+    }
+}
+
+test "import I3: GLB parts reader names the unnamed node" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let bytes: Vec<u8> = glb_t_one_triangle()
+        let parts: Vec<(str, bsculpta.PolyMesh)> = read_glb_parts(bytes, imp_default_limits(), .Some(true))?
+        assert parts.len() == 1
+        assert parts[0].0 == "part_1"
+        assert parts[0].1.faces.len() == 1
+    }
+}
+
+test "import I3: GLB error texts match Rust" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let m1: str = try { let _m: bsculpta.PolyMesh = read_glb_bytes([1u8, 2u8, 3u8].to_vec(), imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm, _ => ? }
+        assert m1 == "GLB too short"
+        let bad: Vec<u8> = Vec.filled(24, 0u8)
+        let m2: str = try { let _m: bsculpta.PolyMesh = read_glb_bytes(bad, imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm, _ => ? }
+        assert m2 == "GLB invalid magic header (expected 'glTF')"
+    }
+}

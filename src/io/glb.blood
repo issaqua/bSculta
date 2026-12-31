@@ -1,0 +1,3157 @@
+// developer@task/t_2af99c74 — bSculta import slice I3: GLB/glTF reader (WP-05).
+// Port of the sculta import.rs GLB region (lines 999-3379): mat4/TRS helpers, the GLB
+// container (read_glb_geometry_with_quads), the glTF document reader (read_gltf_document),
+// the external-buffer glTF reader (read_gltf_geometry), EXT_mesh_gpu_instancing,
+// KHR_texture_transform UVs, COLOR_0, PBR materials with embedded/external images, the
+// sculta extras (sculta_surfaces, sculta_tri_surfaces, quad_tris, quad_pairs), quad
+// merge/restore, drop_unused_default_slot, union_glb_parts, step_import_hint and the
+// file readers. The import_mesh_bytes extension dispatch lands with the formats slice.
+//
+// Deviations (documented):
+// - JSON DOM = std.json.Value (root-card comment-314 decision). serde_json parse-error
+//   texts are not reproducible: a malformed document fails with
+//   "GLB JSON parse: malformed JSON document" (Rust: "GLB JSON parse: {serde}").
+//   Same reject + CLI exit-code contract; wording classified by the parity harness.
+// - Rust process-wide max_import_bytes()/max_import_faces() -> explicit imp_limits
+//   threaded through every reader (I1 deviation, same rationale).
+// - usize == u64 on the 64-bit target: Rust usize::try_from(u64) overflow texts
+//   ("... count overflow") are unreachable; u64 used directly.
+// - checked_add/checked_mul/checked_sub -> explicit guard helpers (codecs precedent).
+// - Arc<[u8]> image sharing -> owned Vec<u8> (budget-capped; memory-only difference).
+// - serde_json Map (BTreeMap order) iteration of GPU-instance attributes -> document
+//   order; well-formed files carry equal counts so results match.
+// - instancing::Trs -> local glb_trs_* helpers producing bsculpta.SceneTrs (the
+//   scene.blood placeholder); WP-07 instancing.blood absorbs them later.
+// - Color helpers live in export.blood (E0).
+// - File readers use std.sys.Fs.read (unbounded); Rust's take(max+1) bounded read
+//   differs only in allocation behaviour; rejection texts unchanged. OS-level read
+//   errors surface as std.sys.IoError (Rust formats "read {path}: {e}").
+// - f32 powf -> std.f32.pow (see export.blood for the fallback note).
+
+priv const GLB_U64_MAX: u64 = 18446744073709551615
+priv const GLB_MAGIC: u32 = 1179937895 // 'glTF' little-endian
+priv const GLB_CHUNK_JSON: u32 = 1313821514 // 'JSON'
+priv const GLB_CHUNK_BIN: u32 = 5130562 // 'BIN'
+priv const GLB_MAX_NODE_VISITS: u64 = 16384
+priv const GLB_MAX_MESH_INSTANCES: u64 = 4096
+priv const GLB_MAX_SURFACES: u64 = 65536
+priv const GLB_MAX_OPERANDS: u64 = 128
+
+// Little-endian byte readers (stl_u32_le idiom, import.blood).
+priv fn glb_u16_le(b: Vec<u8>, o: u64) -> u16 {
+    let v: u64 = b[o].to_u64() | (b[o + 1].to_u64() << 8)
+    return v.to_u16()
+}
+
+priv fn glb_u32_le(b: Vec<u8>, o: u64) -> u32 {
+    let v: u64 = b[o].to_u64() | (b[o + 1].to_u64() << 8) | (b[o + 2].to_u64() << 16) | (b[o + 3].to_u64() << 24)
+    return v.to_u32()
+}
+
+priv fn glb_i8_of(b: u8) -> i8 {
+    return b.to_i8()
+}
+
+priv fn glb_i16_le(b: Vec<u8>, o: u64) -> i16 {
+    return glb_u16_le(b, o).to_i16()
+}
+
+priv fn glb_f32_le(b: Vec<u8>, o: u64) -> f32 {
+    return std.f32.from_bits(glb_u32_le(b, o))
+}
+
+// Checked arithmetic (Rust checked_* -> explicit guards, codecs precedent).
+priv fn glb_cadd(a: u64, b: u64) -> Option<u64> {
+    if a > GLB_U64_MAX - b {
+        return .None
+    }
+    return .Some(a + b)
+}
+
+priv fn glb_cmul(a: u64, b: u64) -> Option<u64> {
+    if a != 0 && b > GLB_U64_MAX / a {
+        return .None
+    }
+    return .Some(a * b)
+}
+
+priv fn glb_csub(a: u64, b: u64) -> Option<u64> {
+    if a < b {
+        return .None
+    }
+    return .Some(a - b)
+}
+
+// Owned JSON access helpers (mesh.blood jget pattern: linear scan, owned clone).
+priv fn jg_get(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    return match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            let found: Option<std.json.Value> = .None
+            while i < keys.len() && found is .None {
+                if keys[i] == k {
+                    found = .Some(values[i].clone())
+                }
+                i += 1
+            }
+            found
+        }
+        _ => .None
+    }
+}
+
+priv fn jg_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    return match v {
+        .List { items } => {
+            if i < items.len() {
+                .Some(items[i].clone())
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn jg_at_v(xs: Vec<std.json.Value>, i: u64) -> Option<std.json.Value> {
+    if i < xs.len() {
+        return .Some(xs[i].clone())
+    }
+    return .None
+}
+
+priv fn jg_opt_u64(v: std.json.Value, k: str) -> Option<u64> {
+    let x: std.json.Value = .Null
+    if jg_get(v, k) is .Some(y) {
+        x = y
+    } else {
+        return .None
+    }
+    return x.as_u64()
+}
+
+priv fn jg_opt_f64(v: std.json.Value, k: str) -> Option<f64> {
+    let x: std.json.Value = .Null
+    if jg_get(v, k) is .Some(y) {
+        x = y
+    } else {
+        return .None
+    }
+    return x.as_f64()
+}
+
+priv fn jg_opt_str(v: std.json.Value, k: str) -> Option<str> {
+    let x: std.json.Value = .Null
+    if jg_get(v, k) is .Some(y) {
+        x = y
+    } else {
+        return .None
+    }
+    return x.as_str()
+}
+
+priv fn jg_opt_bool(v: std.json.Value, k: str) -> Option<bool> {
+    let x: std.json.Value = .Null
+    if jg_get(v, k) is .Some(y) {
+        x = y
+    } else {
+        return .None
+    }
+    return x.as_bool()
+}
+
+priv fn jg_arr(v: std.json.Value, k: str) -> Option<Vec<std.json.Value>> {
+    let x: std.json.Value = .Null
+    if jg_get(v, k) is .Some(y) {
+        x = y
+    } else {
+        return .None
+    }
+    return match x {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+priv fn jg_obj_entries(v: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {
+    return match v {
+        .Object { keys, values } => {
+            let out: Vec<(str, std.json.Value)> = Vec.with_capacity(keys.len())
+            let i: u64 = 0
+            while i < keys.len() {
+                out.push((keys[i].clone(), values[i].clone()))
+                i += 1
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+priv fn jg_obj_keys(v: std.json.Value) -> Option<Vec<str>> {
+    return match v {
+        .Object { keys, values } => {
+            let out: Vec<str> = Vec.with_capacity(keys.len())
+            let i: u64 = 0
+            while i < keys.len() {
+                out.push(keys[i].clone())
+                i += 1
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+priv fn jg_req_arr(v: std.json.Value, k: str, err: str) -> Vec<std.json.Value> fails { bsculpta.MeshErr } {
+    let a: Vec<std.json.Value> = Vec.with_capacity(0)
+    if jg_arr(v, k) is .Some(x) {
+        a = x
+    } else {
+        fail bsculpta.MeshErr { msg: err.clone() }
+    }
+    return a
+}
+
+// mat4 helpers (import.rs:999-1048, 1263-1361). Column-major GLB `matrix` and TRS.
+priv fn glb_mat4_identity() -> [[f64; 4]; 4] {
+    return [
+        [1.0f64, 0.0, 0.0, 0.0],
+        [0.0f64, 1.0, 0.0, 0.0],
+        [0.0f64, 0.0, 1.0, 0.0],
+        [0.0f64, 0.0, 0.0, 1.0],
+    ]
+}
+
+priv fn glb_dot4(a: [f64; 4], b: [f64; 4]) -> f64 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+}
+
+priv fn glb_mat4_mul(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let bc0: [f64; 4] = [b[0][0], b[1][0], b[2][0], b[3][0]]
+    let bc1: [f64; 4] = [b[0][1], b[1][1], b[2][1], b[3][1]]
+    let bc2: [f64; 4] = [b[0][2], b[1][2], b[2][2], b[3][2]]
+    let bc3: [f64; 4] = [b[0][3], b[1][3], b[2][3], b[3][3]]
+    return [
+        [glb_dot4(a[0], bc0), glb_dot4(a[0], bc1), glb_dot4(a[0], bc2), glb_dot4(a[0], bc3)],
+        [glb_dot4(a[1], bc0), glb_dot4(a[1], bc1), glb_dot4(a[1], bc2), glb_dot4(a[1], bc3)],
+        [glb_dot4(a[2], bc0), glb_dot4(a[2], bc1), glb_dot4(a[2], bc2), glb_dot4(a[2], bc3)],
+        [glb_dot4(a[3], bc0), glb_dot4(a[3], bc1), glb_dot4(a[3], bc2), glb_dot4(a[3], bc3)],
+    ]
+}
+
+priv fn glb_mat4_transform_pt(m: [[f64; 4]; 4], p: bsculpta.Vec3) -> bsculpta.Vec3 {
+    let w: f64 = m[3][0] * p.x + m[3][1] * p.y + m[3][2] * p.z + m[3][3]
+    return bsculpta.Vec3.new(
+        (m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3]) / w,
+        (m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3]) / w,
+        (m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + m[2][3]) / w,
+    )
+}
+
+priv fn glb_mat4_transform_dir(m: [[f64; 4]; 4], p: bsculpta.Vec3) -> bsculpta.Vec3 {
+    return bsculpta.Vec3.new(
+        m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z,
+        m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z,
+        m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z,
+    )
+}
+
+priv fn glb_mat4_det3(m: [[f64; 4]; 4]) -> f64 {
+    let a: f64 = m[0][0]
+    let b: f64 = m[0][1]
+    let c: f64 = m[0][2]
+    let d: f64 = m[1][0]
+    let e: f64 = m[1][1]
+    let f: f64 = m[1][2]
+    let g: f64 = m[2][0]
+    let h: f64 = m[2][1]
+    let i: f64 = m[2][2]
+    return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+}
+
+priv fn glb_trs_matrix(t: [f64; 3], q: [f64; 4], s: [f64; 3]) -> [[f64; 4]; 4] {
+    let qlen: f64 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+    qlen = qlen.sqrt()
+    if qlen <= 1e-12f64 {
+        return glb_mat4_identity()
+    }
+    let x: f64 = q[0] / qlen
+    let y: f64 = q[1] / qlen
+    let z: f64 = q[2] / qlen
+    let w: f64 = q[3] / qlen
+    return [
+        [(1.0f64 - 2.0f64 * (y * y + z * z)) * s[0], (2.0f64 * (x * y - z * w)) * s[1], (2.0f64 * (x * z + y * w)) * s[2], 0.0f64],
+        [(2.0f64 * (x * y + z * w)) * s[0], (1.0f64 - 2.0f64 * (x * x + z * z)) * s[1], (2.0f64 * (y * z - x * w)) * s[2], 0.0f64],
+        [(2.0f64 * (x * z - y * w)) * s[0], (2.0f64 * (y * z + x * w)) * s[1], (1.0f64 - 2.0f64 * (x * x + y * y)) * s[2], 0.0f64],
+        [t[0], t[1], t[2], 1.0f64],
+    ]
+}
+
+// Column-major glTF `matrix` cell getter: identity fallback for missing/non-number cells.
+priv fn glb_cell(cells: Vec<Option<f64>>, r: u64, c: u64) -> f64 {
+    let o: Option<f64> = cells[c * 4 + r]
+    if o is .Some(x) {
+        return x
+    }
+    return if r == c { 1.0f64 } else { 0.0f64 }
+}
+
+priv fn glb_mat4_from_colmajor(cells: Vec<Option<f64>>) -> [[f64; 4]; 4] {
+    return [
+        [glb_cell(cells, 0, 0), glb_cell(cells, 0, 1), glb_cell(cells, 0, 2), glb_cell(cells, 0, 3)],
+        [glb_cell(cells, 1, 0), glb_cell(cells, 1, 1), glb_cell(cells, 1, 2), glb_cell(cells, 1, 3)],
+        [glb_cell(cells, 2, 0), glb_cell(cells, 2, 1), glb_cell(cells, 2, 2), glb_cell(cells, 2, 3)],
+        [glb_cell(cells, 3, 0), glb_cell(cells, 3, 1), glb_cell(cells, 3, 2), glb_cell(cells, 3, 3)],
+    ]
+}
+
+// jsonf -> Option<f64> map for colmajor cells (non-number -> None -> identity fallback).
+priv fn glb_f64_map(arr: Vec<std.json.Value>) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = Vec.with_capacity(arr.len())
+    let i: u64 = 0
+    while i < arr.len() {
+        out.push(arr[i].as_f64())
+        i += 1
+    }
+    return out
+}
+
+// node_local_matrix (import.rs:1268-1297): GLB column-major `matrix` wins over TRS.
+priv fn glb_node_local_matrix(node: std.json.Value) -> [[f64; 4]; 4] {
+    let mat: Option<Vec<std.json.Value>> = jg_arr(node, "matrix")
+    if mat is .Some(arr) && arr.len() == 16 {
+        return glb_mat4_from_colmajor(glb_f64_map(arr))
+    }
+    let t_opt: Option<Vec<std.json.Value>> = jg_arr(node, "translation")
+    let s_opt: Option<Vec<std.json.Value>> = jg_arr(node, "scale")
+    let r_opt: Option<Vec<std.json.Value>> = jg_arr(node, "rotation")
+    if t_opt is .None || s_opt is .None || r_opt is .None {
+        return glb_mat4_identity()
+    }
+    let tvals: Vec<std.json.Value> = t_opt.unwrap_or(Vec.with_capacity(0))
+    let svals: Vec<std.json.Value> = s_opt.unwrap_or(Vec.with_capacity(0))
+    let rvals: Vec<std.json.Value> = r_opt.unwrap_or(Vec.with_capacity(0))
+    if tvals.len() != 3 || svals.len() != 3 || rvals.len() != 4 {
+        return glb_mat4_identity()
+    }
+    let t: [f64; 3] = [tvals[0].as_f64().unwrap_or(0.0f64), tvals[1].as_f64().unwrap_or(0.0f64), tvals[2].as_f64().unwrap_or(0.0f64)]
+    let s: [f64; 3] = [svals[0].as_f64().unwrap_or(0.0f64), svals[1].as_f64().unwrap_or(0.0f64), svals[2].as_f64().unwrap_or(0.0f64)]
+    let q: [f64; 4] = [rvals[0].as_f64().unwrap_or(0.0f64), rvals[1].as_f64().unwrap_or(0.0f64), rvals[2].as_f64().unwrap_or(0.0f64), rvals[3].as_f64().unwrap_or(0.0f64)]
+    return glb_trs_matrix(t, q, s)
+}
+
+// instancing.rs mat3/quat helpers (lines 286-420) -> bsculpta.SceneTrs producers.
+priv fn glb_mat3_det(m: [[f64; 3]; 3]) -> f64 {
+    return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+// Shepperd's method with hemisphere guard (w >= 0); glb_trs_quat_to_mat3 is the inverse.
+priv fn glb_mat3_to_quat(m: [[f64; 3]; 3]) -> [f64; 4] {
+    let tr: f64 = m[0][0] + m[1][1] + m[2][2]
+    let q: [f64; 4] = if tr > 0.0f64 {
+        let s: f64 = (tr + 1.0f64).sqrt() * 2.0f64
+        [(m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s, 0.25f64 * s]
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s: f64 = (1.0f64 + m[0][0] - m[1][1] - m[2][2]).sqrt() * 2.0f64
+        [0.25f64 * s, (m[0][1] + m[1][0]) / s, (m[0][2] + m[2][0]) / s, (m[2][1] - m[1][2]) / s]
+    } else if m[1][1] > m[2][2] {
+        let s: f64 = (1.0f64 + m[1][1] - m[0][0] - m[2][2]).sqrt() * 2.0f64
+        [(m[0][1] + m[1][0]) / s, 0.25f64 * s, (m[1][2] + m[2][1]) / s, (m[0][2] - m[2][0]) / s]
+    } else {
+        let s: f64 = (1.0f64 + m[2][2] - m[0][0] - m[1][1]).sqrt() * 2.0f64
+        [(m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25f64 * s, (m[1][0] - m[0][1]) / s]
+    }
+    let x: f64 = q[0]
+    let y: f64 = q[1]
+    let z: f64 = q[2]
+    let w: f64 = q[3]
+    let len: f64 = (x * x + y * y + z * z + w * w).sqrt()
+    if len <= 1e-12f64 {
+        return [0.0f64, 0.0f64, 0.0f64, 1.0f64]
+    }
+    x = x / len
+    y = y / len
+    z = z / len
+    w = w / len
+    if w < 0.0f64 {
+        x = -x
+        y = -y
+        z = -z
+        w = -w
+    }
+    return [x, y, z, w]
+}
+
+priv fn glb_quat_to_mat3(q: [f64; 4]) -> [[f64; 3]; 3] {
+    let x: f64 = q[0]
+    let y: f64 = q[1]
+    let z: f64 = q[2]
+    let w: f64 = q[3]
+    return [
+        [1.0f64 - 2.0f64 * (y * y + z * z), 2.0f64 * (x * y - z * w), 2.0f64 * (x * z + y * w)],
+        [2.0f64 * (x * y + z * w), 1.0f64 - 2.0f64 * (x * x + z * z), 2.0f64 * (y * z - x * w)],
+        [2.0f64 * (x * z - y * w), 2.0f64 * (y * z + x * w), 1.0f64 - 2.0f64 * (x * x + y * y)],
+    ]
+}
+
+// Trs::from_mat3_translation (instancing.rs:21): None when singular/reflected/sheared.
+priv fn glb_trs_from_mat3_translation(l: [[f64; 3]; 3], t: bsculpta.Vec3) -> Option<bsculpta.SceneTrs> {
+    let det: f64 = glb_mat3_det(l)
+    if det.is_nan() || det <= 1e-12f64 {
+        return .None
+    }
+    let c0: bsculpta.Vec3 = bsculpta.Vec3.new(l[0][0], l[1][0], l[2][0])
+    let c1: bsculpta.Vec3 = bsculpta.Vec3.new(l[0][1], l[1][1], l[2][1])
+    let c2: bsculpta.Vec3 = bsculpta.Vec3.new(l[0][2], l[1][2], l[2][2])
+    let sx: f64 = c0.len()
+    let sy: f64 = c1.len()
+    let sz: f64 = c2.len()
+    let r0: bsculpta.Vec3 = c0.scale(1.0f64 / sx)
+    let r1: bsculpta.Vec3 = c1.scale(1.0f64 / sy)
+    let r2: bsculpta.Vec3 = c2.scale(1.0f64 / sz)
+    let shear: f64 = 1e-3f64
+    if r0.dot(r1).abs() > shear || r0.dot(r2).abs() > shear || r1.dot(r2).abs() > shear {
+        return .None
+    }
+    let rh: bsculpta.Vec3 = r0.cross(r1)
+    if rh.dot(r2) < 0.999f64 {
+        return .None
+    }
+    let u0: bsculpta.Vec3 = r0.normalized()
+    let u1: bsculpta.Vec3 = bsculpta.Vec3.sub(r1, u0.scale(u0.dot(r1))).normalized()
+    let u2: bsculpta.Vec3 = u0.cross(u1)
+    let r: [[f64; 3]; 3] = [
+        [u0.x, u1.x, u2.x],
+        [u0.y, u1.y, u2.y],
+        [u0.z, u1.z, u2.z],
+    ]
+    let q: [f64; 4] = glb_mat3_to_quat(r)
+    return .Some(bsculpta.SceneTrs {
+        translation: [t.x, t.y, t.z],
+        rotation: q,
+        scale: [sx, sy, sz],
+    })
+}
+priv fn jg_list(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    return match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+// parse_glb_vec3 (import.rs:1035): a JSON [x, y, z] triple, all finite.
+priv fn glb_parse_vec3(v: Option<std.json.Value>) -> Option<bsculpta.Vec3> {
+    let vv: std.json.Value = .Null
+    if v is .Some(x) {
+        vv = x.clone()
+    } else {
+        return .None
+    }
+    let arr: Vec<std.json.Value> = Vec.with_capacity(0)
+    if jg_list(vv) is .Some(a) {
+        arr = a
+    } else {
+        return .None
+    }
+    if arr.len() < 3 {
+        return .None
+    }
+    let x: f64 = 0.0
+    if arr[0].as_f64() is .Some(v0) {
+        x = v0
+    } else {
+        return .None
+    }
+    let y: f64 = 0.0
+    if arr[1].as_f64() is .Some(v1) {
+        y = v1
+    } else {
+        return .None
+    }
+    let z: f64 = 0.0
+    if arr[2].as_f64() is .Some(v2) {
+        z = v2
+    } else {
+        return .None
+    }
+    if x.is_finite() && y.is_finite() && z.is_finite() {
+        return .Some(bsculpta.Vec3.new(x, y, z))
+    }
+    return .None
+}
+
+// parse_glb_sculta_surfaces (import.rs:1050): the sculta extras chunk. Precomputed
+// world-matrix facts in a context struct; per-item parse in glb_parse_one_surface.
+priv struct GlbSurfCtx {
+    wm: [[f64; 4]; 4],
+    convert_yup: bool,
+    is_invertible: bool,
+    is_uniform_ortho: bool,
+    uniform_scale: f64,
+    det_sign: f64,
+    cof: [[f64; 3]; 3],
+}
+
+priv fn glb_to_zup(v: bsculpta.Vec3, convert_yup: bool) -> bsculpta.Vec3 {
+    if convert_yup {
+        return bsculpta.Vec3.new(v.x, -v.z, v.y)
+    }
+    return v
+}
+
+priv fn glb_xform_pt(wm: [[f64; 4]; 4], p: bsculpta.Vec3, convert_yup: bool) -> bsculpta.Vec3 {
+    return glb_to_zup(glb_mat4_transform_pt(wm, p), convert_yup)
+}
+
+priv fn glb_xform_dir(wm: [[f64; 4]; 4], d: bsculpta.Vec3, convert_yup: bool) -> Option<bsculpta.Vec3> {
+    let w: bsculpta.Vec3 = glb_to_zup(glb_mat4_transform_dir(wm, d), convert_yup)
+    if w.len_sq() > 1e-18 {
+        return .Some(w.normalized())
+    }
+    return .None
+}
+
+// item.get("x").and_then(xform_dir): missing or degenerate -> None.
+priv fn glb_dir_of(v: Option<std.json.Value>, wm: [[f64; 4]; 4], yup: bool) -> Option<bsculpta.Vec3> {
+    let pv: Option<bsculpta.Vec3> = glb_parse_vec3(v)
+    if pv is .Some(p) {
+        return glb_xform_dir(wm, p, yup)
+    }
+    return .None
+}
+
+priv fn glb_parse_one_surface(item: std.json.Value, ctx: GlbSurfCtx) -> Option<bsculpta.AnalyticSurface> {
+    if !ctx.is_invertible {
+        return .None
+    }
+    let kind: str = ""
+    if jg_opt_str(item, "k") is .Some(k) {
+        kind = k
+    } else {
+        return .None
+    }
+    let surf: Option<bsculpta.AnalyticSurface> = .None
+    if kind == "plane" {
+        let o: bsculpta.Vec3 = bsculpta.V3_ZERO
+        if glb_parse_vec3(jg_get(item, "o")) is .Some(op) {
+            o = glb_xform_pt(ctx.wm, op, ctx.convert_yup)
+        } else {
+            return .None
+        }
+        let nl: bsculpta.Vec3 = bsculpta.V3_ZERO
+        if glb_parse_vec3(jg_get(item, "n")) is .Some(np) {
+            nl = np
+        } else {
+            return .None
+        }
+        let nw: bsculpta.Vec3 = bsculpta.Vec3.new(
+            ctx.cof[0][0] * nl.x + ctx.cof[0][1] * nl.y + ctx.cof[0][2] * nl.z,
+            ctx.cof[1][0] * nl.x + ctx.cof[1][1] * nl.y + ctx.cof[1][2] * nl.z,
+            ctx.cof[2][0] * nl.x + ctx.cof[2][1] * nl.y + ctx.cof[2][2] * nl.z,
+        ).scale(ctx.det_sign)
+        let nz: bsculpta.Vec3 = glb_to_zup(nw, ctx.convert_yup)
+        if nz.len_sq() <= 1e-18 {
+            return .None
+        }
+        let n: bsculpta.Vec3 = nz.normalized()
+        let rx: Option<bsculpta.Vec3> = glb_dir_of(jg_get(item, "x"), ctx.wm, ctx.convert_yup)
+        surf = .Some(bsculpta.AnalyticSurface.Plane { origin: o, normal: n, ref_dir: bsculpta.ortho_ref_dir(n, rx) })
+    } else if kind == "cyl" && ctx.is_uniform_ortho {
+        let o: bsculpta.Vec3 = bsculpta.V3_ZERO
+        if glb_parse_vec3(jg_get(item, "o")) is .Some(op) {
+            o = glb_xform_pt(ctx.wm, op, ctx.convert_yup)
+        } else {
+            return .None
+        }
+        let a: bsculpta.Vec3 = bsculpta.V3_ZERO
+        if glb_dir_of(jg_get(item, "a"), ctx.wm, ctx.convert_yup) is .Some(ap) {
+            a = ap
+        } else {
+            return .None
+        }
+        let rx: Option<bsculpta.Vec3> = glb_dir_of(jg_get(item, "x"), ctx.wm, ctx.convert_yup)
+        let r: f64 = 0.0
+        if jg_opt_f64(item, "r") is .Some(rp) {
+            r = rp
+        } else {
+            return .None
+        }
+        surf = .Some(bsculpta.AnalyticSurface.Cylinder { origin: o, axis: a, ref_dir: bsculpta.ortho_ref_dir(a, rx), radius: r * ctx.uniform_scale })
+    } else if kind == "cone" && ctx.is_uniform_ortho {
+        let o: bsculpta.Vec3 = bsculpta.V3_ZERO
+        if glb_parse_vec3(jg_get(item, "o")) is .Some(op) {
+            o = glb_xform_pt(ctx.wm, op, ctx.convert_yup)
+        } else {
+            return .None
+        }
+        let a: bsculpta.Vec3 = bsculpta.V3_ZERO
+        if glb_dir_of(jg_get(item, "a"), ctx.wm, ctx.convert_yup) is .Some(ap) {
+            a = ap
+        } else {
+            return .None
+        }
+        let rx: Option<bsculpta.Vec3> = glb_dir_of(jg_get(item, "x"), ctx.wm, ctx.convert_yup)
+        let r: f64 = 0.0
+        if jg_opt_f64(item, "r") is .Some(rp) {
+            r = rp
+        } else {
+            return .None
+        }
+        let sa: f64 = 0.0
+        if jg_opt_f64(item, "sa") is .Some(sp) {
+            sa = sp
+        } else {
+            return .None
+        }
+        surf = .Some(bsculpta.AnalyticSurface.Cone { origin: o, axis: a, ref_dir: bsculpta.ortho_ref_dir(a, rx), base_radius: r * ctx.uniform_scale, semi_angle: sa })
+    } else if kind == "sphere" && ctx.is_uniform_ortho {
+        let c: bsculpta.Vec3 = bsculpta.V3_ZERO
+        if glb_parse_vec3(jg_get(item, "c")) is .Some(cp) {
+            c = glb_xform_pt(ctx.wm, cp, ctx.convert_yup)
+        } else {
+            return .None
+        }
+        let a: bsculpta.Vec3 = bsculpta.V3_Z
+        if glb_dir_of(jg_get(item, "a"), ctx.wm, ctx.convert_yup) is .Some(ap) {
+            a = ap
+        }
+        let rx: Option<bsculpta.Vec3> = glb_dir_of(jg_get(item, "x"), ctx.wm, ctx.convert_yup)
+        let r: f64 = 0.0
+        if jg_opt_f64(item, "r") is .Some(rp) {
+            r = rp
+        } else {
+            return .None
+        }
+        surf = .Some(bsculpta.AnalyticSurface.Sphere { center: c, axis: a, ref_dir: bsculpta.ortho_ref_dir(a, rx), radius: r * ctx.uniform_scale })
+    } else if kind == "torus" && ctx.is_uniform_ortho {
+        let c: bsculpta.Vec3 = bsculpta.V3_ZERO
+        if glb_parse_vec3(jg_get(item, "c")) is .Some(cp) {
+            c = glb_xform_pt(ctx.wm, cp, ctx.convert_yup)
+        } else {
+            return .None
+        }
+        let a: bsculpta.Vec3 = bsculpta.V3_ZERO
+        if glb_dir_of(jg_get(item, "a"), ctx.wm, ctx.convert_yup) is .Some(ap) {
+            a = ap
+        } else {
+            return .None
+        }
+        let rx: Option<bsculpta.Vec3> = glb_dir_of(jg_get(item, "x"), ctx.wm, ctx.convert_yup)
+        let r: f64 = 0.0
+        if jg_opt_f64(item, "r") is .Some(rp) {
+            r = rp
+        } else {
+            return .None
+        }
+        let r2: f64 = 0.0
+        if jg_opt_f64(item, "r2") is .Some(rp) {
+            r2 = rp
+        } else {
+            return .None
+        }
+        surf = .Some(bsculpta.AnalyticSurface.Torus { center: c, axis: a, ref_dir: bsculpta.ortho_ref_dir(a, rx), major_radius: r * ctx.uniform_scale, minor_radius: r2 * ctx.uniform_scale })
+    } else {
+        return .None
+    }
+    if surf is .Some(s) && bsculpta.AnalyticSurface.is_valid(s) {
+        return .Some(s)
+    }
+    return .None
+}
+
+priv fn glb_parse_surfaces(mobj: std.json.Value, world_m: [[f64; 4]; 4], convert_yup: bool) -> Vec<Option<bsculpta.AnalyticSurface>> {
+    let ext: std.json.Value = .Null
+    if jg_get(mobj, "extras") is .Some(e) {
+        ext = e
+    } else {
+        return Vec.with_capacity(0)
+    }
+    let arr: Vec<std.json.Value> = Vec.with_capacity(0)
+    if jg_arr(ext, "sculta_surfaces") is .Some(a) {
+        arr = a
+    } else {
+        return Vec.with_capacity(0)
+    }
+    let c0: bsculpta.Vec3 = bsculpta.Vec3.new(world_m[0][0], world_m[1][0], world_m[2][0])
+    let c1: bsculpta.Vec3 = bsculpta.Vec3.new(world_m[0][1], world_m[1][1], world_m[2][1])
+    let c2: bsculpta.Vec3 = bsculpta.Vec3.new(world_m[0][2], world_m[1][2], world_m[2][2])
+    let s0: f64 = c0.len()
+    let s1: f64 = c1.len()
+    let s2: f64 = c2.len()
+    let det3: f64 = glb_mat4_det3(world_m)
+    let is_invertible: bool = det3.abs() > 1e-18
+    let is_uniform_ortho: bool = is_invertible
+        && s0 > 1e-9
+        && (s1 - s0).abs() <= 1e-4 * s0
+        && (s2 - s0).abs() <= 1e-4 * s0
+        && c0.dot(c1).abs() <= 1e-4 * s0 * s1
+        && c0.dot(c2).abs() <= 1e-4 * s0 * s2
+        && c1.dot(c2).abs() <= 1e-4 * s1 * s2
+    let uniform_scale: f64 = (s0 + s1 + s2) / 3.0
+    let det_sign: f64 = if det3 < 0.0 { -1.0f64 } else { 1.0f64 }
+    let cof: [[f64; 3]; 3] = [
+        [
+            world_m[1][1] * world_m[2][2] - world_m[1][2] * world_m[2][1],
+            world_m[1][2] * world_m[2][0] - world_m[1][0] * world_m[2][2],
+            world_m[1][0] * world_m[2][1] - world_m[1][1] * world_m[2][0],
+        ],
+        [
+            world_m[0][2] * world_m[2][1] - world_m[0][1] * world_m[2][2],
+            world_m[0][0] * world_m[2][2] - world_m[0][2] * world_m[2][0],
+            world_m[0][1] * world_m[2][0] - world_m[0][0] * world_m[2][1],
+        ],
+        [
+            world_m[0][1] * world_m[1][2] - world_m[0][2] * world_m[1][1],
+            world_m[0][2] * world_m[1][0] - world_m[0][0] * world_m[1][2],
+            world_m[0][0] * world_m[1][1] - world_m[0][1] * world_m[1][0],
+        ],
+    ]
+    let ctx: GlbSurfCtx = GlbSurfCtx {
+        wm: world_m,
+        convert_yup: convert_yup,
+        is_invertible: is_invertible,
+        is_uniform_ortho: is_uniform_ortho,
+        uniform_scale: uniform_scale,
+        det_sign: det_sign,
+        cof: cof,
+    }
+    let n: u64 = if arr.len() < GLB_MAX_SURFACES { arr.len() } else { GLB_MAX_SURFACES }
+    let out: Vec<Option<bsculpta.AnalyticSurface>> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(glb_parse_one_surface(arr[i], ctx))
+        i += 1
+    }
+    return out
+}
+
+// merge_glb_quad_tris (import.rs:1204): re-pair two triangles into one quad vertex/UV set.
+priv fn glb_merge_quad_tris(verts: Vec<bsculpta.Vec3>, local_uvs: Option<Vec<[f32; 2]>>, t0: [u64; 3], c0: [u64; 3], t1: [u64; 3], c1: [u64; 3]) -> Option<([u64; 4], [u64; 4])> {
+    let k0: u64 = 0
+    while k0 < 3 {
+        let a: u64 = t0[k0]
+        let b: u64 = t0[(k0 + 1) % 3]
+        let c: u64 = t0[(k0 + 2) % 3]
+        let k1: u64 = 0
+        while k1 < 3 {
+            if t1[k1] == b && t1[(k1 + 1) % 3] == a {
+                let d: u64 = t1[(k1 + 2) % 3]
+                if c == d || a == b || a == c || b == c || a == d || b == d {
+                    return .None
+                }
+                if local_uvs is .Some(uvs) {
+                    let uva0: [f32; 2] = uvs[c0[k0]]
+                    let uva1: [f32; 2] = uvs[c1[(k1 + 1) % 3]]
+                    let uvb0: [f32; 2] = uvs[c0[(k0 + 1) % 3]]
+                    let uvb1: [f32; 2] = uvs[c1[k1]]
+                    if (uva0[0] - uva1[0]).abs() > 1e-6
+                        || (uva0[1] - uva1[1]).abs() > 1e-6
+                        || (uvb0[0] - uvb1[0]).abs() > 1e-6
+                        || (uvb0[1] - uvb1[1]).abs() > 1e-6
+                    {
+                        return .None
+                    }
+                }
+                let pa: bsculpta.Vec3 = verts[a]
+                let pb: bsculpta.Vec3 = verts[b]
+                let pc: bsculpta.Vec3 = verts[c]
+                let pd: bsculpta.Vec3 = verts[d]
+                let n0: bsculpta.Vec3 = bsculpta.Vec3.sub(pb, pa).cross(bsculpta.Vec3.sub(pc, pa))
+                let n1: bsculpta.Vec3 = bsculpta.Vec3.sub(pa, pb).cross(bsculpta.Vec3.sub(pd, pb))
+                let nq: bsculpta.Vec3 = bsculpta.Vec3.add(n0, n1)
+                if n0.len_sq() <= 1e-24 || n1.len_sq() <= 1e-24 || nq.len_sq() <= 1e-24 {
+                    return .None
+                }
+                let alt0: bsculpta.Vec3 = bsculpta.Vec3.sub(pd, pa).cross(bsculpta.Vec3.sub(pc, pa))
+                let alt1: bsculpta.Vec3 = bsculpta.Vec3.sub(pc, pb).cross(bsculpta.Vec3.sub(pd, pb))
+                if alt0.dot(nq) <= 0.0 || alt1.dot(nq) <= 0.0 {
+                    return .None
+                }
+                let qv: [u64; 4] = [a, d, b, c]
+                let qc: [u64; 4] = [c0[k0], c1[(k1 + 2) % 3], c0[(k0 + 1) % 3], c0[(k0 + 2) % 3]]
+                return .Some((qv, qc))
+            }
+            k1 += 1
+        }
+        k0 += 1
+    }
+    return .None
+}
+
+// is_helper_node (import.rs:1526): UCX_ prefix or a trailing LOD<digits> suffix (> 0).
+priv fn glb_is_helper_node(name: str) -> bool {
+    let up: str = std.text.ascii_upper_str(name)
+    if up.starts_with("UCX_") {
+        return true
+    }
+    let parts: Vec<str> = std.text.split(up, "_")
+    let last: str = parts[parts.len() - 1]
+    if last.starts_with("LOD") {
+        let rest: str = last[3..]
+        let lvl: u64 = std.text.parse_u64(rest) ?? 0
+        if lvl <= 4294967295 && lvl > 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// texture_transform (import.rs:1543): KHR_texture_transform as offset * rotation * scale.
+priv fn glb_xf_pair(extv: std.json.Value, key: str, i: u64, default: f64) -> f64 {
+    let kv: std.json.Value = .Null
+    if jg_get(extv, key) is .Some(x) {
+        kv = x
+    } else {
+        return default
+    }
+    if jg_at(kv, i) is .Some(y) {
+        if y.as_f64() is .Some(f) {
+            return f
+        }
+    }
+    return default
+}
+
+priv fn glb_texture_transform(info: Option<std.json.Value>) -> [[f64; 3]; 2] {
+    let extv: std.json.Value = .Null
+    if info is .Some(i) {
+        if jg_get(i, "extensions") is .Some(e) {
+            if jg_get(e, "KHR_texture_transform") is .Some(x) {
+                extv = x
+            }
+        }
+    }
+    let offset: [f64; 2] = [glb_xf_pair(extv, "offset", 0, 0.0), glb_xf_pair(extv, "offset", 1, 0.0)]
+    let scale: [f64; 2] = [glb_xf_pair(extv, "scale", 0, 1.0), glb_xf_pair(extv, "scale", 1, 1.0)]
+    let rot: f64 = 0.0
+    if jg_get(extv, "rotation") is .Some(rv) {
+        if rv.as_f64() is .Some(f) {
+            rot = f
+        }
+    }
+    let (sin, cos): (f64, f64) = rot.sin_cos()
+    return [
+        [cos * scale[0], sin * scale[1], offset[0]],
+        [-sin * scale[0], cos * scale[1], offset[1]],
+    ]
+}
+
+// texture_uv_set (import.rs:1670): the extension may override the UV set on a textureInfo.
+priv fn glb_texture_uv_set(info: std.json.Value) -> u64 {
+    let extv: std.json.Value = .Null
+    if jg_get(info, "extensions") is .Some(e) {
+        if jg_get(e, "KHR_texture_transform") is .Some(x) {
+            extv = x
+        }
+    }
+    let tc: Option<u64> = jg_opt_u64(extv, "texCoord")
+    if tc is .None {
+        tc = jg_opt_u64(info, "texCoord")
+    }
+    if tc is .Some(x) {
+        return x
+    }
+    return 0
+}
+
+// buffer_slice (import.rs:1820): the referenced buffer, or None (caller reports the index).
+priv fn glb_buffer_slice(bv: std.json.Value, buffers: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    let idx: u64 = 0
+    if jg_opt_u64(bv, "buffer") is .Some(x) {
+        idx = x
+    }
+    if idx < buffers.len() {
+        return .Some(buffers[idx].clone())
+    }
+    return .None
+}
+
+// read_texcoord0 (import.rs:1565): optional per-vertex TEXCOORD_0, moved by xf and flipped
+// to Sculta's V-up convention. Unhandled layouts silently drop the UVs; OOB refs are errors.
+priv fn glb_read_texcoord0(prim: std.json.Value, accessors: Vec<std.json.Value>, buffer_views: Vec<std.json.Value>, buffers: Vec<Vec<u8>>, pos_count: u64, xf: [[f64; 3]; 2]) -> Option<Vec<[f32; 2]>> fails { bsculpta.MeshErr } {
+    let attrs: std.json.Value = .Null
+    if jg_get(prim, "attributes") is .Some(a) {
+        attrs = a
+    } else {
+        return .None
+    }
+    let acc_i: u64 = 0
+    if jg_opt_u64(attrs, "TEXCOORD_0") is .Some(x) {
+        acc_i = x
+    } else {
+        return .None
+    }
+    let acc: std.json.Value = .Null
+    if jg_at_v(accessors, acc_i) is .Some(x) {
+        acc = x
+    } else {
+        fail bsculpta.MeshErr { msg: "GLB TEXCOORD_0 accessor OOB" }
+    }
+    let bv_i: u64 = 0
+    if jg_opt_u64(acc, "bufferView") is .Some(x) {
+        bv_i = x
+    } else {
+        return .None
+    }
+    let bv: std.json.Value = .Null
+    if jg_at_v(buffer_views, bv_i) is .Some(x) {
+        bv = x
+    } else {
+        fail bsculpta.MeshErr { msg: "GLB TEXCOORD_0 bufferView OOB" }
+    }
+    let bidx: u64 = 0
+    if jg_opt_u64(bv, "buffer") is .Some(x) {
+        bidx = x
+    }
+    let bin: Vec<u8> = Vec.with_capacity(0)
+    if glb_buffer_slice(bv, buffers) is .Some(x) {
+        bin = x
+    } else {
+        fail bsculpta.MeshErr { msg: "glTF bufferView references missing buffer ${bidx}" }
+    }
+    let count: u64 = jg_opt_u64(acc, "count").unwrap_or(0)
+    let normalized: bool = jg_opt_bool(acc, "normalized").unwrap_or(false)
+    let ct: Option<u64> = jg_opt_u64(acc, "componentType")
+    let comp_sz: u64 = 0
+    let handled: bool = false
+    if ct is .Some(5126) {
+        comp_sz = 4
+        handled = true
+    } else if ct is .Some(5121) && normalized {
+        comp_sz = 1
+        handled = true
+    } else if ct is .Some(5123) && normalized {
+        comp_sz = 2
+        handled = true
+    }
+    if !handled {
+        return .None
+    }
+    let ty_ok: bool = false
+    if jg_opt_str(acc, "type") is .Some(t) && t == "VEC2" {
+        ty_ok = true
+    }
+    if count != pos_count || !ty_ok {
+        return .None
+    }
+    let elem_sz: u64 = 2 * comp_sz
+    let bv_off: u64 = jg_opt_u64(bv, "byteOffset").unwrap_or(0)
+    let acc_off: u64 = jg_opt_u64(acc, "byteOffset").unwrap_or(0)
+    let off: Option<u64> = glb_cadd(bv_off, acc_off)
+    if off is .None {
+        fail bsculpta.MeshErr { msg: "GLB TEXCOORD_0 offset overflow" }
+    }
+    let offv: u64 = off.unwrap_or(0)
+    let stride: u64 = jg_opt_u64(bv, "byteStride").unwrap_or(elem_sz)
+    let end: Option<u64> = .None
+    if count >= 1 {
+        let span: Option<u64> = glb_cmul(count - 1, stride)
+        if span is .Some(sp) {
+            let e1: Option<u64> = glb_cadd(sp, offv)
+            if e1 is .Some(x) {
+                end = glb_cadd(x, elem_sz)
+            }
+        }
+    }
+    if stride < elem_sz || end is .None || end.unwrap_or(0) > bin.len() {
+        return .None
+    }
+    let out: Vec<[f32; 2]> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let base: u64 = offv + i * stride
+        let u: f32 = 0.0
+        let v: f32 = 0.0
+        if comp_sz == 1 {
+            u = bin[base].to_f32() / 255.0
+            v = bin[base + 1].to_f32() / 255.0
+        } else if comp_sz == 2 {
+            u = glb_u16_le(bin, base).to_f32() / 65535.0
+            v = glb_u16_le(bin, base + 2).to_f32() / 65535.0
+        } else {
+            let fu: f32 = glb_f32_le(bin, base)
+            let fv: f32 = glb_f32_le(bin, base + 4)
+            u = if fu.is_finite() { fu } else { 0.0f32 }
+            v = if fv.is_finite() { fv } else { 0.0f32 }
+        }
+        let u0: f64 = u.to_f64()
+        let v0: f64 = v.to_f64()
+        let tu: f32 = (xf[0][0] * u0 + xf[0][1] * v0 + xf[0][2]).to_f32()
+        let tv: f32 = (xf[1][0] * u0 + xf[1][1] * v0 + xf[1][2]).to_f32()
+        let uf: f32 = if tu.is_finite() { tu } else { 0.0f32 }
+        let vf: f32 = if tv.is_finite() { tv } else { 0.0f32 }
+        out.push([uf, 1.0f32 - vf])
+        i += 1
+    }
+    return .Some(out)
+}
+
+// ImageCache (import.rs:1663): encoded images by source index (None: not usable) plus the
+// remaining copy budget, so many images aliasing one buffer range cannot multiply its size.
+priv struct GlbImageCache {
+    images: std.Map<u64, Option<(str, Vec<u8>)>>,
+    budget: u64,
+}
+
+// sniff_image_mime (import.rs:1678): media type judged by the first bytes.
+priv fn glb_bytes_start_with(b: Vec<u8>, pat: Vec<u8>) -> bool {
+    if b.len() < pat.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < pat.len() {
+        if b[i] != pat[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+priv fn glb_sniff_image_mime(bytes: Vec<u8>) -> Option<str> {
+    let png: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8].to_vec()
+    if glb_bytes_start_with(bytes, png) {
+        return .Some("image/png")
+    }
+    let jpg: Vec<u8> = [255u8, 216u8, 255u8].to_vec()
+    if glb_bytes_start_with(bytes, jpg) {
+        return .Some("image/jpeg")
+    }
+    return .None
+}
+
+// entry (read_texture inner, import.rs:1699): (index, list item) for a textureInfo index.
+priv fn glb_entry(g: std.json.Value, list: str, index: Option<u64>) -> Option<(u64, std.json.Value)> {
+    let i: u64 = 0
+    if index is .Some(x) {
+        i = x
+    } else {
+        return .None
+    }
+    let lv: std.json.Value = .Null
+    if jg_get(g, list) is .Some(x) {
+        lv = x
+    } else {
+        return .None
+    }
+    if jg_at(lv, i) is .Some(x) {
+        return .Some((i, x))
+    }
+    return .None
+}
+
+// read_texture load (import.rs:1712): bufferView slice or external URI, sniffed and budgeted.
+priv fn glb_cache_get_or_load(mut cache: GlbImageCache, source: u64, img: std.json.Value, buffer_views: Vec<std.json.Value>, buffers: Vec<Vec<u8>>, base_dir: Option<str>) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    if std.Map.lookup(cache.images, source) is .Some(x) {
+        return x
+    }
+    let loaded: Option<(str, Vec<u8>)> = .None
+    let bv_idx: Option<u64> = jg_opt_u64(img, "bufferView")
+    if bv_idx is .Some(bvi) {
+        let bvv: std.json.Value = .Null
+        let have_bv: bool = false
+        if jg_at_v(buffer_views, bvi) is .Some(x) {
+            bvv = x
+            have_bv = true
+        }
+        if have_bv {
+            let bin_o: Option<Vec<u8>> = glb_buffer_slice(bvv, buffers)
+            if bin_o is .Some(bin) {
+                let off: u64 = jg_opt_u64(bvv, "byteOffset").unwrap_or(0)
+                let blen: u64 = jg_opt_u64(bvv, "byteLength").unwrap_or(0)
+                let end: Option<u64> = glb_cadd(off, blen)
+                if end is .Some(e) && e <= bin.len() {
+                    let bytes: Vec<u8> = bin.slice(off, e)
+                    if glb_sniff_image_mime(bytes) is .Some(mime) {
+                        loaded = .Some((mime, bytes))
+                    }
+                }
+            }
+        }
+    } else {
+        let uri: str = ""
+        let have_uri: bool = false
+        if jg_opt_str(img, "uri") is .Some(u) {
+            uri = u
+            have_uri = true
+        }
+        if have_uri {
+            let resolved: Option<Vec<u8>> = try { .Some(glb_resolve_gltf_uri_bytes(uri, base_dir, cache.budget)?) } catch { _ => .None }
+            if resolved is .Some(rb) {
+                if glb_sniff_image_mime(rb) is .Some(mime) {
+                    loaded = .Some((mime, rb))
+                }
+            }
+        }
+    }
+    let result: Option<(str, Vec<u8>)> = .None
+    if loaded is .Some(x) {
+        let nbytes: u64 = x.1.len()
+        if cache.budget >= nbytes {
+            cache.budget = cache.budget - nbytes
+            result = .Some((x.0, x.1))
+        }
+    }
+    std.Map.insert(mut cache.images, source, result.clone())
+    return result
+}
+
+// read_texture (import.rs:1690): resolve a textureInfo to its encoded image and sampler.
+// Anything that cannot be kept (another UV set, a broken reference, an unknown format, no
+// budget left) gives None. cache is inout: entries and budget mutations land in the caller.
+priv fn glb_read_texture(info: Option<std.json.Value>, gltf: std.json.Value, buffer_views: Vec<std.json.Value>, buffers: Vec<Vec<u8>>, base_dir: Option<str>, mut cache: GlbImageCache) -> Option<bsculpta.Texture> needs { std.sys.Fs } {
+    let infov: std.json.Value = .Null
+    if info is .Some(i) {
+        infov = i.clone()
+    } else {
+        return .None
+    }
+    if glb_texture_uv_set(infov) != 0 {
+        return .None
+    }
+    let ent: Option<(u64, std.json.Value)> = glb_entry(gltf, "textures", jg_opt_u64(infov, "index"))
+    let tex: std.json.Value = .Null
+    if ent is .Some(x) {
+        tex = x.1
+    } else {
+        return .None
+    }
+    let ent2: Option<(u64, std.json.Value)> = glb_entry(gltf, "images", jg_opt_u64(tex, "source"))
+    let source: u64 = 0
+    let img: std.json.Value = .Null
+    if ent2 is .Some(x) {
+        source = x.0
+        img = x.1
+    } else {
+        return .None
+    }
+    let cached: Option<(str, Vec<u8>)> = glb_cache_get_or_load(mut cache, source, img, buffer_views, buffers, base_dir)
+    let mime: str = ""
+    let data: Vec<u8> = Vec.with_capacity(0)
+    if cached is .Some(x) {
+        mime = x.0
+        data = x.1
+    } else {
+        return .None
+    }
+    let sampler: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+    if glb_entry(gltf, "samplers", jg_opt_u64(tex, "sampler")) is .Some(x) {
+        let s: std.json.Value = x.1
+        let keys: Vec<str> = ["magFilter", "minFilter", "wrapS", "wrapT"].to_vec()
+        let vals: Vec<u16> = Vec.with_capacity(4)
+        let i: u64 = 0
+        while i < 4 {
+            let v: u64 = jg_opt_u64(s, keys[i]).unwrap_or(0)
+            vals.push(if v <= 65535 { v.to_u16() } else { 0u16 })
+            i += 1
+        }
+        sampler = [vals[0], vals[1], vals[2], vals[3]]
+    }
+    let name: str = jg_opt_str(img, "name").unwrap_or("")
+    return .Some(bsculpta.Texture { name: name, mime: mime, data: data, sampler: sampler })
+}
+
+// GlbImportWarnings (import.rs:1781): distinct texture losses in encounter order.
+priv struct GlbWarnings {
+    kinds: Vec<str>,
+}
+
+priv fn glb_warnings_new() -> GlbWarnings {
+    return GlbWarnings { kinds: Vec.with_capacity(0) }
+}
+
+priv fn glb_warn_record(mut w: GlbWarnings, kind: str) {
+    let found: bool = false
+    let i: u64 = 0
+    while i < w.kinds.len() {
+        if w.kinds[i] == kind {
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        w.kinds.push(kind.clone())
+    }
+}
+
+priv fn glb_warn_material(mut w: GlbWarnings, mat: std.json.Value) {
+    if jg_get(mat, "normalTexture") is .Some(_) {
+        glb_warn_record(mut w, "normal maps")
+    }
+    if jg_get(mat, "occlusionTexture") is .Some(_) {
+        glb_warn_record(mut w, "occlusion maps")
+    }
+    let pbr: std.json.Value = .Null
+    if jg_get(mat, "pbrMetallicRoughness") is .Some(x) {
+        pbr = x
+    }
+    if jg_get(pbr, "metallicRoughnessTexture") is .Some(_) {
+        glb_warn_record(mut w, "metallic-roughness maps")
+    }
+}
+
+priv fn glb_warn_dropped_image(mut w: GlbWarnings, info: std.json.Value, kind: str) {
+    if glb_texture_uv_set(info) != 0 {
+        glb_warn_record(mut w, "textures sampled from TEXCOORD_1+")
+    } else {
+        glb_warn_record(mut w, kind)
+    }
+}
+
+// message (import.rs:1807): one diagnostic after a successful import, or None.
+priv fn glb_warnings_message(w: GlbWarnings) -> Option<str> {
+    if w.kinds.len() == 0 {
+        return .None
+    }
+    let msg: str = "GLB features not kept on import: "
+    let i: u64 = 0
+    while i < w.kinds.len() {
+        if i > 0 {
+            msg = "${msg}, "
+        }
+        msg = "${msg}${w.kinds[i]}"
+        i += 1
+    }
+    return .Some(msg)
+}
+
+// resolve_gltf_uri_bytes (import.rs:1834): data URIs decode inline; external URIs need a
+// base directory and a safe relative path. OS read errors surface as std.sys.IoError
+// (Rust formats "read glTF buffer '{path}': {e}" - classified by the parity harness).
+priv fn glb_resolve_gltf_uri_bytes(uri: str, base_dir: Option<str>, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    if uri.starts_with("data:") {
+        let rest: str = uri[5..].clone()
+        let parts: Vec<str> = std.text.split(rest, ";base64,")
+        if parts.len() < 2 {
+            fail bsculpta.MeshErr { msg: "glTF data URI must use base64 encoding" }
+        }
+        let payload: str = parts[1].clone()
+        return base64_decode(payload, max_bytes)?
+    }
+    let dir: str = ""
+    if base_dir is .Some(d) {
+        dir = d
+    } else {
+        fail bsculpta.MeshErr { msg: "glTF external URI '${uri}' cannot be loaded from raw bytes; embed as a data URI or load from a file path" }
+    }
+    if uri.starts_with("/") {
+        fail bsculpta.MeshErr { msg: "glTF external URI '${uri}' must be a safe relative path" }
+    }
+    let segs: Vec<str> = std.text.split(uri, "/")
+    let i: u64 = 0
+    while i < segs.len() {
+        if segs[i] == ".." {
+            fail bsculpta.MeshErr { msg: "glTF external URI '${uri}' must be a safe relative path" }
+        }
+        i += 1
+    }
+    let full: str = std.path.join(dir, uri)
+    let out: Vec<u8> = std.sys.Fs.read(full)?
+    if out.len() > max_bytes {
+        fail bsculpta.MeshErr { msg: "glTF external buffer '${uri}' exceeds max import size (${max_bytes} bytes)" }
+    }
+    return out
+}
+
+// GltfSources (import.rs:1866): the buffers a document reads from plus its image budget.
+priv struct GlbSources {
+    buffers: Vec<Vec<u8>>,
+    base_dir: Option<str>,
+    image_budget: u64,
+    restore_quads: bool,
+}
+
+// gpu_instance_matrices (import.rs:1349): EXT_mesh_gpu_instancing attributes -> per-instance
+// TRS matrices. serde_json Map (BTreeMap) iteration -> document order (deviation: equal
+// counts in well-formed files, so results match). Transforms kept flat (Vec<f64>).
+priv fn glb_gpu_instance_matrices(extension: std.json.Value, accessors: Vec<std.json.Value>, views: Vec<std.json.Value>, buffers: Vec<Vec<u8>>, remaining: u64) -> Vec<[[f64; 4]; 4]> fails { bsculpta.MeshErr } {
+    let attrs: Vec<(str, std.json.Value)> = Vec.with_capacity(0)
+    let av: std.json.Value = .Null
+    if jg_get(extension, "attributes") is .Some(x) {
+        av = x
+    } else {
+        fail bsculpta.MeshErr { msg: "missing GPU instance attributes" }
+    }
+    if jg_obj_entries(av) is .Some(e) {
+        attrs = e
+    } else {
+        fail bsculpta.MeshErr { msg: "missing GPU instance attributes" }
+    }
+    let trans_f: Vec<f64> = Vec.with_capacity(0)
+    let quat_f: Vec<f64> = Vec.with_capacity(0)
+    let scale_f: Vec<f64> = Vec.with_capacity(0)
+    let ei: u64 = 0
+    while ei < attrs.len() {
+        let semantic: str = attrs[ei].0
+        let index: u64 = 0
+        if attrs[ei].1.as_u64() is .Some(x) {
+            index = x
+        } else {
+            fail bsculpta.MeshErr { msg: "invalid instance accessor" }
+        }
+        let acc: std.json.Value = .Null
+        if jg_at_v(accessors, index) is .Some(x) {
+            acc = x
+        } else {
+            fail bsculpta.MeshErr { msg: "missing instance accessor" }
+        }
+        let count: u64 = 0
+        if jg_opt_u64(acc, "count") is .Some(x) {
+            count = x
+        } else {
+            fail bsculpta.MeshErr { msg: "invalid instance count" }
+        }
+        if count == 0 || count > remaining {
+            fail bsculpta.MeshErr { msg: "GLB instance count outside import budget" }
+        }
+        if trans_f.len() == 0 {
+            let i: u64 = 0
+            while i < count {
+                trans_f.push(0.0f64)
+                trans_f.push(0.0f64)
+                trans_f.push(0.0f64)
+                quat_f.push(0.0f64)
+                quat_f.push(0.0f64)
+                quat_f.push(0.0f64)
+                quat_f.push(1.0f64)
+                scale_f.push(1.0f64)
+                scale_f.push(1.0f64)
+                scale_f.push(1.0f64)
+                i += 1
+            }
+        } else if trans_f.len() / 3 != count {
+            fail bsculpta.MeshErr { msg: "inconsistent GPU instance counts" }
+        }
+        let rotation: bool = semantic == "ROTATION"
+        if rotation || semantic == "TRANSLATION" || semantic == "SCALE" {
+            let component: u64 = 0
+            if jg_opt_u64(acc, "componentType") is .Some(x) {
+                component = x
+            } else {
+                fail bsculpta.MeshErr { msg: "missing instance component type" }
+            }
+            let norm: bool = false
+            if jg_opt_bool(acc, "normalized") is .Some(b) && b {
+                norm = true
+            }
+            let width: u64 = 0
+            if component == 5126 {
+                width = 4
+            } else if component == 5120 && rotation && norm {
+                width = 1
+            } else if component == 5122 && rotation && norm {
+                width = 2
+            } else {
+                fail bsculpta.MeshErr { msg: "unsupported ${semantic} component type" }
+            }
+            let lanes: u64 = if rotation { 4 } else { 3 }
+            let ty_ok: bool = false
+            if jg_opt_str(acc, "type") is .Some(t) {
+                if (rotation && t == "VEC4") || (!rotation && t == "VEC3") {
+                    ty_ok = true
+                }
+            }
+            if !ty_ok || jg_get(acc, "sparse") is .Some(_) {
+                fail bsculpta.MeshErr { msg: "unsupported ${semantic} accessor layout" }
+            }
+            let bview_i: u64 = 0
+            if jg_opt_u64(acc, "bufferView") is .Some(x) {
+                bview_i = x
+            } else {
+                fail bsculpta.MeshErr { msg: "invalid instance accessor offset" }
+            }
+            let view: std.json.Value = .Null
+            if jg_at_v(views, bview_i) is .Some(x) {
+                view = x
+            } else {
+                fail bsculpta.MeshErr { msg: "missing instance buffer view" }
+            }
+            let bidx: u64 = 0
+            if jg_opt_u64(view, "buffer") is .Some(x) {
+                bidx = x
+            }
+            let bin: Vec<u8> = Vec.with_capacity(0)
+            if glb_buffer_slice(view, buffers) is .Some(x) {
+                bin = x
+            } else {
+                fail bsculpta.MeshErr { msg: "glTF bufferView references missing buffer ${bidx}" }
+            }
+            let start: u64 = 0
+            if jg_get(view, "byteOffset") is .Some(bv2) {
+                if bv2.as_u64() is .Some(x) {
+                    start = x
+                } else {
+                    fail bsculpta.MeshErr { msg: "invalid instance accessor offset" }
+                }
+            }
+            let length: u64 = 0
+            if jg_opt_u64(view, "byteLength") is .Some(x) {
+                length = x
+            } else {
+                fail bsculpta.MeshErr { msg: "invalid instance accessor offset" }
+            }
+            let end: Option<u64> = glb_cadd(start, length)
+            let bytes: Vec<u8> = Vec.with_capacity(0)
+            let in_bounds: bool = false
+            if end is .Some(e) && e <= bin.len() {
+                bytes = bin.slice(start, e)
+                in_bounds = true
+            }
+            if !in_bounds {
+                fail bsculpta.MeshErr { msg: "instance buffer view out of bounds" }
+            }
+            let stride: u64 = lanes * width
+            if jg_get(view, "byteStride") is .Some(bs2) {
+                if bs2.as_u64() is .Some(x) {
+                    stride = x
+                } else {
+                    fail bsculpta.MeshErr { msg: "invalid instance accessor offset" }
+                }
+            }
+            let offset: u64 = 0
+            if jg_get(acc, "byteOffset") is .Some(bo2) {
+                if bo2.as_u64() is .Some(x) {
+                    offset = x
+                } else {
+                    fail bsculpta.MeshErr { msg: "invalid instance accessor offset" }
+                }
+            }
+            let span: Option<u64> = glb_cmul(count - 1, stride)
+            let span2: Option<u64> = .None
+            if span is .Some(s) {
+                span2 = glb_cadd(s, lanes * width)
+            }
+            let span3: Option<u64> = .None
+            if span2 is .Some(s) {
+                span3 = glb_cadd(s, offset)
+            }
+            if stride < lanes * width || span3 is .None || span3.unwrap_or(0) > bytes.len() {
+                fail bsculpta.MeshErr { msg: "instance accessor out of bounds" }
+            }
+            let i: u64 = 0
+            while i < count {
+                let base: u64 = offset + i * stride
+                let j: u64 = 0
+                while j < lanes {
+                    let o: u64 = base + j * width
+                    let value: f64 = 0.0
+                    if component == 5120 {
+                        value = (glb_i8_of(bytes[o]).to_f64() / 127.0).max(-1.0)
+                    } else if component == 5122 {
+                        value = (glb_i16_le(bytes, o).to_f64() / 32767.0).max(-1.0)
+                    } else {
+                        value = glb_f32_le(bytes, o).to_f64()
+                    }
+                    if !value.is_finite() {
+                        fail bsculpta.MeshErr { msg: "non-finite GPU instance transform" }
+                    }
+                    if semantic == "TRANSLATION" {
+                        trans_f[i * 3 + j] = value
+                    } else if semantic == "ROTATION" {
+                        quat_f[i * 4 + j] = value
+                    } else {
+                        scale_f[i * 3 + j] = value
+                    }
+                    j += 1
+                }
+                i += 1
+            }
+        }
+        ei += 1
+    }
+    if trans_f.len() == 0 {
+        fail bsculpta.MeshErr { msg: "empty GPU instance attributes" }
+    }
+    let n_inst: u64 = trans_f.len() / 3
+    let out: Vec<[[f64; 4]; 4]> = Vec.with_capacity(n_inst)
+    let i: u64 = 0
+    while i < n_inst {
+        let t: [f64; 3] = [trans_f[i * 3], trans_f[i * 3 + 1], trans_f[i * 3 + 2]]
+        let q: [f64; 4] = [quat_f[i * 4], quat_f[i * 4 + 1], quat_f[i * 4 + 2], quat_f[i * 4 + 3]]
+        let s: [f64; 3] = [scale_f[i * 3], scale_f[i * 3 + 1], scale_f[i * 3 + 2]]
+        out.push(glb_trs_matrix(t, q, s))
+        i += 1
+    }
+    return out
+}
+
+// rigid_frame (import.rs:1755): a world matrix as a group frame; None when not rigid.
+priv fn glb_rigid_frame(m: [[f64; 4]; 4], yup: bool) -> Option<bsculpta.SceneTrs> {
+    let m3: [f64; 4] = m[3]
+    if m3[0] != 0.0 || m3[1] != 0.0 || m3[2] != 0.0 || m3[3] != 1.0 {
+        return .None
+    }
+    let linear: [[f64; 3]; 3] = [
+        [m[0][0], m[0][1], m[0][2]],
+        [m[1][0], m[1][1], m[1][2]],
+        [m[2][0], m[2][1], m[2][2]],
+    ]
+    let t: bsculpta.Vec3 = bsculpta.Vec3.new(m[0][3], m[1][3], m[2][3])
+    let frame_o: Option<bsculpta.SceneTrs> = glb_trs_from_mat3_translation(linear, t)
+    if frame_o is .None {
+        return .None
+    }
+    let frame: bsculpta.SceneTrs = frame_o.unwrap_or(bsculpta.SceneTrs.identity())
+    // Check the original columns before accepting the orthonormalized rotation.
+    let rot: [[f64; 3]; 3] = glb_quat_to_mat3(frame.rotation)
+    let i: u64 = 0
+    while i < 3 {
+        let j: u64 = 0
+        while j < 3 {
+            if (linear[i][j] - rot[i][j]).abs() > 1e-6 {
+                return .None
+            }
+            j += 1
+        }
+        i += 1
+    }
+    frame.scale = [1.0f64, 1.0, 1.0]
+    if yup {
+        // Inverse of Trs::to_gltf_space, including the quaternion vector part.
+        let x: f64 = frame.rotation[0]
+        let z: f64 = frame.rotation[2]
+        let w: f64 = frame.rotation[3]
+        frame.rotation = [x, -z, frame.rotation[1], w]
+        frame.translation = [t.x, -t.z, t.y]
+    }
+    return .Some(frame)
+}
+
+// read_glb_geometry_with_quads (import.rs:1894): the GLB container walk.
+priv fn glb_read_glb_geometry_with_quads(bytes: Vec<u8>, lim: imp_limits, yup_override: Option<bool>, separate_parts: bool, mut frames: Option<std.Map<str, bsculpta.SceneTrs>>, mut warnings: GlbWarnings, restore_quads: bool) -> Vec<(str, str, bsculpta.PolyMesh)> needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    if bytes.len() < 20 {
+        fail bsculpta.MeshErr { msg: "GLB too short" }
+    }
+    let max_bytes: u64 = lim.max_bytes
+    if bytes.len() > max_bytes {
+        fail bsculpta.MeshErr { msg: "GLB exceeds max size (${max_bytes} bytes)" }
+    }
+    let magic: u32 = glb_u32_le(bytes, 0)
+    if magic != GLB_MAGIC {
+        fail bsculpta.MeshErr { msg: "GLB invalid magic header (expected 'glTF')" }
+    }
+    let version: u32 = glb_u32_le(bytes, 4)
+    if version != 2 {
+        fail bsculpta.MeshErr { msg: "unsupported GLB version ${version} (expected 2)" }
+    }
+    let off: u64 = 12
+    let json_slice: Option<Vec<u8>> = .None
+    let bin_slice: Option<Vec<u8>> = .None
+    while std.u64.saturating_sub(bytes.len(), off) >= 8 {
+        let clen: u64 = glb_u32_le(bytes, off).to_u64()
+        let ctype: u32 = glb_u32_le(bytes, off + 4)
+        off = off + 8
+        let end: Option<u64> = glb_cadd(off, clen)
+        if end is .None {
+            fail bsculpta.MeshErr { msg: "GLB chunk length overflow" }
+        }
+        let endv: u64 = end.unwrap_or(0)
+        if endv > bytes.len() {
+            fail bsculpta.MeshErr { msg: "GLB chunk length out of bounds" }
+        }
+        let chunk: Vec<u8> = bytes.slice(off, endv)
+        if ctype == GLB_CHUNK_JSON {
+            json_slice = .Some(chunk)
+        } else if ctype == GLB_CHUNK_BIN {
+            bin_slice = .Some(chunk)
+        }
+        off = endv
+    }
+    let json_bytes: Vec<u8> = Vec.with_capacity(0)
+    if json_slice is .Some(x) {
+        json_bytes = x
+    } else {
+        fail bsculpta.MeshErr { msg: "GLB missing JSON chunk" }
+    }
+    let bin: Vec<u8> = Vec.with_capacity(0)
+    if bin_slice is .Some(x) {
+        bin = x
+    } else {
+        fail bsculpta.MeshErr { msg: "GLB missing BIN chunk" }
+    }
+    let gltf: std.json.Value = try { std.json.Value.parse_bytes(json_bytes)? } catch { std.json.Bad { .. } => fail bsculpta.MeshErr { msg: "GLB JSON parse: malformed JSON document" } }
+    let buffers: Vec<Vec<u8>> = [bin.clone()].to_vec()
+    let sources: GlbSources = GlbSources { buffers: buffers, base_dir: .None, image_budget: bin.len(), restore_quads: restore_quads }
+    return glb_read_gltf_document(gltf, sources, lim, yup_override, separate_parts, mut frames, mut warnings)?
+}
+
+// read_gltf_geometry (import.rs:1963): external-buffer glTF 2.0 JSON reader.
+priv fn glb_read_gltf_geometry(bytes: Vec<u8>, base_dir: Option<str>, lim: imp_limits, yup_override: Option<bool>, separate_parts: bool, mut frames: Option<std.Map<str, bsculpta.SceneTrs>>, mut warnings: GlbWarnings) -> Vec<(str, str, bsculpta.PolyMesh)> needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    let max_bytes: u64 = lim.max_bytes
+    let cap: u64 = std.u64.saturating_mul(max_bytes, 2)
+    if bytes.len() > cap {
+        fail bsculpta.MeshErr { msg: "glTF JSON exceeds max size (${cap} bytes)" }
+    }
+    let gltf: std.json.Value = try { std.json.Value.parse_bytes(bytes)? } catch { std.json.Bad { .. } => fail bsculpta.MeshErr { msg: "glTF JSON parse: malformed JSON document" } }
+    let owned_buffers: Vec<Vec<u8>> = Vec.with_capacity(0)
+    let remaining: u64 = max_bytes
+    let buf_arr: Option<Vec<std.json.Value>> = jg_arr(gltf, "buffers")
+    if buf_arr is .Some(arr) {
+        let i: u64 = 0
+        while i < arr.len() {
+            let uri: str = ""
+            if jg_opt_str(arr[i], "uri") is .Some(u) {
+                uri = u
+            } else {
+                fail bsculpta.MeshErr { msg: "glTF buffer[${i}] missing 'uri'" }
+            }
+            let decoded: Vec<u8> = glb_resolve_gltf_uri_bytes(uri, base_dir, remaining)?
+            remaining = std.u64.saturating_sub(remaining, decoded.len())
+            owned_buffers.push(decoded)
+            i += 1
+        }
+    }
+    let total_bufs: u64 = 0
+    let i: u64 = 0
+    while i < owned_buffers.len() {
+        total_bufs = total_bufs + owned_buffers[i].len()
+        i += 1
+    }
+    let image_budget: u64 = if total_bufs > bytes.len() { total_bufs } else { bytes.len() }
+    if image_budget > max_bytes {
+        image_budget = max_bytes
+    }
+    let sources: GlbSources = GlbSources { buffers: owned_buffers, base_dir: base_dir.clone(), image_budget: image_budget, restore_quads: true }
+    return glb_read_gltf_document(gltf, sources, lim, yup_override, separate_parts, mut frames, mut warnings)?
+}
+
+// read_gltf_document (import.rs:2010): the shared glTF document reader. frames is an
+// inout Option<Map> (None: disabled); all I3 entry points pass None. warnings accumulates
+// texture losses; mat_map caches per-material (slot, uv transform).
+priv fn glb_read_gltf_document(gltf: std.json.Value, sources: GlbSources, lim: imp_limits, yup_override: Option<bool>, separate_parts: bool, mut frames: Option<std.Map<str, bsculpta.SceneTrs>>, mut warnings: GlbWarnings) -> Vec<(str, str, bsculpta.PolyMesh)> needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    let buffers: Vec<Vec<u8>> = sources.buffers
+    let base_dir: Option<str> = sources.base_dir
+    let image_budget: u64 = sources.image_budget
+    // Optional compression can coexist with uncompressed fallback data.
+    let req: Option<Vec<std.json.Value>> = jg_arr(gltf, "extensionsRequired")
+    if req is .Some(arr) {
+        let i: u64 = 0
+        while i < arr.len() {
+            if arr[i].as_str() is .Some(name) {
+                let command: str = ""
+                if name == "KHR_draco_mesh_compression" || name == "EXT_meshopt_compression" {
+                    command = "gltf-transform copy in.glb out.glb"
+                } else if name == "KHR_meshopt_compression" {
+                    command = "gltfpack -i in.glb -o out.glb -noq"
+                }
+                if command.len() > 0 {
+                    fail bsculpta.MeshErr { msg: "GLB requires glTF extension '${name}', which this importer cannot decode. Write an uncompressed copy first: ${command}" }
+                }
+            }
+            i += 1
+        }
+    }
+
+    // Y-up -> Z-up decision: explicit override, else asset.extras.sculta_yup, else legacy
+    // sculta-core 0.2/0.4 generators are preserved Z-up.
+    let convert_yup: bool = false
+    if yup_override is .Some(e) {
+        convert_yup = e
+    } else {
+        let asset: std.json.Value = .Null
+        if jg_get(gltf, "asset") is .Some(a) {
+            asset = a
+        }
+        let extras: std.json.Value = .Null
+        if jg_get(asset, "extras") is .Some(e) {
+            extras = e
+        }
+        let flag: Option<bool> = .None
+        if jg_get(extras, "sculta_yup") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                flag = .Some(b)
+            }
+        }
+        if flag is .Some(b) {
+            convert_yup = b
+        } else {
+            let gen: str = ""
+            if jg_get(asset, "generator") is .Some(v) {
+                if v.as_str() is .Some(s) {
+                    gen = s
+                }
+            }
+            convert_yup = !(gen.starts_with("sculta-core 0.2") || gen.starts_with("sculta-core 0.4"))
+        }
+    }
+
+    let accessors: Vec<std.json.Value> = jg_req_arr(gltf, "accessors", "GLB missing accessors")?
+    let buffer_views: Vec<std.json.Value> = jg_req_arr(gltf, "bufferViews", "GLB missing bufferViews")?
+    let meshes_arr: Vec<std.json.Value> = jg_req_arr(gltf, "meshes", "GLB missing meshes")?
+    let mats_arr: Option<Vec<std.json.Value>> = jg_arr(gltf, "materials")
+
+    // Node world transforms -> (mesh_idx, world_matrix, name, group).
+    let mesh_instances: Vec<(u64, [[f64; 4]; 4], Option<str>, Option<u64>)> = Vec.with_capacity(0)
+    let ancestors: Vec<(str, Option<u64>)> = Vec.with_capacity(0)
+    let frame_paths: Vec<str> = Vec.with_capacity(0)
+    let path_budget: u64 = lim.max_bytes
+    let fmap: std.Map<str, bsculpta.SceneTrs> = std.Map.new()
+    let frames_on: bool = false
+    if frames is .Some(m) {
+        fmap = m.clone()
+        frames_on = true
+    }
+    let active_scene_idx: u64 = jg_opt_u64(gltf, "scene").unwrap_or(0)
+    let active_scene: Option<std.json.Value> = .None
+    let scenes_arr: Option<Vec<std.json.Value>> = jg_arr(gltf, "scenes")
+    if scenes_arr is .Some(arr) && arr.len() > 0 {
+        if active_scene_idx < arr.len() {
+            active_scene = .Some(arr[active_scene_idx].clone())
+        } else {
+            active_scene = .Some(arr[0].clone())
+        }
+    }
+    let nodes_arr: Option<Vec<std.json.Value>> = jg_arr(gltf, "nodes")
+    if nodes_arr is .Some(nodes) {
+        // (node, parent world matrix, depth, nearest named ancestor)
+        let stack: Vec<(u64, [[f64; 4]; 4], u64, Option<u64>)> = Vec.with_capacity(0)
+        let scene_nodes: Option<Vec<std.json.Value>> = .None
+        if active_scene is .Some(sc) {
+            scene_nodes = jg_arr(sc, "nodes")
+        }
+        if scene_nodes is .Some(root_nodes) {
+            let i: u64 = root_nodes.len()
+            while i > 0 {
+                i -= 1
+                if root_nodes[i].as_u64() is .Some(ri) {
+                    if ri < nodes.len() {
+                        stack.push((ri, glb_mat4_identity(), 0, .None))
+                    }
+                }
+            }
+        }
+        if active_scene is .None {
+            let has_parent: Vec<bool> = Vec.filled(nodes.len(), false)
+            let i: u64 = 0
+            while i < nodes.len() {
+                let ch: Option<Vec<std.json.Value>> = jg_arr(nodes[i], "children")
+                if ch is .Some(c) {
+                    let j: u64 = 0
+                    while j < c.len() {
+                        if c[j].as_u64() is .Some(ci) {
+                            if ci < has_parent.len() {
+                                has_parent[ci] = true
+                            }
+                        }
+                        j += 1
+                    }
+                }
+                i += 1
+            }
+            let i: u64 = 0
+            while i < nodes.len() {
+                if !has_parent[i] {
+                    stack.push((i, glb_mat4_identity(), 0, .None))
+                }
+                i += 1
+            }
+        }
+        let visits: u64 = 0
+        while stack.len() > 0 {
+            let entry0: (u64, [[f64; 4]; 4], u64, Option<u64>) = stack.pop() ?? (0, glb_mat4_identity(), 0, .None)
+            let entry: (u64, [[f64; 4]; 4], u64, Option<u64>) = entry0
+            let ni: u64 = entry.0
+            let parent_m: [[f64; 4]; 4] = entry.1
+            let depth: u64 = entry.2
+            let group: Option<u64> = entry.3
+            if frames_on && depth > 64 {
+                fail bsculpta.MeshErr { msg: "group frame nesting exceeds 64" }
+            }
+            if depth > 64 || ni >= nodes.len() {
+                continue
+            }
+            visits += 1
+            if visits > GLB_MAX_NODE_VISITS {
+                fail bsculpta.MeshErr { msg: "GLB node hierarchy exceeds max traversal budget (16384; possible cycle or DAG blowup)" }
+            }
+            let node_ext: std.json.Value = .Null
+            if jg_get(nodes[ni], "extensions") is .Some(e) {
+                node_ext = e
+            }
+            if frames_on && jg_get(node_ext, "EXT_mesh_gpu_instancing") is .Some(_) {
+                fail bsculpta.MeshErr { msg: "frames=true does not support GPU instancing" }
+            }
+            let local: [[f64; 4]; 4] = glb_node_local_matrix(nodes[ni])
+            let world: [[f64; 4]; 4] = glb_mat4_mul(parent_m, local)
+            let mi: Option<u64> = jg_opt_u64(nodes[ni], "mesh")
+            if mi is .Some(miv) {
+                if mesh_instances.len() >= GLB_MAX_MESH_INSTANCES {
+                    fail bsculpta.MeshErr { msg: "GLB exceeds max mesh instance budget (4096)" }
+                }
+                let mesh_idx: u64 = miv
+                let name: Option<str> = jg_opt_str(nodes[ni], "name")
+                if name is .None {
+                    if jg_at_v(meshes_arr, mesh_idx) is .Some(mv) {
+                        name = jg_opt_str(mv, "name")
+                    }
+                }
+                let gpu_ext: Option<std.json.Value> = jg_get(node_ext, "EXT_mesh_gpu_instancing")
+                if gpu_ext is .Some(ext) {
+                    let remaining: u64 = GLB_MAX_MESH_INSTANCES - mesh_instances.len()
+                    let transforms: Vec<[[f64; 4]; 4]> = glb_gpu_instance_matrices(ext, accessors, buffer_views, buffers, remaining)?
+                    let k: u64 = 0
+                    while k < transforms.len() {
+                        mesh_instances.push((mesh_idx, glb_mat4_mul(world, transforms[k]), name.clone(), group))
+                        k += 1
+                    }
+                } else {
+                    mesh_instances.push((mesh_idx, world, name, group))
+                }
+            }
+            let ch: Option<Vec<std.json.Value>> = jg_arr(nodes[ni], "children")
+            if ch is .Some(children) && children.len() > 0 {
+                if frames_on {
+                    let segment: str = ""
+                    let seg_ok: bool = false
+                    if jg_opt_str(nodes[ni], "name") is .Some(nn) {
+                        let trimmed: str = nn.trim()
+                        if trimmed.len() > 0 && !trimmed.contains("/") {
+                            segment = trimmed
+                            seg_ok = true
+                        }
+                    }
+                    if !seg_ok {
+                        fail bsculpta.MeshErr { msg: "frames=true needs named parents without '/'" }
+                    }
+                    if jg_get(nodes[ni], "mesh") is .Some(_) {
+                        fail bsculpta.MeshErr { msg: "frames=true needs mesh-free parents" }
+                    }
+                    let prefix: str = ""
+                    if group is .Some(gi) {
+                        prefix = frame_paths[gi]
+                    }
+                    let need: u64 = prefix.len() + 1 + segment.len()
+                    let nb: Option<u64> = glb_csub(path_budget, need)
+                    if nb is .None {
+                        fail bsculpta.MeshErr { msg: "GLB group frames exceed the import size budget" }
+                    }
+                    path_budget = nb.unwrap_or(0)
+                    let path: str = if prefix.len() == 0 { segment } else { "${prefix}/${segment}" }
+                    let frame_o: Option<bsculpta.SceneTrs> = glb_rigid_frame(world, convert_yup)
+                    if frame_o is .None {
+                        fail bsculpta.MeshErr { msg: "frames=true requires a rigid transform on '${path}'" }
+                    }
+                    let frame: bsculpta.SceneTrs = frame_o.unwrap_or(bsculpta.SceneTrs.identity())
+                    if std.Map.lookup(fmap, path) is .Some(_) {
+                        fail bsculpta.MeshErr { msg: "ambiguous group frame '${path}'" }
+                    }
+                    std.Map.insert(mut fmap, path.clone(), frame)
+                    frame_paths.push(path)
+                }
+                let child_group: Option<u64> = group
+                if jg_opt_str(nodes[ni], "name") is .Some(own) && separate_parts && own.trim().len() > 0 {
+                    let own_t: str = own.trim()
+                    ancestors.push((own_t, group))
+                    child_group = .Some(ancestors.len() - 1)
+                }
+                let j: u64 = 0
+                while j < children.len() {
+                    if children[j].as_u64() is .Some(ci) {
+                        stack.push((ci, world, depth + 1, child_group))
+                    }
+                    j += 1
+                }
+            }
+        }
+    }
+    if mesh_instances.is_empty() {
+        if active_scene is .Some(_) {
+            fail bsculpta.MeshErr { msg: "selected GLB scene contains no triangle meshes" }
+        }
+        let i: u64 = 0
+        while i < meshes_arr.len() {
+            mesh_instances.push((i, glb_mat4_identity(), jg_opt_str(meshes_arr[i], "name"), .None))
+            i += 1
+        }
+    }
+
+    let out: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    let weld: ImpWeld = imp_weld_new(64)
+    let imported_tag: bsculpta.Tag = bsculpta.Tag.from("imported")
+    let weld_quant: Option<f64> = .None
+    let mat_map: std.Map<u64, (u16, [[f64; 3]; 2])> = std.Map.new()
+    let images: GlbImageCache = GlbImageCache { images: std.Map.new(), budget: image_budget }
+    let parts: Vec<(str, str, bsculpta.PolyMesh)> = Vec.with_capacity(0)
+    let names: std.Set<str> = std.Set.new()
+    let face_count: u64 = 0
+    let vertex_count: u64 = 0
+    for inst in mesh_instances {
+        let mesh_idx: u64 = inst.0
+        let world_m: [[f64; 4]; 4] = inst.1
+        let name: Option<str> = inst.2
+        let group: Option<u64> = inst.3
+        if separate_parts {
+            if name is .Some(nm) && glb_is_helper_node(nm) {
+                continue
+            }
+        }
+        let mobj: std.json.Value = .Null
+        let have_mobj: bool = false
+        if jg_at_v(meshes_arr, mesh_idx) is .Some(x) {
+            mobj = x
+            have_mobj = true
+        }
+        if !have_mobj {
+            continue
+        }
+        let prims: Vec<std.json.Value> = Vec.with_capacity(0)
+        if jg_arr(mobj, "primitives") is .Some(p) {
+            prims = p
+        } else {
+            continue
+        }
+        let flip_winding: bool = glb_mat4_det3(world_m) < 0.0
+        let parsed_surfs: Vec<Option<bsculpta.AnalyticSurface>> = glb_parse_surfaces(mobj, world_m, convert_yup)
+        let surf_id_map: Vec<Option<u32>> = Vec.with_capacity(parsed_surfs.len())
+        let si: u64 = 0
+        while si < parsed_surfs.len() {
+            surf_id_map.push(.None)
+            si += 1
+        }
+        for prim in prims {
+            // TRIANGLES (default) or TRIANGLE_STRIP.
+            let mode: u64 = jg_opt_u64(prim, "mode").unwrap_or(4)
+            if mode != 4 && mode != 5 {
+                continue
+            }
+            let attrs: std.json.Value = .Null
+            if jg_get(prim, "attributes") is .Some(a) {
+                attrs = a
+            } else {
+                continue
+            }
+            let pos_acc_i: u64 = 0
+            if jg_opt_u64(attrs, "POSITION") is .Some(x) {
+                pos_acc_i = x
+            } else {
+                continue
+            }
+            let pos_acc: std.json.Value = .Null
+            if jg_at_v(accessors, pos_acc_i) is .Some(x) {
+                pos_acc = x
+            } else {
+                fail bsculpta.MeshErr { msg: "GLB POSITION accessor OOB" }
+            }
+            let pos_bv_i: u64 = 0
+            if jg_opt_u64(pos_acc, "bufferView") is .Some(x) {
+                pos_bv_i = x
+            } else {
+                fail bsculpta.MeshErr { msg: "GLB POSITION missing bufferView" }
+            }
+            let pos_bv: std.json.Value = .Null
+            if jg_at_v(buffer_views, pos_bv_i) is .Some(x) {
+                pos_bv = x
+            } else {
+                fail bsculpta.MeshErr { msg: "GLB POSITION bufferView OOB" }
+            }
+            let pbidx: u64 = 0
+            if jg_opt_u64(pos_bv, "buffer") is .Some(x) {
+                pbidx = x
+            }
+            let pos_bin: Vec<u8> = Vec.with_capacity(0)
+            if glb_buffer_slice(pos_bv, buffers) is .Some(x) {
+                pos_bin = x
+            } else {
+                fail bsculpta.MeshErr { msg: "glTF bufferView references missing buffer ${pbidx}" }
+            }
+            let pos_count: u64 = jg_opt_u64(pos_acc, "count").unwrap_or(0)
+            let pos_bv_off: u64 = jg_opt_u64(pos_bv, "byteOffset").unwrap_or(0)
+            let pos_acc_off: u64 = jg_opt_u64(pos_acc, "byteOffset").unwrap_or(0)
+            let pos_off_o: Option<u64> = glb_cadd(pos_bv_off, pos_acc_off)
+            if pos_off_o is .None {
+                fail bsculpta.MeshErr { msg: "GLB POSITION offset overflow" }
+            }
+            let pos_off: u64 = pos_off_o.unwrap_or(0)
+            // KHR_mesh_quantization stores positions as (normalized) 8- or 16-bit integers.
+            let pos_ctype: u64 = jg_opt_u64(pos_acc, "componentType").unwrap_or(5126)
+            let pos_normalized: bool = jg_opt_bool(pos_acc, "normalized").unwrap_or(false)
+            let pos_comp: u64 = 0
+            if pos_ctype == 5126 {
+                pos_comp = 4
+            } else if pos_ctype == 5122 || pos_ctype == 5123 {
+                pos_comp = 2
+            } else if pos_ctype == 5120 || pos_ctype == 5121 {
+                pos_comp = 1
+            } else {
+                fail bsculpta.MeshErr { msg: "GLB unsupported POSITION componentType ${pos_ctype}" }
+            }
+            let pos_elem: u64 = 3 * pos_comp
+            let pos_stride: u64 = jg_opt_u64(pos_bv, "byteStride").unwrap_or(pos_elem)
+            let pos_end: Option<u64> = .None
+            if pos_count >= 1 {
+                let sp: Option<u64> = glb_cmul(pos_count - 1, pos_stride)
+                if sp is .Some(s) {
+                    let e1: Option<u64> = glb_cadd(s, pos_off)
+                    if e1 is .Some(x) {
+                        pos_end = glb_cadd(x, pos_elem)
+                    }
+                }
+            }
+            if pos_stride < pos_elem || pos_count == 0 || pos_end is .None || pos_end.unwrap_or(0) > pos_bin.len() {
+                fail bsculpta.MeshErr { msg: "GLB POSITION buffer slice out of bounds" }
+            }
+            let max_faces: u64 = lim.max_faces
+            let max_verts: u64 = std.u64.saturating_mul(max_faces, 3)
+            if pos_count > max_verts {
+                fail bsculpta.MeshErr { msg: "GLB POSITION vertex count (${pos_count}) exceeds vertex budget (${max_verts}, derived from max face budget ${max_faces}; raise with --max-faces or SCULTA_MAX_FACES)" }
+            }
+            if separate_parts {
+                vertex_count += pos_count
+                if vertex_count > max_verts {
+                    fail bsculpta.MeshErr { msg: "GLB scene exceeds total position budget (${max_verts} vertices from max face budget ${max_faces}; raise with --max-faces or SCULTA_MAX_FACES)" }
+                }
+            }
+            let world_pts: Vec<bsculpta.Vec3> = Vec.with_capacity(pos_count)
+            let prim_bb: bsculpta.Aabb = bsculpta.Aabb.empty()
+            if pos_ctype == 5126 {
+                let i: u64 = 0
+                while i < pos_count {
+                    let p_off: u64 = pos_off + i * pos_stride
+                    let x: f64 = glb_f32_le(pos_bin, p_off).to_f64()
+                    let y: f64 = glb_f32_le(pos_bin, p_off + 4).to_f64()
+                    let z: f64 = glb_f32_le(pos_bin, p_off + 8).to_f64()
+                    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                        fail bsculpta.MeshErr { msg: "GLB contains non-finite vertex" }
+                    }
+                    let wp_raw: bsculpta.Vec3 = glb_mat4_transform_pt(world_m, bsculpta.Vec3.new(x, y, z))
+                    let wp: bsculpta.Vec3 = if convert_yup { bsculpta.Vec3.new(wp_raw.x, -wp_raw.z, wp_raw.y) } else { wp_raw }
+                    bsculpta.Aabb.include(mut prim_bb, wp)
+                    world_pts.push(wp)
+                    i += 1
+                }
+            } else {
+                let i: u64 = 0
+                while i < pos_count {
+                    let p_off: u64 = pos_off + i * pos_stride
+                    let x: f64 = glb_pos_component(pos_bin, p_off, pos_ctype, pos_normalized)
+                    let y: f64 = glb_pos_component(pos_bin, p_off + pos_comp, pos_ctype, pos_normalized)
+                    let z: f64 = glb_pos_component(pos_bin, p_off + 2 * pos_comp, pos_ctype, pos_normalized)
+                    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                        fail bsculpta.MeshErr { msg: "GLB contains non-finite vertex" }
+                    }
+                    let wp_raw: bsculpta.Vec3 = glb_mat4_transform_pt(world_m, bsculpta.Vec3.new(x, y, z))
+                    let wp: bsculpta.Vec3 = if convert_yup { bsculpta.Vec3.new(wp_raw.x, -wp_raw.z, wp_raw.y) } else { wp_raw }
+                    bsculpta.Aabb.include(mut prim_bb, wp)
+                    world_pts.push(wp)
+                    i += 1
+                }
+            }
+            let quant: f64 = 0.0
+            if weld_quant is .Some(q) {
+                quant = q
+            } else {
+                quant = weld_quant_from_aabb(prim_bb)
+                weld_quant = .Some(quant)
+            }
+            let local_v: Vec<u64> = Vec.with_capacity(pos_count)
+            for wp in world_pts {
+                let key: [u64; 3] = weld_key_q(wp, quant)
+                let (vid, out2, weld2): (u32, bsculpta.PolyMesh, ImpWeld) = imp_weld_get_or_add(out, weld, key, wp)?
+                out = out2
+                weld = weld2
+                local_v.push(vid.to_u64())
+            }
+
+            // Optional per-vertex COLOR_0 (glTF 2.0 linear VEC3/VEC4 in FLOAT/UNSIGNED_SHORT/UNSIGNED_BYTE)
+            let local_colors: Option<Vec<[f32; 4]>> = .None
+            let col_acc_i: Option<u64> = .None
+            if jg_get(prim, "attributes") is .Some(a2) {
+                col_acc_i = jg_opt_u64(a2, "COLOR_0")
+            }
+            if col_acc_i is .Some(cai) {
+                let col_acc: std.json.Value = .Null
+                if jg_at_v(accessors, cai) is .Some(x) {
+                    col_acc = x
+                } else {
+                    fail bsculpta.MeshErr { msg: "GLB COLOR_0 accessor OOB" }
+                }
+                let col_bv_i: u64 = 0
+                if jg_opt_u64(col_acc, "bufferView") is .Some(x) {
+                    col_bv_i = x
+                } else {
+                    fail bsculpta.MeshErr { msg: "GLB COLOR_0 missing bufferView" }
+                }
+                let col_bv: std.json.Value = .Null
+                if jg_at_v(buffer_views, col_bv_i) is .Some(x) {
+                    col_bv = x
+                } else {
+                    fail bsculpta.MeshErr { msg: "GLB COLOR_0 bufferView OOB" }
+                }
+                let cbidx: u64 = 0
+                if jg_opt_u64(col_bv, "buffer") is .Some(x) {
+                    cbidx = x
+                }
+                let col_bin: Vec<u8> = Vec.with_capacity(0)
+                if glb_buffer_slice(col_bv, buffers) is .Some(x) {
+                    col_bin = x
+                } else {
+                    fail bsculpta.MeshErr { msg: "glTF bufferView references missing buffer ${cbidx}" }
+                }
+                let col_count: u64 = jg_opt_u64(col_acc, "count").unwrap_or(0)
+                let ctype: u64 = jg_opt_u64(col_acc, "componentType").unwrap_or(5126)
+                let num_comps: u64 = 0
+                if jg_opt_str(col_acc, "type") is .Some(t) {
+                    if t == "VEC3" {
+                        num_comps = 3
+                    } else if t == "VEC4" {
+                        num_comps = 4
+                    }
+                }
+                let comp_sz: u64 = 0
+                if ctype == 5121 {
+                    comp_sz = 1
+                } else if ctype == 5123 {
+                    comp_sz = 2
+                } else if ctype == 5126 {
+                    comp_sz = 4
+                }
+                if col_count == pos_count && num_comps >= 3 && comp_sz > 0 {
+                    let elem_sz: u64 = num_comps * comp_sz
+                    let bv_off: u64 = jg_opt_u64(col_bv, "byteOffset").unwrap_or(0)
+                    let acc_off: u64 = jg_opt_u64(col_acc, "byteOffset").unwrap_or(0)
+                    let off_o: Option<u64> = glb_cadd(bv_off, acc_off)
+                    if off_o is .None {
+                        fail bsculpta.MeshErr { msg: "GLB COLOR_0 offset overflow" }
+                    }
+                    let off: u64 = off_o.unwrap_or(0)
+                    let stride: u64 = jg_opt_u64(col_bv, "byteStride").unwrap_or(elem_sz)
+                    let end_opt: Option<u64> = .None
+                    if col_count >= 1 {
+                        let sp: Option<u64> = glb_cmul(col_count - 1, stride)
+                        if sp is .Some(s) {
+                            let e1: Option<u64> = glb_cadd(s, off)
+                            if e1 is .Some(x) {
+                                end_opt = glb_cadd(x, elem_sz)
+                            }
+                        }
+                    }
+                    if stride >= elem_sz && end_opt is .Some(e) && e <= col_bin.len() {
+                        let cols: Vec<[f32; 4]> = Vec.with_capacity(col_count)
+                        let i: u64 = 0
+                        while i < col_count {
+                            let base: u64 = off + i * stride
+                            let lin: Vec<f32> = Vec.filled(4, 1.0f32)
+                            let k: u64 = 0
+                            while k < num_comps {
+                                let o: u64 = base + k * comp_sz
+                                let v: f32 = 1.0
+                                if ctype == 5121 {
+                                    v = col_bin[o].to_f32() / 255.0
+                                } else if ctype == 5123 {
+                                    v = glb_u16_le(col_bin, o).to_f32() / 65535.0
+                                } else if ctype == 5126 {
+                                    let fv: f32 = glb_f32_le(col_bin, o)
+                                    v = if fv.is_finite() { fv.clamp(0.0, 1.0) } else { 1.0 }
+                                }
+                                lin[k] = v
+                                k += 1
+                            }
+                            cols.push(linear_rgba_to_srgb([lin[0], lin[1], lin[2], lin[3]]))
+                            i += 1
+                        }
+                        local_colors = .Some(cols)
+                    }
+                }
+            }
+
+            // Optional PBR material, with the UV transform its images sample TEXCOORD_0 through
+            let mat: Option<(u16, [[f64; 3]; 2])> = .None
+            if jg_opt_u64(prim, "material") is .Some(miv) {
+                let mi: u64 = miv
+                if std.Map.lookup(mat_map, mi) is .Some(cached) {
+                    mat = .Some(cached)
+                } else {
+                    let mval: std.json.Value = .Null
+                    let have_mat: bool = false
+                    if mats_arr is .Some(marr) {
+                        if jg_at_v(marr, mi) is .Some(x) {
+                            mval = x
+                            have_mat = true
+                        }
+                    }
+                    if have_mat {
+                        let pbr: Option<std.json.Value> = jg_get(mval, "pbrMetallicRoughness")
+                        // glTF 2.0: alpha is ignored unless alphaMode is BLEND or MASK (default OPAQUE).
+                        let uses_alpha: bool = false
+                        if jg_opt_str(mval, "alphaMode") is .Some(am) {
+                            if am == "BLEND" || am == "MASK" {
+                                uses_alpha = true
+                            }
+                        }
+                        let col: [f32; 4] = [1.0f32, 1.0, 1.0, 1.0]
+                        let col_done: bool = false
+                        if pbr is .Some(p) {
+                            if jg_get(p, "baseColorFactor") is .Some(bcf) {
+                                let arr: Vec<std.json.Value> = Vec.with_capacity(0)
+                                if jg_list(bcf) is .Some(a) {
+                                    arr = a
+                                }
+                                if arr.len() >= 3 {
+                                    let a0: f32 = arr[0].as_f64().unwrap_or(0.7).to_f32()
+                                    let a1: f32 = arr[1].as_f64().unwrap_or(0.7).to_f32()
+                                    let a2: f32 = arr[2].as_f64().unwrap_or(0.7).to_f32()
+                                    let a3: f32 = 1.0
+                                    if jg_at(bcf, 3) is .Some(x4) {
+                                        if x4.as_f64() is .Some(f4) && uses_alpha {
+                                            a3 = f4.to_f32()
+                                        }
+                                    }
+                                    col = linear_rgba_to_srgb([a0, a1, a2, a3])
+                                    col_done = true
+                                }
+                            }
+                        }
+                        if !col_done {
+                            col = [1.0f32, 1.0, 1.0, 1.0]
+                        }
+                        let metallic: f32 = 1.0
+                        let roughness: f32 = 1.0
+                        if pbr is .Some(p) {
+                            if jg_opt_f64(p, "metallicFactor") is .Some(mf) {
+                                metallic = mf.to_f32()
+                            }
+                            if jg_opt_f64(p, "roughnessFactor") is .Some(rf) {
+                                roughness = rf.to_f32()
+                            }
+                        }
+                        let emissive: [f32; 3] = [0.0f32, 0.0, 0.0]
+                        if jg_get(mval, "emissiveFactor") is .Some(ef) {
+                            let arr: Vec<std.json.Value> = Vec.with_capacity(0)
+                            if jg_list(ef) is .Some(a) {
+                                arr = a
+                            }
+                            if arr.len() >= 3 {
+                                emissive = [
+                                    linear_to_srgb(arr[0].as_f64().unwrap_or(0.0).to_f32()),
+                                    linear_to_srgb(arr[1].as_f64().unwrap_or(0.0).to_f32()),
+                                    linear_to_srgb(arr[2].as_f64().unwrap_or(0.0).to_f32()),
+                                ]
+                            }
+                        }
+                        let exts: std.json.Value = .Null
+                        if jg_get(mval, "extensions") is .Some(e) {
+                            exts = e
+                        }
+                        let emissive_strength: f32 = 1.0
+                        if jg_get(exts, "KHR_materials_emissive_strength") is .Some(es) {
+                            if jg_opt_f64(es, "emissiveStrength") is .Some(v) {
+                                emissive_strength = v.to_f32()
+                            }
+                        }
+                        let transmission: f32 = 0.0
+                        if jg_get(exts, "KHR_materials_transmission") is .Some(ts) {
+                            if jg_opt_f64(ts, "transmissionFactor") is .Some(v) {
+                                transmission = v.to_f32()
+                            }
+                        }
+                        let ior: f32 = 1.5
+                        if jg_get(exts, "KHR_materials_ior") is .Some(io) {
+                            if jg_opt_f64(io, "ior") is .Some(v) {
+                                ior = v.to_f32()
+                            }
+                        }
+                        let double_sided: bool = jg_opt_bool(mval, "doubleSided").unwrap_or(false)
+                        let name_m: str = jg_opt_str(mval, "name").unwrap_or("imported_mat")
+                        // Slot 0 stays the default material so primitives without one keep it (#187).
+                        if out.materials.len() == 0 {
+                            let (s0, out2): (u16, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_material(out, bsculpta.Material.default())
+                            out = out2
+                        }
+                        glb_warn_material(mut warnings, mval)
+                        let base_info: Option<std.json.Value> = .None
+                        if pbr is .Some(p) {
+                            base_info = jg_get(p, "baseColorTexture")
+                        }
+                        let emissive_info: Option<std.json.Value> = jg_get(mval, "emissiveTexture")
+                        let base_color_tex: Option<bsculpta.Texture> = glb_read_texture(base_info, gltf, buffer_views, buffers, base_dir, mut images)
+                        // Faces hold one UV set, so it takes the transform of the first image kept;
+                        // an emissive image that needs a different one is dropped.
+                        let base_xf: Option<[[f64; 3]; 2]> = .None
+                        if base_color_tex is .Some(_) {
+                            base_xf = .Some(glb_texture_transform(base_info))
+                        }
+                        let emissive_xf: [[f64; 3]; 2] = glb_texture_transform(emissive_info)
+                        let xf_eq: bool = false
+                        if base_xf is .Some(bx) {
+                            xf_eq = bx[0][0] == emissive_xf[0][0] && bx[0][1] == emissive_xf[0][1] && bx[0][2] == emissive_xf[0][2]
+                                && bx[1][0] == emissive_xf[1][0] && bx[1][1] == emissive_xf[1][1] && bx[1][2] == emissive_xf[1][2]
+                        }
+                        let emissive_tex: Option<bsculpta.Texture> = .None
+                        if base_xf is .None || xf_eq {
+                            emissive_tex = glb_read_texture(emissive_info, gltf, buffer_views, buffers, base_dir, mut images)
+                        }
+                        if base_info is .Some(bi) && base_color_tex is .None {
+                            glb_warn_dropped_image(mut warnings, bi, "base-color images")
+                        }
+                        if emissive_info is .Some(ei) && emissive_tex is .None {
+                            glb_warn_dropped_image(mut warnings, ei, "emissive images")
+                        }
+                        let uv_xf: [[f64; 3]; 2] = glb_texture_transform(.None)
+                        if base_xf is .Some(bx) {
+                            uv_xf = bx
+                        } else if emissive_tex is .Some(_) {
+                            uv_xf = emissive_xf
+                        }
+                        let slot: u16 = out.materials.len().to_u16()
+                        let (s, out2): (u16, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_material(out, bsculpta.Material {
+                            name: name_m,
+                            color: col,
+                            metallic: metallic,
+                            roughness: roughness,
+                            emissive: emissive,
+                            emissive_strength: emissive_strength,
+                            transmission: transmission,
+                            ior: ior,
+                            double_sided: double_sided,
+                            base_color_tex: base_color_tex,
+                            emissive_tex: emissive_tex,
+                        })
+                        out = out2
+                        std.Map.insert(mut mat_map, mi, (s, uv_xf))
+                        mat = .Some((s, uv_xf))
+                    }
+                }
+            }
+            let mat_slot: Option<u16> = .None
+            let uv_xf_m: [[f64; 3]; 2] = glb_texture_transform(.None)
+            if mat is .Some(mv) {
+                mat_slot = .Some(mv.0)
+                uv_xf_m = mv.1
+            }
+            if jg_get(prim, "attributes") is .Some(attrs2) {
+                if jg_obj_keys(attrs2) is .Some(akeys) {
+                    let extra_uv: bool = false
+                    let ki: u64 = 0
+                    while ki < akeys.len() && !extra_uv {
+                        if akeys[ki].starts_with("TEXCOORD_") && akeys[ki] != "TEXCOORD_0" {
+                            extra_uv = true
+                        }
+                        ki += 1
+                    }
+                    if extra_uv {
+                        glb_warn_record(mut warnings, "extra UV sets TEXCOORD_1+")
+                    }
+                }
+            }
+
+            // Read triangle local indices (0..pos_count) so both vertices and COLOR_0 align.
+            let local_indices: Vec<u64> = Vec.with_capacity(0)
+            let idx_acc_i: Option<u64> = jg_opt_u64(prim, "indices")
+            if idx_acc_i is .Some(iaii) {
+                let idx_acc: std.json.Value = .Null
+                if jg_at_v(accessors, iaii) is .Some(x) {
+                    idx_acc = x
+                } else {
+                    fail bsculpta.MeshErr { msg: "GLB indices accessor OOB" }
+                }
+                let idx_bv_i: u64 = 0
+                if jg_opt_u64(idx_acc, "bufferView") is .Some(x) {
+                    idx_bv_i = x
+                } else {
+                    fail bsculpta.MeshErr { msg: "GLB indices missing bufferView" }
+                }
+                let idx_bv: std.json.Value = .Null
+                if jg_at_v(buffer_views, idx_bv_i) is .Some(x) {
+                    idx_bv = x
+                } else {
+                    fail bsculpta.MeshErr { msg: "GLB indices bufferView OOB" }
+                }
+                let ibidx: u64 = 0
+                if jg_opt_u64(idx_bv, "buffer") is .Some(x) {
+                    ibidx = x
+                }
+                let idx_bin: Vec<u8> = Vec.with_capacity(0)
+                if glb_buffer_slice(idx_bv, buffers) is .Some(x) {
+                    idx_bin = x
+                } else {
+                    fail bsculpta.MeshErr { msg: "glTF bufferView references missing buffer ${ibidx}" }
+                }
+                let count: u64 = jg_opt_u64(idx_acc, "count").unwrap_or(0)
+                let ctype: u64 = jg_opt_u64(idx_acc, "componentType").unwrap_or(5123)
+                let idx_bv_off: u64 = jg_opt_u64(idx_bv, "byteOffset").unwrap_or(0)
+                let idx_acc_off: u64 = jg_opt_u64(idx_acc, "byteOffset").unwrap_or(0)
+                let ioff_o: Option<u64> = glb_cadd(idx_bv_off, idx_acc_off)
+                if ioff_o is .None {
+                    fail bsculpta.MeshErr { msg: "GLB indices offset overflow" }
+                }
+                let ioff: u64 = ioff_o.unwrap_or(0)
+                let elem_sz: u64 = 0
+                if ctype == 5121 {
+                    elem_sz = 1
+                } else if ctype == 5123 {
+                    elem_sz = 2
+                } else if ctype == 5125 {
+                    elem_sz = 4
+                } else {
+                    fail bsculpta.MeshErr { msg: "GLB unsupported index componentType ${ctype}" }
+                }
+                let iend: Option<u64> = .None
+                let cn: Option<u64> = glb_cmul(count, elem_sz)
+                if cn is .Some(c) {
+                    iend = glb_cadd(c, ioff)
+                }
+                if iend is .None || iend.unwrap_or(0) > idx_bin.len() {
+                    fail bsculpta.MeshErr { msg: "GLB indices buffer out of bounds" }
+                }
+                if count > std.u64.saturating_add(std.u64.saturating_mul(max_faces, 3), 3) {
+                    fail bsculpta.MeshErr { msg: "GLB exceeds max face budget (${max_faces})" }
+                }
+                let lv_len: u64 = local_v.len()
+                if ctype == 5121 {
+                    let i: u64 = 0
+                    while i < count {
+                        let b: u64 = idx_bin[ioff + i].to_u64()
+                        if b >= lv_len {
+                            fail bsculpta.MeshErr { msg: "GLB index exceeds POSITION count" }
+                        }
+                        local_indices.push(b)
+                        i += 1
+                    }
+                } else if ctype == 5123 {
+                    let i: u64 = 0
+                    while i < count {
+                        let ix: u64 = glb_u16_le(idx_bin, ioff + i * 2).to_u64()
+                        if ix >= lv_len {
+                            fail bsculpta.MeshErr { msg: "GLB index exceeds POSITION count" }
+                        }
+                        local_indices.push(ix)
+                        i += 1
+                    }
+                } else {
+                    let i: u64 = 0
+                    while i < count {
+                        let ix: u64 = glb_u32_le(idx_bin, ioff + i * 4).to_u64()
+                        if ix >= lv_len {
+                            fail bsculpta.MeshErr { msg: "GLB index exceeds POSITION count" }
+                        }
+                        local_indices.push(ix)
+                        i += 1
+                    }
+                }
+            } else {
+                let i: u64 = 0
+                while i < local_v.len() {
+                    local_indices.push(local_v[i])
+                    i += 1
+                }
+            }
+
+            // Strip parity advances even across degenerate connector triangles.
+            let stride: u64 = if mode == 5 { 1 } else { 3 }
+            let num_raw_tris: u64 = if mode == 5 { std.u64.saturating_sub(local_indices.len(), 2) } else { local_indices.len() / 3 }
+            let prim_extras: Option<std.json.Value> = jg_get(prim, "extras")
+            let local_uvs: Option<Vec<[f32; 2]>> = glb_read_texcoord0(prim, accessors, buffer_views, buffers, pos_count, uv_xf_m)?
+
+            let tri_surfs: Vec<Option<bsculpta.SurfaceRef>> = Vec.with_capacity(0)
+            if mode == 4 && parsed_surfs.len() > 0 {
+                let rle_arr: Option<Vec<std.json.Value>> = .None
+                if prim_extras is .Some(e) {
+                    rle_arr = jg_arr(e, "sculta_tri_surfaces")
+                }
+                if rle_arr is .Some(arr) {
+                    let pi: u64 = 0
+                    while pi < arr.len() {
+                        if tri_surfs.len() >= num_raw_tris {
+                            break
+                        }
+                        let pair_arr: Vec<std.json.Value> = Vec.with_capacity(0)
+                        if jg_list(arr[pi]) is .Some(a) && a.len() >= 2 {
+                            pair_arr = a
+                        }
+                        if pair_arr.len() >= 2 {
+                            let run: u64 = pair_arr[0].as_u64().unwrap_or(0)
+                            if run > num_raw_tris - tri_surfs.len() {
+                                run = num_raw_tris - tri_surfs.len()
+                            }
+                            let code: i64 = pair_arr[1].as_i64().unwrap_or(0)
+                            let sr_opt: Option<bsculpta.SurfaceRef> = .None
+                            if code != 0 {
+                                let same_sense: bool = code > 0
+                                let mag: u64 = if code < 0 { (0 - code).to_u64() } else { code.to_u64() }
+                                let idx: u64 = std.u64.saturating_sub(mag, 1)
+                                if idx < parsed_surfs.len() {
+                                    if surf_id_map[idx] is .Some(existing) {
+                                        sr_opt = .Some(bsculpta.SurfaceRef.new(existing, same_sense))
+                                    } else if parsed_surfs[idx] is .Some(s) {
+                                        let (sid, out2): (u32, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_surface(out, s)
+                                        out = out2
+                                        surf_id_map[idx] = .Some(sid)
+                                        sr_opt = .Some(bsculpta.SurfaceRef.new(sid, same_sense))
+                                    }
+                                }
+                            }
+                            let ri: u64 = 0
+                            while ri < run {
+                                tri_surfs.push(sr_opt)
+                                ri += 1
+                            }
+                        }
+                        pi += 1
+                    }
+                }
+            }
+
+            let quad_partner: Vec<u64> = Vec.with_capacity(0)
+            if sources.restore_quads && mode == 4 {
+                let qruns: Option<Vec<std.json.Value>> = .None
+                if prim_extras is .Some(e) {
+                    qruns = jg_arr(e, "quad_tris")
+                }
+                if qruns is .Some(qr) {
+                    quad_partner = Vec.filled(num_raw_tris, GLB_U64_MAX)
+                    let ri: u64 = 0
+                    while ri < qr.len() {
+                        let ra: Vec<std.json.Value> = Vec.with_capacity(0)
+                        if jg_list(qr[ri]) is .Some(a) && a.len() >= 2 {
+                            ra = a
+                        }
+                        if ra.len() >= 2 {
+                            let start: u64 = 0
+                            let cnt: u64 = 0
+                            let ok: bool = false
+                            if ra[0].as_u64() is .Some(s0v) {
+                                if ra[1].as_u64() is .Some(c0v) {
+                                    start = s0v
+                                    cnt = c0v
+                                    ok = true
+                                }
+                            }
+                            if ok {
+                                let q: u64 = 0
+                                while q < cnt {
+                                    let t0_o: Option<u64> = glb_cadd(start, std.u64.saturating_mul(q, 2))
+                                    if t0_o is .None {
+                                        break
+                                    }
+                                    let t0: u64 = t0_o.unwrap_or(0)
+                                    let t1: u64 = t0 + 1
+                                    if t1 >= num_raw_tris {
+                                        break
+                                    }
+                                    if quad_partner[t0] == GLB_U64_MAX && quad_partner[t1] == GLB_U64_MAX {
+                                        quad_partner[t0] = t1
+                                        quad_partner[t1] = t0
+                                    }
+                                    q += 1
+                                }
+                            }
+                        }
+                        ri += 1
+                    }
+                }
+                let qpairs: Option<Vec<std.json.Value>> = .None
+                if prim_extras is .Some(e) {
+                    qpairs = jg_arr(e, "quad_pairs")
+                }
+                if qpairs is .Some(qp) {
+                    if quad_partner.len() == 0 {
+                        quad_partner = Vec.filled(num_raw_tris, GLB_U64_MAX)
+                    }
+                    let pi: u64 = 0
+                    while pi < qp.len() {
+                        let pa: Vec<std.json.Value> = Vec.with_capacity(0)
+                        if jg_list(qp[pi]) is .Some(a) && a.len() >= 2 {
+                            pa = a
+                        }
+                        if pa.len() >= 2 {
+                            if pa[0].as_u64() is .Some(t0v) {
+                                if pa[1].as_u64() is .Some(t1v) {
+                                    if t0v < num_raw_tris && t1v < num_raw_tris && t0v != t1v
+                                        && quad_partner[t0v] == GLB_U64_MAX && quad_partner[t1v] == GLB_U64_MAX
+                                    {
+                                        quad_partner[t0v] = t1v
+                                        quad_partner[t1v] = t0v
+                                    }
+                                }
+                            }
+                        }
+                        pi += 1
+                    }
+                }
+            }
+
+            if quad_partner.len() == 0 {
+                let wi: u64 = 0
+                let wstart: u64 = 0
+                while wstart + 3 <= local_indices.len() {
+                    if face_count >= max_faces {
+                        fail bsculpta.MeshErr { msg: "GLB exceeds max face budget (${max_faces})" }
+                    }
+                    let tri: [u64; 3] = [local_v[local_indices[wstart]], local_v[local_indices[wstart + 1]], local_v[local_indices[wstart + 2]]]
+                    if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+                        let do_flip: bool = flip_winding != (mode == 5 && wi % 2 != 0)
+                        let ordered: [u64; 3] = [tri[0], tri[1], tri[2]]
+                        let col_ord: [u64; 3] = [local_indices[wstart], local_indices[wstart + 1], local_indices[wstart + 2]]
+                        if do_flip {
+                            ordered = [tri[0], tri[2], tri[1]]
+                            col_ord = [local_indices[wstart], local_indices[wstart + 2], local_indices[wstart + 1]]
+                        }
+                        face_count += 1
+                        let (fi, out2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_face_with_tag(out, [ordered[0], ordered[1], ordered[2]], 0, .Some(imported_tag.clone()))
+                        out = out2
+                        if mat_slot is .Some(slot) {
+                            let f: bsculpta.Face = out.faces[fi].clone()
+                            f.mat_id = slot
+                            out.faces[fi] = f
+                        }
+                        if wi < tri_surfs.len() {
+                            if tri_surfs[wi] is .Some(sr) {
+                                let f: bsculpta.Face = out.faces[fi].clone()
+                                f.surface = .Some(sr)
+                                out.faces[fi] = f
+                            }
+                        }
+                        if local_colors is .Some(cols) {
+                            let fc: bsculpta.Face = out.faces[fi].clone()
+                            fc.colors = [cols[col_ord[0]], cols[col_ord[1]], cols[col_ord[2]]].to_vec()
+                            out.faces[fi] = fc
+                        }
+                        if local_uvs is .Some(uvs) {
+                            let fu: bsculpta.Face = out.faces[fi].clone()
+                            fu.uvs = [uvs[col_ord[0]], uvs[col_ord[1]], uvs[col_ord[2]]].to_vec()
+                            out.faces[fi] = fu
+                        }
+                    }
+                    wstart += stride
+                    wi += 1
+                }
+            } else {
+                let raw_tris: Vec<Option<([u64; 3], [u64; 3])>> = Vec.with_capacity(num_raw_tris)
+                let ti: u64 = 0
+                while ti < num_raw_tris {
+                    let b0: u64 = ti * 3
+                    let tri: [u64; 3] = [local_v[local_indices[b0]], local_v[local_indices[b0 + 1]], local_v[local_indices[b0 + 2]]]
+                    if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+                        let ordered: [u64; 3] = [tri[0], tri[1], tri[2]]
+                        let col_ord: [u64; 3] = [local_indices[b0], local_indices[b0 + 1], local_indices[b0 + 2]]
+                        if flip_winding {
+                            ordered = [tri[0], tri[2], tri[1]]
+                            col_ord = [local_indices[b0], local_indices[b0 + 2], local_indices[b0 + 1]]
+                        }
+                        raw_tris.push(.Some((ordered, col_ord)))
+                    } else {
+                        raw_tris.push(.None)
+                    }
+                    ti += 1
+                }
+                let consumed: Vec<bool> = Vec.filled(num_raw_tris, false)
+                let ti: u64 = 0
+                while ti < num_raw_tris {
+                    if consumed[ti] {
+                        ti += 1
+                        continue
+                    }
+                    let t0c: Option<([u64; 3], [u64; 3])> = .None
+                    if raw_tris[ti] is .Some(x) {
+                        t0c = .Some(x)
+                    }
+                    if t0c is .None {
+                        ti += 1
+                        continue
+                    }
+                    let t0: [u64; 3] = t0c.unwrap_or(([0, 0, 0], [0, 0, 0])).0
+                    let c0: [u64; 3] = t0c.unwrap_or(([0, 0, 0], [0, 0, 0])).1
+                    if face_count >= max_faces {
+                        fail bsculpta.MeshErr { msg: "GLB exceeds max face budget (${max_faces})" }
+                    }
+                    let s0: Option<bsculpta.SurfaceRef> = .None
+                    if ti < tri_surfs.len() {
+                        if tri_surfs[ti] is .Some(sr) {
+                            s0 = .Some(sr)
+                        }
+                    }
+                    let partner: u64 = quad_partner[ti]
+                    let merged: bool = false
+                    if partner > ti && partner < num_raw_tris && !consumed[partner] {
+                        let s1: Option<bsculpta.SurfaceRef> = .None
+                        if partner < tri_surfs.len() {
+                            if tri_surfs[partner] is .Some(sr) {
+                                s1 = .Some(sr)
+                            }
+                        }
+                        let s_eq: bool = false
+                        if s0 is .Some(sa) {
+                            if s1 is .Some(sb) && sa == sb {
+                                s_eq = true
+                            }
+                        }
+                        if s_eq {
+                            if raw_tris[partner] is .Some(pc) {
+                                let t1: [u64; 3] = pc.0
+                                let c1: [u64; 3] = pc.1
+                                if glb_merge_quad_tris(out.verts, local_uvs, t0, c0, t1, c1) is .Some(qdc) {
+                                    let qv: [u64; 4] = qdc.0
+                                    let qc: [u64; 4] = qdc.1
+                                    consumed[partner] = true
+                                    face_count += 1
+                                    let (fi, out2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_face_with_tag(out, [qv[0], qv[1], qv[2], qv[3]], 0, .Some(imported_tag.clone()))
+                                    out = out2
+                                    if mat_slot is .Some(slot) {
+                                        let f: bsculpta.Face = out.faces[fi].clone()
+                                        f.mat_id = slot
+                                        out.faces[fi] = f
+                                    }
+                                    if s0 is .Some(sr) {
+                                        let f: bsculpta.Face = out.faces[fi].clone()
+                                        f.surface = .Some(sr)
+                                        out.faces[fi] = f
+                                    }
+                                    if local_colors is .Some(cols) {
+                                        let fc: bsculpta.Face = out.faces[fi].clone()
+                                        fc.colors = [cols[qc[0]], cols[qc[1]], cols[qc[2]], cols[qc[3]]].to_vec()
+                                        out.faces[fi] = fc
+                                    }
+                                    if local_uvs is .Some(uvs) {
+                                        let fu: bsculpta.Face = out.faces[fi].clone()
+                                        fu.uvs = [uvs[qc[0]], uvs[qc[1]], uvs[qc[2]], uvs[qc[3]]].to_vec()
+                                        out.faces[fi] = fu
+                                    }
+                                    ti += 1
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                    face_count += 1
+                    let (fi, out2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_face_with_tag(out, [t0[0], t0[1], t0[2]], 0, .Some(imported_tag.clone()))
+                    out = out2
+                    if mat_slot is .Some(slot) {
+                        let f: bsculpta.Face = out.faces[fi].clone()
+                        f.mat_id = slot
+                        out.faces[fi] = f
+                    }
+                    if s0 is .Some(sr) {
+                        let f: bsculpta.Face = out.faces[fi].clone()
+                        f.surface = .Some(sr)
+                        out.faces[fi] = f
+                    }
+                    if local_colors is .Some(cols) {
+                        let fc: bsculpta.Face = out.faces[fi].clone()
+                        fc.colors = [cols[c0[0]], cols[c0[1]], cols[c0[2]]].to_vec()
+                        out.faces[fi] = fc
+                    }
+                    if local_uvs is .Some(uvs) {
+                        let fu: bsculpta.Face = out.faces[fi].clone()
+                        fu.uvs = [uvs[c0[0]], uvs[c0[1]], uvs[c0[2]]].to_vec()
+                        out.faces[fi] = fu
+                    }
+                    ti += 1
+                }
+            }
+        }
+        if separate_parts {
+            if out.faces.len() > 0 {
+                let fallback: str = "part_${parts.len() + 1}"
+                let base: str = fallback
+                if name is .Some(nm) && nm.len() > 0 {
+                    base = nm.clone()
+                }
+                let unique: str = base.clone()
+                let suffix: u64 = 2
+                while !names.insert(unique.clone()) {
+                    unique = "${base}_${suffix}"
+                    suffix += 1
+                }
+                out = glb_drop_unused_default_slot(out)
+                out = ensure_outward_winding_if_closed(out)?
+                let segments: Vec<str> = Vec.with_capacity(0)
+                let parent: Option<u64> = group
+                while parent is .Some(pi) {
+                    let anc: (str, Option<u64>) = ancestors[pi]
+                    let nb: Option<u64> = glb_csub(path_budget, anc.0.len() + 1)
+                    if nb is .None {
+                        fail bsculpta.MeshErr { msg: "GLB group paths exceed the import size budget" }
+                    }
+                    path_budget = nb.unwrap_or(0)
+                    segments.push(anc.0.clone())
+                    parent = anc.1
+                }
+                segments.reverse()
+                let gpath: str = ""
+                let si: u64 = 0
+                while si < segments.len() {
+                    if si > 0 {
+                        gpath = "${gpath}/"
+                    }
+                    gpath = "${gpath}${segments[si]}"
+                    si += 1
+                }
+                parts.push((unique, gpath, out.clone()))
+            } else {
+                out = bsculpta.PolyMesh.new()
+            }
+            weld = imp_weld_new(64)
+            weld_quant = .None
+            mat_map = std.Map.new()
+        }
+    }
+    if !separate_parts && out.faces.len() > 0 {
+        out = glb_drop_unused_default_slot(out)
+        out = ensure_outward_winding_if_closed(out)?
+        parts.push(("", "", out))
+    }
+    if parts.len() == 0 {
+        if separate_parts {
+            fail bsculpta.MeshErr { msg: "GLB contained no visual triangle meshes" }
+        }
+        fail bsculpta.MeshErr { msg: "GLB contained no triangle meshes" }
+    }
+    if frames_on {
+        frames = .Some(fmap)
+    }
+    return parts
+}
+
+// drop_unused_default_slot (import.rs:3062): drop the reserved default material slot (#187)
+// when every face has a real material.
+priv fn glb_drop_unused_default_slot(move out: bsculpta.PolyMesh) -> bsculpta.PolyMesh {
+    let all_real: bool = true
+    let i: u64 = 0
+    while i < out.faces.len() {
+        if out.faces[i].mat_id == 0 {
+            all_real = false
+        }
+        i += 1
+    }
+    if out.materials.len() > 0 && all_real {
+        let mats: Vec<bsculpta.Material> = Vec.with_capacity(out.materials.len() - 1)
+        let j: u64 = 1
+        while j < out.materials.len() {
+            mats.push(out.materials[j].clone())
+            j += 1
+        }
+        out.materials = mats
+        let k: u64 = 0
+        while k < out.faces.len() {
+            let f: bsculpta.Face = out.faces[k].clone()
+            f.mat_id = f.mat_id - 1
+            out.faces[k] = f
+            k += 1
+        }
+    }
+    return out
+}
+
+// glb_pos_component: one normalized/integer POSITION component (glTF 2.0 accessor rules).
+priv fn glb_pos_component(bin: Vec<u8>, o: u64, ctype: u64, normalized: bool) -> f64 {
+    let value: f64 = 0.0
+    let max: f64 = 1.0
+    if ctype == 5120 {
+        value = glb_i8_of(bin[o]).to_f64()
+        max = 127.0
+    } else if ctype == 5121 {
+        value = bin[o].to_f64()
+        max = 255.0
+    } else if ctype == 5122 {
+        value = glb_i16_le(bin, o).to_f64()
+        max = 32767.0
+    } else {
+        value = glb_u16_le(bin, o).to_f64()
+        max = 65535.0
+    }
+    if normalized {
+        return (value / max).max(-1.0)
+    }
+    return value
+}
+
+
+// ============================================================================
+// Public reader family (import.rs:1457-1525, 3072-3090, 3172-3210).
+// Deviations (recorded in the module header): explicit imp_limits threading
+// instead of process-wide max_import_bytes(); String errors become MeshErr;
+// warnings are threaded by value and returned; frames as Option<Map> inout.
+// File readers propagate std.sys.IoError (Rust formats "read {path}: {e}";
+// the parity harness classifies). read_glb_file reads the whole file - the
+// size cap is enforced downstream by the geometry readers (memory-only diff).
+// ============================================================================
+
+priv fn glb_read_glb_geometry(
+    bytes: Vec<u8>,
+    lim: imp_limits,
+    yup_override: Option<bool>,
+    separate_parts: bool,
+    mut frames: Option<std.Map<str, bsculpta.SceneTrs>>,
+    mut warnings: GlbWarnings,
+) -> Vec<(str, str, bsculpta.PolyMesh)> needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    return glb_read_glb_geometry_with_quads(bytes, lim, yup_override, separate_parts, mut frames, mut warnings, true)?
+}
+
+pub fn read_glb_bytes(bytes: Vec<u8>, lim: imp_limits) -> bsculpta.PolyMesh needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    return read_glb_bytes_with_opts(bytes, lim, .None)?
+}
+
+pub fn read_glb_bytes_with_opts(
+    bytes: Vec<u8>,
+    lim: imp_limits,
+    yup_override: Option<bool>,
+) -> bsculpta.PolyMesh needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    let f0: Option<std.Map<str, bsculpta.SceneTrs>> = .None
+    let w0: GlbWarnings = glb_warnings_new()
+    return read_glb_with_warnings(bytes, lim, yup_override, mut f0, mut w0)?
+}
+
+pub fn read_glb_with_warnings(
+    bytes: Vec<u8>,
+    lim: imp_limits,
+    yup_override: Option<bool>,
+    mut frames: Option<std.Map<str, bsculpta.SceneTrs>>,
+    mut warnings: GlbWarnings,
+) -> bsculpta.PolyMesh needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    let parts: Vec<(str, str, bsculpta.PolyMesh)> = glb_read_glb_geometry(bytes, lim, yup_override, false, mut frames, mut warnings)?
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "GLB contained no triangle meshes" }
+    }
+    let triple: (str, str, bsculpta.PolyMesh) = parts[parts.len() - 1].clone()
+    return triple.2
+}
+
+pub fn read_glb_parts(
+    bytes: Vec<u8>,
+    lim: imp_limits,
+    yup_override: Option<bool>,
+) -> Vec<(str, bsculpta.PolyMesh)> needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    let triples: Vec<(str, str, bsculpta.PolyMesh)> = read_glb_parts_with_groups(bytes, lim, yup_override)?
+    let out: Vec<(str, bsculpta.PolyMesh)> = Vec.with_capacity(triples.len())
+    let i: u64 = 0
+    while i < triples.len() {
+        let t: (str, str, bsculpta.PolyMesh) = triples[i]
+        out.push((t.0.clone(), t.2.clone()))
+        i += 1
+    }
+    return out
+}
+
+pub fn read_glb_triangle_parts(
+    bytes: Vec<u8>,
+    lim: imp_limits,
+    yup_override: Option<bool>,
+) -> Vec<(str, bsculpta.PolyMesh)> needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    let f0: Option<std.Map<str, bsculpta.SceneTrs>> = .None
+    let w0: GlbWarnings = glb_warnings_new()
+    let triples: Vec<(str, str, bsculpta.PolyMesh)> = glb_read_glb_geometry_with_quads(
+        bytes,
+        lim,
+        yup_override,
+        true,
+        mut f0,
+        mut w0,
+        false,
+    )?
+    let out: Vec<(str, bsculpta.PolyMesh)> = Vec.with_capacity(triples.len())
+    let i: u64 = 0
+    while i < triples.len() {
+        let t: (str, str, bsculpta.PolyMesh) = triples[i]
+        out.push((t.0.clone(), t.2.clone()))
+        i += 1
+    }
+    return out
+}
+
+pub fn read_glb_parts_with_groups(
+    bytes: Vec<u8>,
+    lim: imp_limits,
+    yup_override: Option<bool>,
+) -> Vec<(str, str, bsculpta.PolyMesh)> needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    let f0: Option<std.Map<str, bsculpta.SceneTrs>> = .None
+    let w0: GlbWarnings = glb_warnings_new()
+    return glb_read_glb_geometry(bytes, lim, yup_override, true, mut f0, mut w0)?
+}
+
+pub fn read_glb_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    return std.sys.Fs.read(path)?
+}
+
+pub fn read_glb_parts_with_groups_file(
+    path: str,
+    yup_override: Option<bool>,
+    env: std.sys.EnvMap,
+) -> Vec<(str, str, bsculpta.PolyMesh)> needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    let lim: imp_limits = imp_apply_env(env)
+    let bytes: Vec<u8> = read_glb_file(path)?
+    return read_glb_parts_with_groups(bytes, lim, yup_override)?
+}
+
+pub fn read_glb_parts_file(
+    path: str,
+    yup_override: Option<bool>,
+    env: std.sys.EnvMap,
+) -> Vec<(str, bsculpta.PolyMesh)> needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    let triples: Vec<(str, str, bsculpta.PolyMesh)> = read_glb_parts_with_groups_file(path, yup_override, env)?
+    let out: Vec<(str, bsculpta.PolyMesh)> = Vec.with_capacity(triples.len())
+    let i: u64 = 0
+    while i < triples.len() {
+        let t: (str, str, bsculpta.PolyMesh) = triples[i]
+        out.push((t.0.clone(), t.2.clone()))
+        i += 1
+    }
+    return out
+}
+
+pub fn read_gltf_bytes(bytes: Vec<u8>, lim: imp_limits) -> bsculpta.PolyMesh needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    return read_gltf_bytes_with_opts(bytes, lim, .None)?
+}
+
+pub fn read_gltf_bytes_with_opts(
+    bytes: Vec<u8>,
+    lim: imp_limits,
+    yup_override: Option<bool>,
+) -> bsculpta.PolyMesh needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    let w0: GlbWarnings = glb_warnings_new()
+    return read_gltf_with_warnings(bytes, .None, lim, yup_override, mut w0)?
+}
+
+pub fn read_gltf_with_warnings(
+    bytes: Vec<u8>,
+    base_dir: Option<str>,
+    lim: imp_limits,
+    yup_override: Option<bool>,
+    mut warnings: GlbWarnings,
+) -> bsculpta.PolyMesh needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    let f0: Option<std.Map<str, bsculpta.SceneTrs>> = .None
+    let parts: Vec<(str, str, bsculpta.PolyMesh)> = glb_read_gltf_geometry(bytes, base_dir, lim, yup_override, false, mut f0, mut warnings)?
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "glTF contained no triangle meshes" }
+    }
+    let triple: (str, str, bsculpta.PolyMesh) = parts[parts.len() - 1].clone()
+    return triple.2
+}
+
+pub fn read_gltf_parts_with_groups(
+    bytes: Vec<u8>,
+    base_dir: Option<str>,
+    lim: imp_limits,
+    yup_override: Option<bool>,
+) -> Vec<(str, str, bsculpta.PolyMesh)> needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    let f0: Option<std.Map<str, bsculpta.SceneTrs>> = .None
+    let w0: GlbWarnings = glb_warnings_new()
+    return glb_read_gltf_geometry(bytes, base_dir, lim, yup_override, true, mut f0, mut w0)?
+}
+
+pub fn read_gltf_parts_with_groups_file(
+    path: str,
+    yup_override: Option<bool>,
+    env: std.sys.EnvMap,
+) -> Vec<(str, str, bsculpta.PolyMesh)> needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    let lim: imp_limits = imp_apply_env(env)
+    let bytes: Vec<u8> = std.sys.Fs.read(path)?
+    let base_dir: Option<str> = try { .Some(std.path.parent(path)?) } catch { _ => .None }
+    return read_gltf_parts_with_groups(bytes, base_dir, lim, yup_override)?
+}
+
+// ============================================================================
+// union_glb_parts (import.rs:3102): explicit boolean union of named solids.
+// Verified multi-shell parts (including cavities) become separate operands;
+// overlapping shells are split by connected face groups and rebuilt with the
+// imported tag. Deviation: BoolErr propagates alongside MeshErr (Rust maps all
+// errors to String; the parity harness classifies by message text).
+// ============================================================================
+
+pub fn union_glb_parts(parts: Vec<(str, bsculpta.PolyMesh)>) -> bsculpta.PolyMesh fails { bsculpta.MeshErr, bsculpta.BoolErr } {
+    let max_operands: u64 = 128
+    let operands: Vec<bsculpta.PolyMesh> = Vec.with_capacity(0)
+    let imported_tags: Vec<bsculpta.Tag> = [bsculpta.Tag.from("imported")].to_vec()
+    let i: u64 = 0
+    while i < parts.len() {
+        let name: str = parts[i].0
+        let mesh: bsculpta.PolyMesh = parts[i].1.clone()
+        let oc: bsculpta.OverlapCheck = bsculpta.check_overlapping_components(mesh)
+        if oc is .Clear {
+            operands.push(mesh)
+        } else if oc is .Unverified {
+            fail bsculpta.MeshErr { msg: "cannot verify shells in '${name}'" }
+        } else {
+            let groups: Vec<Vec<u64>> = bsculpta.connected_face_groups(mesh)
+            if std.u64.saturating_add(operands.len(), groups.len()) > max_operands {
+                fail bsculpta.MeshErr { msg: "solid conversion exceeds 128 operands" }
+            }
+            let gi: u64 = 0
+            while gi < groups.len() {
+                let group: Vec<u64> = groups[gi]
+                let shell: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+                let indices: std.Map<u64, u64> = std.Map.new()
+                let fi_i: u64 = 0
+                while fi_i < group.len() {
+                    let fi: u64 = group[fi_i]
+                    let src: bsculpta.Face = mesh.faces[fi].clone()
+                    let ring: Vec<u64> = Vec.with_capacity(src.verts.len())
+                    let vi: u64 = 0
+                    while vi < src.verts.len() {
+                        let v: u64 = src.verts[vi]
+                        let mapped: u64 = 0
+                        if std.Map.lookup(indices, v) is .Some(x) {
+                            mapped = x
+                        } else {
+                            let (nv, shell2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_vert(shell, mesh.verts[v])
+                            shell = shell2
+                            std.Map.insert(mut indices, v, nv)
+                            mapped = nv
+                        }
+                        ring.push(mapped)
+                        vi += 1
+                    }
+                    let (nfi, shell2): (u64, bsculpta.PolyMesh) = shell.add_face_with_tags(ring, src.op_id, .None, imported_tags)
+                    shell = shell2
+                    let f: bsculpta.Face = shell.faces[nfi].clone()
+                    f.mat_id = src.mat_id
+                    shell.faces[nfi] = f
+                    fi_i += 1
+                }
+                if bsculpta.PolyMesh.signed_volume(shell) <= 0.0 {
+                    fail bsculpta.MeshErr { msg: "cannot union inward or volume-less shell in '${name}'" }
+                }
+                shell.materials = mesh.materials.clone()
+                operands.push(shell)
+                gi += 1
+            }
+        }
+        if operands.len() > max_operands {
+            fail bsculpta.MeshErr { msg: "solid conversion exceeds 128 operands" }
+        }
+        i += 1
+    }
+    let oi: u64 = 0
+    while oi < operands.len() {
+        let inv: bsculpta.MeshInvariants = bsculpta.MeshInvariants.compute(operands[oi])
+        if !inv.watertight || !inv.consistent_winding || !bsculpta.MeshInvariants.has_negligible_volume(inv) {
+            fail bsculpta.MeshErr { msg: "solid conversion requires closed, consistently wound operands" }
+        }
+        oi += 1
+    }
+    if operands.len() == 0 {
+        fail bsculpta.MeshErr { msg: "no visual solids to union" }
+    }
+    let out: bsculpta.PolyMesh = operands[0].clone()
+    let oi: u64 = 1
+    while oi < operands.len() {
+        out = bsculpta.boolean_op(out, operands[oi], bsculpta.BoolOp.Union, .None, 0)?
+        oi += 1
+    }
+    return out
+}
+
+// step_import_hint (import.rs:3160): CLI hint for STEP inputs (optional CLI step import).
+pub fn step_import_hint(ext: str) -> Option<str> {
+    let e: str = std.text.ascii_lower_str(ext)
+    if e == "step" || e == "stp" {
+        return .Some("Convert STEP with the optional CLI `sculta-cad import-step part.${e} --out part.glb`")
+    }
+    return .None
+}
