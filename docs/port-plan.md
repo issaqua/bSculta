@@ -126,7 +126,7 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
      no panics, certificates consistent. G-05 mitigation.
   5. Repair/remesh fixtures produce sculta-equivalent invariant summaries.
 
-## WP-04 — Primitives, ops, curves, sketch2d, ttf, deform, bevel, topology — PARTIAL (ported: primitives, ops extrude/inset/mirror/array/subsurf/shell/scatter/hull/imprint/offset/conform/grid, curves COMPLETE, sketch2d COMPLETE, ttf, topology modules, print_facets, deform solidify slice, bevel COMPLETE (entry+specialized+general+bevel_pro A/B1/B2a/B2b/B3 profiled engine wired into dispatch) — commits 7c6d0cf..41554ac; container gate at 41554ac: blood check green, native 287/287. Remaining: ops decimate (deferred to WP-07 spatial::CornerColorField), deform.rs remainder: subdivide_for_deform/shear/simple/curve/lattice/taper/wave/noise/map_surface)
+## WP-04 — Primitives, ops, curves, sketch2d, ttf, deform, bevel, topology — PARTIAL (ported: primitives, ops extrude/inset/mirror/array/subsurf/shell/scatter/hull/imprint/offset/conform/grid, curves COMPLETE, sketch2d COMPLETE, ttf, topology modules, print_facets, deform COMPLETE (solidify + D1 subdivide/shear/simple/curve/lattice/taper/wave + D2 noise3/fbm3/deform_noise + map_surface project/wrap/radial), bevel COMPLETE (entry+specialized+general+bevel_pro A/B1/B2a/B2b/B3 profiled engine wired into dispatch) — commits 7c6d0cf..3b53242; container gate at 3b53242: blood check green, native 302/302. Remaining: ops decimate (deferred to WP-07 spatial::CornerColorField))
 
 - **Ports**: `primitives.rs` → `src/geom/primitives.blood` (all generators, Z-up tagged
   watertight, chord-tol sizing, analytic refs), `ops.rs` → `ops.blood` (extrude/inset/bevel/
