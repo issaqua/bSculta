@@ -3253,7 +3253,7 @@ pub fn Scene.transform(mut s: Scene, target: str, translate: Vec3, rotate_deg: V
     if translate.len_sq() > 1e-12 {
         m = PolyMesh.translate(mut m, translate);
     }
-    return Scene.set_part(s, target, m)?;
+    return Scene.set_part(mut s, target, m)?;
 }
 
 /// Relational placement: place `target` resting on `z = z_val` (min_z aligned).
@@ -3264,7 +3264,7 @@ pub fn Scene.align_bottom_z(mut s: Scene, target: str, z_val: f64) -> SceneInv f
     if bb.is_valid() {
         m = PolyMesh.translate(mut m, Vec3.new(0.0, 0.0, z_val - bb.min.z));
     }
-    return Scene.set_part(s, target, m)?;
+    return Scene.set_part(mut s, target, m)?;
 }
 
 /// Relational placement: place `target` directly on top of `base` (flush in Z).
@@ -3309,20 +3309,163 @@ pub fn Scene.add_part_decal_anchor(mut s: Scene, part: Option<str>, anchor: Deca
 // Owner integration pass replaces these when the module lands.
 // ============================================================================
 
-pub fn Scene.set_part(_s: Scene, _name: str, _mesh: PolyMesh) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "set_part: TODO(WP-02-sibling) invariants::MeshInvariants not ported" };
+// ============================================================================
+// Part insertion (sculta `set_part` family + `set_named_part_impl`) — WP-02
+// integration pass: MeshInvariants landed in src/core/invariants.blood, so the
+// loud set_part stubs are replaced here. Deviations: the op_cache fast path is
+// not ported (SceneCachedPart.content stays .None and the fingerprint is never
+// computed — the WP-02 placeholder shape already records that); strict_manifold
+// validation stays a loud TODO(WP-03) until the boolean module lands.
+// ============================================================================
+
+/// sculta `MeshInvariants -> SceneInv` copy (tags Vec -> Map; the two shapes
+/// are otherwise field-identical).
+priv fn scene_inv_of(inv: MeshInvariants) -> SceneInv {
+    let tags: Map<str, u64> = Map.new();
+    for t in inv.tags {
+        std.Map.insert(mut tags, t.0.clone(), t.1);
+    }
+    return SceneInv {
+        verts: inv.verts,
+        edges: inv.edges,
+        faces: inv.faces,
+        tris: inv.tris,
+        euler: inv.euler,
+        genus: inv.genus,
+        watertight: inv.watertight,
+        consistent_winding: inv.consistent_winding,
+        non_manifold_edges: inv.non_manifold_edges,
+        non_manifold_verts: inv.non_manifold_verts,
+        boundary_edges: inv.boundary_edges,
+        degenerate_faces: inv.degenerate_faces,
+        nan_verts: inv.nan_verts,
+        components: inv.components,
+        signed_volume: inv.signed_volume,
+        volume: inv.volume,
+        surface_area: inv.surface_area,
+        bbox_min: inv.bbox_min,
+        bbox_max: inv.bbox_max,
+        size: inv.size,
+        tags,
+    };
 }
 
-pub fn Scene.set_part_certified(_s: Scene, _name: str, _mesh: PolyMesh, _known_certs: Option<(bool, bool)>) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "set_part_certified: TODO(WP-02-sibling) invariants::MeshInvariants not ported" };
+priv fn scene_sorted_instance_keys(m: Map<str, Vec<SceneInstance>>) -> Vec<str> {
+    let ks: Vec<str> = Vec.new();
+    for k in m.keys_view() {
+        ks.push(k.clone());
+    }
+    let out: Vec<str> = ks;
+    out.sort();
+    return out;
 }
 
-pub fn Scene.set_part_certified_stamped(_s: Scene, _name: str, _mesh: PolyMesh, _known_certs: Option<(bool, bool)>, _certs_already_stamped: bool) fails { SceneError } {
-    fail SceneError.OpFailed { msg: "set_part_certified_stamped: TODO(WP-02-sibling) invariants::MeshInvariants not ported" };
+/// sculta `scene_trs_to_trs`-equivalent: SceneTrs placeholder -> instancing Trs
+/// (same field layout: translation, rotation [x,y,z,w], scale).
+pub fn scene_trs_to_trs(t: SceneTrs) -> Trs {
+    return Trs {
+        translation: t.translation,
+        rotation: t.rotation,
+        scale: t.scale,
+    };
 }
 
-pub fn Scene.set_part_with_checks(_s: Scene, _name: str, _mesh: PolyMesh, _known_certs: Option<(bool, bool)>, _known_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "set_part_with_checks: TODO(WP-02-sibling) invariants::MeshInvariants not ported" };
+/// sculta `placed_nodes`: parts (identity TRS, in part_order) + flattened
+/// instances (sorted instance-set keys), each carrying an owned world mesh.
+pub fn Scene.placed_nodes(s: Scene) -> Vec<SceneExportNode> {
+    let out: Vec<SceneExportNode> = Vec.new();
+    for nm in s.part_order {
+        match std.Map.lookup(s.parts, nm.clone()) {
+            .Some(e) => {
+                out.push(SceneExportNode {
+                    name: nm.clone(),
+                    group: Scene.part_group(s, nm.clone()),
+                    mesh: e.mesh.clone(),
+                    trs: Trs.identity(),
+                });
+            },
+            .None => {},
+        }
+    }
+    for k in scene_sorted_instance_keys(s.instances) {
+        match std.Map.lookup(s.instances, k.clone()) {
+            .Some(members) => {
+                for inst in members {
+                    out.push(SceneExportNode {
+                        name: inst.name.clone(),
+                        group: inst.group.clone(),
+                        mesh: inst.mesh.clone(),
+                        trs: scene_trs_to_trs(inst.trs),
+                    });
+                }
+            },
+            .None => {},
+        }
+    }
+    return out;
+}
+
+/// sculta `set_named_part_impl` (non-strict path; op_cache omitted).
+priv fn Scene.set_named_part_impl(mut s: Scene, name: str, mesh: PolyMesh, known_certs: Option<(bool, bool)>, known_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), certs_already_stamped: bool) -> SceneInv fails { SceneError } {
+    Scene.require_unperturbed_session(s)?;
+    let inst_set: Option<str> = Scene.instance_set_with_node(s, name.clone());
+    if inst_set is .Some {
+        fail SceneError.OpFailed { msg: "part '${name}' has the name of a node of instance set '${inst_set.unwrap_or("")}'. Pick another part name or another inst(..., name=)" };
+    }
+    if mesh.faces.len() > s.max_faces_per_part {
+        fail SceneError.OpFailed { msg: "part '${name}' has ${mesh.faces.len()} faces, exceeding safety budget (${s.max_faces_per_part}). Lower segs/subsurf levels, decimate(), or split into separate parts / inst()" };
+    }
+    if s.strict_manifold {
+        fail SceneError.OpFailed { msg: "set_part: TODO(WP-03) strict_manifold validation (boolean module) not ported" };
+    }
+    let certs: (bool, bool) = (true, true);
+    if known_certs is .Some {
+        certs = known_certs.unwrap_or((true, true));
+    } else {
+        certs = mesh.certificates();
+    }
+    let inv: MeshInvariants = MeshInvariants.compute_known(mesh.clone(), certs.1);
+    let working: PolyMesh = mesh.clone();
+    if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
+        let flipped: PolyMesh = PolyMesh.flip_winding(working.clone());
+        certs = flipped.certificates();
+        inv = MeshInvariants.compute_known(flipped.clone(), certs.1);
+        working = flipped;
+    }
+    if !certs_already_stamped {
+        working = PolyMesh.add_certificates(working, certs.0, certs.1);
+    }
+    let ov: Option<SceneOverlapCheck> = if inv.components <= 1 { .None } else { known_checks.0 };
+    let si_chk: Option<SceneOverlapCheck> = if certs.0 { .None } else { known_checks.1 };
+    let entry: SceneCachedPart = SceneCachedPart {
+        mesh: working.clone(),
+        inv: scene_inv_of(inv.clone()),
+        certs,
+        overlap: ov,
+        self_ix: si_chk,
+        sealed_cavities: .None,
+        bad_edges: .None,
+        content: .None,
+    };
+    Scene.insert_part(mut s, name.clone(), entry);
+    return scene_inv_of(inv);
+}
+
+pub fn Scene.set_part(mut s: Scene, name: str, mesh: PolyMesh) -> SceneInv fails { SceneError } {
+    return Scene.set_named_part_impl(mut s, name, mesh, .None, (.None, .None), false)?;
+}
+
+pub fn Scene.set_part_certified(mut s: Scene, name: str, mesh: PolyMesh, known_certs: Option<(bool, bool)>) -> SceneInv fails { SceneError } {
+    return Scene.set_named_part_impl(mut s, name, mesh, known_certs, (.None, .None), false)?;
+}
+
+pub fn Scene.set_part_certified_stamped(mut s: Scene, name: str, mesh: PolyMesh, known_certs: Option<(bool, bool)>, certs_already_stamped: bool) fails { SceneError } {
+    Scene.set_named_part_impl(mut s, name, mesh, known_certs, (.None, .None), certs_already_stamped)?;
+    return;
+}
+
+pub fn Scene.set_part_with_checks(mut s: Scene, name: str, mesh: PolyMesh, known_certs: Option<(bool, bool)>, known_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) -> SceneInv fails { SceneError } {
+    return Scene.set_named_part_impl(mut s, name, mesh, known_certs, known_checks, false)?;
 }
 
 fn Scene.validate_strict_solid(_name: str, _kind_label: str, _mesh: PolyMesh, _inv: SceneInv, _si_certified: bool, _known_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) -> (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>) fails { SceneError } {

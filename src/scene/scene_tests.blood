@@ -348,3 +348,21 @@ test "scene: next_op counts and op_mark snapshots notes warnings" {
     assert m.notes == 1
     assert m.warnings == 1
 }
+test "scene: set_part computes invariants and placed_nodes lists parts then instances" {
+    let s: Scene = Scene.new()
+    let inv: SceneInv = Scene.set_part(mut s, "box", st_box(7))?
+    assert inv.watertight
+    assert inv.faces == 6
+    assert s.part_order.len() == 1
+    let nodes: Vec<SceneExportNode> = Scene.placed_nodes(s)
+    assert nodes.len() == 1
+    assert nodes[0].name == "box"
+    let insts: Vec<SceneInstance> = Vec.new()
+    insts.push(SceneInstance { name: "i1", mesh: st_box(8), trs: SceneTrs.identity(), group: .Some("g") })
+    std.Map.insert(mut s.instances, "set1", insts)
+    let nodes2: Vec<SceneExportNode> = Scene.placed_nodes(s)
+    assert nodes2.len() == 2
+    assert nodes2[1].name == "i1"
+    let g2: Option<str> = nodes2[1].group.clone()
+    assert g2.unwrap_or("") == "g"
+}
