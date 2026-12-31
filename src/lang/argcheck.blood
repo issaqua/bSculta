@@ -1,0 +1,1424 @@
+// src/lang/argcheck.blood — sculta-lang argument checks, name tables, macro/parse data.
+//
+// Ports (sculta-lang crate, pipeline.rs):
+//   :645-652   only_list_arg
+//   :658-677   mesh_list (limit constants :654-684 already live in lex.blood)
+//   :687-714   whole_count_named, whole_count, make_icosphere (pl_make_icosphere)
+//   :718-809   orient_along_axis, check_finite, axis_letter, shear_dir
+//   :811-856   product_operator (+ ProductOp), finite_result, mix64, rand_arg, seeded_rand
+//   :858-905   edit_distance, check_allowed_kwargs
+//   :907-1009  resolve_circular_segs, warn_if_clamped, show_values, warn_if_outside_range,
+//              warn_if_outside_unit, warn_if_rgba_outside_unit
+//   :1012-1169 max_call_positional, max_pipe_positional, check_positional_count,
+//              check_positional_slots
+//   :1172-1358 call_names, pipe_op_names, render/lean/deform name constants
+//   :1399-1660 is_reserved_constant, is_bare_selector_kw, is_builtin_name,
+//              allowed_call_kwargs, allowed_pipe_kwargs
+//   :1662-1683 MacroParam, MacroDef, NameOnlyMaterial, MAX_INCLUDE_DEPTH
+//
+// NOT ported here (deferred within WP-06, same work package):
+//   :1362-1387 unknown_name_hint — calls crate::repair::synonym; repair.rs lands later
+//              in WP-06. The name constants it consumes are ported now. TODO(WP-06).
+//   :1390-1397 attach_topic_usage_hint — calls crate::op_usage_hint; lib.rs spec lands
+//              later in WP-06. TODO(WP-06).
+//
+// Deviations from Rust:
+//   D1  usize -> u64 (val.blood D3 pattern; bounds unchanged).
+//   D2  Result<T, String> -> fails { LangErr }; LangErr.msg carries the exact text.
+//   D3  char -> u32 code point (axis_letter, shear_dir, edit_distance); blood has no
+//       char type. Callers compare against 'x'=120, 'y'=121, 'z'=122.
+//   D4  &mut Scene -> `mut scene: Scene` parameter mutated in place (val.blood D7).
+//   D5  orient_along_axis returns the mutated mesh instead of mutating in place
+//       (PolyMesh.rotate_deg is a free function returning a new mesh); callsites rebind.
+//   D6  product_operator returns a ProductOp tag instead of an fn(f64, f64) value
+//       (blood has no fn values); the runner computes per tag with pipe_floored_div_rem.
+//   D7  f64/f32 Display parity: f64 via push_f64_shortest_compact (val.blood D5,
+//       extreme-magnitude gap recorded there); f32 via push_f32_shortest with the
+//       trailing ".0" stripped (std has no compact f32 variant) — same caveat.
+//   D8  make_icosphere renamed pl_make_icosphere (primitives.make_icosphere shares the
+//       namespace); semantics identical (validate, then delegate).
+//   D9  Val.Mesh holds an owned PolyMesh (val.blood D1); mesh_list clones items out.
+
+namespace bsculpta
+
+// ---- pipeline.rs:645 ----
+
+/// The one list argument of an op: positional first, then keywords.
+pub fn only_list_arg(move pos: Vec<Val>, move kw: KwArgs, ctx: str) -> Val fails { LangErr } {
+    let given: Vec<Val> = pos
+    for v in kw.values() {
+        given.push(v.clone())
+    }
+    if given.len() == 0 {
+        fail LangErr { msg: "${ctx}: missing argument 'xs'" }
+    }
+    if given.len() > 1 {
+        fail LangErr { msg: "${ctx}: multiple values for argument 'xs'" }
+    }
+    return given[0].clone()
+}
+
+// ---- pipeline.rs:658 ----
+
+/// Every item of a non-empty list as a mesh (a list piped or passed where a mesh is expected).
+pub fn mesh_list(move items: Vec<Val>, ctx: str) -> Vec<PolyMesh> fails { LangErr } {
+    if items.len() == 0 {
+        fail LangErr { msg: "${ctx}: expected mesh, got an empty list" }
+    }
+    if items.len() > MAX_BATCH_POINTS {
+        fail LangErr { msg: "${ctx}: list of ${items.len()} meshes exceeds limit (${MAX_BATCH_POINTS}). Split into batches of ${MAX_BATCH_POINTS} or fewer, or use inst(shape, at=[...]) for repeated copies" }
+    }
+    let out: Vec<PolyMesh> = Vec.new()
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] is .Mesh(m) {
+            // D9: owned mesh, cloned out of the value (Rust unwraps the Arc).
+            out.push(m.clone())
+        } else {
+            fail LangErr { msg: "${ctx}: expected mesh or list of meshes (item ${i} is not a mesh)" }
+        }
+        i += 1
+    }
+    return out
+}
+
+// ---- pipeline.rs:687 ----
+
+/// Count-like arguments must be whole non-negative integers.
+pub fn whole_count_named(v: f64, param: str, ctx: str) -> u64 fails { LangErr } {
+    if v.fract() != 0.0 || v < 0.0 || v > 1e9 {
+        fail LangErr { msg: "${ctx}: ${param} must be whole numbers >= 0 and at most 1e9 (got ${pl_f64_disp(v)})" }
+    }
+    return v.to_u64()
+}
+
+/// whole_count_named for the usual counts.
+pub fn whole_count(v: f64, ctx: str) -> u64 fails { LangErr } {
+    return whole_count_named(v, "counts such as segs, levels, n and degree", ctx)?
+}
+
+// ---- pipeline.rs:700 (D8: renamed) ----
+
+/// Both dialects validate the level before casting it to an integer.
+pub fn pl_make_icosphere(r: f64, level: f64, op_id: u32, ctx: str) -> PolyMesh fails { LangErr } {
+    if !r.is_finite() || r <= 1e-9 {
+        fail LangErr { msg: "${ctx}: icosphere requires a positive radius (r=${pl_f64_disp(r)})" }
+    }
+    let subdiv: u64 = whole_count_named(level, "icosphere subdivision levels", ctx)?
+    if subdiv > MAX_ICOSPHERE_SUBDIV {
+        fail LangErr { msg: "${ctx}: icosphere subdiv=${subdiv} (${icosphere_face_count(subdiv)} faces) exceeds max subdiv ${MAX_ICOSPHERE_SUBDIV} (${icosphere_face_count(MAX_ICOSPHERE_SUBDIV)} faces)" }
+    }
+    return make_icosphere(r, subdiv, op_id)
+}
+
+// ---- pipeline.rs:718 ----
+
+/// Orients a z-axis primitive (cyl/cone/pipe) along `axis=` x, y or z in any case (default z).
+/// Any other value is an error, never a silent z. D5: returns the (possibly rotated) mesh.
+pub fn orient_along_axis(move m: PolyMesh, axis: Option<Val>, ctx: str) -> PolyMesh fails { LangErr } {
+    if axis is .None {
+        return m
+    }
+    if axis is .Some(v) {
+        let sv: Option<str> = .None
+        if v is .Str(s) {
+            sv = .Some(s.clone())
+        }
+        if v is .BareAxis(s) {
+            sv = .Some(s.clone())
+        }
+        if sv is .Some(s) {
+            let lower: str = std.text.ascii_lower_str(s)
+            if lower == "x" {
+                return PolyMesh.rotate_deg(mut m.clone(), 0.0, 90.0, 0.0)
+            }
+            if lower == "y" {
+                return PolyMesh.rotate_deg(mut m.clone(), 90.0, 0.0, 0.0)
+            }
+            if lower == "z" {
+                return m
+            }
+            fail LangErr { msg: "${ctx}: invalid axis '${s}' (use x, y, z)" }
+        }
+        // A bare x, y or z that names a variable or part arrives here as that value.
+        fail LangErr { msg: "${ctx}: invalid axis: got ${pl_orient_got(v)}, not x, y or z (quote the axis if a variable or part has that name)" }
+    }
+    return m
+}
+
+// ---- pipeline.rs:741 ----
+
+pub fn check_finite(v: f64, ctx: str) -> f64 fails { LangErr } {
+    if v.is_finite() {
+        return v
+    }
+    fail LangErr { msg: "${ctx}: non-finite numeric result (${pl_f64_disp(v)})" }
+}
+
+// ---- pipeline.rs:752 ----
+
+/// The axis of radial and deform, given by keyword or position: z when absent, else the
+/// first letter of a string (D3: u32 code point), as mirror and align read it.
+pub fn axis_letter(v: Option<Val>, ctx: str) -> u32 fails { LangErr } {
+    if v is .None {
+        return 122u32 // 'z'
+    }
+    if v is .Some(val) {
+        let sv: Option<str> = .None
+        if val is .Str(s) {
+            sv = .Some(s.clone())
+        }
+        if val is .BareAxis(s) {
+            sv = .Some(s.clone())
+        }
+        if sv is .Some(s) {
+            if s.len() == 0 {
+                fail LangErr { msg: "${ctx}: invalid axis '' (use x, y, z)" }
+            }
+            let d: std.text.Decoded = std.text.decode_char(s, 0u64)
+            let out: u32 = d.c
+            return out
+        }
+        // A bare x, y or z that names a variable or part arrives here as that value.
+        fail LangErr { msg: "${ctx}: invalid axis: got ${pl_letter_got(val)}, not x, y or z (quote the axis if a variable or part has that name)" }
+    }
+    return 122u32
+}
+
+// ---- pipeline.rs:773 ----
+
+/// The shear displacement direction for `deform("shear", ...)`: defaults to `x` for
+/// `axis=z` and `z` for `axis=x|y`; accepts `x|y|z`, `+x|+y|+z`, or `-x|-y|-z`.
+pub fn shear_dir(v: Option<Val>, axis: u32, ctx: str) -> (u32, f64) fails { LangErr } {
+    let default_dir: u32 = if axis == 120u32 || axis == 121u32 { 122u32 } else { 120u32 }
+    if v is .None {
+        return (default_dir, 1.0)
+    }
+    if v is .Some(val) {
+        let sv: Option<str> = .None
+        if val is .Str(s) {
+            sv = .Some(s.clone())
+        }
+        if val is .BareAxis(s) {
+            sv = .Some(s.clone())
+        }
+        if sv is .Some(s) {
+            let trimmed: str = s.trim()
+            let sign_v: f64 = 1.0
+            let rest_v: str = trimmed.clone()
+            if trimmed.starts_with("-") {
+                sign_v = -1.0
+                rest_v = trimmed[1..trimmed.len()].clone()
+            } else if trimmed.starts_with("+") {
+                sign_v = 1.0
+                rest_v = trimmed[1..trimmed.len()].clone()
+            }
+            if rest_v.len() == 0 {
+                fail LangErr { msg: "${ctx}: invalid shear dir '${s}' (use x, y, z, -x, -y, -z)" }
+            }
+            let d: std.text.Decoded = std.text.decode_char(rest_v, 0u64)
+            let c: u32 = d.c
+            let lower: u32 = if c >= 0x58u32 && c <= 0x5Au32 { c + 32u32 } else { c }
+            if rest_v.len() != d.len || (lower < 0x78u32 || lower > 0x7Au32) {
+                fail LangErr { msg: "${ctx}: invalid shear dir '${s}' (use x, y, z, -x, -y, -z)" }
+            }
+            return (lower, sign_v)
+        }
+        fail LangErr { msg: "${ctx}: invalid shear dir: got ${pl_letter_got(val)}, not x, y or z (quote the axis if a variable or part has that name)" }
+    }
+    return (default_dir, 1.0)
+}
+
+// ---- pipeline.rs:811 (D6: ProductOp tag instead of fn values) ----
+
+@derive(Eq)
+pub enum ProductOp {
+    Mul,
+    Div,
+    FlooredDiv,
+    Mod,
+}
+
+/// The operators that bind like `*`: what each computes and its sign.
+pub fn product_operator(tok: Tok) -> Option<(ProductOp, str)> {
+    if tok is .Star {
+        return .Some((.Mul, "*"))
+    }
+    if tok is .Slash {
+        return .Some((.Div, "/"))
+    }
+    if tok is .SlashSlash {
+        return .Some((.FlooredDiv, "//"))
+    }
+    if tok is .Percent {
+        return .Some((.Mod, "%"))
+    }
+    return .None
+}
+
+// ---- pipeline.rs:825 ----
+
+/// Result of a new maths function: an error if not finite (as `sqrt`), and `0.0` for `-0.0`.
+pub fn finite_result(v: f64, ctx: str) -> Val fails { LangErr } {
+    return Val.Num(pipe_no_negative_zero(check_finite(v, ctx)?))
+}
+
+// ---- pipeline.rs:830 ----
+
+/// SplitMix64 finaliser: every input bit affects every output bit.
+pub fn mix64(x: u64) -> u64 {
+    let a: u64 = std.u64.wrapping_add(x, 0x9E37_79B9_7F4A_7C15u64)
+    let b: u64 = std.u64.wrapping_mul(a ^ (a >> 30u64), 0xBF58_476D_1CE4_E5B9u64)
+    let c: u64 = std.u64.wrapping_mul(b ^ (b >> 27u64), 0x94D0_49BB_1331_11EBu64)
+    return c ^ (c >> 31u64)
+}
+
+// ---- pipeline.rs:842 ----
+
+/// A `rand` argument must be a whole number within 2^32. The message leaves the value
+/// out: the targets print it with different digits.
+pub fn rand_arg(v: f64, arg: str, ctx: str) -> f64 fails { LangErr } {
+    if v.fract() == 0.0 && v.abs() <= 4_294_967_296.0 {
+        return v
+    }
+    fail LangErr { msg: "${ctx}: ${arg} must be a whole number from -2^32 to 2^32, such as a loop index or a literal seed" }
+}
+
+// ---- pipeline.rs:852 ----
+
+/// `rand(i, seed)`: a number in `[0, 1)` fixed by its two arguments. There is no
+/// generator state, so the same arguments give the same number on every run.
+pub fn seeded_rand(i: f64, seed: f64) -> f64 {
+    let bi: u64 = pipe_no_negative_zero(i).to_bits()
+    let bs: u64 = pipe_no_negative_zero(seed).to_bits()
+    let h: u64 = mix64(bi ^ mix64(bs))
+    return (h >> 11u64).to_f64() / (1u64 << 53u64).to_f64()
+}
+
+// ---- pipeline.rs:858 ----
+
+/// Levenshtein distance over code points (D3).
+pub fn edit_distance(a: str, b: str) -> u64 {
+    let ca: Vec<u32> = Vec.new()
+    let i: u64 = 0
+    while i < a.len() {
+        let d: std.text.Decoded = std.text.decode_char(a, i)
+        let cu: u32 = d.c
+        ca.push(cu)
+        i += d.len
+    }
+    let cb: Vec<u32> = Vec.new()
+    let j: u64 = 0
+    while j < b.len() {
+        let d: std.text.Decoded = std.text.decode_char(b, j)
+        let cu: u32 = d.c
+        cb.push(cu)
+        j += d.len
+    }
+    let nb: u64 = cb.len()
+    let prev: Vec<u64> = Vec.new()
+    let k: u64 = 0
+    while k <= nb {
+        prev.push(k)
+        k += 1
+    }
+    let curr: Vec<u64> = Vec.new()
+    let z: u64 = 0
+    while z <= nb {
+        curr.push(0u64)
+        z += 1
+    }
+    let na: u64 = ca.len()
+    let ii: u64 = 0
+    while ii < na {
+        curr[0] = ii + 1
+        let jj: u64 = 0
+        while jj < nb {
+            let cost: u64 = if ca[ii] != cb[jj] { 1u64 } else { 0u64 }
+            let m1: u64 = prev[jj + 1] + 1
+            let m2: u64 = curr[jj] + 1
+            let m3: u64 = prev[jj] + cost
+            let best: u64 = if m1 < m2 { m1 } else { m2 }
+            curr[jj + 1] = if m3 < best { m3 } else { best }
+            jj += 1
+        }
+        let tmp: Vec<u64> = prev
+        prev = curr
+        curr = tmp
+        ii += 1
+    }
+    return prev[nb]
+}
+
+// ---- pipeline.rs:874 ----
+
+pub fn check_allowed_kwargs(kw: KwArgs, allowed: Vec<str>, ctx: str) fails { LangErr } {
+    if kw.is_empty() {
+        return
+    }
+    let unknown: Vec<str> = Vec.new()
+    for k in kw.keys() {
+        if !allowed.contains(k) {
+            unknown.push(k.clone())
+        }
+    }
+    if unknown.len() == 0 {
+        return
+    }
+    unknown.sort()
+    let first: str = unknown[0].clone()
+    // Ties go to the alphabetically first candidate; the scan keeps the first minimum.
+    let best_d: u64 = 3
+    let best: str = ""
+    for cand in allowed {
+        let d: u64 = edit_distance(first, cand)
+        if d <= 2 && d < best_d {
+            best_d = d
+            best = cand.clone()
+        }
+    }
+    let suggestion: str = if best.len() > 0 { " — did you mean '${best}'?" } else { "" }
+    if allowed.len() == 0 {
+        fail LangErr { msg: "${ctx}: unknown keyword argument '${first}' (accepts positional arguments only)" }
+    }
+    fail LangErr { msg: "${ctx}: unknown keyword argument '${first}'${suggestion} (valid: ${std.text.join(allowed, ", ")})" }
+}
+
+// ---- pipeline.rs:907 ----
+
+pub fn resolve_circular_segs(mut scene: Scene, op: str, radius: f64, requested: u64, lo: u64, default_hi: u64) -> u64 {
+    if Scene.chord_tol(scene) is .Some(tol) {
+        let max_segs: u64 = MAX_CHORD_SEGS
+        let (segs, capped): (u64, bool) = segs_for_chord_tol(radius, tol, requested, max_segs)
+        if capped {
+            let achieved: f64 = radius * (1.0 - (std.f64.PI / max_segs.to_f64()).cos())
+            Scene.record_chord_cap_exceeded(mut scene, "${op}: chord_tol=${pl_f64_disp(tol)} on r=${std.text.fmt_f64_fixed_ties_even(radius, 4u64)} requires > ${max_segs} segs (capped at ${max_segs}, achieved deviation ${std.text.fmt_f64_fixed_ties_even(achieved, 6u64)})")
+        }
+        if segs > lo {
+            return segs
+        }
+        return lo
+    }
+    warn_if_clamped(mut scene, op, "segs", requested, lo, default_hi)
+    if requested < lo {
+        return lo
+    }
+    if requested > default_hi {
+        return default_hi
+    }
+    return requested
+}
+
+// ---- pipeline.rs:932 ----
+
+pub fn warn_if_clamped(mut scene: Scene, op: str, param: str, requested: u64, lo: u64, hi: u64) {
+    if requested < lo || requested > hi {
+        let clamped: u64 = if requested < lo { lo } else if requested > hi { hi } else { requested }
+        Scene.push_warning(mut scene, "${op}: ${param}=${requested} clamped to ${clamped} (supported range ${lo}..=${hi})")
+    }
+}
+
+// ---- pipeline.rs:949 ----
+
+/// `v` as written in a warning: a lone number bare, several as a tuple.
+pub fn show_values(values: Vec<f32>) -> str {
+    if values.len() == 1 {
+        return pl_f32_disp(values[0])
+    }
+    let parts: Vec<str> = Vec.new()
+    for v in values {
+        parts.push(pl_f32_disp(v))
+    }
+    return "(${std.text.join(parts, ", ")})"
+}
+
+// ---- pipeline.rs:961 ----
+
+/// Report that `values` are about to be limited to `lo..=hi`. The caller does the
+/// limiting. `hi` may be infinite; `hint` may be empty.
+pub fn warn_if_outside_range(mut scene: Scene, ctx: str, param: str, values: Vec<f32>, lo: f32, hi: f32, hint: str) {
+    let any_out: bool = false
+    for v in values {
+        if v < lo || v > hi {
+            any_out = true
+        }
+    }
+    if !any_out {
+        return
+    }
+    let used: Vec<f32> = Vec.new()
+    for v in values {
+        used.push(pl_clamp_f32(v, lo, hi))
+    }
+    let limits: str = if hi.is_finite() { "allowed: ${pl_f32_disp(lo)} to ${pl_f32_disp(hi)}" } else { "allowed: ${pl_f32_disp(lo)} or more" }
+    let text: str = "${ctx}: ${param}=${show_values(values.clone())} clamped to ${show_values(used)} (${limits})"
+    if hint.len() > 0 {
+        text = "${text}; ${hint}"
+    }
+    Scene.push_warning(mut scene, text)
+}
+
+// ---- pipeline.rs:992 ----
+
+/// warn_if_outside_range for 0 to 1, with advice for the usual causes of a value above 1.
+pub fn warn_if_outside_unit(mut scene: Scene, ctx: str, param: str, values: Vec<f32>) {
+    let too_big: bool = false
+    for v in values {
+        if v > 1.0 {
+            too_big = true
+        }
+    }
+    let hint: str = ""
+    if too_big {
+        if param == "color" || param == "low" || param == "high" || param == "shadow" {
+            hint = "divide values on a 0-255 scale by 255"
+        } else if param == "emissive" {
+            hint = "for a brighter glow raise emissive_strength"
+        }
+    }
+    warn_if_outside_range(mut scene, ctx, param, values.clone(), 0.0, 1.0, hint)
+}
+
+// ---- pipeline.rs:1005 ----
+
+/// warn_if_outside_unit for a color named `param`, with its alpha reported separately.
+pub fn warn_if_rgba_outside_unit(mut scene: Scene, ctx: str, param: str, rgba: [f32; 4]) {
+    let rgb: [f32; 3] = [rgba[0], rgba[1], rgba[2]]
+    let alpha: [f32; 1] = [rgba[3]]
+    warn_if_outside_unit(mut scene, ctx, param, rgb.to_vec())
+    warn_if_outside_unit(mut scene, ctx, "alpha", alpha.to_vec())
+}
+
+// ---- pipeline.rs:1012 ----
+
+/// Maximum number of positional arguments each function accepts; `.None` when it has
+/// no limit here.
+pub fn max_call_positional(name: str) -> Option<u64> {
+    if name == "sqrt" || name == "sin" || name == "cos" || name == "tan" || name == "asin" || name == "acos" || name == "atan" || name == "abs" || name == "deg" || name == "rad" {
+        return .Some(1)
+    }
+    if name == "atan2" {
+        return .Some(2)
+    }
+    if name == "floor" || name == "ceil" || name == "round" {
+        return .Some(1)
+    }
+    if name == "pow" || name == "rand" {
+        return .Some(2)
+    }
+    if name == "noise" || name == "scatter" {
+        return .Some(4)
+    }
+    if name == "clamp" || name == "lerp" || name == "smoothstep" || name == "linspace" {
+        return .Some(3)
+    }
+    if name == "sign" || name == "exp" || name == "log" || name == "rev" {
+        return .Some(1)
+    }
+    if name == "hypot" {
+        return .Some(2)
+    }
+    if name == "len" || name == "sum" {
+        return .Some(1)
+    }
+    if name == "range" {
+        return .Some(3)
+    }
+    if name == "undo" {
+        return .Some(0)
+    }
+    if name == "bezier" {
+        return .Some(2)
+    }
+    if name == "nurbs" || name == "bspline" {
+        return .Some(3)
+    }
+    if name == "spline" || name == "curve" {
+        return .Some(3)
+    }
+    if name == "clearance" || name == "section" || name == "section_loops" || name == "section_area" {
+        return .Some(2)
+    }
+    if name == "swing_clear" {
+        return .Some(7)
+    }
+    if name == "slide_clear" {
+        return .Some(6)
+    }
+    if name == "grounded" {
+        return .Some(3)
+    }
+    if name == "connected" {
+        return .Some(2)
+    }
+    if name == "volume" || name == "size_x" || name == "size_y" || name == "size_z" {
+        return .Some(1)
+    }
+    if name == "rect2d" || name == "rrect" {
+        return .Some(4)
+    }
+    if name == "circle2d" {
+        return .Some(2)
+    }
+    if name == "ellipse2d" || name == "ellipse" || name == "slot2d" || name == "regpoly2d" || name == "lens" {
+        return .Some(3)
+    }
+    if name == "superellipse" {
+        return .Some(4)
+    }
+    if name == "fillet2d" {
+        return .Some(3)
+    }
+    if name == "chamfer2d" {
+        return .Some(2)
+    }
+    if name == "offset2d" {
+        return .Some(4)
+    }
+    if name == "union2d" || name == "cut2d" || name == "intersect2d" {
+        return .Some(2)
+    }
+    if name == "smooth_add" || name == "sadd" || name == "smooth_cut" || name == "scut" || name == "smooth_intersect" || name == "sintersect" {
+        return .Some(4)
+    }
+    if name == "repair" {
+        return .Some(4)
+    }
+    if name == "features" || name == "facts" {
+        return .Some(1)
+    }
+    if name == "checkpoint" || name == "rollback" || name == "del" || name == "remove" || name == "units" || name == "unit" || name == "chord_tol" {
+        return .Some(1)
+    }
+    if name == "box" || name == "torus" || name == "tube" || name == "extrude2d" {
+        return .Some(3)
+    }
+    if name == "cyl" || name == "cylinder" || name == "prism" || name == "cone" || name == "frustum" {
+        return .Some(4)
+    }
+    if name == "sphere" || name == "icosphere" {
+        return .Some(2)
+    }
+    if name == "ellipsoid" {
+        return .Some(5)
+    }
+    if name == "capsule" {
+        return .Some(4)
+    }
+    if name == "revolve" || name == "sweep" {
+        return .Some(2)
+    }
+    if name == "arc_tube" {
+        return .Some(7)
+    }
+    if name == "pipe" || name == "hollow_cyl" || name == "thread" || name == "helix" {
+        return .Some(5)
+    }
+    if name == "loft" {
+        return .Some(3)
+    }
+    if name == "sheet" {
+        return .Some(3)
+    }
+    if name == "nurbs_surface" {
+        return .Some(7)
+    }
+    if name == "facets" {
+        return .Some(3)
+    }
+    if name == "text3d" || name == "text" {
+        return .Some(4)
+    }
+    if name == "gear" {
+        return .Some(7)
+    }
+    if name == "bevel_gear" {
+        return .Some(6)
+    }
+    if name == "worm" {
+        return .Some(4)
+    }
+    if name == "heightfield" {
+        return .Some(4)
+    }
+    if name == "conform" {
+        return .Some(5)
+    }
+    if name == "load_csv" {
+        return .Some(3)
+    }
+    if name == "load_json" {
+        return .Some(2)
+    }
+    if name == "load_scene" || name == "load_solid" {
+        return .Some(2)
+    }
+    if name == "load" || name == "import" {
+        return .Some(3)
+    }
+    if name == "pivot" || name == "group" {
+        return .Some(2)
+    }
+    if name == "camera" {
+        return .Some(4)
+    }
+    if name == "light" {
+        return .Some(5)
+    }
+    if name == "sun" {
+        return .Some(4)
+    }
+    if name == "box_uv" {
+        return .Some(3)
+    }
+    if name == "offset" {
+        return .Some(2)
+    }
+    if name == "smooth" {
+        return .Some(3)
+    }
+    if name == "flat" {
+        return .Some(1)
+    }
+    if name == "between" {
+        return .Some(2)
+    }
+    if name == "slope" {
+        return .Some(2)
+    }
+    if name == "include" {
+        return .Some(1)
+    }
+    if name == "tangents" {
+        return .Some(4)
+    }
+    if name == "decal_anchor" || name == "anchor" {
+        return .Some(6)
+    }
+    return .None
+}
+
+// ---- pipeline.rs:1087 ----
+
+/// Maximum number of positional arguments each pipeline op accepts, not counting
+/// the piped mesh.
+pub fn max_pipe_positional(op_name: str) -> Option<u64> {
+    if op_name == "add" || op_name == "union" || op_name == "cut" || op_name == "sub" || op_name == "diff" || op_name == "intersect" {
+        return .Some(1)
+    }
+    if op_name == "smooth_add" || op_name == "sadd" || op_name == "smooth_cut" || op_name == "scut" || op_name == "smooth_intersect" || op_name == "sintersect" {
+        return .Some(3)
+    }
+    if op_name == "repair" {
+        return .Some(3)
+    }
+    if op_name == "fillet2d" {
+        return .Some(3)
+    }
+    if op_name == "chamfer2d" {
+        return .Some(1)
+    }
+    if op_name == "offset2d" {
+        return .Some(3)
+    }
+    if op_name == "union2d" || op_name == "cut2d" || op_name == "intersect2d" {
+        return .Some(1)
+    }
+    if op_name == "extrude2d" {
+        return .Some(2)
+    }
+    if op_name == "hull" {
+        return .Some(0)
+    }
+    if op_name == "merge" {
+        return .Some(0)
+    }
+    if op_name == "box_uv" {
+        return .Some(2)
+    }
+    if op_name == "offset" {
+        return .Some(1)
+    }
+    if op_name == "bevel" {
+        return .Some(4)
+    }
+    if op_name == "shell" || op_name == "extrude" || op_name == "subsurf" || op_name == "subdiv" {
+        return .Some(2)
+    }
+    if op_name == "inset" {
+        return .Some(3)
+    }
+    if op_name == "move" || op_name == "translate" || op_name == "rot" || op_name == "rotate" || op_name == "scale" {
+        return .Some(3)
+    }
+    if op_name == "color" {
+        return .Some(4)
+    }
+    if op_name == "align_z0" {
+        return .Some(1)
+    }
+    if op_name == "align" {
+        return .Some(3)
+    }
+    if op_name == "on" || op_name == "place_on" || op_name == "mirror" {
+        return .Some(2)
+    }
+    if op_name == "mat" || op_name == "material" {
+        return .Some(5)
+    }
+    if op_name == "pattern_linear" || op_name == "array" || op_name == "pattern_radial" || op_name == "radial" {
+        return .Some(3)
+    }
+    if op_name == "decimate" || op_name == "lod" || op_name == "remesh" || op_name == "group" {
+        return .Some(1)
+    }
+    if op_name == "flat" {
+        return .Some(0)
+    }
+    if op_name == "pivot" {
+        return .Some(1)
+    }
+    if op_name == "smooth" || op_name == "unwrap" || op_name == "uv" {
+        return .Some(2)
+    }
+    if op_name == "tangents" {
+        return .Some(3)
+    }
+    if op_name == "decal_anchor" || op_name == "anchor" {
+        return .Some(6)
+    }
+    if op_name == "vcolor" || op_name == "bake_color" {
+        return .Some(1)
+    }
+    if op_name == "solidify" || op_name == "deform" || op_name == "bisect" {
+        return .Some(5)
+    }
+    if op_name == "map_surface" {
+        return .Some(2)
+    }
+    if op_name == "intent" {
+        return .Some(4)
+    }
+    if op_name == "imprint" {
+        return .Some(2)
+    }
+    if op_name == "grid_on" {
+        return .Some(5)
+    }
+    return .None
+}
+
+// ---- pipeline.rs:1128 ----
+
+/// Reject more than `max` positional arguments; the message lists the keywords, if any.
+pub fn check_positional_count(n: u64, max: Option<u64>, allowed_kw: Option<Vec<str>>, ctx: str) fails { LangErr } {
+    let m: u64 = 0
+    let over: bool = false
+    if max is .Some(mx) {
+        m = mx
+        over = n > mx
+    }
+    if !over {
+        return
+    }
+    let kws: str = ""
+    if allowed_kw is .Some(names) && names.len() > 0 {
+        kws = "; keywords: ${std.text.join(names, ", ")}"
+    }
+    fail LangErr { msg: "${ctx}: takes at most ${m} positional argument(s), got ${n}${kws}" }
+}
+
+// ---- pipeline.rs:1149 ----
+
+/// `slots` names the parameter each positional argument fills, in order. Fails when
+/// there are more positional arguments than slots, or when a filled slot's parameter
+/// is also given by keyword.
+pub fn check_positional_slots(n: u64, slots: Vec<str>, kw: KwArgs, ctx: str) fails { LangErr } {
+    if n > slots.len() {
+        fail LangErr { msg: "${ctx}: takes at most ${slots.len()} positional argument(s) (${std.text.join(slots, ", ")}), got ${n}" }
+    }
+    let i: u64 = 0
+    while i < n {
+        if kw.contains_key(slots[i]) {
+            fail LangErr { msg: "${ctx}: parameter '${slots[i]}' passed both positionally and by keyword (positional order: ${std.text.join(slots, ", ")})" }
+        }
+        i += 1
+    }
+}
+
+// ---- pipeline.rs:1172 ----
+
+/// Every function that can be called by name.
+pub fn call_names() -> Vec<str> {
+    return [
+        "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "icosphere", "torus",
+        "revolve", "arc_tube", "tube", "extrude2d", "pipe", "hollow_cyl", "loft", "sheet",
+        "facets", "thread", "helix", "sweep", "text3d", "text", "gear", "bevel_gear", "worm",
+        "heightfield", "conform", "load_csv", "load_json", "load", "import", "load_scene",
+        "load_solid", "include", "slope", "bezier", "nurbs", "bspline", "rect2d", "circle2d",
+        "ellipse2d", "slot2d", "regpoly2d", "fillet2d", "chamfer2d", "offset2d", "union2d",
+        "cut2d", "intersect2d", "clearance", "swing_clear", "slide_clear", "grounded",
+        "connected", "section", "section_loops", "section_area", "volume", "size_x", "size_y",
+        "size_z", "features", "facts", "checkpoint", "rollback", "undo", "units", "unit",
+        "chord_tol", "del", "remove", "group", "inst", "instance", "between", "tangents",
+        "decal_anchor", "anchor", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+        "abs", "deg", "rad", "floor", "ceil", "round", "min", "max", "clamp", "pow", "rand",
+        "noise", "scatter", "len", "sum",
+    ]
+}
+
+// ---- pipeline.rs:1278 ----
+
+/// Every op that can follow `|`.
+pub fn pipe_op_names() -> Vec<str> {
+    return [
+        "add", "union", "cut", "sub", "diff", "intersect", "smooth_add", "sadd", "smooth_cut",
+        "scut", "smooth_intersect", "sintersect", "repair", "fillet2d", "chamfer2d", "offset2d",
+        "union2d", "cut2d", "intersect2d", "extrude2d", "bevel", "shell", "offset", "extrude",
+        "inset", "subsurf", "subdiv", "move", "translate", "rot", "rotate", "scale", "align_z0",
+        "align", "on", "place_on", "mat", "material", "color", "mirror", "pattern_linear",
+        "array", "pattern_radial", "radial", "decimate", "lod", "smooth", "flat", "solidify",
+        "deform", "map_surface", "unwrap", "uv", "tangents", "decal_anchor", "anchor", "vcolor",
+        "bake_color", "remesh", "bisect", "imprint", "grid_on", "pivot", "group", "intent",
+    ]
+}
+
+// ---- pipeline.rs:1347 ----
+
+/// Render commands can look like typos for unrelated functions such as `sin`.
+pub fn render_scene_names() -> Vec<str> {
+    return [
+        "camera", "light", "lamp", "sun", "spot", "point_light", "spot_light", "sun_light",
+        "area_light", "env", "sky", "world",
+    ]
+}
+
+pub const RENDER_SCENE_HINT: str = " (frame a preview with the native CLI `sculta render --camera frame.json --out preview.png scene.sculta`. Add lights in a renderer such as Jolteon)"
+
+/// Tilt/slant/shear verbs can look like typos for unrelated names (`lean` -> `len`,
+/// `shear` -> `shell`).
+pub fn lean_transform_names() -> Vec<str> {
+    return ["lean", "tilt", "slant", "skew", "shear"]
+}
+
+pub const LEAN_TRANSFORM_HINT: str = " (use rot(rx, ry, rz) to tilt rigidly, or | deform(\"shear\", axis=z, angle=15, dir=x) / | deform(\"bend\", axis=z, angle=30) to slant or curve geometry)"
+
+/// Deform modes called directly as functions or pipe ops (`bend` -> `bevel` without a hint).
+pub fn deform_mode_names() -> Vec<str> {
+    return ["bend", "twist", "taper"]
+}
+
+// ---- pipeline.rs:1399 ----
+
+pub fn is_reserved_constant(name: str) -> bool {
+    return name == "true" || name == "True" || name == "false" || name == "False" || name == "pi" || name == "PI"
+}
+
+pub fn is_bare_selector_kw(id: str) -> bool {
+    return id == "vertical" || id == "horizontal" || id == "top_rim" || id == "bottom_rim"
+        || id == "outer_rim" || id == "rim" || id == "sharp" || id == "seam" || id == "imprint"
+        || id == "cut_rim" || id == "boundary" || id == "all" || id == "top" || id == "bottom"
+        || id == "front" || id == "back" || id == "left" || id == "right" || id == "sides"
+        || id == "side" || id == "x" || id == "y" || id == "z" || id == "min" || id == "center"
+        || id == "mid" || id == "max"
+}
+
+pub fn is_builtin_name(name: str) -> bool {
+    return call_names().contains(name) || pipe_op_names().contains(name)
+        || name == "def" || name == "assert" || name == "for" || name == "in" || name == "range"
+        || is_reserved_constant(name)
+}
+
+// ---- pipeline.rs:1443 ----
+
+pub fn allowed_call_kwargs(name: str) -> Option<Vec<str>> {
+    if name == "sqrt" || name == "sin" || name == "cos" || name == "tan" || name == "asin" || name == "acos" || name == "atan" || name == "abs" || name == "deg" || name == "rad" {
+        return .Some(["x"])
+    }
+    if name == "atan2" {
+        return .Some(["y", "x"])
+    }
+    if name == "floor" || name == "ceil" || name == "round" {
+        return .Some(["x"])
+    }
+    if name == "min" || name == "max" {
+        return .Some([])
+    }
+    if name == "clamp" {
+        return .Some(["x", "lo", "hi"])
+    }
+    if name == "lerp" {
+        return .Some(["a", "b", "t"])
+    }
+    if name == "smoothstep" {
+        return .Some(["edge0", "edge1", "e0", "e1", "x"])
+    }
+    if name == "sign" || name == "exp" || name == "log" {
+        return .Some(["x"])
+    }
+    if name == "hypot" {
+        return .Some(["a", "b", "x", "y"])
+    }
+    if name == "linspace" {
+        return .Some(["start", "a", "stop", "b", "n", "count"])
+    }
+    if name == "rev" {
+        return .Some(["xs", "list"])
+    }
+    if name == "pow" {
+        return .Some(["base", "exp"])
+    }
+    if name == "rand" {
+        return .Some(["i", "seed"])
+    }
+    if name == "noise" {
+        return .Some(["x", "y", "z", "seed"])
+    }
+    if name == "scatter" {
+        return .Some(["part", "mesh", "p", "count", "n", "seed", "faces", "tag"])
+    }
+    if name == "len" || name == "sum" {
+        return .Some(["xs", "list"])
+    }
+    if name == "bezier" {
+        return .Some(["points", "pts", "segs", "segments"])
+    }
+    if name == "nurbs" || name == "bspline" {
+        return .Some(["points", "pts", "degree", "deg", "segs", "segments", "weights"])
+    }
+    if name == "spline" || name == "curve" {
+        return .Some(["points", "pts", "segs", "segments", "n", "closed"])
+    }
+    if name == "clearance" {
+        return .Some(["a", "b", "analytic"])
+    }
+    if name == "swing_clear" {
+        return .Some(["moving", "part", "a", "obstacle", "other", "b", "origin", "pivot", "at", "axis", "deg", "angle", "max_deg", "steps", "tol"])
+    }
+    if name == "slide_clear" {
+        return .Some(["moving", "part", "a", "obstacle", "other", "b", "dir", "axis", "dist", "distance", "steps", "tol"])
+    }
+    if name == "grounded" {
+        return .Some(["part", "p", "z", "tol"])
+    }
+    if name == "connected" {
+        return .Some(["part", "p", "tol"])
+    }
+    if name == "section" || name == "section_loops" || name == "section_area" {
+        return .Some(["part", "p", "z"])
+    }
+    if name == "volume" || name == "size_x" || name == "size_y" || name == "size_z" {
+        return .Some(["part", "p"])
+    }
+    if name == "rect2d" || name == "rrect" {
+        return .Some(["w", "width", "h", "height", "at", "center", "r", "radius", "segs", "segments"])
+    }
+    if name == "circle2d" {
+        return .Some(["r", "radius", "at", "center", "segs", "segments"])
+    }
+    if name == "ellipse2d" || name == "ellipse" {
+        return .Some(["rx", "ry", "at", "center", "segs", "segments"])
+    }
+    if name == "superellipse" {
+        return .Some(["a", "rx", "b", "ry", "n", "exp", "segs", "segments", "at", "center"])
+    }
+    if name == "lens" {
+        return .Some(["a", "length", "l", "b", "width", "w", "segs", "segments", "at", "center"])
+    }
+    if name == "slot2d" {
+        return .Some(["length", "len", "l", "width", "w", "at", "center", "segs", "segments"])
+    }
+    if name == "regpoly2d" {
+        return .Some(["n", "sides", "r", "radius", "at", "center", "rot", "rotate"])
+    }
+    if name == "fillet2d" {
+        return .Some(["points", "pts", "profile", "r", "radius", "segs", "segments", "closed"])
+    }
+    if name == "chamfer2d" {
+        return .Some(["points", "pts", "profile", "d", "dist", "distance"])
+    }
+    if name == "offset2d" {
+        return .Some(["points", "pts", "profile", "d", "delta", "dist", "join", "segs", "segments"])
+    }
+    if name == "union2d" || name == "cut2d" || name == "intersect2d" {
+        return .Some(["a", "b", "other"])
+    }
+    if name == "smooth_add" || name == "sadd" || name == "smooth_cut" || name == "scut" || name == "smooth_intersect" || name == "sintersect" {
+        return .Some(["a", "b", "other", "r", "radius", "k", "voxel_size", "size"])
+    }
+    if name == "repair" {
+        return .Some(["mesh", "part", "weld_tol", "tol", "fill_holes", "fix_winding"])
+    }
+    if name == "features" || name == "facts" {
+        return .Some(["part", "p"])
+    }
+    if name == "checkpoint" || name == "rollback" || name == "del" || name == "remove" {
+        return .Some(["name", "tag"])
+    }
+    if name == "group" {
+        return .Some(["path", "name", "parts", "children", "pivot"])
+    }
+    if name == "inst" || name == "instance" {
+        return .Some(["part", "mesh", "proto", "at", "pos", "rot", "rotate", "scale", "group", "parent", "name"])
+    }
+    if name == "units" || name == "unit" {
+        return .Some(["name", "unit"])
+    }
+    if name == "chord_tol" {
+        return .Some(["tol", "tolerance", "error"])
+    }
+    if name == "undo" || name == "range" {
+        return .Some([])
+    }
+    if name == "box" {
+        return .Some(["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "cyl" || name == "cylinder" || name == "prism" {
+        return .Some(["r", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "cone" || name == "frustum" {
+        return .Some(["r0", "r_bot", "r_bottom", "r1", "r_top", "h", "height", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "sphere" {
+        return .Some(["r", "radius", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "ellipsoid" {
+        return .Some(["rx", "ry", "rz", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "capsule" {
+        return .Some(["r", "radius", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "icosphere" {
+        return .Some(["r", "radius", "subdiv", "subdivisions", "level", "levels", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "torus" {
+        return .Some(["R", "major", "r", "minor", "segs", "segments", "rings", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "revolve" {
+        return .Some(["profile", "points", "pts", "segs", "segments", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "arc_tube" {
+        return .Some(["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"])
+    }
+    if name == "tube" {
+        return .Some(["points", "pts", "r", "radius", "segs", "segments", "closed", "scale_end", "taper", "scales", "cap", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "extrude2d" {
+        return .Some(["points", "pts", "z0", "z1", "d0", "d1", "y0", "y1", "x0", "x1", "plane", "holes", "rot", "rotate", "at", "center"])
+    }
+    if name == "pipe" || name == "hollow_cyl" {
+        return .Some(["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "loft" {
+        return .Some(["sections", "profiles", "segs", "segments", "thickness", "t", "wall", "align", "exact", "interp", "interpolation", "steps", "subdivs", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "sheet" {
+        return .Some(["rows", "grid", "points", "pts", "thickness", "t", "wall", "wrap_u", "closed", "open", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "nurbs_surface" {
+        return .Some(["grid", "points", "pts", "ctrl", "weights", "degree_u", "deg_u", "degree_v", "deg_v", "tol", "tolerance", "thickness", "t", "wall", "wrap_u", "closed", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "facets" {
+        return .Some(["points", "pts", "verts", "faces", "thickness", "t", "wall", "offset", "tags", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "thread" || name == "helix" {
+        return .Some(["r_minor", "r_min", "r_in", "r0", "r", "r_major", "r_maj", "r_out", "r1", "major", "minor", "pitch", "p", "turns", "n", "length", "h", "height", "segs", "segments", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "sweep" {
+        return .Some(["profile", "path", "closed", "scale_end", "taper", "scales", "cap", "twist", "twist_deg", "up", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "text3d" || name == "text" {
+        return .Some(["text", "size", "h", "height", "depth", "d", "t", "font", "fontfile", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "gear" {
+        return .Some(["teeth", "z", "n", "module", "m", "h", "height", "pressure_angle", "pa", "bore", "bore_r", "helix", "helix_angle", "helix_steps", "steps", "internal", "rim", "rim_thickness", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "bevel_gear" {
+        return .Some(["teeth", "z", "n", "module", "m", "cone", "cone_angle", "face_width", "fw", "w", "pressure_angle", "pa", "bore", "bore_r", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "worm" {
+        return .Some(["module", "m", "starts", "length", "len", "l", "h", "pitch_radius", "rp", "r", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "heightfield" {
+        return .Some(["source", "path", "file", "grid", "heights", "cell", "cell_x", "cell_y", "base", "base_z", "z_scale", "scale_z", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "conform" {
+        return .Some(["profile", "points", "pts", "onto", "target", "mesh", "t", "thickness", "dir", "direction", "offset", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "load_csv" {
+        return .Some(["path", "file", "header", "sep", "delimiter"])
+    }
+    if name == "load_json" {
+        return .Some(["path", "file", "key"])
+    }
+    if name == "hull" {
+        return .Some(["parts", "points", "pts", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "merge" {
+        return .Some(["parts", "meshes", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "camera" {
+        return .Some(["eye", "at", "pos", "target", "look_at", "up", "fov", "fov_deg", "znear", "zfar", "name"])
+    }
+    if name == "light" {
+        return .Some(["kind", "type", "at", "pos", "target", "look_at", "color", "intensity", "inner_cone", "outer_cone", "name"])
+    }
+    if name == "sun" {
+        return .Some(["at", "pos", "dir", "target", "color", "intensity", "name"])
+    }
+    if name == "box_uv" {
+        return .Some(["mesh", "part", "scale", "s", "axis", "rect", "atlas"])
+    }
+    if name == "offset" {
+        return .Some(["mesh", "part", "d", "dist", "distance", "offset"])
+    }
+    if name == "load_scene" {
+        return .Some(["path", "yup", "frames"])
+    }
+    if name == "load_solid" {
+        return .Some(["path", "yup"])
+    }
+    if name == "load" || name == "import" {
+        return .Some(["path", "file", "yup", "union", "rot", "rotate", "at", "center", "z0"])
+    }
+    if name == "pivot" {
+        return .Some(["mode", "at"])
+    }
+    if name == "smooth" {
+        return .Some(["angle", "weighted"])
+    }
+    if name == "flat" {
+        return .Some([])
+    }
+    if name == "between" {
+        return .Some(["a", "b"])
+    }
+    if name == "slope" {
+        return .Some(["min", "min_deg", "max", "max_deg"])
+    }
+    if name == "include" {
+        return .Some(["path", "file"])
+    }
+    if name == "tangents" {
+        return .Some(["mode", "origin", "at", "axis"])
+    }
+    if name == "decal_anchor" || name == "anchor" {
+        return .Some(["part", "name", "size", "at", "origin", "normal", "up", "mode"])
+    }
+    return .None
+}
+
+// ---- pipeline.rs:1582 ----
+
+pub fn allowed_pipe_kwargs(op_name: str) -> Option<Vec<str>> {
+    if op_name == "add" || op_name == "union" || op_name == "cut" || op_name == "sub" || op_name == "diff" || op_name == "intersect" {
+        return .Some(["other", "at", "rot", "rotate"])
+    }
+    if op_name == "smooth_add" || op_name == "sadd" || op_name == "smooth_cut" || op_name == "scut" || op_name == "smooth_intersect" || op_name == "sintersect" {
+        return .Some(["other", "b", "r", "radius", "k", "voxel_size", "size", "at"])
+    }
+    if op_name == "repair" {
+        return .Some(["weld_tol", "tol", "fill_holes", "fix_winding"])
+    }
+    if op_name == "hull" {
+        return .Some([])
+    }
+    if op_name == "merge" {
+        return .Some([])
+    }
+    if op_name == "box_uv" {
+        return .Some(["scale", "s", "axis", "rect", "atlas"])
+    }
+    if op_name == "offset" {
+        return .Some(["d", "dist", "distance", "offset"])
+    }
+    if op_name == "fillet2d" {
+        return .Some(["r", "radius", "segs", "segments", "closed"])
+    }
+    if op_name == "chamfer2d" {
+        return .Some(["d", "dist", "distance"])
+    }
+    if op_name == "offset2d" {
+        return .Some(["d", "delta", "dist", "join", "segs", "segments"])
+    }
+    if op_name == "union2d" || op_name == "cut2d" || op_name == "intersect2d" {
+        return .Some(["other", "b"])
+    }
+    if op_name == "extrude2d" {
+        return .Some(["z0", "z1", "d0", "d1", "y0", "y1", "x0", "x1", "plane", "holes", "rot", "rotate", "at", "center"])
+    }
+    if op_name == "bevel" {
+        return .Some(["edges", "select", "w", "width", "r", "radius", "segs", "segments", "shape"])
+    }
+    if op_name == "shell" {
+        return .Some(["t", "thickness", "wall", "open_top"])
+    }
+    if op_name == "extrude" {
+        return .Some(["faces", "dist", "d"])
+    }
+    if op_name == "inset" {
+        return .Some(["faces", "amt", "amount", "depth"])
+    }
+    if op_name == "subsurf" || op_name == "subdiv" {
+        return .Some(["levels", "level", "n", "crease"])
+    }
+    if op_name == "move" || op_name == "translate" || op_name == "rot" || op_name == "rotate" || op_name == "scale" || op_name == "align_z0" || op_name == "flat" {
+        return .Some([])
+    }
+    if op_name == "color" {
+        return .Some(["alpha", "opacity", "a", "faces", "tag"])
+    }
+    if op_name == "align" {
+        return .Some(["axis", "mode", "val", "to"])
+    }
+    if op_name == "on" || op_name == "place_on" {
+        return .Some(["base", "gap"])
+    }
+    if op_name == "mat" || op_name == "material" {
+        return .Some(["name", "color", "metallic", "m", "roughness", "r", "alpha", "opacity", "a", "emissive", "emissive_strength", "transmission", "ior", "double_sided", "texture", "map", "base_color_texture", "emissive_texture", "emissive_map", "faces", "tag"])
+    }
+    if op_name == "mirror" {
+        return .Some(["axis", "union"])
+    }
+    if op_name == "pattern_linear" || op_name == "array" {
+        return .Some(["count", "n", "step", "union"])
+    }
+    if op_name == "pattern_radial" || op_name == "radial" {
+        return .Some(["count", "n", "r", "radius", "axis", "union"])
+    }
+    if op_name == "decimate" || op_name == "lod" {
+        return .Some(["ratio", "faces", "target_faces"])
+    }
+    if op_name == "smooth" {
+        return .Some(["angle", "weighted"])
+    }
+    if op_name == "pivot" {
+        return .Some(["mode", "at"])
+    }
+    if op_name == "solidify" {
+        return .Some(["t", "thickness", "offset", "open_top"])
+    }
+    if op_name == "deform" {
+        return .Some(["mode", "axis", "dir", "path", "corners", "angle", "factor", "subdivs", "amount", "amp", "scale", "octaves", "seed"])
+    }
+    if op_name == "map_surface" {
+        return .Some(["target", "onto", "surface", "mode", "dir", "normal", "side", "axis", "offset", "depth", "anchor", "angle", "span", "subdivs"])
+    }
+    if op_name == "unwrap" || op_name == "uv" {
+        return .Some(["angle", "margin", "fn", "faces", "tag"])
+    }
+    if op_name == "tangents" {
+        return .Some(["mode", "origin", "at", "axis"])
+    }
+    if op_name == "decal_anchor" || op_name == "anchor" {
+        return .Some(["name", "size", "at", "origin", "normal", "up", "mode"])
+    }
+    if op_name == "vcolor" || op_name == "bake_color" {
+        return .Some(["color", "low", "high", "ramp", "axis", "sun", "shadow", "ambient", "steps", "ao", "faces", "tag", "multiply", "fn"])
+    }
+    if op_name == "remesh" {
+        return .Some(["voxel_size", "size"])
+    }
+    if op_name == "bisect" {
+        return .Some(["normal", "offset", "clear_inner"])
+    }
+    if op_name == "imprint" {
+        return .Some(["curves", "curve", "profile", "text", "faces", "tag", "closed"])
+    }
+    if op_name == "grid_on" {
+        return .Some(["faces", "face", "sel", "tag", "du", "u", "dv", "v", "w", "width", "d", "depth", "t", "thickness", "origin", "at", "offset"])
+    }
+    if op_name == "group" {
+        return .Some(["path", "name", "pivot"])
+    }
+    if op_name == "intent" {
+        return .Some(["kind", "tag", "intent"])
+    }
+    return .None
+}
+
+// ---- pipeline.rs:1662 ----
+
+pub struct MacroParam {
+    pub name: str,
+    pub default_range: Option<(u64, u64)>,
+}
+
+pub struct MacroDef {
+    pub toks: Vec<(Tok, u64)>,
+    pub params: Vec<MacroParam>,
+    pub body_start: u64,
+    pub body_end: u64,
+}
+
+pub struct NameOnlyMaterial {
+    pub line: u64,
+    pub material: Material,
+    pub used: bool,
+    pub other_owner: Option<str>,
+}
+
+pub const MAX_INCLUDE_DEPTH: u64 = 16
+
+// ---- private helpers ----
+
+priv fn pl_f64_disp(v: f64) -> str {
+    let out: str = ""
+    std.text.push_f64_shortest_compact(mut out, v)
+    return out
+}
+
+priv fn pl_f32_disp(x: f32) -> str {
+    let out: str = ""
+    std.text.push_f32_shortest(mut out, x)
+    // D7: strip the trailing ".0" of an integral value (Rust f32 Display prints "2").
+    if out.ends_with(".0") && out.len() >= 2 {
+        return out[0..out.len() - 2].clone()
+    }
+    return out
+}
+
+priv fn pl_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+/// orient_along_axis error spelling: numbers and bools bare, lists as "a list",
+/// everything else "a mesh" (Rust's `_ => "a mesh"` arm).
+priv fn pl_orient_got(v: Val) -> str {
+    if v is .Num(n) {
+        return pl_f64_disp(n)
+    }
+    if v is .Bool(b) {
+        return if b { "true" } else { "false" }
+    }
+    if v is .List(_) || v is .Num3(_) {
+        return "a list"
+    }
+    return "a mesh"
+}
+
+/// axis_letter/shear_dir error spelling: as pl_orient_got, plus Lambda as "a function".
+priv fn pl_letter_got(v: Val) -> str {
+    if v is .Num(n) {
+        return pl_f64_disp(n)
+    }
+    if v is .Bool(b) {
+        return if b { "true" } else { "false" }
+    }
+    if v is .List(_) || v is .Num3(_) {
+        return "a list"
+    }
+    if v is .Mesh(_) {
+        return "a mesh"
+    }
+    if v is .Lambda(_) {
+        return "a function"
+    }
+    return "a list"
+}

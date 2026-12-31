@@ -1,0 +1,179 @@
+// src/lang/argcheck_tests.blood — parity tests for argcheck.blood (pipeline.rs
+// argument checks, name tables, macro/parse data). Error texts asserted verbatim
+// against pipeline.rs.
+
+test "argcheck: only_list_arg" {
+    let ok = bsculpta.only_list_arg([bsculpta.Val.Num(1.0)], bsculpta.KwArgs.new(), "scatter")?
+    if ok is bsculpta.Val.Num(n) { assert n == 1.0 } else { assert false }
+    let e: str = try { let _x = bsculpta.only_list_arg([], bsculpta.KwArgs.new(), "scatter")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "scatter: missing argument 'xs'"
+    let e2: str = try { let _x = bsculpta.only_list_arg([bsculpta.Val.Num(1.0)], bsculpta.KwArgs.new(), "scatter")?; let _y = bsculpta.only_list_arg([bsculpta.Val.Num(1.0), bsculpta.Val.Num(2.0)], bsculpta.KwArgs.new(), "scatter")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "scatter: multiple values for argument 'xs'"
+}
+
+test "argcheck: mesh_list" {
+    let m = bsculpta.make_box(1.0, 1.0, 1.0, 1)
+    let out = bsculpta.mesh_list([bsculpta.Val.Mesh(m.clone())], "add")?
+    assert out.len() == 1
+    let e: str = try { let _x = bsculpta.mesh_list([], "add")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "add: expected mesh, got an empty list"
+    let e2: str = try { let _x = bsculpta.mesh_list([bsculpta.Val.Num(1.0)], "add")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "add: expected mesh or list of meshes (item 0 is not a mesh)"
+}
+
+test "argcheck: whole_count_named" {
+    assert bsculpta.whole_count_named(4.0, "segs", "cyl")? == 4
+    let e: str = try { let _x = bsculpta.whole_count_named(2.5, "segs", "cyl")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "cyl: segs must be whole numbers >= 0 and at most 1e9 (got 2.5)"
+    assert bsculpta.whole_count(3.0, "pipe")? == 3
+}
+
+test "argcheck: pl_make_icosphere" {
+    let m = bsculpta.pl_make_icosphere(1.0, 2.0, 7, "icosphere")?
+    assert m.faces.len() == bsculpta.icosphere_face_count(2)
+    let e: str = try { let _x = bsculpta.pl_make_icosphere(0.0, 2.0, 7, "icosphere")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "icosphere: icosphere requires a positive radius (r=0)"
+    let e2: str = try { let _x = bsculpta.pl_make_icosphere(1.0, 6.0, 7, "icosphere")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "icosphere: icosphere subdiv=6 (81920 faces) exceeds max subdiv 5 (20480 faces)"
+}
+
+test "argcheck: orient_along_axis" {
+    let m = bsculpta.make_box(1.0, 2.0, 3.0, 1)
+    let z = bsculpta.orient_along_axis(m.clone(), .None, "cyl")?
+    assert z.faces.len() == m.faces.len()
+    let x = bsculpta.orient_along_axis(m.clone(), .Some(bsculpta.Val.Str("x")), "cyl")?
+    assert x.faces.len() == m.faces.len()
+    let e: str = try { let _y = bsculpta.orient_along_axis(m.clone(), .Some(bsculpta.Val.Str("q")), "cyl")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "cyl: invalid axis 'q' (use x, y, z)"
+    let e2: str = try { let _y = bsculpta.orient_along_axis(m.clone(), .Some(bsculpta.Val.Num(1.0)), "cyl")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "cyl: invalid axis: got 1, not x, y or z (quote the axis if a variable or part has that name)"
+}
+
+test "argcheck: check_finite and finite_result" {
+    assert bsculpta.check_finite(1.5, "sqrt")? == 1.5
+    let e: str = try { let _x = bsculpta.check_finite(0.0 / 0.0, "sqrt")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "sqrt: non-finite numeric result (NaN)"
+    let v = bsculpta.finite_result(-0.0, "mul")?
+    if v is bsculpta.Val.Num(n) { assert n == 0.0 } else { assert false }
+}
+
+test "argcheck: axis_letter and shear_dir" {
+    assert bsculpta.axis_letter(.None, "mirror")? == 122
+    assert bsculpta.axis_letter(.Some(bsculpta.Val.Str("y")), "mirror")? == 121
+    let e: str = try { let _x = bsculpta.axis_letter(.Some(bsculpta.Val.Str("")), "mirror")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "mirror: invalid axis '' (use x, y, z)"
+    let (d, s) = bsculpta.shear_dir(.None, 122, "deform")?
+    assert d == 120 && s == 1.0
+    let (d2, s2) = bsculpta.shear_dir(.Some(bsculpta.Val.Str("-y")), 122, "deform")?
+    assert d2 == 121 && s2 == -1.0
+    let e2: str = try { let _x = bsculpta.shear_dir(.Some(bsculpta.Val.Str("q")), 122, "deform")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "deform: invalid shear dir 'q' (use x, y, z, -x, -y, -z)"
+}
+
+test "argcheck: product_operator" {
+    assert bsculpta.product_operator(bsculpta.Tok.Star) == .Some((bsculpta.ProductOp.Mul, "*"))
+    assert bsculpta.product_operator(bsculpta.Tok.Slash) == .Some((bsculpta.ProductOp.Div, "/"))
+    assert bsculpta.product_operator(bsculpta.Tok.SlashSlash) == .Some((bsculpta.ProductOp.FlooredDiv, "//"))
+    assert bsculpta.product_operator(bsculpta.Tok.Percent) == .Some((bsculpta.ProductOp.Mod, "%"))
+    assert bsculpta.product_operator(bsculpta.Tok.Plus) == .None
+}
+
+test "argcheck: seeded_rand and rand_arg" {
+    let a = bsculpta.seeded_rand(3.0, 7.0)
+    let b = bsculpta.seeded_rand(3.0, 7.0)
+    assert a == b
+    assert a >= 0.0 && a < 1.0
+    assert bsculpta.rand_arg(5.0, "i", "rand")? == 5.0
+    let e: str = try { let _x = bsculpta.rand_arg(1.5, "seed", "rand")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "rand: seed must be a whole number from -2^32 to 2^32, such as a loop index or a literal seed"
+}
+
+test "argcheck: edit_distance" {
+    assert bsculpta.edit_distance("kitten", "sitting") == 3
+    assert bsculpta.edit_distance("", "") == 0
+    assert bsculpta.edit_distance("abc", "abc") == 0
+    assert bsculpta.edit_distance("segs", "segsx") == 1
+}
+
+test "argcheck: check_allowed_kwargs" {
+    let kw = bsculpta.KwArgs.new()
+    kw.insert("axis", bsculpta.Val.Str("x"))
+    bsculpta.check_allowed_kwargs(kw, ["axis"], "deform")?
+    let e: str = try { let k2 = bsculpta.KwArgs.new(); k2.insert("ax", bsculpta.Val.Num(1.0)); bsculpta.check_allowed_kwargs(k2, ["axis"], "deform")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "deform: unknown keyword argument 'ax' — did you mean 'axis'? (valid: axis)"
+    let e2: str = try { let k3 = bsculpta.KwArgs.new(); k3.insert("zzz", bsculpta.Val.Num(1.0)); bsculpta.check_allowed_kwargs(k3, [], "flat")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "flat: unknown keyword argument 'zzz' (accepts positional arguments only)"
+}
+
+test "argcheck: resolve_circular_segs chord_tol cap" {
+    let s = bsculpta.Scene.new()
+    bsculpta.Scene.set_chord_tol(mut s, .Some(0.0001))
+    let segs = bsculpta.resolve_circular_segs(mut s, "sphere", 100.0, 32, 4, 512)
+    assert segs == bsculpta.MAX_CHORD_SEGS
+    let w = bsculpta.Scene.take_warnings(mut s)
+    assert w.len() == 1
+    assert w[0].starts_with("sphere: chord_tol=0.0001 on r=100.0000 requires > 1024 segs (capped at 1024, achieved deviation ")
+}
+
+test "argcheck: resolve_circular_segs clamp path" {
+    let s = bsculpta.Scene.new()
+    let segs = bsculpta.resolve_circular_segs(mut s, "cyl", 1.0, 2, 4, 512)
+    assert segs == 4
+    let w = bsculpta.Scene.take_warnings(mut s)
+    assert w.len() == 1
+    assert w[0] == "cyl: segs=2 clamped to 4 (supported range 4..=512)"
+}
+
+test "argcheck: show_values and warn_if_outside_range" {
+    assert bsculpta.show_values([2.0]) == "2"
+    assert bsculpta.show_values([1.0, 2.5]) == "(1, 2.5)"
+    let s2 = bsculpta.Scene.new()
+    bsculpta.warn_if_outside_range(mut s2, "mat", "roughness", [1.5f32, 0.2f32], 0.0, 1.0, "")
+    let w = bsculpta.Scene.take_warnings(mut s2)
+    assert w.len() == 1
+    assert w[0] == "mat: roughness=(1.5, 0.2) clamped to (1, 0.2) (allowed: 0 to 1)"
+}
+
+test "argcheck: warn_if_outside_unit hint" {
+    let s = bsculpta.Scene.new()
+    bsculpta.warn_if_outside_unit(mut s, "mat", "color", [2.0f32, 0.0f32, 0.0f32, 1.0f32])
+    let w = bsculpta.Scene.take_warnings(mut s)
+    assert w.len() == 1
+    assert w[0] == "mat: color=(2, 0, 0, 1) clamped to (1, 0, 0, 1) (allowed: 0 to 1); divide values on a 0-255 scale by 255"
+}
+
+test "argcheck: check_positional_count and slots" {
+    bsculpta.check_positional_count(2, .Some(3), .Some(["a", "b", "c"]), "box")?
+    let e: str = try { bsculpta.check_positional_count(4, .Some(3), .Some(["sx", "sy", "sz"]), "box")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "box: takes at most 3 positional argument(s), got 4; keywords: sx, sy, sz"
+    let e2: str = try { let kw = bsculpta.KwArgs.new(); kw.insert("sx", bsculpta.Val.Num(1.0)); bsculpta.check_positional_slots(1, ["sx", "sy"], kw, "box")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "box: parameter 'sx' passed both positionally and by keyword (positional order: sx, sy)"
+}
+
+test "argcheck: name predicates" {
+    assert bsculpta.is_reserved_constant("PI")
+    assert !bsculpta.is_reserved_constant("pi2")
+    assert bsculpta.is_bare_selector_kw("top_rim")
+    assert !bsculpta.is_bare_selector_kw("tops")
+    assert bsculpta.is_builtin_name("sphere")
+    assert bsculpta.is_builtin_name("deform")
+    assert bsculpta.is_builtin_name("def")
+    assert !bsculpta.is_builtin_name("myvar")
+}
+
+test "argcheck: name tables and limits" {
+    assert bsculpta.call_names().contains("icosphere")
+    assert bsculpta.pipe_op_names().contains("align_z0")
+    assert bsculpta.render_scene_names().contains("sun")
+    assert bsculpta.lean_transform_names().contains("shear")
+    assert bsculpta.deform_mode_names().contains("bend")
+    assert bsculpta.max_call_positional("atan2") == .Some(2)
+    assert bsculpta.max_call_positional("sphere") == .Some(2)
+    assert bsculpta.max_pipe_positional("bevel") == .Some(4)
+    assert bsculpta.max_pipe_positional("flat") == .Some(0)
+    assert bsculpta.max_pipe_positional("nosuchop") == .None
+    assert bsculpta.allowed_call_kwargs("atan2") == .Some(["y", "x"])
+    assert bsculpta.allowed_pipe_kwargs("color") == .Some(["alpha", "opacity", "a", "faces", "tag"])
+    assert bsculpta.allowed_call_kwargs("nosuchfn") == .None
+    assert bsculpta.MAX_INCLUDE_DEPTH == 16
+}
