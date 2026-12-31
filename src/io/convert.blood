@@ -877,8 +877,51 @@ pub fn cv_load_scene_internal(input: Vec<u8>, format: Format, base_dir: Option<s
         };
         let mesh2: bsculpta.PolyMesh = if opts.from_up == .YUp { cv_transform_verts(mesh, false) } else { mesh };
         parts.push((default_part_name.clone(), "", mesh2));
+    } else if format == .Dae {
+        // convert.rs:753-762: read_dae_parts + detected_source_up + axis override.
+        let dae_res: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = try { read_dae_parts(input)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Import { msg: m },
+        };
+        detected_source_up = .Some(if dae_res.1 { "y" } else { "z" });
+        let dae_items: Vec<(str, str, bsculpta.PolyMesh)> = Vec.new();
+        let di: u64 = 0;
+        while di < dae_res.2.len() {
+            let np: (str, bsculpta.PolyMesh) = dae_res.2[di].clone();
+            dae_items.push((np.0.clone(), "", np.1.clone()));
+            di += 1;
+        }
+        parts = cv_apply_axis_override(dae_items, dae_res.1, opts.from_up);
+        intrinsic_unit = .Some(dae_res.0);
+    } else if format == .Amf {
+        // convert.rs:763-772: read_amf_parts + axis override (file_yup=false).
+        let amf_res: (bsculpta.Unit, Vec<(str, bsculpta.PolyMesh)>) = try { read_amf_parts(input)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Import { msg: m },
+        };
+        let amf_items: Vec<(str, str, bsculpta.PolyMesh)> = Vec.new();
+        let ai: u64 = 0;
+        while ai < amf_res.1.len() {
+            let np: (str, bsculpta.PolyMesh) = amf_res.1[ai].clone();
+            amf_items.push((np.0.clone(), "", np.1.clone()));
+            ai += 1;
+        }
+        parts = cv_apply_axis_override(amf_items, false, opts.from_up);
+        intrinsic_unit = .Some(amf_res.0);
+    } else if format == .X3d {
+        // convert.rs:773-780: read_x3d_parts(input, conv_yup); no override, unit None.
+        let conv_yup: bool = UpAxis.resolves_yup(opts.from_up, .X3d);
+        let x3d_res: Vec<(str, bsculpta.PolyMesh)> = try { read_x3d_parts(input, conv_yup)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Import { msg: m },
+        };
+        let x3d_items: Vec<(str, str, bsculpta.PolyMesh)> = Vec.new();
+        let xi: u64 = 0;
+        while xi < x3d_res.len() {
+            let np: (str, bsculpta.PolyMesh) = x3d_res[xi].clone();
+            x3d_items.push((np.0.clone(), "", np.1.clone()));
+            xi += 1;
+        }
+        parts = x3d_items;
     } else {
-        // D1: dae/amf/x3d readers pending (wrl wired via wrl.blood).
+        // D1: all WP-05 format readers wired (dae/amf/x3d via xml_formats.blood).
         fail ConvertError.Import { msg: "TODO(WP-05 formats) ${Format.extension(format)} reader not ported (convert.rs load_scene_internal)" };
     }
     if parts.len() == 0 {
@@ -1067,9 +1110,19 @@ pub fn cv_export_loaded_bytes(scene: bsculpta.Scene, format: Format, opts: Conve
             bsculpta.MeshErr { msg: m } => fail ConvertError.Export { msg: m },
         };
     }
-    if format == .Dae || format == .X3d {
-        cv_collect_refs(scene)?;
-        return cv_export_todo(format, "convert.rs:1072-1104")?;
+    if format == .Dae {
+        // convert.rs:1086-1093: collect_refs + write_scene_dae_bytes_with_unit.
+        let refs: Vec<(str, bsculpta.PolyMesh)> = cv_collect_refs(scene)?;
+        return try { write_scene_dae_bytes_with_unit(refs, scene.unit, export_yup)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Export { msg: m },
+        };
+    }
+    if format == .X3d {
+        // convert.rs:1094-1098: collect_refs + write_scene_x3d_bytes.
+        let refs: Vec<(str, bsculpta.PolyMesh)> = cv_collect_refs(scene)?;
+        return try { write_scene_x3d_bytes(refs, export_yup)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Export { msg: m },
+        };
     }
     if format == .Blend || format == .Fbx {
         fail ConvertError.Export {
@@ -1155,7 +1208,23 @@ pub fn cv_export_loaded_bytes(scene: bsculpta.Scene, format: Format, opts: Conve
         }
         return cv_export_todo(format, "convert.rs:1151-1184")?;
     }
-    if format == .Png || format == .Obj || format == .ThreeMf || format == .Off || format == .Amf || format == .Step {
+    if format == .Amf {
+        // convert.rs:1199 group + scene.rs:2046-2052: map when yup, then
+        // write_scene_amf_bytes_with_unit(refs, unit). Scene.export_scene_bytes
+        // is a loud stub in blood — direct call, same behaviour (D1).
+        let amf_target: bsculpta.Scene = if export_yup {
+            try { bsculpta.Scene.map_world_vertices(scene)? } catch {
+                e => fail ConvertError.Export { msg: bsculpta.SceneError.message(e) },
+            };
+        } else {
+            scene
+        };
+        let refs: Vec<(str, bsculpta.PolyMesh)> = cv_collect_refs(amf_target)?;
+        return try { write_scene_amf_bytes_with_unit(refs, amf_target.unit)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Export { msg: m },
+        };
+    }
+    if format == .Png || format == .Obj || format == .ThreeMf || format == .Off || format == .Step {
         // Routes through the loud Scene.export_scene_bytes / render stubs (D8).
         let target: bsculpta.Scene = if export_yup {
             try { bsculpta.Scene.map_world_vertices(scene)? } catch {

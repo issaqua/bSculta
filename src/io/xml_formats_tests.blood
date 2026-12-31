@@ -1,0 +1,104 @@
+// developer@task/t_d5b1e45e — formats/xml_formats slice tests (WP-05): DAE/AMF/X3D
+// round-trips, minimal-document imports, and exact error-text parity with
+// xml_formats.rs. Harness mirrors vox_tests.blood (error capture via the
+// glb_tests.blood:76 try/catch pattern).
+
+// Unit cube: 8 verts, 6 quad faces, one material (mirrors vox_tests.blood).
+priv fn xmf_t_cube() -> bsculpta.PolyMesh {
+    let m: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    m.verts.push(bsculpta.Vec3.new(0.0, 0.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(1.0, 0.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(1.0, 1.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(0.0, 1.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(0.0, 0.0, 1.0))
+    m.verts.push(bsculpta.Vec3.new(1.0, 0.0, 1.0))
+    m.verts.push(bsculpta.Vec3.new(1.0, 1.0, 1.0))
+    m.verts.push(bsculpta.Vec3.new(0.0, 1.0, 1.0))
+    m.materials.push(bsculpta.Material.default())
+    let quads: Vec<Vec<u64>> = [
+        [0u64, 3, 2, 1].to_vec(),
+        [4u64, 5, 6, 7].to_vec(),
+        [0u64, 1, 5, 4].to_vec(),
+        [2u64, 3, 7, 6].to_vec(),
+        [1u64, 2, 6, 5].to_vec(),
+        [0u64, 4, 7, 3].to_vec(),
+    ].to_vec()
+    let qi: u64 = 0
+    while qi < quads.len() {
+        m.faces.push(bsculpta.Face.new(quads[qi].clone(), 0, 0))
+        qi += 1
+    }
+    return m
+}
+
+priv fn xmf_t_amf_doc() -> Vec<u8> {
+    let doc: str = "<?xml version=\"1.0\"?>\n<amf unit=\"millimeter\">\n  <object id=\"7\">\n    <mesh>\n      <vertices>\n        <vertex><coordinates><x>0</x><y>0</y><z>0</z></coordinates></vertex>\n        <vertex><coordinates><x>1</x><y>0</y><z>0</z></coordinates></vertex>\n        <vertex><coordinates><x>0</x><y>1</y><z>0</z></coordinates></vertex>\n      </vertices>\n      <volume>\n        <triangle><v1>0</v1><v2>1</v2><v3>2</v3></triangle>\n      </volume>\n    </mesh>\n  </object>\n</amf>\n"
+    return std.text.into_bytes(doc).into_vec()
+}
+
+priv fn xmf_t_x3d_doc() -> Vec<u8> {
+    let doc: str = "<X3D>\n  <Scene>\n    <Group DEF=\"g\">\n      <Shape>\n        <Appearance><Material diffuseColor=\"1 0 0\" transparency=\"0\"/></Appearance>\n        <IndexedTriangleSet index=\"0 1 2\">\n          <Coordinate point=\"0 0 0  1 0 0  0 1 0\"/>\n        </IndexedTriangleSet>\n      </Shape>\n    </Group>\n  </Scene>\n</X3D>\n"
+    return std.text.into_bytes(doc).into_vec()
+}
+
+test "formats/xml_formats AMF cube round-trip" {
+    let mesh: bsculpta.PolyMesh = xmf_t_cube()
+    let bytes: Vec<u8> = write_scene_amf_bytes_with_unit([("cube", mesh)].to_vec(), .Millimeter)?
+    let res: (bsculpta.Unit, Vec<(str, bsculpta.PolyMesh)>) = read_amf_parts(bytes)?
+    assert res.1.len() == 1
+    assert res.1[0].0 == "cube"
+    assert res.1[0].1.verts.len() == 8
+    // 6 quad faces triangulated to 12 triangles.
+    assert res.1[0].1.faces.len() == 12
+    assert bsculpta.Unit.threemf_name(res.0) == "millimeter"
+}
+
+test "formats/xml_formats X3D cube round-trip" {
+    let mesh: bsculpta.PolyMesh = xmf_t_cube()
+    let bytes: Vec<u8> = write_scene_x3d_bytes([("cube", mesh)].to_vec(), false)?
+    let parts: Vec<(str, bsculpta.PolyMesh)> = read_x3d_parts(bytes, false)?
+    assert parts.len() == 1
+    assert parts[0].0 == "cube"
+    assert parts[0].1.verts.len() == 8
+    assert parts[0].1.faces.len() == 6
+}
+
+test "formats/xml_formats DAE cube round-trip" {
+    let mesh: bsculpta.PolyMesh = xmf_t_cube()
+    let bytes: Vec<u8> = write_scene_dae_bytes_with_unit([("cube", mesh)].to_vec(), .Meter, false)?
+    let res: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = read_dae_parts(bytes)?
+    assert res.2.len() == 1
+    assert res.2[0].0 == "cube"
+    assert res.2[0].1.verts.len() == 8
+    assert res.2[0].1.faces.len() >= 6
+}
+
+test "formats/xml_formats minimal AMF and X3D documents import" {
+    let amf: (bsculpta.Unit, Vec<(str, bsculpta.PolyMesh)>) = read_amf_parts(xmf_t_amf_doc())?
+    assert amf.1.len() == 1
+    assert amf.1[0].0 == "object_7"
+    assert amf.1[0].1.verts.len() == 3
+    assert amf.1[0].1.faces.len() == 1
+    let x3d: Vec<(str, bsculpta.PolyMesh)> = read_x3d_parts(xmf_t_x3d_doc(), false)?
+    assert x3d.len() == 1
+    assert x3d[0].0 == "g"
+    assert x3d[0].1.verts.len() == 3
+    assert x3d[0].1.faces.len() == 1
+}
+
+test "formats/xml_formats error parity: texts match Rust xml_formats.rs" {
+    let empty: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    let m1: str = try { let _b: Vec<u8> = write_scene_amf_bytes_with_unit(empty.clone(), .Meter)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m1 == "cannot export empty scene to AMF"
+    let m2: str = try { let _b: Vec<u8> = write_scene_x3d_bytes(empty, false)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m2 == "cannot export empty scene to X3D"
+    let amf_min: Vec<u8> = std.text.into_bytes("<?xml version=\"1.0\"?><amf/>").into_vec()
+    let m3: str = try { let _p: (bsculpta.Unit, Vec<(str, bsculpta.PolyMesh)>) = read_amf_parts(amf_min)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m3 == "AMF contained no valid triangle meshes"
+    let x3d_min: Vec<u8> = std.text.into_bytes("<X3D><Scene/></X3D>").into_vec()
+    let m4: str = try { let _p: Vec<(str, bsculpta.PolyMesh)> = read_x3d_parts(x3d_min, false)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m4 == "X3D contained no valid IndexedFaceSet/IndexedTriangleSet meshes"
+    let dae_min: Vec<u8> = std.text.into_bytes("<?xml version=\"1.0\"?><COLLADA/>").into_vec()
+    let m5: str = try { let _p: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = read_dae_parts(dae_min)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m5 == "DAE contained no valid geometry"
+}

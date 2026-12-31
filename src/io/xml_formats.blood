@@ -1,0 +1,1890 @@
+//! xml_formats.blood — port of sculta-core `formats/xml_formats.rs` (1515 ln):
+//! Collada (.dae) reader+writer, AMF (.amf) reader+writer, X3D 3.3 (.x3d)
+//! reader+writer. XML plumbing reuses formats_common.blood (`XmlTag`,
+//! `XmlEvent`, `scan_xml_events`, `xml_unescape`, `fc_*` helpers).
+//!
+//! Deviations from the Rust source:
+//! - D1: `usize`/`isize` -> `u64`/`i64` (std.num.parse_i64/parse_u64);
+//!   MAX_IMPORT_BYTES/FACES/VERTS consts inlined into message texts
+//!   (33554432 / 200000 / 600000, formats/mod.rs:42-44).
+//! - D2: `env!("CARGO_PKG_VERSION")` -> export_opts.PROVENANCE_VERSION "0.6.0".
+//! - D3: UTF-8 error text uses the fixed "invalid UTF-8 sequence" (Rust's
+//!   Utf8Error Display carries byte-position detail) — cad2d.blood D4 precedent.
+//! - D4: `xml_escape` control-char mapping covers ASCII C0 only (byte < 32 ->
+//!   space); Rust `char::is_control` also maps C1. Pathological inputs only.
+//! - D5: `HashMap` -> `std.Map`; `HashSet<String>` -> `Vec<str>` +
+//!   `fc_push_unique_name` (formats_common.blood:531), caller pushes result.
+//! - D6: `{:.5}` colour formatting -> `usd_fmt5` (usd.blood:106, pub).
+//! - D7: `representative_color` -> `usd_rep_color` (usd.blood:93, pub).
+//! - D8: `PositionWelder` -> `fm_weld_vertex` (formats_mod.blood:114, pub).
+//! - D9: DAE `rotate` degrees->radians inlined as `x * (PI / 180.0)`
+//!   (usd_deg2rad is priv); X3D `rotation` is already radians — no conversion,
+//!   matching xml_formats.rs:1431.
+//! - D10: `ensure_outward_winding_if_closed` Result discarded in Rust (never
+//!   errors on these inputs); blood propagates with `?` (import.blood:267).
+//! - D11: `read_*_bytes` merges via `PolyMesh.append_mesh` rebind form
+//!   (mesh.blood:3556 returns a new mesh).
+//! - D12: AMF colour channels parse f64 then `.to_f32()` (std.num.parse_f32
+//!   not proven in-repo); overflow-edge parity may differ from parse::<f32>.
+//! - D13: AMF x/y/z/v1-v3 parse-error texts fixed ("invalid float literal" /
+//!   "invalid digit found in string") — blood Malformed/Overflow carry no
+//!   Display text (import.blood:348/384 precedent).
+
+priv const XM_MAX_BYTES: u64 = 33554432
+priv const XM_MAX_FACES: u64 = 200000
+priv const XM_MAX_VERTS: u64 = 600000
+
+// ---------------------------------------------------------------------------
+// helpers (xml_formats.rs:20-42 list parsers; mod.rs:97-111 xml_escape)
+// ---------------------------------------------------------------------------
+
+/// Split on ASCII whitespace or ',' (xml_formats.rs:20-42 shared splitter).
+priv fn xm_split_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n: u64 = text.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < n {
+        let b: u8 = text.byte(i)
+        if fc_is_ws(b) || b == 44 { // ','
+            if i > start {
+                out.push(text[start..i].clone())
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        out.push(text[start..n].clone())
+    }
+    return out
+}
+
+/// xml_formats.rs:20 — parse f64 tokens, drop non-finite.
+priv fn xm_parse_f64_list(text: str) -> Vec<f64> {
+    let toks: Vec<str> = xm_split_tokens(text)
+    let out: Vec<f64> = Vec.new()
+    let ti: u64 = 0
+    while ti < toks.len() {
+        let pv: Option<f64> = try { .Some(std.num.parse_f64(toks[ti].clone())?) } catch { _ => .None }
+        if pv is .Some(v) {
+            if v.is_finite() {
+                out.push(v)
+            }
+        }
+        ti += 1
+    }
+    return out
+}
+
+/// xml_formats.rs:28 — isize list (blood i64); parse failures dropped.
+priv fn xm_parse_i64_list(text: str) -> Vec<i64> {
+    let toks: Vec<str> = xm_split_tokens(text)
+    let out: Vec<i64> = Vec.new()
+    let ti: u64 = 0
+    while ti < toks.len() {
+        let pv: Option<i64> = try { .Some(std.num.parse_i64(toks[ti].clone())?) } catch { _ => .None }
+        if pv is .Some(v) {
+            out.push(v)
+        }
+        ti += 1
+    }
+    return out
+}
+
+/// xml_formats.rs:35 — usize list (blood u64); parse failures dropped.
+priv fn xm_parse_u64_list(text: str) -> Vec<u64> {
+    let toks: Vec<str> = xm_split_tokens(text)
+    let out: Vec<u64> = Vec.new()
+    let ti: u64 = 0
+    while ti < toks.len() {
+        let pv: Option<u64> = try { .Some(std.num.parse_u64(toks[ti].clone())?) } catch { _ => .None }
+        if pv is .Some(v) {
+            out.push(v)
+        }
+        ti += 1
+    }
+    return out
+}
+
+/// mod.rs:97-111 — XML text escape (D4: ASCII C0 controls -> space).
+priv fn xm_xml_escape(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 38 { // '&'
+            out.push("&amp;")
+        } else if b == 60 { // '<'
+            out.push("&lt;")
+        } else if b == 62 { // '>'
+            out.push("&gt;")
+        } else if b == 34 { // '"'
+            out.push("&quot;")
+        } else if b == 39 { // '\''
+            out.push("&apos;")
+        } else if b < 32 {
+            out.push(" ")
+        } else {
+            out.push(s[i..i + 1].clone())
+        }
+        i += 1
+    }
+    return out
+}
+
+/// Rust `trim_start_matches('#')` — strip ALL leading '#'.
+priv fn xm_strip_hashes(s: str) -> str {
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) != 35 { // '#'
+            break
+        }
+        i += 1
+    }
+    return s[i..].clone()
+}
+
+/// Rust `eq_ignore_ascii_case`.
+priv fn xm_eq_ignore(a: str, b: str) -> bool {
+    return std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+// ===========================================================================
+// 1. Collada (.dae) — writer (xml_formats.rs:47-193)
+// ===========================================================================
+
+pub fn write_scene_dae_bytes_with_unit(
+    parts: Vec<(str, bsculpta.PolyMesh)>,
+    unit: bsculpta.Unit,
+    export_yup: bool,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let non_empty: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    let pi: u64 = 0
+    while pi < parts.len() {
+        let np: (str, bsculpta.PolyMesh) = parts[pi].clone()
+        if np.1.verts.len() > 0 && np.1.faces.len() > 0 {
+            non_empty.push((np.0.clone(), np.1.clone()))
+        }
+        pi += 1
+    }
+    if non_empty.len() == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty scene to DAE" }
+    }
+    let out: str = std.text.with_capacity(4096)
+    out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push("<COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\">\n")
+    out.push("  <asset>\n")
+    out.push("    <contributor><authoring_tool>sculta-core ")
+    out.push(PROVENANCE_VERSION)
+    out.push("</authoring_tool></contributor>\n")
+    let uname: str = bsculpta.Unit.threemf_name(unit)
+    let mpu: f64 = bsculpta.Unit.meters_per_unit(unit)
+    out.push("    <unit name=\"")
+    out.push(uname.clone())
+    out.push("\" meter=\"")
+    std.text.push_f64_shortest(mut out, mpu)
+    out.push("\"/>\n")
+    let upax: str = if export_yup { "Y_UP" } else { "Z_UP" }
+    out.push("    <up_axis>")
+    out.push(upax.clone())
+    out.push("</up_axis>\n")
+    out.push("  </asset>\n")
+    out.push("  <library_effects>\n")
+    let idx: u64 = 0
+    while idx < non_empty.len() {
+        let mesh: bsculpta.PolyMesh = non_empty[idx].1.clone()
+        let col: [f32; 4] = usd_rep_color(mesh)
+        let c0: str = usd_fmt5(col[0].to_f64())
+        let c1: str = usd_fmt5(col[1].to_f64())
+        let c2: str = usd_fmt5(col[2].to_f64())
+        let c3: str = usd_fmt5(col[3].to_f64())
+        out.push("    <effect id=\"eff_${idx}\">\n")
+        out.push("      <profile_COMMON><technique sid=\"common\"><lambert>\n")
+        out.push("        <diffuse><color>${c0} ${c1} ${c2} ${c3}</color></diffuse>\n")
+        out.push("      </lambert></technique></profile_COMMON>\n")
+        out.push("    </effect>\n")
+        idx += 1
+    }
+    out.push("  </library_effects>\n")
+    out.push("  <library_materials>\n")
+    let mi: u64 = 0
+    while mi < non_empty.len() {
+        out.push("    <material id=\"mat_${mi}\" name=\"mat_${mi}\"><instance_effect url=\"#eff_${mi}\"/></material>\n")
+        mi += 1
+    }
+    out.push("  </library_materials>\n")
+    out.push("  <library_geometries>\n")
+    let gi: u64 = 0
+    while gi < non_empty.len() {
+        let name: str = non_empty[gi].0.clone()
+        let mesh: bsculpta.PolyMesh = non_empty[gi].1.clone()
+        let tris: Vec<[u64; 3]> = Vec.new()
+        let fi: u64 = 0
+        while fi < mesh.faces.len() {
+            let tt: Vec<[u64; 3]> = bsculpta.PolyMesh.triangulate_face(mesh, fi)
+            let ti: u64 = 0
+            while ti < tt.len() {
+                tris.push(tt[ti].clone())
+                ti += 1
+            }
+            fi += 1
+        }
+        let esc: str = xm_xml_escape(name)
+        let vcount: u64 = mesh.verts.len() * 3
+        let tcount: u64 = tris.len()
+        out.push("    <geometry id=\"geo_${gi}\" name=\"${esc}\"><mesh>\n")
+        out.push("      <source id=\"pos_${gi}\"><float_array id=\"pos_arr_${gi}\" count=\"${vcount}\">\n")
+        let vi: u64 = 0
+        while vi < mesh.verts.len() {
+            if vi > 0 {
+                out.push(" ")
+            }
+            let v: bsculpta.Vec3 = mesh.verts[vi]
+            let p: bsculpta.Vec3 = if export_yup { bsculpta.Vec3.new(v.x, v.z, 0.0 - v.y) } else { v }
+            out.push(fmt_coord(p.x))
+            out.push(" ")
+            out.push(fmt_coord(p.y))
+            out.push(" ")
+            out.push(fmt_coord(p.z))
+            vi += 1
+        }
+        out.push("</float_array>\n")
+        let nv: u64 = mesh.verts.len()
+        out.push("        <technique_common><accessor source=\"#pos_arr_${gi}\" count=\"${nv}\" stride=\"3\"><param name=\"X\" type=\"float\"/><param name=\"Y\" type=\"float\"/><param name=\"Z\" type=\"float\"/></accessor></technique_common></source>\n")
+        out.push("      <vertices id=\"verts_${gi}\"><input semantic=\"POSITION\" source=\"#pos_${gi}\"/></vertices>\n")
+        out.push("      <triangles material=\"mat_${gi}\" count=\"${tcount}\"><input semantic=\"VERTEX\" source=\"#verts_${gi}\" offset=\"0\"/><p>\n")
+        let ti: u64 = 0
+        while ti < tris.len() {
+            if ti > 0 {
+                out.push(" ")
+            }
+            let t: [u64; 3] = tris[ti]
+            let a: u64 = t[0]
+            let b: u64 = t[1]
+            let c: u64 = t[2]
+            out.push("${a} ${b} ${c}")
+            ti += 1
+        }
+        out.push("</p></triangles>\n")
+        out.push("    </mesh></geometry>\n")
+        gi += 1
+    }
+    out.push("  </library_geometries>\n")
+    out.push("  <library_visual_scenes>\n")
+    out.push("    <visual_scene id=\"Scene\" name=\"Scene\">\n")
+    let ni: u64 = 0
+    while ni < non_empty.len() {
+        let esc: str = xm_xml_escape(non_empty[ni].0.clone())
+        out.push("      <node id=\"node_${ni}\" name=\"${esc}\"><instance_geometry url=\"#geo_${ni}\"><bind_material><technique_common><instance_material symbol=\"mat_${ni}\" target=\"#mat_${ni}\"/></technique_common></bind_material></instance_geometry></node>\n")
+        ni += 1
+    }
+    out.push("    </visual_scene>\n")
+    out.push("  </library_visual_scenes>\n")
+    out.push("  <scene><instance_visual_scene url=\"#Scene\"/></scene>\n")
+    out.push("</COLLADA>\n")
+    return std.text.into_bytes(out).into_vec()
+}
+
+pub fn write_dae_bytes_with_unit(
+    move mesh: bsculpta.PolyMesh,
+    unit: bsculpta.Unit,
+    export_yup: bool,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    return write_scene_dae_bytes_with_unit([("mesh", mesh)].to_vec(), unit, export_yup)?
+}
+
+// ===========================================================================
+// 2. Collada (.dae) — reader (xml_formats.rs:196-759)
+// ===========================================================================
+
+priv struct DaeGeom {
+    name: str,
+    positions: Vec<bsculpta.Vec3>,
+    faces: Vec<Vec<u64>>,
+    material_symbol: Option<str>,
+}
+
+priv struct DaeInst {
+    name: str,
+    gid: str,
+    xf: [[f64; 4]; 4],
+    bound_mat: Option<str>,
+}
+
+/// Rust `str::trim` (ASCII whitespace both ends).
+priv fn xm_trim(s: str) -> str {
+    let n: u64 = s.len()
+    let a: u64 = 0
+    let b: u64 = n
+    while a < b {
+        if fc_is_ws(s.byte(a)) {
+            a += 1
+        } else {
+            break
+        }
+    }
+    while b > a {
+        if fc_is_ws(s.byte(b - 1)) {
+            b -= 1
+        } else {
+            break
+        }
+    }
+    return s[a..b].clone()
+}
+
+/// Rust `to_ascii_uppercase` (byte level; up_axis normalization).
+priv fn xm_upper(s: str) -> str {
+    let sb: [u8] = s
+    let out: str = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    while i < sb.len() {
+        let b: u8 = sb[i]
+        let ub: u8 = if b >= 97 && b <= 122 { b - 32 } else { b }
+        std.text.push_byte(mut out, ub)
+        i += 1
+    }
+    return out
+}
+
+/// DAE material-color resolution (xml_formats.rs:690-695).
+priv fn xm_dae_resolve_color(
+    material_to_effect: std.Map<str, str>,
+    effect_colors: std.Map<str, [f32; 4]>,
+    mat_key: Option<str>,
+) -> Option<[f32; 4]> {
+    if mat_key is .None {
+        return .None
+    }
+    if mat_key is .Some(mk) {
+        let eid: Option<str> = std.Map.get_cloned(material_to_effect, mk.clone())
+        if eid is .Some(e) {
+            let c2: Option<[f32; 4]> = std.Map.get_cloned(effect_colors, e)
+            if c2 is .Some(c) {
+                return .Some(c)
+            }
+        }
+        let c3: Option<[f32; 4]> = std.Map.get_cloned(effect_colors, mk.clone())
+        if c3 is .Some(c) {
+            return .Some(c)
+        }
+    }
+    return .None
+}
+
+/// xml_formats.rs:205 — import a .dae file.
+pub fn read_dae_parts(
+    bytes: Vec<u8>,
+) -> (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) fails { bsculpta.MeshErr } {
+    if bytes.len() > XM_MAX_BYTES {
+        fail bsculpta.MeshErr { msg: "DAE exceeds max size (${XM_MAX_BYTES} bytes)" }
+    }
+    let xml: str = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { .. } => fail bsculpta.MeshErr { msg: "DAE invalid UTF-8: invalid UTF-8 sequence" }
+    }
+    let events: Vec<XmlEvent> = scan_xml_events(xml)?
+
+    let unit: bsculpta.Unit = bsculpta.Unit.Meter
+    let up_axis: str = "Y_UP"
+    let effect_colors: std.Map<str, [f32; 4]> = std.Map.new()
+    let material_to_effect: std.Map<str, str> = std.Map.new()
+    let cur_effect_id: Option<str> = .None
+    let in_diffuse: bool = false
+    let cur_material_id: Option<str> = .None
+
+    let geometries: std.Map<str, DaeGeom> = std.Map.new()
+    let geom_order: Vec<str> = Vec.new()
+    let cur_geom_id: Option<str> = .None
+    let cur_geom_name: str = ""
+    let cur_geom_mat: Option<str> = .None
+    let sources: std.Map<str, Vec<f64>> = std.Map.new()
+    let first_source: Option<str> = .None
+    let cur_source_id: Option<str> = .None
+    let in_float_array: bool = false
+    let vertices_to_source: std.Map<str, str> = std.Map.new()
+    let cur_vertices_id: Option<str> = .None
+
+    let in_prim: Option<str> = .None
+    let prim_vertex_offset: u64 = 0
+    let prim_max_offset: u64 = 0
+    let prim_vcounts: Vec<u64> = Vec.new()
+    let prim_p_chunks: Vec<Vec<u64>> = Vec.new()
+    let cur_faces: Vec<Vec<u64>> = Vec.new()
+    let cur_pos_source: Option<str> = .None
+
+    let in_visual_scene: bool = false
+    let node_stack: Vec<(str, [[f64; 4]; 4])> = Vec.new()
+    let instances: Vec<DaeInst> = Vec.new()
+
+    let text_tag: Option<str> = .None
+    let text_buf: str = ""
+    let total_faces: u64 = 0
+
+    let ei: u64 = 0
+    while ei < events.len() {
+        let ev: XmlEvent = events[ei].clone()
+        ei += 1
+        match ev {
+            .Text { text } => {
+                if text_tag is .Some(tt) {
+                    if text_buf.len() > 0 {
+                        text_buf = std.text.concat(text_buf, " ")
+                    }
+                    text_buf = std.text.concat(text_buf, text)
+                }
+            }
+            .Tag { tag } => {
+                let local: str = XmlTag.local_name(tag)
+                if tag.is_end {
+                    let captured: Option<str> = .None
+                    if text_tag is .Some(tt) {
+                        if tt == local {
+                            text_tag = .None
+                            captured = .Some(text_buf)
+                            text_buf = ""
+                        }
+                    }
+                    if local == "up_axis" {
+                        if captured is .Some(s) {
+                            up_axis = xm_upper(xm_trim(s))
+                        }
+                    } else if local == "color" {
+                        if in_diffuse {
+                            if cur_effect_id is .Some(eid) {
+                                if captured is .Some(txt) {
+                                    let vals: Vec<f64> = xm_parse_f64_list(txt)
+                                    if vals.len() >= 3 {
+                                        let a: f64 = 1.0
+                                        if vals.len() >= 4 {
+                                            a = vals[3]
+                                        }
+                                        let col: [f32; 4] = [
+                                            vals[0].to_f32().clamp(0.0, 1.0),
+                                            vals[1].to_f32().clamp(0.0, 1.0),
+                                            vals[2].to_f32().clamp(0.0, 1.0),
+                                            a.to_f32().clamp(0.0, 1.0),
+                                        ]
+                                        std.Map.insert(mut effect_colors, eid.clone(), col)
+                                    }
+                                }
+                            }
+                        }
+                    } else if local == "diffuse" {
+                        in_diffuse = false
+                    } else if local == "effect" {
+                        cur_effect_id = .None
+                        in_diffuse = false
+                    } else if local == "material" {
+                        cur_material_id = .None
+                    } else if local == "float_array" {
+                        if in_float_array {
+                            in_float_array = false
+                            if cur_source_id is .Some(sid) {
+                                if captured is .Some(txt) {
+                                    let vals: Vec<f64> = xm_parse_f64_list(txt)
+                                    if vals.len() / 3 > XM_MAX_VERTS {
+                                        fail bsculpta.MeshErr { msg: "DAE exceeds max vertex budget (${XM_MAX_VERTS})" }
+                                    }
+                                    if sources.len() == 0 {
+                                        first_source = .Some(sid.clone())
+                                    }
+                                    std.Map.insert(mut sources, sid.clone(), vals)
+                                }
+                            }
+                        }
+                    } else if local == "source" {
+                        cur_source_id = .None
+                    } else if local == "vertices" {
+                        cur_vertices_id = .None
+                    } else if local == "vcount" {
+                        if captured is .Some(txt) {
+                            prim_vcounts = xm_parse_u64_list(txt)
+                        }
+                    } else if local == "p" {
+                        if captured is .Some(txt) {
+                            prim_p_chunks.push(xm_parse_u64_list(txt))
+                        }
+                    } else if local == "triangles" || local == "polylist" || local == "polygons" {
+                        if in_prim is .Some(k0) {
+                            let kind: str = k0.clone()
+                            in_prim = .None
+                            let stride: u64 = prim_max_offset + 1
+                            let pci: u64 = 0
+                            while pci < prim_p_chunks.len() {
+                                let p_vals: Vec<u64> = prim_p_chunks[pci]
+                                pci += 1
+                                if kind == "triangles" {
+                                    let tri_stride: u64 = stride * 3
+                                    let ci: u64 = 0
+                                    while ci + tri_stride <= p_vals.len() {
+                                        if total_faces >= XM_MAX_FACES {
+                                            fail bsculpta.MeshErr { msg: "DAE exceeds max face budget (${XM_MAX_FACES})" }
+                                        }
+                                        let v0: u64 = p_vals[ci + prim_vertex_offset]
+                                        let v1: u64 = p_vals[ci + stride + prim_vertex_offset]
+                                        let v2: u64 = p_vals[ci + 2 * stride + prim_vertex_offset]
+                                        cur_faces.push([v0, v1, v2].to_vec())
+                                        total_faces += 1
+                                        ci += tri_stride
+                                    }
+                                } else if kind == "polylist" {
+                                    let cursor: u64 = 0
+                                    let vci: u64 = 0
+                                    while vci < prim_vcounts.len() {
+                                        let vc: u64 = prim_vcounts[vci]
+                                        // Rust saturating_mul(stride); stride >= 1 always.
+                                        let need: u64 = if vc > 4611686018427387904 / stride {
+                                            4611686018427387904
+                                        } else {
+                                            vc * stride
+                                        }
+                                        if cursor + need > p_vals.len() {
+                                            break
+                                        }
+                                        if vc >= 3 {
+                                            if total_faces >= XM_MAX_FACES {
+                                                fail bsculpta.MeshErr { msg: "DAE exceeds max face budget (${XM_MAX_FACES})" }
+                                            }
+                                            let ring: Vec<u64> = Vec.new()
+                                            let k: u64 = 0
+                                            while k < vc {
+                                                ring.push(p_vals[cursor + k * stride + prim_vertex_offset])
+                                                k += 1
+                                            }
+                                            cur_faces.push(ring)
+                                            total_faces += 1
+                                        }
+                                        cursor += need
+                                        vci += 1
+                                    }
+                                } else {
+                                    let vc: u64 = p_vals.len() / stride
+                                    if vc >= 3 {
+                                        if total_faces >= XM_MAX_FACES {
+                                            fail bsculpta.MeshErr { msg: "DAE exceeds max face budget (${XM_MAX_FACES})" }
+                                        }
+                                        let ring: Vec<u64> = Vec.new()
+                                        let k: u64 = 0
+                                        while k < vc {
+                                            ring.push(p_vals[k * stride + prim_vertex_offset])
+                                            k += 1
+                                        }
+                                        cur_faces.push(ring)
+                                        total_faces += 1
+                                    }
+                                }
+                            }
+                            prim_p_chunks = Vec.new()
+                            prim_vcounts = Vec.new()
+                        }
+                    } else if local == "geometry" {
+                        if cur_geom_id is .Some(g0) {
+                            let gid: str = g0.clone()
+                            cur_geom_id = .None
+                            let floats: Option<Vec<f64>> = .None
+                            if cur_pos_source is .Some(s) {
+                                let g: Option<Vec<f64>> = std.Map.get_cloned(sources, s.clone())
+                                if g is .Some(v) {
+                                    floats = .Some(v)
+                                }
+                            }
+                            if floats is .None {
+                                if first_source is .Some(fs) {
+                                    let g: Option<Vec<f64>> = std.Map.get_cloned(sources, fs.clone())
+                                    if g is .Some(v) {
+                                        floats = .Some(v)
+                                    }
+                                }
+                            }
+                            if floats is .Some(fl) {
+                                let positions: Vec<bsculpta.Vec3> = Vec.new()
+                                let pi: u64 = 0
+                                while pi + 3 <= fl.len() {
+                                    positions.push(bsculpta.Vec3.new(fl[pi], fl[pi + 1], fl[pi + 2]))
+                                    pi += 3
+                                }
+                                if positions.len() > 0 && cur_faces.len() > 0 {
+                                    let geom: DaeGeom = DaeGeom {
+                                        name: cur_geom_name,
+                                        positions: positions,
+                                        faces: cur_faces,
+                                        material_symbol: cur_geom_mat,
+                                    }
+                                    std.Map.insert(mut geometries, gid.clone(), geom)
+                                    geom_order.push(gid.clone())
+                                    cur_geom_name = ""
+                                    cur_faces = Vec.new()
+                                    cur_geom_mat = .None
+                                }
+                            }
+                        }
+                        sources = std.Map.new()
+                        vertices_to_source = std.Map.new()
+                        cur_pos_source = .None
+                        cur_faces = Vec.new()
+                    } else if local == "matrix" {
+                        if node_stack.len() > 0 {
+                            if captured is .Some(txt) {
+                                let li: u64 = node_stack.len() - 1
+                                let last: (str, [[f64; 4]; 4]) = node_stack[li].clone()
+                                let vals: Vec<f64> = xm_parse_f64_list(txt)
+                                if vals.len() == 16 {
+                                    let mat: [[f64; 4]; 4] = [
+                                        [vals[0], vals[1], vals[2], vals[3]],
+                                        [vals[4], vals[5], vals[6], vals[7]],
+                                        [vals[8], vals[9], vals[10], vals[11]],
+                                        [vals[12], vals[13], vals[14], vals[15]],
+                                    ]
+                                    node_stack[li] = (last.0, fc_mat4_mul(last.1, mat))
+                                }
+                            }
+                        }
+                    } else if local == "translate" {
+                        if node_stack.len() > 0 {
+                            if captured is .Some(txt) {
+                                let li: u64 = node_stack.len() - 1
+                                let last: (str, [[f64; 4]; 4]) = node_stack[li].clone()
+                                let vals: Vec<f64> = xm_parse_f64_list(txt)
+                                if vals.len() >= 3 {
+                                    let tr: [[f64; 4]; 4] = [
+                                        [1.0, 0.0, 0.0, vals[0]],
+                                        [0.0, 1.0, 0.0, vals[1]],
+                                        [0.0, 0.0, 1.0, vals[2]],
+                                        [0.0, 0.0, 0.0, 1.0],
+                                    ]
+                                    node_stack[li] = (last.0, fc_mat4_mul(last.1, tr))
+                                }
+                            }
+                        }
+                    } else if local == "scale" {
+                        if node_stack.len() > 0 {
+                            if captured is .Some(txt) {
+                                let li: u64 = node_stack.len() - 1
+                                let last: (str, [[f64; 4]; 4]) = node_stack[li].clone()
+                                let vals: Vec<f64> = xm_parse_f64_list(txt)
+                                if vals.len() >= 3 {
+                                    let sc: [[f64; 4]; 4] = [
+                                        [vals[0], 0.0, 0.0, 0.0],
+                                        [0.0, vals[1], 0.0, 0.0],
+                                        [0.0, 0.0, vals[2], 0.0],
+                                        [0.0, 0.0, 0.0, 1.0],
+                                    ]
+                                    node_stack[li] = (last.0, fc_mat4_mul(last.1, sc))
+                                }
+                            }
+                        }
+                    } else if local == "rotate" {
+                        if node_stack.len() > 0 {
+                            if captured is .Some(txt) {
+                                let li: u64 = node_stack.len() - 1
+                                let last: (str, [[f64; 4]; 4]) = node_stack[li].clone()
+                                let vals: Vec<f64> = xm_parse_f64_list(txt)
+                                if vals.len() >= 4 {
+                                    let rot: [[f64; 4]; 4] = fc_mat4_from_axis_angle(
+                                        bsculpta.Vec3.new(vals[0], vals[1], vals[2]),
+                                        vals[3] * (std.f64.PI / 180.0),
+                                    )
+                                    node_stack[li] = (last.0, fc_mat4_mul(last.1, rot))
+                                }
+                            }
+                        }
+                    } else if local == "node" {
+                        if in_visual_scene {
+                            let _np: (str, [[f64; 4]; 4]) = node_stack.pop() ?? ("", fc_mat4_identity())
+                        }
+                    } else if local == "visual_scene" {
+                        in_visual_scene = false
+                    }
+                } else {
+                    if local == "unit" {
+                        let mv: Option<str> = XmlTag.attr(tag, "meter")
+                        if mv is .Some(mstr) {
+                            let m: f64 = try { std.num.parse_f64(mstr)? } catch { _ => 0.0 }
+                            if m.is_finite() && m > 0.0 {
+                                unit = fc_unit_from_meters(m)
+                            }
+                        }
+                    } else if local == "up_axis" {
+                        if !tag.is_self_closing {
+                            text_tag = .Some("up_axis")
+                            text_buf = ""
+                        }
+                    } else if local == "effect" {
+                        if !tag.is_self_closing {
+                            cur_effect_id = XmlTag.attr(tag, "id")
+                        }
+                    } else if local == "diffuse" {
+                        if cur_effect_id is .Some(_) {
+                            if !tag.is_self_closing {
+                                in_diffuse = true
+                            }
+                        }
+                    } else if local == "color" {
+                        if in_diffuse {
+                            if !tag.is_self_closing {
+                                text_tag = .Some("color")
+                                text_buf = ""
+                            }
+                        }
+                    } else if local == "material" {
+                        if !tag.is_self_closing {
+                            cur_material_id = XmlTag.attr(tag, "id")
+                        }
+                    } else if local == "instance_effect" {
+                        if cur_material_id is .Some(mid) {
+                            let uv: Option<str> = XmlTag.attr(tag, "url")
+                            if uv is .Some(url) {
+                                std.Map.insert(mut material_to_effect, mid.clone(), xm_strip_hashes(url))
+                            }
+                        }
+                    } else if local == "geometry" {
+                        cur_geom_id = XmlTag.attr(tag, "id")
+                        let an: Option<str> = XmlTag.attr(tag, "name")
+                        let gname: str = "mesh"
+                        if an is .Some(v) {
+                            gname = v.clone()
+                        } else {
+                            let aid: Option<str> = XmlTag.attr(tag, "id")
+                            if aid is .Some(v2) {
+                                gname = v2.clone()
+                            }
+                        }
+                        cur_geom_name = gname
+                        cur_geom_mat = .None
+                        sources = std.Map.new()
+                        vertices_to_source = std.Map.new()
+                        cur_faces = Vec.new()
+                        cur_pos_source = .None
+                    } else if local == "source" {
+                        cur_source_id = XmlTag.attr(tag, "id")
+                    } else if local == "float_array" {
+                        if !tag.is_self_closing {
+                            in_float_array = true
+                            text_tag = .Some("float_array")
+                            text_buf = ""
+                        }
+                    } else if local == "vertices" {
+                        cur_vertices_id = XmlTag.attr(tag, "id")
+                    } else if local == "input" {
+                        let sem_o: Option<str> = XmlTag.attr(tag, "semantic")
+                        let sem: str = if sem_o is .Some(v) { v.clone() } else { "" }
+                        let src_raw: Option<str> = XmlTag.attr(tag, "source")
+                        let src: str = if src_raw is .Some(v) { xm_strip_hashes(v.clone()) } else { "" }
+                        if cur_vertices_id is .Some(vid) {
+                            if xm_eq_ignore(sem, "POSITION") {
+                                std.Map.insert(mut vertices_to_source, vid.clone(), src)
+                            }
+                        } else if in_prim is .Some(_) {
+                            let off_raw: Option<str> = XmlTag.attr(tag, "offset")
+                            let off: u64 = 0
+                            if off_raw is .Some(os) {
+                                off = try { std.num.parse_u64(os)? } catch { _ => 0 }
+                            }
+                            if off > prim_max_offset {
+                                prim_max_offset = off
+                            }
+                            if xm_eq_ignore(sem, "VERTEX") {
+                                prim_vertex_offset = off
+                                let ps: Option<str> = std.Map.get_cloned(vertices_to_source, src.clone())
+                                if ps is .Some(psv) {
+                                    cur_pos_source = .Some(psv)
+                                }
+                            } else if xm_eq_ignore(sem, "POSITION") {
+                                prim_vertex_offset = off
+                                cur_pos_source = .Some(src)
+                            }
+                        }
+                    } else if local == "triangles" || local == "polylist" || local == "polygons" {
+                        if !tag.is_self_closing {
+                            in_prim = .Some(local.clone())
+                            if cur_geom_mat is .None {
+                                cur_geom_mat = XmlTag.attr(tag, "material")
+                            }
+                            prim_vertex_offset = 0
+                            prim_max_offset = 0
+                            prim_vcounts = Vec.new()
+                            prim_p_chunks = Vec.new()
+                        }
+                    } else if local == "vcount" {
+                        if !tag.is_self_closing {
+                            text_tag = .Some("vcount")
+                            text_buf = ""
+                        }
+                    } else if local == "p" {
+                        if !tag.is_self_closing {
+                            text_tag = .Some("p")
+                            text_buf = ""
+                        }
+                    } else if local == "visual_scene" {
+                        in_visual_scene = true
+                    } else if local == "node" {
+                        if in_visual_scene {
+                            if !tag.is_self_closing {
+                                let pxf: [[f64; 4]; 4] = fc_mat4_identity()
+                                if node_stack.len() > 0 {
+                                    let last: (str, [[f64; 4]; 4]) = node_stack[node_stack.len() - 1]
+                                    pxf = last.1
+                                }
+                                let an: Option<str> = XmlTag.attr(tag, "name")
+                                let nname: str = "node"
+                                if an is .Some(v) {
+                                    nname = v.clone()
+                                } else {
+                                    let aid: Option<str> = XmlTag.attr(tag, "id")
+                                    if aid is .Some(v2) {
+                                        nname = v2.clone()
+                                    }
+                                }
+                                node_stack.push((nname, pxf))
+                            }
+                        }
+                    } else if local == "matrix" || local == "translate" || local == "scale" || local == "rotate" {
+                        if in_visual_scene {
+                            if !tag.is_self_closing {
+                                text_tag = .Some(local.clone())
+                                text_buf = ""
+                            }
+                        }
+                    } else if local == "instance_geometry" {
+                        if in_visual_scene {
+                            let uv: Option<str> = XmlTag.attr(tag, "url")
+                            if uv is .Some(url) {
+                                let gid: str = xm_strip_hashes(url)
+                                let nname: str = "mesh"
+                                let xf: [[f64; 4]; 4] = fc_mat4_identity()
+                                if node_stack.len() > 0 {
+                                    let last: (str, [[f64; 4]; 4]) = node_stack[node_stack.len() - 1]
+                                    nname = last.0.clone()
+                                    xf = last.1
+                                }
+                                instances.push(DaeInst { name: nname, gid: gid, xf: xf, bound_mat: .None })
+                            }
+                        }
+                    } else if local == "instance_material" {
+                        if in_visual_scene {
+                            if instances.len() > 0 {
+                                let tv: Option<str> = XmlTag.attr(tag, "target")
+                                if tv is .Some(target) {
+                                    let li: u64 = instances.len() - 1
+                                    let last: DaeInst = instances[li].clone()
+                                    if last.bound_mat is .None {
+                                        instances[li] = DaeInst {
+                                            name: last.name,
+                                            gid: last.gid,
+                                            xf: last.xf,
+                                            bound_mat: .Some(xm_strip_hashes(target)),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let is_yup: bool = up_axis == "Y_UP"
+    let is_xup: bool = up_axis == "X_UP"
+    let used: Vec<str> = Vec.new()
+    let parts: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+
+    let emit_list: Vec<DaeInst> = Vec.new()
+    if instances.len() > 0 {
+        emit_list = instances
+    } else {
+        let oi: u64 = 0
+        while oi < geom_order.len() {
+            let gid: str = geom_order[oi].clone()
+            oi += 1
+            let g: Option<DaeGeom> = std.Map.get_cloned(geometries, gid.clone())
+            if g is .Some(gg) {
+                emit_list.push(DaeInst { name: gg.name, gid: gid, xf: fc_mat4_identity(), bound_mat: gg.material_symbol })
+            }
+        }
+    }
+
+    let li: u64 = 0
+    while li < emit_list.len() {
+        let inst: DaeInst = emit_list[li]
+        li += 1
+        let geo_opt: Option<DaeGeom> = std.Map.get_cloned(geometries, inst.gid.clone())
+        if geo_opt is .Some(geo) {
+            let flip: bool = fc_mat4_det3(inst.xf) < 0.0
+            let mesh: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+            let mk2: Option<str> = inst.bound_mat
+            let final_mk: Option<str> = if mk2 is .Some(_) { mk2 } else { geo.material_symbol }
+            if final_mk is .Some(mk) {
+                let rgba: Option<[f32; 4]> = xm_dae_resolve_color(material_to_effect, effect_colors, final_mk)
+                if rgba is .Some(color) {
+                    let mat: bsculpta.Material = bsculpta.Material.default()
+                    mat.name = mk.clone()
+                    mat.color = color
+                    mesh.materials.push(mat)
+                }
+            }
+            let welder: std.Map<str, u64> = std.Map.new()
+            let imported_tag: Vec<bsculpta.Tag> = [bsculpta.Tag.from("imported")]
+            let fi: u64 = 0
+            while fi < geo.faces.len() {
+                let f: Vec<u64> = geo.faces[fi]
+                fi += 1
+                let ring: Vec<u64> = Vec.new()
+                let vi_i: u64 = 0
+                while vi_i < f.len() {
+                    let raw_vi: u64 = f[vi_i]
+                    vi_i += 1
+                    if raw_vi >= geo.positions.len() {
+                        fail bsculpta.MeshErr { msg: "DAE face vertex index out of bounds" }
+                    }
+                    let wp: bsculpta.Vec3 = fc_mat4_apply(inst.xf, geo.positions[raw_vi])
+                    let zp: bsculpta.Vec3 = if is_yup {
+                        bsculpta.Vec3.new(wp.x, 0.0 - wp.z, wp.y)
+                    } else if is_xup {
+                        bsculpta.Vec3.new(0.0 - wp.z, wp.y, wp.x)
+                    } else {
+                        wp
+                    }
+                    let wf: (u64, bsculpta.PolyMesh, std.Map<str, u64>) = fm_weld_vertex(mesh, welder, zp)
+                    let vi: u64 = wf.0
+                    mesh = wf.1
+                    welder = wf.2
+                    let rl: u64 = ring.len()
+                    if rl == 0 || ring[rl - 1] != vi {
+                        ring.push(vi)
+                    }
+                }
+                let rl2: u64 = ring.len()
+                if rl2 >= 3 && ring[0] == ring[rl2 - 1] {
+                    let _rp: u64 = ring.pop() ?? 0
+                }
+                if flip {
+                    ring.reverse()
+                }
+                if ring.len() >= 3 {
+                    let (fid, mesh2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_face_with_tags(mesh, ring.clone(), 0, .None, imported_tag.clone())
+                    mesh = mesh2
+                }
+            }
+            if mesh.faces.len() > 0 {
+                mesh = ensure_outward_winding_if_closed(mesh)?
+                let unique: str = fc_push_unique_name(inst.name.clone(), used)
+                used.push(unique.clone())
+                parts.push((unique, mesh))
+            }
+        }
+    }
+
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "DAE contained no valid geometry" }
+    }
+    return (unit, is_yup, parts)
+}
+
+/// xml_formats.rs:749 — import a .dae file merged into a single PolyMesh.
+pub fn read_dae_bytes(bytes: Vec<u8>) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    let trip: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = read_dae_parts(bytes)?
+    let parts: Vec<(str, bsculpta.PolyMesh)> = trip.2
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "DAE contained no valid geometry" }
+    }
+    let merged: bsculpta.PolyMesh = parts[0].1.clone()
+    let i: u64 = 1
+    while i < parts.len() {
+        merged = bsculpta.PolyMesh.append_mesh(mut merged, parts[i].1.clone())
+        i += 1
+    }
+    return merged
+}
+
+// ===========================================================================
+// 3. AMF — xml_formats.rs:765-1173 (writer 766-831, parse_amf_unit 833-843,
+//    read_amf_parts 846-1160, read_amf_bytes 1163-1173)
+//    D12: colour channels parse f64 then .to_f32() (std.num.parse_f32 not
+//    proven in-repo); overflow-edge parity may differ from Rust's parse::<f32>.
+//    D13: x/y/z/v1-v3 parse-error texts fixed ("invalid float literal" /
+//    "invalid digit found in string") — blood Malformed/Overflow carry no
+//    Display text (import.blood:348/384 precedent).
+// ===========================================================================
+
+pub fn write_scene_amf_bytes_with_unit(
+    parts: Vec<(str, bsculpta.PolyMesh)>,
+    unit: bsculpta.Unit,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let non_empty: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    let pi: u64 = 0
+    while pi < parts.len() {
+        if parts[pi].1.verts.len() > 0 && parts[pi].1.faces.len() > 0 {
+            non_empty.push(parts[pi].clone())
+        }
+        pi += 1
+    }
+    if non_empty.len() == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty scene to AMF" }
+    }
+    let out: str = std.text.with_capacity(4096)
+    out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    let uname: str = bsculpta.Unit.threemf_name(unit)
+    out.push("<amf unit=\"${uname}\" version=\"1.1\">\n")
+    out.push("  <metadata type=\"producer\">sculta-core ")
+    out.push(PROVENANCE_VERSION)
+    out.push("</metadata>\n")
+    let oi: u64 = 0
+    while oi < non_empty.len() {
+        let mesh: bsculpta.PolyMesh = non_empty[oi].1.clone()
+        let oid: u64 = oi + 1
+        let col: [f32; 4] = usd_rep_color(mesh)
+        out.push("  <object id=\"${oid}\">\n")
+        let esc: str = xm_xml_escape(non_empty[oi].0.clone())
+        out.push("    <metadata type=\"name\">${esc}</metadata>\n")
+        out.push("    <mesh>\n")
+        out.push("      <vertices>\n")
+        let vi: u64 = 0
+        while vi < mesh.verts.len() {
+            let v: bsculpta.Vec3 = mesh.verts[vi]
+            let vx: str = fmt_coord(v.x)
+            let vy: str = fmt_coord(v.y)
+            let vz: str = fmt_coord(v.z)
+            out.push("        <vertex><coordinates><x>${vx}</x><y>${vy}</y><z>${vz}</z></coordinates></vertex>\n")
+            vi += 1
+        }
+        out.push("      </vertices>\n")
+        out.push("      <volume>\n")
+        let r0: str = usd_fmt5(col[0].to_f64())
+        let g0: str = usd_fmt5(col[1].to_f64())
+        let b0: str = usd_fmt5(col[2].to_f64())
+        let a0: str = usd_fmt5(col[3].to_f64())
+        out.push("        <color><r>${r0}</r><g>${g0}</g><b>${b0}</b><a>${a0}</a></color>\n")
+        let fi: u64 = 0
+        while fi < mesh.faces.len() {
+            let tris: Vec<[u64; 3]> = mesh.triangulate_face(fi)
+            let ti: u64 = 0
+            while ti < tris.len() {
+                let t: [u64; 3] = tris[ti]
+                let t0: u64 = t[0]
+                let t1: u64 = t[1]
+                let t2: u64 = t[2]
+                out.push("        <triangle><v1>${t0}</v1><v2>${t1}</v2><v3>${t2}</v3></triangle>\n")
+                ti += 1
+            }
+            fi += 1
+        }
+        out.push("      </volume>\n")
+        out.push("    </mesh>\n")
+        out.push("  </object>\n")
+        oi += 1
+    }
+    out.push("</amf>\n")
+    return std.text.into_bytes(out).into_vec()
+}
+
+pub fn write_amf_bytes_with_unit(move mesh: bsculpta.PolyMesh, unit: bsculpta.Unit) -> Vec<u8> fails { bsculpta.MeshErr } {
+    return write_scene_amf_bytes_with_unit([("mesh", mesh)].to_vec(), unit)?
+}
+
+// xml_formats.rs:833-843
+priv fn parse_amf_unit(s: str) -> bsculpta.Unit {
+    let low: str = std.text.ascii_lower_str(s.trim())
+    if low == "micron" || low == "micrometer" || low == "um" {
+        return .Micrometer
+    }
+    if low == "millimeter" || low == "mm" {
+        return .Millimeter
+    }
+    if low == "centimeter" || low == "cm" {
+        return .Centimeter
+    }
+    if low == "meter" || low == "m" {
+        return .Meter
+    }
+    if low == "inch" || low == "in" {
+        return .Inch
+    }
+    if low == "foot" || low == "ft" {
+        return .Foot
+    }
+    return .Millimeter
+}
+
+pub fn read_amf_parts(bytes: Vec<u8>) -> (bsculpta.Unit, Vec<(str, bsculpta.PolyMesh)>) fails { bsculpta.MeshErr } {
+    if bytes.len() > XM_MAX_BYTES {
+        fail bsculpta.MeshErr { msg: "AMF exceeds max size (33554432 bytes)" }
+    }
+    let is_zip: bool = false
+    if bytes.len() >= 4 {
+        if bytes[0] == 80 && bytes[1] == 75 && bytes[2] == 3 && bytes[3] == 4 {
+            is_zip = true
+        }
+    }
+    let xml: str = ""
+    if is_zip {
+        let entries: Vec<(str, Vec<u8>)> = read_zip_entries(bytes, XM_MAX_BYTES * 2)?
+        let data: Option<Vec<u8>> = .None
+        let ei0: u64 = 0
+        while ei0 < entries.len() {
+            let low: str = std.text.ascii_lower_str(entries[ei0].0.clone())
+            if low.ends_with(".amf") || low.ends_with(".xml") {
+                data = .Some(entries[ei0].1.clone())
+                break
+            }
+            ei0 += 1
+        }
+        if data is .None {
+            fail bsculpta.MeshErr { msg: "compressed AMF archive contains no XML payload" }
+        }
+        if data is .Some(d) {
+            xml = try { std.text.from_utf8(d.clone())? } catch { std.Malformed { .. } => fail bsculpta.MeshErr { msg: "AMF invalid UTF-8: invalid UTF-8 sequence" } }
+        }
+    } else {
+        xml = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail bsculpta.MeshErr { msg: "AMF invalid UTF-8: invalid UTF-8 sequence" } }
+    }
+    let events: Vec<XmlEvent> = scan_xml_events(xml)?
+
+    let unit: bsculpta.Unit = .Millimeter
+    let parts: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    let used: Vec<str> = Vec.new()
+
+    let in_object: bool = false
+    let obj_name: str = ""
+    let raw_verts: Vec<bsculpta.Vec3> = Vec.new()
+    let raw_tris: Vec<[u64; 3]> = Vec.new()
+    let vol_color: Option<[f32; 4]> = .None
+    let vol_mat_id: Option<str> = .None
+    let amf_materials: std.Map<str, [f32; 4]> = std.Map.new()
+    let cur_amf_mat_id: Option<str> = .None
+
+    let cur_xyz: [f64; 3] = [0.0, 0.0, 0.0]
+    let cur_tri: [u64; 3] = [0, 0, 0]
+    let cur_rgba: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    let in_color: bool = false
+    let in_meta_name: bool = false
+    let text_tag: Option<str> = .None
+    let text_buf: str = ""
+    let total_faces: u64 = 0
+
+    let ei: u64 = 0
+    while ei < events.len() {
+        let ev: XmlEvent = events[ei].clone()
+        ei += 1
+        match ev {
+            .Text { text } => {
+                if text_tag is .Some(tt) {
+                    text_buf = std.text.concat(text_buf, text)
+                }
+            }
+            .Tag { tag } => {
+                let local: str = XmlTag.local_name(tag)
+                if tag.is_end {
+                    let captured: Option<str> = .None
+                    if text_tag is .Some(tt) {
+                        if tt == local {
+                            text_tag = .None
+                            captured = .Some(text_buf)
+                            text_buf = ""
+                        }
+                    }
+                    if local == "metadata" {
+                        if in_meta_name {
+                            in_meta_name = false
+                            if captured is .Some(s) {
+                                let tr: str = s.trim()
+                                if tr.len() > 0 {
+                                    obj_name = tr
+                                }
+                            }
+                        }
+                    } else if local == "x" {
+                        if captured is .Some(s) {
+                            let tr: str = s.trim()
+                            let xv: f64 = try { std.num.parse_f64(tr)? } catch { _ => fail bsculpta.MeshErr { msg: "AMF x: invalid float literal" } }
+                            cur_xyz[0] = xv
+                        }
+                    } else if local == "y" {
+                        if captured is .Some(s) {
+                            let tr: str = s.trim()
+                            let xv: f64 = try { std.num.parse_f64(tr)? } catch { _ => fail bsculpta.MeshErr { msg: "AMF y: invalid float literal" } }
+                            cur_xyz[1] = xv
+                        }
+                    } else if local == "z" {
+                        if captured is .Some(s) {
+                            let tr: str = s.trim()
+                            let xv: f64 = try { std.num.parse_f64(tr)? } catch { _ => fail bsculpta.MeshErr { msg: "AMF z: invalid float literal" } }
+                            cur_xyz[2] = xv
+                        }
+                    } else if local == "vertex" {
+                        if raw_verts.len() >= XM_MAX_VERTS {
+                            fail bsculpta.MeshErr { msg: "AMF exceeds max vertex budget (600000)" }
+                        }
+                        let all_fin: bool = cur_xyz[0].is_finite() && cur_xyz[1].is_finite() && cur_xyz[2].is_finite()
+                        if !all_fin {
+                            fail bsculpta.MeshErr { msg: "AMF contains non-finite vertex coordinate" }
+                        }
+                        raw_verts.push(bsculpta.Vec3.new(cur_xyz[0], cur_xyz[1], cur_xyz[2]))
+                        cur_xyz = [0.0, 0.0, 0.0]
+                    } else if local == "v1" {
+                        if captured is .Some(s) {
+                            let tr: str = s.trim()
+                            let tv: u64 = try { std.num.parse_u64(tr)? } catch { _ => fail bsculpta.MeshErr { msg: "AMF v1: invalid digit found in string" } }
+                            cur_tri[0] = tv
+                        }
+                    } else if local == "v2" {
+                        if captured is .Some(s) {
+                            let tr: str = s.trim()
+                            let tv: u64 = try { std.num.parse_u64(tr)? } catch { _ => fail bsculpta.MeshErr { msg: "AMF v2: invalid digit found in string" } }
+                            cur_tri[1] = tv
+                        }
+                    } else if local == "v3" {
+                        if captured is .Some(s) {
+                            let tr: str = s.trim()
+                            let tv: u64 = try { std.num.parse_u64(tr)? } catch { _ => fail bsculpta.MeshErr { msg: "AMF v3: invalid digit found in string" } }
+                            cur_tri[2] = tv
+                        }
+                    } else if local == "triangle" {
+                        if total_faces >= XM_MAX_FACES {
+                            fail bsculpta.MeshErr { msg: "AMF exceeds max face budget (200000)" }
+                        }
+                        raw_tris.push(cur_tri)
+                        total_faces = total_faces + 1
+                        cur_tri = [0, 0, 0]
+                    } else if local == "r" {
+                        if in_color {
+                            if captured is .Some(s) {
+                                let tr: str = s.trim()
+                                let pv: Option<f32> = try { .Some(std.num.parse_f64(tr)?.to_f32()) } catch { _ => .None }
+                                if pv is .Some(v) {
+                                    if v.is_finite() {
+                                        cur_rgba[0] = v.clamp(0.0, 1.0)
+                                    }
+                                }
+                            }
+                        }
+                    } else if local == "g" {
+                        if in_color {
+                            if captured is .Some(s) {
+                                let tr: str = s.trim()
+                                let pv: Option<f32> = try { .Some(std.num.parse_f64(tr)?.to_f32()) } catch { _ => .None }
+                                if pv is .Some(v) {
+                                    if v.is_finite() {
+                                        cur_rgba[1] = v.clamp(0.0, 1.0)
+                                    }
+                                }
+                            }
+                        }
+                    } else if local == "b" {
+                        if in_color {
+                            if captured is .Some(s) {
+                                let tr: str = s.trim()
+                                let pv: Option<f32> = try { .Some(std.num.parse_f64(tr)?.to_f32()) } catch { _ => .None }
+                                if pv is .Some(v) {
+                                    if v.is_finite() {
+                                        cur_rgba[2] = v.clamp(0.0, 1.0)
+                                    }
+                                }
+                            }
+                        }
+                    } else if local == "a" {
+                        if in_color {
+                            if captured is .Some(s) {
+                                let tr: str = s.trim()
+                                let pv: Option<f32> = try { .Some(std.num.parse_f64(tr)?.to_f32()) } catch { _ => .None }
+                                if pv is .Some(v) {
+                                    if v.is_finite() {
+                                        cur_rgba[3] = v.clamp(0.0, 1.0)
+                                    }
+                                }
+                            }
+                        }
+                    } else if local == "color" {
+                        in_color = false
+                        if cur_amf_mat_id is .Some(mid) {
+                            std.Map.insert(mut amf_materials, mid.clone(), cur_rgba)
+                        } else {
+                            if in_object {
+                                vol_color = .Some(cur_rgba)
+                            }
+                        }
+                    } else if local == "material" {
+                        cur_amf_mat_id = .None
+                    } else if local == "object" {
+                        if in_object {
+                            in_object = false
+                            let mesh: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+                            let rc: Option<[f32; 4]> = vol_color
+                            vol_color = .None
+                            let fc_opt: Option<[f32; 4]> = rc
+                            let final_col: Option<[f32; 4]> = fc_opt
+                            if final_col is .None {
+                                if vol_mat_id is .Some(vm) {
+                                    let g: Option<[f32; 4]> = std.Map.get_cloned(amf_materials, vm.clone())
+                                    if g is .Some(gc) {
+                                        final_col = .Some(gc)
+                                    }
+                                }
+                            }
+                            vol_mat_id = .None
+                            if final_col is .Some(rgba) {
+                                let mat: bsculpta.Material = bsculpta.Material.default()
+                                if obj_name.len() == 0 {
+                                    mat.name = "amf_mat"
+                                } else {
+                                    mat.name = obj_name.clone()
+                                }
+                                mat.color = rgba
+                                mesh.materials.push(mat)
+                            }
+                            let weld: std.Map<str, u64> = std.Map.new()
+                            let imported_tag: Vec<bsculpta.Tag> = [bsculpta.Tag.from("imported")]
+                            let ti: u64 = 0
+                            while ti < raw_tris.len() {
+                                let t: [u64; 3] = raw_tris[ti]
+                                let i0: u64 = t[0]
+                                let i1: u64 = t[1]
+                                let i2: u64 = t[2]
+                                if i0 >= raw_verts.len() || i1 >= raw_verts.len() || i2 >= raw_verts.len() {
+                                    fail bsculpta.MeshErr { msg: "AMF triangle vertex index out of bounds" }
+                                }
+                                let p0: bsculpta.Vec3 = raw_verts[i0]
+                                let p1: bsculpta.Vec3 = raw_verts[i1]
+                                let p2: bsculpta.Vec3 = raw_verts[i2]
+                                let wr: (u64, bsculpta.PolyMesh, std.Map<str, u64>) = fm_weld_vertex(mesh, weld, p0)
+                                mesh = wr.1
+                                weld = wr.2
+                                let a: u64 = wr.0
+                                let wr2: (u64, bsculpta.PolyMesh, std.Map<str, u64>) = fm_weld_vertex(mesh, weld, p1)
+                                mesh = wr2.1
+                                weld = wr2.2
+                                let b: u64 = wr2.0
+                                let wr3: (u64, bsculpta.PolyMesh, std.Map<str, u64>) = fm_weld_vertex(mesh, weld, p2)
+                                mesh = wr3.1
+                                weld = wr3.2
+                                let c: u64 = wr3.0
+                                if a != b && b != c && c != a {
+                                    let ring: Vec<u64> = [a, b, c].to_vec()
+                                    let added: (u64, bsculpta.PolyMesh) = mesh.add_face_with_tags(ring, 0, .None, imported_tag.clone())
+                                    mesh = added.1
+                                }
+                                ti += 1
+                            }
+                            raw_verts = Vec.new()
+                            raw_tris = Vec.new()
+                            if mesh.faces.len() > 0 {
+                                mesh = ensure_outward_winding_if_closed(mesh)?
+                                let unique: str = fc_push_unique_name(obj_name.clone(), used)
+                                used.push(unique.clone())
+                                parts.push((unique, mesh))
+                            }
+                            obj_name = ""
+                        }
+                    }
+                    continue
+                }
+                if tag.is_self_closing {
+                    if local == "amf" {
+                        let uv: Option<str> = XmlTag.attr(tag, "unit")
+                        if uv is .Some(us) {
+                            unit = parse_amf_unit(us)
+                        }
+                    }
+                    continue
+                }
+                if local == "amf" {
+                    let uv: Option<str> = XmlTag.attr(tag, "unit")
+                    if uv is .Some(us) {
+                        unit = parse_amf_unit(us)
+                    }
+                } else if local == "material" {
+                    if !in_object {
+                        let mid: Option<str> = XmlTag.attr(tag, "id")
+                        if mid is .Some(ms) {
+                            cur_amf_mat_id = .Some(ms)
+                        }
+                    }
+                } else if local == "object" {
+                    in_object = true
+                    let oid: Option<str> = XmlTag.attr(tag, "id")
+                    if oid is .Some(os) {
+                        obj_name = "object_${os}"
+                    } else {
+                        obj_name = "object"
+                    }
+                    raw_verts = Vec.new()
+                    raw_tris = Vec.new()
+                    vol_color = .None
+                    vol_mat_id = .None
+                } else if local == "volume" {
+                    if in_object {
+                        if vol_mat_id is .None {
+                            let mvid: Option<str> = XmlTag.attr(tag, "materialid")
+                            if mvid is .Some(m) {
+                                vol_mat_id = .Some(m)
+                            }
+                        }
+                    }
+                } else if local == "metadata" {
+                    if in_object {
+                        let tp: Option<str> = XmlTag.attr(tag, "type")
+                        if tp is .Some(t) {
+                            if std.text.ascii_lower_str(t) == "name" {
+                                in_meta_name = true
+                                text_tag = .Some("metadata")
+                                text_buf = ""
+                            }
+                        }
+                    }
+                } else if local == "color" {
+                    let has_mat: bool = false
+                    if cur_amf_mat_id is .Some(cm) {
+                        has_mat = true
+                    }
+                    if in_object || has_mat {
+                        in_color = true
+                        cur_rgba = [1.0, 1.0, 1.0, 1.0]
+                    }
+                } else if local == "x" {
+                    text_tag = .Some("x")
+                    text_buf = ""
+                } else if local == "y" {
+                    text_tag = .Some("y")
+                    text_buf = ""
+                } else if local == "z" {
+                    text_tag = .Some("z")
+                    text_buf = ""
+                } else if local == "v1" {
+                    text_tag = .Some("v1")
+                    text_buf = ""
+                } else if local == "v2" {
+                    text_tag = .Some("v2")
+                    text_buf = ""
+                } else if local == "v3" {
+                    text_tag = .Some("v3")
+                    text_buf = ""
+                } else if local == "r" {
+                    if in_color {
+                        text_tag = .Some("r")
+                        text_buf = ""
+                    }
+                } else if local == "g" {
+                    if in_color {
+                        text_tag = .Some("g")
+                        text_buf = ""
+                    }
+                } else if local == "b" {
+                    if in_color {
+                        text_tag = .Some("b")
+                        text_buf = ""
+                    }
+                } else if local == "a" {
+                    if in_color {
+                        text_tag = .Some("a")
+                        text_buf = ""
+                    }
+                }
+            }
+        }
+    }
+
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "AMF contained no valid triangle meshes" }
+    }
+    return (unit, parts)
+}
+
+pub fn read_amf_bytes(bytes: Vec<u8>) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    let pr: (bsculpta.Unit, Vec<(str, bsculpta.PolyMesh)>) = read_amf_parts(bytes)?
+    let parts: Vec<(str, bsculpta.PolyMesh)> = pr.1
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "AMF contained no valid triangle meshes" }
+    }
+    let mesh: bsculpta.PolyMesh = parts[0].1.clone()
+    let i: u64 = 1
+    while i < parts.len() {
+        mesh = bsculpta.PolyMesh.append_mesh(mut mesh, parts[i].1.clone())
+        i += 1
+    }
+    return mesh
+}
+
+// ===========================================================================
+// 4. X3D — xml_formats.rs:1175-1515 (writer 1180-1255, read_x3d_parts
+//    1260-1502, read_x3d_bytes 1505-1515)
+//    Structural note: Rust's mut-capturing flush_shape closure (1270-1344) is
+//    inlined at its single call site (IndexedFaceSet/IndexedTriangleSet end
+//    tag, 1425-1446) — blood has no mut-capturing closures.
+// ===========================================================================
+
+pub fn write_scene_x3d_bytes(parts: Vec<(str, bsculpta.PolyMesh)>, yup: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let non_empty: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    let pi: u64 = 0
+    while pi < parts.len() {
+        if parts[pi].1.verts.len() > 0 && parts[pi].1.faces.len() > 0 {
+            non_empty.push(parts[pi].clone())
+        }
+        pi += 1
+    }
+    if non_empty.len() == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty scene to X3D" }
+    }
+    let out: str = std.text.with_capacity(4096)
+    out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push("<X3D profile=\"Interchange\" version=\"3.3\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema-instance\">\n")
+    out.push("  <head>\n")
+    out.push("    <meta name=\"generator\" content=\"sculta-core ")
+    out.push(PROVENANCE_VERSION)
+    out.push("\" />\n")
+    out.push("  </head>\n")
+    out.push("  <Scene>\n")
+    let oi: u64 = 0
+    while oi < non_empty.len() {
+        let part_name: str = non_empty[oi].0.clone()
+        let mesh: bsculpta.PolyMesh = non_empty[oi].1.clone()
+        let esc: str = xm_xml_escape(part_name)
+        out.push("    <Group DEF=\"${esc}\">\n")
+        out.push("      <Shape>\n")
+        out.push("        <Appearance>\n")
+        out.push("          <Material>\n")
+        let col: [f32; 4] = usd_rep_color(mesh)
+        let r0: str = usd_fmt5(col[0].to_f64())
+        let g0: str = usd_fmt5(col[1].to_f64())
+        let b0: str = usd_fmt5(col[2].to_f64())
+        let tr0: str = usd_fmt5(((1.0 - col[3]).clamp(0.0, 1.0)).to_f64())
+        out.push("            diffuseColor=\"${r0} ${g0} ${b0}\" transparency=\"${tr0}\"\n")
+        out.push("          </Material>\n")
+        out.push("        </Appearance>\n")
+        out.push("        <IndexedFaceSet solid=\"true\" coordIndex=\"")
+        let first: bool = true
+        let fi: u64 = 0
+        while fi < mesh.faces.len() {
+            let verts: Vec<u64> = mesh.faces[fi].verts
+            let vi: u64 = 0
+            while vi < verts.len() {
+                if !first {
+                    out.push(" ")
+                }
+                first = false
+                let vv: u64 = verts[vi]
+                out.push("${vv}")
+                vi += 1
+            }
+            out.push(" -1")
+            fi += 1
+        }
+        out.push("\">")
+        out.push("\n          <Coordinate point=\"")
+        let nv: u64 = mesh.verts.len()
+        let vi2: u64 = 0
+        while vi2 < nv {
+            let v: bsculpta.Vec3 = mesh.verts[vi2]
+            let p: bsculpta.Vec3 = if yup { bsculpta.Vec3.new(v.x, v.z, -v.y) } else { v }
+            if vi2 > 0 {
+                out.push(" ")
+            }
+            let px: str = fmt_coord(p.x)
+            let py: str = fmt_coord(p.y)
+            let pz: str = fmt_coord(p.z)
+            out.push("${px} ${py} ${pz}")
+            vi2 += 1
+        }
+        out.push("\" />\n")
+        out.push("        </IndexedFaceSet>\n")
+        out.push("      </Shape>\n")
+        out.push("    </Group>\n")
+        oi += 1
+    }
+    out.push("  </Scene>\n")
+    out.push("</X3D>\n")
+    return std.text.into_bytes(out).into_vec()
+}
+
+pub fn write_x3d_bytes(move mesh: bsculpta.PolyMesh, yup: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
+    return write_scene_x3d_bytes([("mesh", mesh)].to_vec(), yup)?
+}
+
+pub fn read_x3d_parts(bytes: Vec<u8>, convert_yup: bool) -> Vec<(str, bsculpta.PolyMesh)> fails { bsculpta.MeshErr } {
+    if bytes.len() > XM_MAX_BYTES {
+        fail bsculpta.MeshErr { msg: "X3D exceeds max size (33554432 bytes)" }
+    }
+    let xml: str = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail bsculpta.MeshErr { msg: "X3D invalid UTF-8: invalid UTF-8 sequence" } }
+    let events: Vec<XmlEvent> = scan_xml_events(xml)?
+
+    let xf_stack: Vec<[[f64; 4]; 4]> = [fc_mat4_identity()].to_vec()
+    let name_stack: Vec<str> = Vec.new()
+    let cur_color: Option<[f32; 4]> = .None
+    let cur_coord_index: Option<Vec<i64>> = .None
+    let cur_tri_index: Option<Vec<u64>> = .None
+    let cur_points: Vec<bsculpta.Vec3> = Vec.new()
+    let parts: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    let used: Vec<str> = Vec.new()
+    let total_faces: u64 = 0
+
+    let ei: u64 = 0
+    while ei < events.len() {
+        let ev: XmlEvent = events[ei].clone()
+        ei += 1
+        match ev {
+            .Text { .. } => {}
+            .Tag { tag } => {
+                let local: str = XmlTag.local_name(tag)
+                if tag.is_end {
+                    if local == "Transform" {
+                        if xf_stack.len() > 1 {
+                            let _xp: [[f64; 4]; 4] = xf_stack.pop() ?? fc_mat4_identity()
+                        }
+                        let _np: str = name_stack.pop() ?? ""
+                    } else if local == "Group" {
+                        let _np: str = name_stack.pop() ?? ""
+                    } else if local == "IndexedFaceSet" || local == "IndexedTriangleSet" {
+                        let xf: [[f64; 4]; 4] = if xf_stack.len() > 0 { xf_stack[xf_stack.len() - 1] } else { fc_mat4_identity() }
+                        let nm: str = "shape"
+                        let ni: u64 = name_stack.len()
+                        while ni > 0 {
+                            ni -= 1
+                            if name_stack[ni].len() > 0 {
+                                nm = name_stack[ni].clone()
+                                break
+                            }
+                        }
+                        // inlined flush_shape (xml_formats.rs:1270-1344)
+                        if cur_points.len() > 0 {
+                            let faces: Vec<Vec<u64>> = Vec.new()
+                            if cur_coord_index is .Some(cidx) {
+                                let ring: Vec<u64> = Vec.new()
+                                let ci: u64 = 0
+                                while ci < cidx.len() {
+                                    let idx: i64 = cidx[ci]
+                                    if idx < 0 {
+                                        if ring.len() >= 3 {
+                                            faces.push(ring)
+                                            ring = Vec.new()
+                                        } else {
+                                            ring = Vec.new()
+                                        }
+                                    } else {
+                                        ring.push(idx.to_u64())
+                                    }
+                                    ci += 1
+                                }
+                                if ring.len() >= 3 {
+                                    faces.push(ring)
+                                }
+                            } else {
+                                if cur_tri_index is .Some(tidx) {
+                                    let ti: u64 = 0
+                                    while ti + 3 <= tidx.len() {
+                                        faces.push([tidx[ti], tidx[ti + 1], tidx[ti + 2]].to_vec())
+                                        ti += 3
+                                    }
+                                }
+                            }
+                            if faces.len() > 0 {
+                                let flip: bool = fc_mat4_det3(xf) < 0.0
+                                let mesh: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+                                if cur_color is .Some(rgba) {
+                                    let mat: bsculpta.Material = bsculpta.Material.default()
+                                    if nm.len() == 0 {
+                                        mat.name = "x3d_mat"
+                                    } else {
+                                        mat.name = nm.clone()
+                                    }
+                                    mat.color = rgba
+                                    mesh.materials.push(mat)
+                                }
+                                let weld: std.Map<str, u64> = std.Map.new()
+                                let imported_tag: Vec<bsculpta.Tag> = [bsculpta.Tag.from("imported")]
+                                let fi: u64 = 0
+                                while fi < faces.len() {
+                                    if total_faces >= XM_MAX_FACES {
+                                        fail bsculpta.MeshErr { msg: "X3D exceeds max face budget (200000)" }
+                                    }
+                                    let ring: Vec<u64> = Vec.new()
+                                    let f: Vec<u64> = faces[fi]
+                                    let rvi: u64 = 0
+                                    while rvi < f.len() {
+                                        let raw_vi: u64 = f[rvi]
+                                        if raw_vi >= cur_points.len() {
+                                            fail bsculpta.MeshErr { msg: "X3D coordinate index out of bounds" }
+                                        }
+                                        let p0: bsculpta.Vec3 = cur_points[raw_vi]
+                                        let wp: bsculpta.Vec3 = fc_mat4_apply(xf, p0)
+                                        let zp: bsculpta.Vec3 = if convert_yup { bsculpta.Vec3.new(wp.x, -wp.z, wp.y) } else { wp }
+                                        let wr: (u64, bsculpta.PolyMesh, std.Map<str, u64>) = fm_weld_vertex(mesh, weld, zp)
+                                        mesh = wr.1
+                                        weld = wr.2
+                                        let vi: u64 = wr.0
+                                        if ring.len() == 0 || ring[ring.len() - 1] != vi {
+                                            ring.push(vi)
+                                        }
+                                        rvi += 1
+                                    }
+                                    if ring.len() >= 3 && ring[0] == ring[ring.len() - 1] {
+                                        let _rp: u64 = ring.pop() ?? 0
+                                    }
+                                    if flip {
+                                        ring.reverse()
+                                    }
+                                    if ring.len() >= 3 {
+                                        let added: (u64, bsculpta.PolyMesh) = mesh.add_face_with_tags(ring, 0, .None, imported_tag.clone())
+                                        mesh = added.1
+                                        total_faces = total_faces + 1
+                                    }
+                                    fi += 1
+                                }
+                                if mesh.faces.len() > 0 {
+                                    mesh = ensure_outward_winding_if_closed(mesh)?
+                                    let unique: str = fc_push_unique_name(nm.clone(), used)
+                                    used.push(unique.clone())
+                                    parts.push((unique, mesh))
+                                }
+                            }
+                        }
+                        cur_points = Vec.new()
+                        cur_coord_index = .None
+                        cur_tri_index = .None
+                    } else if local == "Shape" {
+                        cur_color = .None
+                        let _np: str = name_stack.pop() ?? ""
+                    }
+                    continue
+                }
+                if local == "Transform" {
+                    if !tag.is_self_closing {
+                        let m: [[f64; 4]; 4] = if xf_stack.len() > 0 { xf_stack[xf_stack.len() - 1] } else { fc_mat4_identity() }
+                        let tv: Option<str> = XmlTag.attr(tag, "translation")
+                        if tv is .Some(ts) {
+                            let v: Vec<f64> = xm_parse_f64_list(ts)
+                            if v.len() >= 3 {
+                                let tr: [[f64; 4]; 4] = [
+                                    [1.0, 0.0, 0.0, v[0]],
+                                    [0.0, 1.0, 0.0, v[1]],
+                                    [0.0, 0.0, 1.0, v[2]],
+                                    [0.0, 0.0, 0.0, 1.0],
+                                ]
+                                m = fc_mat4_mul(m, tr)
+                            }
+                        }
+                        let rt: Option<str> = XmlTag.attr(tag, "rotation")
+                        if rt is .Some(rs) {
+                            let v: Vec<f64> = xm_parse_f64_list(rs)
+                            if v.len() >= 4 {
+                                let rm: [[f64; 4]; 4] = fc_mat4_from_axis_angle(bsculpta.Vec3.new(v[0], v[1], v[2]), v[3])
+                                m = fc_mat4_mul(m, rm)
+                            }
+                        }
+                        let sc: Option<str> = XmlTag.attr(tag, "scale")
+                        if sc is .Some(ss) {
+                            let v: Vec<f64> = xm_parse_f64_list(ss)
+                            if v.len() >= 3 {
+                                let sm: [[f64; 4]; 4] = [
+                                    [v[0], 0.0, 0.0, 0.0],
+                                    [0.0, v[1], 0.0, 0.0],
+                                    [0.0, 0.0, v[2], 0.0],
+                                    [0.0, 0.0, 0.0, 1.0],
+                                ]
+                                m = fc_mat4_mul(m, sm)
+                            }
+                        }
+                        xf_stack.push(m)
+                        let d: Option<str> = XmlTag.attr(tag, "DEF")
+                        if d is .Some(ds) {
+                            name_stack.push(ds)
+                        } else {
+                            name_stack.push("")
+                        }
+                    }
+                } else if local == "Group" {
+                    if !tag.is_self_closing {
+                        let d: Option<str> = XmlTag.attr(tag, "DEF")
+                        if d is .Some(ds) {
+                            name_stack.push(ds)
+                        } else {
+                            name_stack.push("")
+                        }
+                    }
+                } else if local == "Shape" {
+                    if !tag.is_self_closing {
+                        let d: Option<str> = XmlTag.attr(tag, "DEF")
+                        if d is .Some(ds) {
+                            name_stack.push(ds)
+                        } else {
+                            name_stack.push("")
+                        }
+                    }
+                } else if local == "Material" {
+                    let dc: Option<str> = XmlTag.attr(tag, "diffuseColor")
+                    if dc is .Some(ds) {
+                        let c: Vec<f64> = xm_parse_f64_list(ds)
+                        if c.len() >= 3 {
+                            let trans: f64 = 0.0
+                            let ta: Option<str> = XmlTag.attr(tag, "transparency")
+                            if ta is .Some(ts) {
+                                trans = try { std.num.parse_f64(ts)? } catch { _ => 0.0 }
+                            }
+                            cur_color = .Some([
+                                c[0].to_f32().clamp(0.0, 1.0),
+                                c[1].to_f32().clamp(0.0, 1.0),
+                                c[2].to_f32().clamp(0.0, 1.0),
+                                (1.0 - trans.to_f32()).clamp(0.0, 1.0),
+                            ])
+                        }
+                    }
+                } else if local == "IndexedFaceSet" {
+                    cur_points = Vec.new()
+                    cur_tri_index = .None
+                    let cidx: Option<str> = XmlTag.attr(tag, "coordIndex")
+                    if cidx is .Some(cs) {
+                        cur_coord_index = .Some(xm_parse_i64_list(cs))
+                    } else {
+                        cur_coord_index = .None
+                    }
+                } else if local == "IndexedTriangleSet" {
+                    cur_points = Vec.new()
+                    cur_coord_index = .None
+                    let tidx: Option<str> = XmlTag.attr(tag, "index")
+                    if tidx is .Some(ts) {
+                        cur_tri_index = .Some(xm_parse_u64_list(ts))
+                    } else {
+                        cur_tri_index = .None
+                    }
+                } else if local == "Coordinate" {
+                    let p: Option<str> = XmlTag.attr(tag, "point")
+                    if p is .Some(ps) {
+                        let nums: Vec<f64> = xm_parse_f64_list(ps)
+                        if nums.len() / 3 > XM_MAX_VERTS {
+                            fail bsculpta.MeshErr { msg: "X3D exceeds max vertex budget (600000)" }
+                        }
+                        let pts: Vec<bsculpta.Vec3> = Vec.new()
+                        let ni3: u64 = 0
+                        while ni3 + 3 <= nums.len() {
+                            pts.push(bsculpta.Vec3.new(nums[ni3], nums[ni3 + 1], nums[ni3 + 2]))
+                            ni3 += 3
+                        }
+                        cur_points = pts
+                    }
+                }
+            }
+        }
+    }
+
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "X3D contained no valid IndexedFaceSet/IndexedTriangleSet meshes" }
+    }
+    return parts
+}
+
+pub fn read_x3d_bytes(bytes: Vec<u8>) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    let parts: Vec<(str, bsculpta.PolyMesh)> = read_x3d_parts(bytes, true)?
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "X3D contained no valid meshes" }
+    }
+    let mesh: bsculpta.PolyMesh = parts[0].1.clone()
+    let i: u64 = 1
+    while i < parts.len() {
+        mesh = bsculpta.PolyMesh.append_mesh(mut mesh, parts[i].1.clone())
+        i += 1
+    }
+    return mesh
+}
