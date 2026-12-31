@@ -806,3 +806,604 @@ pub fn bvp_orient_poly_outward(mut poly: Vec<u64>, verts: Vec<Vec3>, n_ref: Vec3
         poly.reverse()
     }
 }
+
+/// Closest point on triangle (port of `spatial::closest_pt_on_tri`).
+///
+/// Deviation: inlined here because spatial is a WP-07 module; same algorithm.
+priv fn bvp_closest_pt_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab: Vec3 = Vec3.sub(b, a)
+    let ac: Vec3 = Vec3.sub(c, a)
+    let ap: Vec3 = Vec3.sub(p, a)
+    let d1: f64 = Vec3.dot(ab, ap)
+    let d2: f64 = Vec3.dot(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a
+    }
+    let bp: Vec3 = Vec3.sub(p, b)
+    let d3: f64 = Vec3.dot(ab, bp)
+    let d4: f64 = Vec3.dot(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        return b
+    }
+    let vc: f64 = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v: f64 = d1 / (d1 - d3)
+        return Vec3.add(a, Vec3.scale(ab, v))
+    }
+    let cp: Vec3 = Vec3.sub(p, c)
+    let d5: f64 = Vec3.dot(ab, cp)
+    let d6: f64 = Vec3.dot(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        return c
+    }
+    let vb: f64 = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w: f64 = d2 / (d2 - d6)
+        return Vec3.add(a, Vec3.scale(ac, w))
+    }
+    let va: f64 = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w: f64 = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return Vec3.add(b, Vec3.scale(Vec3.sub(c, b), w))
+    }
+    let denom: f64 = 1.0 / (va + vb + vc)
+    let v: f64 = vb * denom
+    let w: f64 = vc * denom
+    return Vec3.add(Vec3.add(a, Vec3.scale(ab, v)), Vec3.scale(ac, w))
+}
+
+/// Squared distance from `p` to triangle `t` + barycentric weights (port of
+/// `spatial::closest_barycentric_on_tri`; `&[Vec3; 3]` -> `Vec<Vec3>`).
+///
+/// Deviation: Rust `pub(crate)` -> pub for the sibling-test-file convention.
+pub fn bvp_closest_barycentric_on_tri(p: Vec3, t: Vec<Vec3>) -> Option<(f64, Vec<f64>)> {
+    let q: Vec3 = bvp_closest_pt_on_tri(p, t[0], t[1], t[2])
+    let e0: Vec3 = Vec3.sub(t[1], t[0])
+    let e1: Vec3 = Vec3.sub(t[2], t[0])
+    let e2: Vec3 = Vec3.sub(q, t[0])
+    let d00: f64 = Vec3.dot(e0, e0)
+    let d01: f64 = Vec3.dot(e0, e1)
+    let d11: f64 = Vec3.dot(e1, e1)
+    let den: f64 = d00 * d11 - d01 * d01
+    if !(den.is_finite()) || den.abs() <= 1e-300 {
+        return .None
+    }
+    let d20: f64 = Vec3.dot(e2, e0)
+    let d21: f64 = Vec3.dot(e2, e1)
+    let w1r: f64 = (d11 * d20 - d01 * d21) / den
+    let w1: f64 = if w1r < 0.0 { 0.0 } else { if w1r > 1.0 { 1.0 } else { w1r } }
+    let w2r: f64 = (d00 * d21 - d01 * d20) / den
+    let w2: f64 = if w2r < 0.0 { 0.0 } else { if w2r > 1.0 - w1 { 1.0 - w1 } else { w2r } }
+    return .Some((Vec3.sub(q, p).len_sq(), [1.0 - w1 - w2, w1, w2]))
+}
+
+/// Sample face `fi`'s UV chart at world point `p` (port of `sample_uv`).
+pub fn bvp_sample_uv(ch: VertexCapCharts, fi: u64, p: Vec3) -> [f32; 2] {
+    if !(ch.has_uvs) {
+        return [0.0, 0.0]
+    }
+    let chart: FaceChart = ch.charts[fi].clone()
+    let f: FaceData = ch.faces[fi].clone()
+    let q: Vec3 = Vec3.sub(p, Vec3.scale(chart.normal, Vec3.dot(Vec3.sub(p, chart.origin), chart.normal)))
+    let tol: f64 = 1e-6 * ch.scale
+    let inside_tol_sq: f64 = tol * tol
+    let best_d: f64 = 0.0
+    let best_idx_o: Option<[u64; 3]> = .None
+    let best_w: Option<Vec<f64>> = .None
+    for ti in 0..chart.tris.len() {
+        let (idx, pts): ([u64; 3], Vec<Vec3>) = chart.tris[ti].clone()
+        let bc_o: Option<(f64, Vec<f64>)> = bvp_closest_barycentric_on_tri(q, pts)
+        if bc_o is .Some(pair) {
+            let (d2, w): (f64, Vec<f64>) = pair
+            let better: bool = if best_idx_o is .None { true } else { d2 < best_d }
+            if better {
+                best_d = d2
+                best_idx_o = .Some(idx)
+                best_w = .Some(w)
+            }
+        }
+    }
+    if best_idx_o is .Some(idx) {
+        if best_w is .Some(w) {
+            if best_d <= inside_tol_sq {
+                let u0: [f32; 2] = f.uvs[idx[0]]
+                let u1: [f32; 2] = f.uvs[idx[1]]
+                let u2: [f32; 2] = f.uvs[idx[2]]
+                let uu: f32 = (w[0] * u0[0].to_f64() + w[1] * u1[0].to_f64() + w[2] * u2[0].to_f64()).to_f32()
+                let vv: f32 = (w[0] * u0[1].to_f64() + w[1] * u1[1].to_f64() + w[2] * u2[1].to_f64()).to_f32()
+                return [uu, vv]
+            }
+        }
+    }
+    if chart.uv_affine is .Some(aff) {
+        let a: Vec<Vec<f64>> = aff
+        let rel: Vec3 = Vec3.sub(q, chart.origin)
+        let x: f64 = Vec3.dot(rel, chart.e1)
+        let y: f64 = Vec3.dot(rel, chart.e2)
+        let uu: f32 = (a[0][0] + a[0][1] * x + a[0][2] * y).to_f32()
+        let vv: f32 = (a[1][0] + a[1][1] * x + a[1][2] * y).to_f32()
+        return [uu, vv]
+    }
+    if f.uvs.len() > 0 {
+        return f.uvs[0]
+    }
+    return [0.0, 0.0]
+}
+
+/// Sample face `fi`'s RGBA color chart at world point `p` (port of `sample_color`).
+pub fn bvp_sample_color(ch: VertexCapCharts, fi: u64, p: Vec3) -> [f32; 4] {
+    if !(ch.has_colors) {
+        return [1.0, 1.0, 1.0, 1.0]
+    }
+    let chart: FaceChart = ch.charts[fi].clone()
+    let f: FaceData = ch.faces[fi].clone()
+    let q: Vec3 = Vec3.sub(p, Vec3.scale(chart.normal, Vec3.dot(Vec3.sub(p, chart.origin), chart.normal)))
+    let tol: f64 = 1e-6 * ch.scale
+    let inside_tol_sq: f64 = tol * tol
+    let best_d: f64 = 0.0
+    let best_idx_o: Option<[u64; 3]> = .None
+    let best_w: Option<Vec<f64>> = .None
+    for ti in 0..chart.tris.len() {
+        let (idx, pts): ([u64; 3], Vec<Vec3>) = chart.tris[ti].clone()
+        let bc_o: Option<(f64, Vec<f64>)> = bvp_closest_barycentric_on_tri(q, pts)
+        if bc_o is .Some(pair) {
+            let (d2, w): (f64, Vec<f64>) = pair
+            let better: bool = if best_idx_o is .None { true } else { d2 < best_d }
+            if better {
+                best_d = d2
+                best_idx_o = .Some(idx)
+                best_w = .Some(w)
+            }
+        }
+    }
+    if best_idx_o is .Some(idx) {
+        if best_w is .Some(w) {
+            if best_d <= inside_tol_sq {
+                let c0: [f32; 4] = f.colors[idx[0]]
+                let c1: [f32; 4] = f.colors[idx[1]]
+                let c2: [f32; 4] = f.colors[idx[2]]
+                let outc: Vec<f32> = Vec.new()
+                for k in 0..4 {
+                    outc.push((w[0] * c0[k].to_f64() + w[1] * c1[k].to_f64() + w[2] * c2[k].to_f64()).to_f32())
+                }
+                return [outc[0], outc[1], outc[2], outc[3]]
+            }
+        }
+    }
+    if chart.color_affine is .Some(aff) {
+        let a: Vec<Vec<f64>> = aff
+        let rel: Vec3 = Vec3.sub(q, chart.origin)
+        let x: f64 = Vec3.dot(rel, chart.e1)
+        let y: f64 = Vec3.dot(rel, chart.e2)
+        let outc: Vec<f32> = Vec.new()
+        for k in 0..4 {
+            outc.push((a[k][0] + a[k][1] * x + a[k][2] * y).to_f32())
+        }
+        return [outc[0], outc[1], outc[2], outc[3]]
+    }
+    if f.colors.len() > 0 {
+        return f.colors[0]
+    }
+    return [1.0, 1.0, 1.0, 1.0]
+}
+
+/// UVs + colors for every place, filtered by layer presence (port of `sample_corners`).
+pub fn bvp_sample_corners(ch: VertexCapCharts, places: Vec<(u64, Vec3)>) -> (Vec<[f32; 2]>, Vec<[f32; 4]>) {
+    let uvs: Vec<[f32; 2]> = Vec.new()
+    let colors: Vec<[f32; 4]> = Vec.new()
+    for pl in places {
+        let (face, p): (u64, Vec3) = pl
+        if ch.has_uvs {
+            uvs.push(bvp_sample_uv(ch.clone(), face, p))
+        }
+        if ch.has_colors {
+            colors.push(bvp_sample_color(ch.clone(), face, p))
+        }
+    }
+    return (uvs, colors)
+}
+
+/// Where the strips of beveled edges meet (EdgeJunction), or where a vertex was cut off
+/// (VertexCut) (port of `PatchKind`).
+@derive(Eq)
+pub enum PatchKind {
+    EdgeJunction,
+    VertexCut,
+}
+
+/// The rounded patch that fills the hole of a PatchKind (port of `CornerPatch`).
+///
+/// Deviation: Rust lifetimes `&'a [Vec<usize>]` -> owned Vecs.
+pub struct CornerPatch {
+    pub kind: PatchKind,
+    pub rails: Vec<Vec<u64>>,
+    pub sector_faces: Vec<u64>,
+    pub center_donor: u64,
+    pub outward: Vec3,
+    pub shape: f64,
+}
+
+/// Segments per rail if the rails form a closed loop a patch can fill (port of `segments`).
+pub fn bvp_corner_patch_segments(patch: CornerPatch) -> Option<u64> {
+    if patch.rails.len() == 0 {
+        return .None
+    }
+    let segments_o: Option<u64> = if patch.rails[0].len() > 0 { .Some(patch.rails[0].len() - 1) } else { .None }
+    if segments_o is .None {
+        return .None
+    }
+    let segments: u64 = segments_o.unwrap_or(0)
+    let closed: bool = true
+    for k in 0..patch.rails.len() {
+        let rail: Vec<u64> = patch.rails[k]
+        let next: Vec<u64> = patch.rails[(k + 1) % patch.rails.len()]
+        if rail.len() != segments + 1 || rail[rail.len() - 1] != next[0] {
+            closed = false
+        }
+    }
+    let enough: bool = patch.rails.len() >= 3 && segments >= 2
+    if closed && enough && patch.sector_faces.len() == patch.rails.len() {
+        return .Some(segments)
+    }
+    return .None
+}
+
+/// Topology of a corner patch (port of `PatchLayout`).
+pub struct PatchLayout {
+    pub boundary: Vec<u64>,
+    pub interior_count: u64,
+    pub polygons: Vec<(Vec<u64>, u64)>,
+    pub neighbours: Vec<Vec<u64>>,
+    pub segments: u64,
+}
+
+/// Node index (port of the `node` closure in `PatchLayout::new`).
+priv fn bvp_patch_node(k: u64, i: u64, j: u64, m: u64, n: u64, rim: u64, h: u64, even: bool, interior_count: u64, columns: u64) -> u64 {
+    if j == 0 {
+        return k * n + i
+    }
+    if i == 0 {
+        return (k * n + rim - j) % rim
+    }
+    if even && i == h && j == h {
+        return rim + interior_count - 1
+    }
+    if even && j == h {
+        let before_k: u64 = (k + m - 1) % m
+        return rim + (before_k * h + h - 1) * columns + i - 1
+    }
+    return rim + (k * h + i - 1) * columns + j - 1
+}
+
+/// Patch topology construction (port of `PatchLayout::new`).
+pub fn bvp_patch_layout_new(patch: CornerPatch) -> PatchLayout {
+    let m: u64 = patch.rails.len()
+    let n: u64 = patch.rails[0].len() - 1
+    let h: u64 = n / 2
+    let even: bool = n % 2 == 0
+    let rim: u64 = m * n
+    let columns: u64 = if even { h - 1 } else { h }
+    let interior_count: u64 = m * h * columns + (if even { 1 } else { 0 })
+    let polygons: Vec<(Vec<u64>, u64)> = Vec.new()
+    for k in 0..m {
+        let own: u64 = patch.sector_faces[k]
+        for i in 0..h {
+            for j in 0..h {
+                let quad: Vec<u64> = [
+                    bvp_patch_node(k, i, j, m, n, rim, h, even, interior_count, columns),
+                    bvp_patch_node(k, i + 1, j, m, n, rim, h, even, interior_count, columns),
+                    bvp_patch_node(k, i + 1, j + 1, m, n, rim, h, even, interior_count, columns),
+                    bvp_patch_node(k, i, j + 1, m, n, rim, h, even, interior_count, columns),
+                ]
+                polygons.push((quad, own))
+            }
+        }
+        if !(even) {
+            let other: u64 = (k + m - 1) % m
+            let other_own: u64 = patch.sector_faces[other]
+            let source_face: u64 = if patch.kind == PatchKind.EdgeJunction {
+                if own < other_own { own } else { other_own }
+            } else {
+                own
+            }
+            for i in 0..h {
+                let quad: Vec<u64> = [
+                    bvp_patch_node(k, i, h, m, n, rim, h, even, interior_count, columns),
+                    bvp_patch_node(k, i + 1, h, m, n, rim, h, even, interior_count, columns),
+                    bvp_patch_node(other, h, i + 1, m, n, rim, h, even, interior_count, columns),
+                    bvp_patch_node(other, h, i, m, n, rim, h, even, interior_count, columns),
+                ]
+                polygons.push((quad, source_face))
+            }
+        }
+    }
+    if !(even) {
+        let center_poly: Vec<u64> = Vec.new()
+        for k in 0..m {
+            center_poly.push(bvp_patch_node(k, h, h, m, n, rim, h, even, interior_count, columns))
+        }
+        polygons.push((center_poly, patch.center_donor))
+    }
+    let neighbours: Vec<Vec<u64>> = Vec.new()
+    for _i in 0..interior_count {
+        neighbours.push(Vec.new())
+    }
+    for pi in 0..polygons.len() {
+        let (polygon, _d): (Vec<u64>, u64) = polygons[pi].clone()
+        for i in 0..polygon.len() {
+            let a: u64 = polygon[i]
+            let b: u64 = polygon[(i + 1) % polygon.len()]
+            let froms: Vec<u64> = [a, b]
+            let tos: Vec<u64> = [b, a]
+            for z in 0..2 {
+                let from: u64 = froms[z]
+                let to: u64 = tos[z]
+                if from >= rim {
+                    let ni: u64 = from - rim
+                    let nb: Vec<u64> = neighbours[ni].clone()
+                    let has: bool = false
+                    for x in nb {
+                        if x == to {
+                            has = true
+                        }
+                    }
+                    if !(has) {
+                        nb.push(to)
+                        neighbours[ni] = nb
+                    }
+                }
+            }
+        }
+    }
+    let boundary: Vec<u64> = Vec.new()
+    for r in patch.rails {
+        for i in 0..n {
+            boundary.push(r[i])
+        }
+    }
+    return PatchLayout { boundary, interior_count, polygons, neighbours, segments: n }
+}
+
+/// Discrete Laplace solve by SOR (port of `PatchLayout::relax`; Rust Vec3 fold
+/// -> accumulator rebind, resize/split_off -> explicit builds).
+pub fn bvp_patch_layout_relax(layout: PatchLayout, boundary: Vec<Vec3>) -> Vec<Vec3> {
+    let rim: u64 = boundary.len()
+    let sum_acc: Vec3 = V3_ZERO
+    for p in boundary {
+        sum_acc = Vec3.add(sum_acc, p)
+    }
+    let mean: Vec3 = Vec3.scale(sum_acc, 1.0 / rim.to_f64())
+    let spread_acc: f64 = 0.0
+    for p in boundary {
+        let d: f64 = Vec3.sub(p, mean).len()
+        if d > spread_acc {
+            spread_acc = d
+        }
+    }
+    let values: Vec<Vec3> = Vec.new()
+    for p in boundary {
+        values.push(p)
+    }
+    for _i in 0..layout.interior_count {
+        values.push(mean)
+    }
+    let factor: f64 = 2.0 / (1.0 + (std.f64.PI / layout.segments.to_f64()).sin())
+    let iters: u64 = 200 + 20 * layout.segments
+    for _it in 0..iters {
+        let change_acc: f64 = 0.0
+        for i in 0..layout.interior_count {
+            let around: Vec<u64> = layout.neighbours[i].clone()
+            let s_acc: Vec3 = V3_ZERO
+            for nd in around {
+                s_acc = Vec3.add(s_acc, values[nd])
+            }
+            let avg: Vec3 = Vec3.scale(s_acc, 1.0 / around.len().to_f64())
+            let step: Vec3 = Vec3.scale(Vec3.sub(avg, values[rim + i]), factor)
+            values[rim + i] = Vec3.add(values[rim + i], step)
+            let sl: f64 = step.len()
+            if sl > change_acc {
+                change_acc = sl
+            }
+        }
+        if change_acc <= 1e-14 * spread_acc {
+            break
+        }
+    }
+    let outv: Vec<Vec3> = Vec.new()
+    for i in rim..values.len() {
+        outv.push(values[i])
+    }
+    return outv
+}
+
+/// Affine frame of a corner where three profiled strips meet (port of `TripleFrame`).
+pub struct TripleFrame {
+    pub center: Vec3,
+    pub axes: Vec<Vec3>,
+    pub profile: Vec<[f64; 2]>,
+    pub shape: f64,
+}
+
+/// Recover the frame from boundary points (port of `TripleFrame::new`).
+pub fn bvp_triple_frame_new(boundary: Vec<Vec3>, segments: u64, shape: f64) -> Option<TripleFrame> {
+    let profile: Vec<[f64; 2]> = sample_superellipse_2d(segments, shape)
+    let mid: u64 = segments / 2
+    let uv: [f64; 2] = profile[mid]
+    let u: f64 = uv[0]
+    let v: f64 = uv[1]
+    let bulge: f64 = 1.0 - u - v
+    if bulge.abs() < 1e-6 {
+        return .None
+    }
+    let corners: Vec<Vec3> = Vec.new()
+    for k in 0..3 {
+        corners.push(boundary[k * segments])
+    }
+    let centers: Vec<Vec3> = Vec.new()
+    for k in 0..3 {
+        let on_rail: Vec3 = boundary[k * segments + mid]
+        let c1: Vec3 = Vec3.scale(corners[k], u)
+        let c2: Vec3 = Vec3.scale(corners[(k + 1) % 3], v)
+        centers.push(Vec3.scale(Vec3.sub(Vec3.sub(on_rail, c1), c2), 1.0 / bulge))
+    }
+    let center: Vec3 = Vec3.scale(Vec3.add(Vec3.add(centers[0], centers[1]), centers[2]), 1.0 / 3.0)
+    let axes: Vec<Vec3> = Vec.new()
+    for k in 0..3 {
+        axes.push(Vec3.sub(corners[k], center))
+    }
+    let shortest: f64 = axes[0].len()
+    for k in 1..3 {
+        let l: f64 = axes[k].len()
+        if l < shortest {
+            shortest = l
+        }
+    }
+    let volume: f64 = Vec3.dot(Vec3.cross(axes[0], axes[1]), axes[2]).abs()
+    let sizes: f64 = axes[0].len() * axes[1].len() * axes[2].len()
+    let agree: bool = true
+    for k in 0..3 {
+        if Vec3.sub(centers[k], center).len() > 0.5 * shortest {
+            agree = false
+        }
+    }
+    if agree && volume > 1e-3 * sizes {
+        return .Some(TripleFrame { center, axes, profile, shape })
+    }
+    return .None
+}
+
+/// Interior positions on the surface (port of `TripleFrame::interior`).
+pub fn bvp_triple_frame_interior(frame: TripleFrame, layout: PatchLayout, boundary: Vec<Vec3>, segments: u64) -> Vec<Vec3> {
+    let local: Vec<Vec3> = Vec.new()
+    for i in 0..boundary.len() {
+        let k: u64 = i / segments
+        let uv: [f64; 2] = frame.profile[i % segments]
+        let kv: u64 = (k + 1) % 3
+        let px: f64 = if k == 0 { uv[0] } else { 0.0 }
+        let py: f64 = if k == 1 { uv[0] } else { 0.0 }
+        let pz: f64 = if k == 2 { uv[0] } else { 0.0 }
+        let qx: f64 = if kv == 0 { uv[1] } else { 0.0 }
+        let qy: f64 = if kv == 1 { uv[1] } else { 0.0 }
+        let qz: f64 = if kv == 2 { uv[1] } else { 0.0 }
+        local.push(Vec3.new(px + qx, py + qy, pz + qz))
+    }
+    let error: Vec<Vec3> = Vec.new()
+    for i in 0..boundary.len() {
+        error.push(Vec3.sub(boundary[i], bvp_triple_frame_to_world(frame.clone(), local[i])))
+    }
+    let directions: Vec<Vec3> = Vec.new()
+    for l in local {
+        directions.push(l.normalized())
+    }
+    let rdir: Vec<Vec3> = bvp_patch_layout_relax(layout.clone(), directions)
+    let rerr: Vec<Vec3> = bvp_patch_layout_relax(layout.clone(), error)
+    let outv: Vec<Vec3> = Vec.new()
+    for i in 0..rdir.len() {
+        let proj: Vec3 = bvp_triple_frame_project(frame.clone(), rdir[i])
+        outv.push(Vec3.add(bvp_triple_frame_to_world(frame.clone(), proj), rerr[i]))
+    }
+    return outv
+}
+
+priv fn bvp_triple_frame_to_world(frame: TripleFrame, p: Vec3) -> Vec3 {
+    let t1: Vec3 = Vec3.scale(frame.axes[0], p.x)
+    let t2: Vec3 = Vec3.scale(frame.axes[1], p.y)
+    let t3: Vec3 = Vec3.scale(frame.axes[2], p.z)
+    return Vec3.add(Vec3.add(Vec3.add(frame.center, t1), t2), t3)
+}
+
+/// Ray-surface intersection along `direction` (port of `TripleFrame::project`).
+priv fn bvp_triple_frame_project(frame: TripleFrame, direction: Vec3) -> Vec3 {
+    let largest: f64 = direction.x.max(direction.y).max(direction.z)
+    if frame.shape <= 0.0 || largest <= 0.0 {
+        return V3_ZERO
+    }
+    let d: Vec3 = Vec3.scale(direction, 1.0 / largest)
+    if frame.shape >= 1.0 {
+        return d
+    }
+    let r: f64 = bvp_superellipse_exponent(frame.shape)
+    let s: f64 = std.f64.pow(std.f64.pow(d.x, r) + std.f64.pow(d.y, r) + std.f64.pow(d.z, r), 1.0 / r)
+    return Vec3.scale(d, 1.0 / s)
+}
+
+/// Add the patch to `out`; returns the source face of every polygon in order
+/// (port of `CornerPatch::emit`; Result+&mut out -> tuple+thread-through).
+pub fn bvp_corner_patch_emit(patch: CornerPatch, mut out: PolyMesh, source: PolyMesh, charts: Option<VertexCapCharts>, op_id: u32) -> (Vec<u64>, PolyMesh) fails { MeshErr } {
+    let segments_o: Option<u64> = bvp_corner_patch_segments(patch.clone())
+    if segments_o is .None {
+        fail MeshErr { msg: "bevel: the boundary of a corner patch is not a closed loop of strips" }
+    }
+    let segments: u64 = segments_o.unwrap_or(0)
+    let layout: PatchLayout = bvp_patch_layout_new(patch.clone())
+    let boundary: Vec<Vec3> = Vec.new()
+    for bi in 0..layout.boundary.len() {
+        boundary.push(out.verts[layout.boundary[bi]])
+    }
+    let frame_o: Option<TripleFrame> = .None
+    if patch.kind == PatchKind.EdgeJunction && patch.rails.len() == 3 {
+        frame_o = bvp_triple_frame_new(boundary.clone(), segments, patch.shape)
+    }
+    let interior: Vec<Vec3> = if frame_o is .Some(fr) {
+        bvp_triple_frame_interior(fr, layout.clone(), boundary.clone(), segments)
+    } else {
+        bvp_patch_layout_relax(layout.clone(), boundary.clone())
+    }
+    let first_new: u64 = out.verts.len()
+    let vertex_of: Vec<u64> = layout.boundary.clone()
+    for ni in 0..interior.len() {
+        vertex_of.push(first_new + ni)
+    }
+    for ip in interior {
+        out.verts.push(ip)
+    }
+    let corners: Vec<u64> = Vec.new()
+    for r in patch.rails {
+        corners.push(r[0])
+    }
+    let oriented: Vec<u64> = corners.clone()
+    bvp_orient_poly_outward(mut oriented, out.verts.clone(), patch.outward)
+    let flip: bool = false
+    if oriented.len() != corners.len() {
+        flip = true
+    } else {
+        for ci in 0..corners.len() {
+            if oriented[ci] != corners[ci] {
+                flip = true
+            }
+        }
+    }
+    let donors: Vec<u64> = Vec.new()
+    for pi in 0..layout.polygons.len() {
+        let (nodes, donor): (Vec<u64>, u64) = layout.polygons[pi].clone()
+        let polygon: Vec<u64> = Vec.new()
+        for ni in nodes {
+            polygon.push(vertex_of[ni])
+        }
+        if flip {
+            polygon.reverse()
+        }
+        let sampled_o: Option<(Vec<[f32; 2]>, Vec<[f32; 4]>)> = .None
+        if charts is .Some(ch) {
+            let places: Vec<(u64, Vec3)> = Vec.new()
+            for pv in polygon {
+                places.push((donor, out.verts[pv]))
+            }
+            sampled_o = .Some(bvp_sample_corners(ch.clone(), places))
+        }
+        let (fi, out2): (u64, PolyMesh) = PolyMesh.add_face(out, polygon, op_id, .Some("bevel_corner"))
+        out = out2
+        let donor_mat: u16 = source.faces[donor].mat_id
+        let f: Face = out.faces[fi].clone()
+        let f2: Face = Face { verts: f.verts, lineage: f.lineage, tags: f.tags, op_id: f.op_id, mat_id: donor_mat, uvs: f.uvs, colors: f.colors, surface: f.surface }
+        out.faces[fi] = f2
+        if sampled_o is .Some(smp) {
+            let (suvs, scols): (Vec<[f32; 2]>, Vec<[f32; 4]>) = smp
+            let f3: Face = out.faces[fi].clone()
+            let f4: Face = Face { verts: f3.verts, lineage: f3.lineage, tags: f3.tags, op_id: f3.op_id, mat_id: f3.mat_id, uvs: suvs, colors: scols, surface: f3.surface }
+            out.faces[fi] = f4
+        }
+        donors.push(donor)
+    }
+    return (donors, out.clone())
+}
