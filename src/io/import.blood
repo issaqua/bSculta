@@ -1,0 +1,657 @@
+// src/io/import.blood — WP-05 import slice I1: import limits, position weld table,
+// OBJ parser (read_obj_bytes / detect_obj_yup_header / obj_records / obj_lines).
+// Port of sculta/crates/sculta-core/src/import.rs lines 24-659.
+//
+// Deviations (documented):
+// - Rust process-wide AtomicUsize limit overrides have no blood counterpart (no
+//   mutable globals): limits travel as an explicit imp_limits struct threaded
+//   through the readers; CLI (WP-09) wires env/flags via imp_apply_env /
+//   imp_with_overrides. Env var names match Rust: SCULTA_MAX_IMPORT_BYTES /
+//   SCULTA_MAX_FACES (override applied only when parsed value > 0).
+// - Rust read_obj_bytes takes &[u8] and strict-validates UTF-8 ("OBJ invalid
+//   UTF-8: {e}"); blood takes str (UTF-8 validity structural at the type level),
+//   so the strict check is a no-op here. WP-06 file readers own byte-level
+//   validation if parity fixtures need it.
+// - Rust ParseIntError/ParseFloatError texts: the index fallback parser is
+//   hand-rolled to reproduce the two reachable Rust texts exactly ("invalid
+//   digit found in string" / "number too large to fit in target type"); float
+//   parse maps Malformed to "invalid float literal" (Rust's empty-float text is
+//   unreachable: tokens come from split_whitespace).
+// - Rust ASCII fast path uses split_ascii_whitespace; blood std.text.split_whitespace
+//   is ASCII-only, identical for ASCII lines. The Rust Unicode fallback path
+//   (split_whitespace over non-ASCII lines) also uses the ASCII-only splitter:
+//   Unicode whitespace inside non-ASCII OBJ lines is not split (rare; recorded).
+// - Rust get_or_insert closure over mesh becomes imp_weld_get_or_add(mesh, weld,
+//   key, p) -> (vi, mesh, weld); open-addressing semantics identical (load
+//   factor entries*10 >= slots*7 grows, slots store entry_idx+1, 0 = empty).
+// - has_zero_boundary_edges: Rust insertion-sorts buckets <= 16 else sort_unstable;
+//   blood uses Vec.sort() unconditionally (same sorted order; algorithm differs).
+// - obj_records inlines Rust's `clean` closure (only obj_record_text is used by
+//   the OBJ reader).
+// - mesh.verts/faces reserve() calls are dropped (capacity hints only).
+
+priv const IMP_GOLDEN: u64 = 11400714819323198485 // 0x9E3779B97F4A7C15
+priv const IMP_K2: u64 = 13787848793156543929 // 0xBF58476D1CE4E5B9
+priv const IMP_K3: u64 = 10723151780598845931 // 0x94D049BB133111EB
+priv const IMP_K4: u64 = 15485907386658061715 // 0xD6E8FEB86659FD93
+pub const DEFAULT_MAX_IMPORT_BYTES: u64 = 33554432 // 32 * 1024 * 1024
+pub const DEFAULT_MAX_IMPORT_FACES: u64 = 200000
+priv const IMP_U32_MAX: u32 = 4294967295
+
+pub struct imp_limits {
+    pub max_bytes: u64,
+    pub max_faces: u64,
+}
+
+pub fn imp_default_limits() -> imp_limits {
+    return imp_limits {
+        max_bytes: DEFAULT_MAX_IMPORT_BYTES,
+        max_faces: DEFAULT_MAX_IMPORT_FACES,
+    }
+}
+
+pub fn imp_with_overrides(base: imp_limits, max_bytes: Option<u64>, max_faces: Option<u64>) -> imp_limits {
+    let b: u64 = if max_bytes is .Some(x) { x } else { base.max_bytes }
+    let f: u64 = if max_faces is .Some(x) { x } else { base.max_faces }
+    return imp_limits { max_bytes: b, max_faces: f }
+}
+
+priv fn imp_env_u64(env: std.sys.EnvMap, name: str) -> Option<u64> {
+    let raw: Option<str> = std.sys.EnvMap.get(env, name)
+    if raw is .Some(s) {
+        let v: u64 = std.text.parse_u64(s.trim()) ?? 0
+        if v > 0 {
+            return .Some(v)
+        }
+    }
+    return .None
+}
+
+pub fn imp_apply_env(env: std.sys.EnvMap) -> imp_limits {
+    let lim: imp_limits = imp_default_limits()
+    let mb: Option<u64> = imp_env_u64(env, "SCULTA_MAX_IMPORT_BYTES")
+    if mb is .Some(x) {
+        lim = imp_with_overrides(lim, .Some(x), .None)
+    }
+    let mf: Option<u64> = imp_env_u64(env, "SCULTA_MAX_FACES")
+    if mf is .Some(x) {
+        lim = imp_with_overrides(lim, .None, .Some(x))
+    }
+    return lim
+}
+
+// Fast 3-word position key mixer for open-addressed vertex welding.
+pub fn pos_key_hash(x: u64, y: u64, z: u64) -> u64 {
+    let h0: u64 = std.u64.wrapping_mul(x, IMP_GOLDEN)
+    let h1: u64 = h0 ^ std.u64.wrapping_mul(y, IMP_K2)
+    let h2: u64 = std.u64.wrapping_mul(h1 ^ (h1 >> 30), IMP_K3)
+    let h3: u64 = h2 ^ std.u64.wrapping_mul(z, IMP_K4)
+    return h3 ^ (h3 >> 31)
+}
+
+// Flat open-addressed hash table mapping 3-word exact position keys to vertex IDs.
+// slots store entry_idx + 1 (0 = empty); entries store (key, vertex_id as u32).
+priv struct ImpWeld {
+    slots: Vec<u32>,
+    entries: Vec<([u64; 3], u32)>,
+    mask: u64,
+}
+
+priv fn imp_next_pow2(n: u64) -> u64 {
+    let c2: u64 = 1
+    while c2 < n {
+        c2 = c2 * 2
+    }
+    return c2
+}
+
+priv fn imp_weld_new(expected: u64) -> ImpWeld {
+    let dbl: u64 = expected * 2
+    let cap: u64 = imp_next_pow2(if dbl > 64 { dbl } else { 64 })
+    return ImpWeld {
+        slots: Vec.filled(cap, 0u32),
+        entries: Vec.with_capacity(expected),
+        mask: cap - 1,
+    }
+}
+
+priv fn imp_weld_grow(weld: ImpWeld) -> ImpWeld {
+    let dbl: u64 = weld.slots.len() * 2
+    let new_cap: u64 = if dbl > 64 { dbl } else { 64 }
+    let out: ImpWeld = ImpWeld {
+        slots: Vec.filled(new_cap, 0u32),
+        entries: weld.entries.clone(),
+        mask: new_cap - 1,
+    }
+    for ei in 0..out.entries.len() {
+        let ent: ([u64; 3], u32) = out.entries[ei].clone()
+        let idx: u64 = pos_key_hash(ent.0[0], ent.0[1], ent.0[2]) & out.mask
+        let ii: u64 = idx
+        while out.slots[ii] != 0 {
+            ii = (ii + 1) & out.mask
+        }
+        out.slots[ii] = (ei + 1).to_u32()
+    }
+    return out
+}
+
+// get_or_insert parity: grow at load >= 7/10, probe, insert on miss.
+// Closure-over-mesh deviation: mesh/weld travel in and out as values.
+priv fn imp_weld_get_or_add(
+    move mesh: bsculpta.PolyMesh,
+    weld: ImpWeld,
+    key: [u64; 3],
+    p: bsculpta.Vec3,
+) -> (u32, bsculpta.PolyMesh, ImpWeld) fails { bsculpta.MeshErr } {
+    let w: ImpWeld = weld.clone()
+    if w.entries.len() * 10 >= w.slots.len() * 7 {
+        w = imp_weld_grow(w)
+    }
+    let mask: u64 = w.mask
+    let idx: u64 = pos_key_hash(key[0], key[1], key[2]) & mask
+    let ii: u64 = idx
+    loop {
+        let slot: u32 = w.slots[ii]
+        if slot == 0 {
+            let (vid, m2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_vert(mesh, p)
+            let ei: u32 = w.entries.len().to_u32()
+            w.entries.push((key.clone(), vid.to_u32()))
+            w.slots[ii] = ei + 1
+            return (vid.to_u32(), m2, w)
+        }
+        let ent: ([u64; 3], u32) = w.entries[(slot - 1).to_u64()].clone()
+        if ent.0 == key {
+            return (ent.1, mesh, w)
+        }
+        ii = (ii + 1) & mask
+    }
+}
+
+/// Exact `boundary_edges == 0` check via O(V + E) counting-bucket edge grouping.
+pub fn has_zero_boundary_edges(mesh: bsculpta.PolyMesh) -> bool fails { bsculpta.MeshErr } {
+    let verts: u64 = mesh.verts.len()
+    let counts: Vec<u32> = Vec.filled(verts + 1, 0u32)
+    for fi in 0..mesh.faces.len() {
+        let f: bsculpta.Face = mesh.faces[fi].clone()
+        let fv: Vec<u64> = f.verts.clone()
+        let n: u64 = fv.len()
+        let skip: bool = false
+        for vi in fv {
+            if vi >= verts {
+                skip = true
+            }
+        }
+        if skip {
+            continue
+        }
+        for i in 0..n {
+            let u: u64 = fv[i]
+            let v: u64 = if i + 1 < n { fv[i + 1] } else { fv[0] }
+            if u != v {
+                let lo: u64 = if u < v { u } else { v }
+                counts[lo + 1] = counts[lo + 1] + 1
+            }
+        }
+    }
+    let total: u32 = 0
+    for c in 1..verts + 1 {
+        let sz: u32 = counts[c]
+        counts[c] = total
+        total = total + sz
+    }
+    if total == 0 {
+        return true
+    }
+    let buckets: Vec<u32> = Vec.filled(total.to_u64(), 0u32)
+    for fi in 0..mesh.faces.len() {
+        let f: bsculpta.Face = mesh.faces[fi].clone()
+        let fv: Vec<u64> = f.verts.clone()
+        let n: u64 = fv.len()
+        let skip: bool = false
+        for vi in fv {
+            if vi >= verts {
+                skip = true
+            }
+        }
+        if skip {
+            continue
+        }
+        for i in 0..n {
+            let u: u64 = fv[i]
+            let v: u64 = if i + 1 < n { fv[i + 1] } else { fv[0] }
+            if u != v {
+                let (lo, hi): (u64, u64) = if u < v { (u, v) } else { (v, u) }
+                let slot: u64 = counts[lo + 1].to_u64()
+                counts[lo + 1] = (slot + 1).to_u32()
+                buckets[slot] = hi.to_u32()
+            }
+        }
+    }
+    for lo in 0..verts {
+        let start: u64 = counts[lo].to_u64()
+        let end: u64 = counts[lo + 1].to_u64()
+        let len: u64 = end - start
+        if len == 0 {
+            continue
+        }
+        if len == 1 {
+            return false
+        }
+        let slice: Vec<u32> = Vec.with_capacity(len)
+        for i in start..end {
+            slice.push(buckets[i])
+        }
+        slice.sort()
+        for i in 0..len {
+            buckets[start + i] = slice[i]
+        }
+        let i: u64 = 0
+        while i < len {
+            let hi: u32 = slice[i]
+            let j: u64 = i + 1
+            while j < len && slice[j] == hi {
+                j = j + 1
+            }
+            if j - i == 1 {
+                return false
+            }
+            i = j
+        }
+    }
+    return true
+}
+
+/// Fast exact winding fix matching MeshInvariants::compute: only flips when
+/// boundary_edges == 0 and signed_volume < 0.0, short-circuiting the edge pass
+/// whenever signed_volume >= 0.0.
+pub fn ensure_outward_winding_if_closed(move mesh: bsculpta.PolyMesh) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    let verts: u64 = mesh.verts.len()
+    if verts == 0 || mesh.faces.len() == 0 {
+        return mesh
+    }
+    let bb: bsculpta.Aabb = bsculpta.Aabb.empty()
+    for vi in 0..mesh.verts.len() {
+        bsculpta.Aabb.include(mut bb, mesh.verts[vi])
+    }
+    let center: bsculpta.Vec3 = bsculpta.Aabb.center(bb)
+    let vol_origin: bsculpta.Vec3 = if bsculpta.Aabb.is_valid(bb) && bsculpta.Vec3.is_finite(center) { center } else { bsculpta.V3_ZERO }
+    let vol6: f64 = 0.0
+    for fi in 0..mesh.faces.len() {
+        let f: bsculpta.Face = mesh.faces[fi].clone()
+        let fv: Vec<u64> = f.verts.clone()
+        let n: u64 = fv.len()
+        let skip: bool = false
+        for vi in fv {
+            if vi >= verts {
+                skip = true
+            }
+        }
+        if n < 3 || skip {
+            continue
+        }
+        if n == 3 {
+            let a: bsculpta.Vec3 = bsculpta.Vec3.sub(mesh.verts[fv[0]], vol_origin)
+            let b: bsculpta.Vec3 = bsculpta.Vec3.sub(mesh.verts[fv[1]], vol_origin)
+            let c: bsculpta.Vec3 = bsculpta.Vec3.sub(mesh.verts[fv[2]], vol_origin)
+            vol6 += a.dot(b.cross(c))
+        } else {
+            for t in bsculpta.PolyMesh.triangulate_face(mesh.clone(), fi) {
+                let a: bsculpta.Vec3 = bsculpta.Vec3.sub(mesh.verts[t[0]], vol_origin)
+                let b: bsculpta.Vec3 = bsculpta.Vec3.sub(mesh.verts[t[1]], vol_origin)
+                let c: bsculpta.Vec3 = bsculpta.Vec3.sub(mesh.verts[t[2]], vol_origin)
+                vol6 += a.dot(b.cross(c))
+            }
+        }
+    }
+    if vol6 >= 0.0 || vol6.is_nan() {
+        return mesh
+    }
+    if has_zero_boundary_edges(mesh.clone())? {
+        return bsculpta.PolyMesh.flip_winding(mesh)
+    }
+    return mesh
+}
+
+/// Scale-adaptive quantization multiplier from mesh bounds so micro-scale (um)
+/// imports never collapse vertices while normal/large meshes keep 1e5.
+pub fn weld_quant_from_aabb(bb: bsculpta.Aabb) -> f64 {
+    if !bsculpta.Aabb.is_valid(bb) {
+        return 1e5
+    }
+    let extent: f64 = bsculpta.Aabb.size(bb).len()
+    if !extent.is_finite() || extent <= 0.0 {
+        return 1e5
+    }
+    let scale: f64 = extent.clamp(1e-12, 1.0)
+    return (1e5 / scale).min(1e12)
+}
+
+pub fn weld_key_q(v: bsculpta.Vec3, quant: f64) -> [u64; 3] {
+    return [
+        (v.x * quant).round().to_i64().to_u64(),
+        (v.y * quant).round().to_i64().to_u64(),
+        (v.z * quant).round().to_i64().to_u64(),
+    ]
+}
+
+// OBJ and STL store exact coordinates: weld only identical positions.
+pub fn exact_position_key(v: bsculpta.Vec3) -> [u64; 3] {
+    // Adding positive zero turns -0 into +0 and leaves every other value alone.
+    return [(v.x + 0.0).to_bits(), (v.y + 0.0).to_bits(), (v.z + 0.0).to_bits()]
+}
+
+priv fn imp_parse_f64_msg(s: str, ctx: str) -> f64 fails { bsculpta.MeshErr } {
+    let r: Option<f64> = try { .Some(std.num.parse_f64(s)?) } catch { _ => .None }
+    if r is .Some(v) {
+        return v
+    }
+    fail bsculpta.MeshErr { msg: "$ctx: invalid float literal" }
+}
+
+// Fast ASCII decimal integer parser for OBJ face indices; the fallback is a
+// hand-rolled radix-10 parse reproducing Rust's two reachable ParseIntError
+// texts. Error messages quote the full token `tok` (Rust parity).
+priv fn imp_parse_obj_index(idx_str: str, tok: str) -> i64 fails { bsculpta.MeshErr } {
+    let tb: [u8] = idx_str
+    if tb.len() > 0 && tb.len() <= 15 {
+        let neg: bool = tb[0] == 45
+        let start: u64 = if neg { 1 } else { 0 }
+        if start < tb.len() {
+            let acc: i64 = 0
+            let bad: bool = false
+            let bi: u64 = start
+            while bi < tb.len() && !bad {
+                let c: u8 = tb[bi]
+                if c < 48 || c > 57 {
+                    bad = true
+                } else {
+                    acc = acc * 10 + (c - 48).to_i64()
+                    bi = bi + 1
+                }
+            }
+            if !bad {
+                if neg {
+                    return -(acc)
+                }
+                return acc
+            }
+        }
+    }
+    // Fallback: validate all digits, then magnitude-check against the isize bound.
+    let neg2: bool = tb.len() > 0 && tb[0] == 45
+    let start2: u64 = if neg2 { 1 } else { 0 }
+    if start2 == tb.len() {
+        fail bsculpta.MeshErr { msg: "OBJ face index '$tok': invalid digit found in string" }
+    }
+    let limit: u64 = if neg2 { 9223372036854775808 } else { 9223372036854775807 }
+    let acc: u64 = 0
+    let bi: u64 = start2
+    while bi < tb.len() {
+        let c: u8 = tb[bi]
+        if c < 48 || c > 57 {
+            fail bsculpta.MeshErr { msg: "OBJ face index '$tok': invalid digit found in string" }
+        }
+        let d: u64 = (c - 48).to_u64()
+        if acc > limit / 10 || (acc == limit / 10 && d > limit % 10) {
+            fail bsculpta.MeshErr { msg: "OBJ face index '$tok': number too large to fit in target type" }
+        }
+        acc = acc * 10 + d
+        bi = bi + 1
+    }
+    if neg2 {
+        return -(acc.to_i64())
+    }
+    return acc.to_i64()
+}
+
+/// Physical lines separated by `\r\n`, `\n`, or standalone `\r` (#845).
+pub fn obj_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let tb: [u8] = text
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < tb.len() {
+        if tb[i] == 13 {
+            if i + 1 < tb.len() && tb[i + 1] == 10 {
+                out.push((text[start..i]).clone())
+                i = i + 2
+                start = i
+                continue
+            }
+            out.push((text[start..i]).clone())
+            i = i + 1
+            start = i
+            continue
+        }
+        if tb[i] == 10 {
+            out.push((text[start..i]).clone())
+            i = i + 1
+            start = i
+            continue
+        }
+        i = i + 1
+    }
+    if start < tb.len() {
+        out.push((text[start..tb.len()]).clone())
+    }
+    return out
+}
+
+// One physical OBJ line without its `#` comment and trailing whitespace.
+priv fn imp_obj_record_text(line: str) -> str {
+    let tb: [u8] = line
+    for i in 0..tb.len() {
+        if tb[i] == 35 {
+            return std.text.trim_end(line[0..i])
+        }
+    }
+    return std.text.trim_end(line)
+}
+
+// Logical OBJ records: a line ending in `\` joins the next with a space;
+// only joined records allocate. Unterminated continuation is an error.
+pub fn obj_records(text: str) -> Vec<str> fails { bsculpta.MeshErr } {
+    let lines: Vec<str> = obj_lines(text)
+    let cleaned: Vec<str> = Vec.with_capacity(lines.len())
+    for li in 0..lines.len() {
+        cleaned.push(imp_obj_record_text(lines[li]))
+    }
+    let out: Vec<str> = Vec.new()
+    let li: u64 = 0
+    while li < cleaned.len() {
+        let line: str = cleaned[li].clone()
+        let tb: [u8] = line
+        if tb.len() > 0 && tb[tb.len() - 1] == 92 {
+            let pieces: Vec<str> = Vec.new()
+            pieces.push((line[0..tb.len() - 1]).clone())
+            let li2: u64 = li + 1
+            let done: bool = false
+            while li2 < cleaned.len() {
+                let m: str = cleaned[li2].clone()
+                let mb: [u8] = m
+                if mb.len() > 0 && mb[mb.len() - 1] == 92 {
+                    pieces.push((m[0..mb.len() - 1]).clone())
+                } else {
+                    pieces.push(m)
+                    done = true
+                    break
+                }
+                li2 = li2 + 1
+            }
+            if !done {
+                fail bsculpta.MeshErr { msg: "OBJ unfinished line continuation" }
+            }
+            out.push(std.text.join(pieces, " "))
+            li = li2 + 1
+        } else {
+            out.push(line)
+            li = li + 1
+        }
+    }
+    return out
+}
+
+// Detect an explicit `# up: Y` / `# up: Z` directive in the first 32 lines.
+pub fn detect_obj_yup_header(text: str) -> Option<bool> {
+    let lines: Vec<str> = obj_lines(text)
+    let n: u64 = if lines.len() < 32 { lines.len() } else { 32 }
+    for li in 0..n {
+        let trimmed: str = lines[li].trim()
+        if !std.text.starts_with(trimmed, "#") {
+            if trimmed.len() > 0 {
+                break
+            }
+            continue
+        }
+        let comment: str = trimmed[1..]
+        let lower: str = std.text.ascii_lower_str(comment.trim())
+        if std.text.starts_with(lower, "up:") {
+            let rest: str = lower[3..].trim()
+            if rest == "y" || rest == "+y" || rest == "y-up" || rest == "yup" {
+                return .Some(true)
+            }
+            if rest == "z" || rest == "+z" || rest == "z-up" || rest == "zup" {
+                return .Some(false)
+            }
+        }
+    }
+    return .None
+}
+
+/// Import a Wavefront `.obj` mesh (supports `v`, `f`, `v/vt/vn`, negative
+/// indices, n-gons). `yup` overrides header detection; default Z-up (false).
+/// Y-up conversion maps `(x, y, z) -> (x, -z, y)` to match GLB import.
+pub fn read_obj_bytes_with_opts(
+    bytes: str,
+    yup: Option<bool>,
+    lim: imp_limits,
+) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    let mb: u64 = lim.max_bytes
+    if bytes.len() > mb {
+        fail bsculpta.MeshErr { msg: "OBJ exceeds max size ($mb bytes)" }
+    }
+    let mf: u64 = lim.max_faces
+    let text: str = bytes
+    let det: Option<bool> = detect_obj_yup_header(text)
+    let convert_yup: bool = if yup is .Some(b) { b } else { if det is .Some(d) { d } else { false } }
+    let q_verts: u64 = bytes.len() / 64
+    let est_verts: u64 = if q_verts < mf { q_verts } else { mf }
+    let raw_verts: Vec<bsculpta.Vec3> = Vec.with_capacity(est_verts)
+    let raw_to_welded: Vec<u32> = Vec.with_capacity(est_verts)
+    let mesh0: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    let mesh: bsculpta.PolyMesh = mesh0
+    let weld: ImpWeld = imp_weld_new(est_verts)
+    let imported_tag: bsculpta.Tag = bsculpta.Tag.from("imported")
+    let face_count: u64 = 0
+    let records: Vec<str> = obj_records(text)?
+    for ri in 0..records.len() {
+        let l: str = records[ri]
+        if l.len() == 0 {
+            continue
+        }
+        let parts: Vec<str> = std.text.split_whitespace(l)
+        if parts.len() == 0 {
+            continue
+        }
+        let tag: str = parts[0]
+        if tag == "v" {
+            if parts.len() < 2 {
+                fail bsculpta.MeshErr { msg: "OBJ v missing x" }
+            }
+            if parts.len() < 3 {
+                fail bsculpta.MeshErr { msg: "OBJ v missing y" }
+            }
+            if parts.len() < 4 {
+                fail bsculpta.MeshErr { msg: "OBJ v missing z" }
+            }
+            let x: f64 = imp_parse_f64_msg(parts[1], "OBJ v x")?
+            let y: f64 = imp_parse_f64_msg(parts[2], "OBJ v y")?
+            let z: f64 = imp_parse_f64_msg(parts[3], "OBJ v z")?
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                fail bsculpta.MeshErr { msg: "OBJ contains non-finite vertex coordinate" }
+            }
+            let p: bsculpta.Vec3 = if convert_yup { bsculpta.Vec3.new(x, -z, y) } else { bsculpta.Vec3.new(x, y, z) }
+            raw_verts.push(p)
+            raw_to_welded.push(IMP_U32_MAX)
+            continue
+        }
+        if tag == "f" {
+            if face_count >= mf {
+                fail bsculpta.MeshErr { msg: "OBJ exceeds max face budget ($mf)" }
+            }
+            let raw_face: Vec<u64> = Vec.new()
+            for ti in 1..parts.len() {
+                let tok: str = parts[ti]
+                let tbk: [u8] = tok
+                let slash: Option<u64> = .None
+                for bi in 0..tbk.len() {
+                    if tbk[bi] == 47 {
+                        slash = .Some(bi)
+                        break
+                    }
+                }
+                let idx_str: str = if slash is .Some(p) { tok[0..p] } else { tok }
+                if idx_str.len() == 0 {
+                    continue
+                }
+                let raw_idx: i64 = imp_parse_obj_index(idx_str, tok)?
+                let vi: u64 = if raw_idx > 0 {
+                    (raw_idx - 1).to_u64()
+                } else if raw_idx < 0 {
+                    let abs: u64 = if raw_idx < 0 { (-(raw_idx + 1)).to_u64() + 1 } else { 0 }
+                    if abs > raw_verts.len() {
+                        fail bsculpta.MeshErr { msg: "OBJ negative vertex index $raw_idx out of range" }
+                    }
+                    raw_verts.len() - abs
+                } else {
+                    fail bsculpta.MeshErr { msg: "OBJ vertex index 0 is invalid" }
+                }
+                if vi >= raw_verts.len() {
+                    fail bsculpta.MeshErr { msg: "OBJ vertex index $raw_idx out of range" }
+                }
+                raw_face.push(vi)
+            }
+            if raw_face.len() < 3 {
+                continue
+            }
+            face_count = face_count + 1
+            let face_verts: Vec<u64> = Vec.with_capacity(raw_face.len())
+            for fi in 0..raw_face.len() {
+                let vi: u64 = raw_face[fi]
+                let cached: u32 = raw_to_welded[vi]
+                let hit: bool = cached != IMP_U32_MAX
+                let mapped: u64 = cached.to_u64()
+                if !hit {
+                    let p: bsculpta.Vec3 = raw_verts[vi]
+                    let (vi32, m2, w2): (u32, bsculpta.PolyMesh, ImpWeld) =
+                        imp_weld_get_or_add(mesh, weld, exact_position_key(p), p)?
+                    mesh = m2
+                    weld = w2
+                    raw_to_welded[vi] = vi32
+                    mapped = vi32.to_u64()
+                }
+                if face_verts.len() == 0 || face_verts[face_verts.len() - 1] != mapped {
+                    face_verts.push(mapped)
+                }
+            }
+            if face_verts.len() >= 3 && face_verts[0] == face_verts[face_verts.len() - 1] {
+                let _dp: u64 = face_verts.pop() ?? 0
+            }
+            if face_verts.len() >= 3 {
+                let (_, m2): (u64, bsculpta.PolyMesh) =
+                    bsculpta.PolyMesh.add_face_with_tag(mesh, face_verts, 0, .Some(imported_tag.clone()))
+                mesh = m2
+            }
+            continue
+        }
+    }
+    if mesh.faces.len() == 0 {
+        fail bsculpta.MeshErr { msg: "OBJ contained no valid faces" }
+    }
+    mesh = ensure_outward_winding_if_closed(mesh)?
+    return mesh
+}
+
+pub fn read_obj_bytes(bytes: str, lim: imp_limits) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    return read_obj_bytes_with_opts(bytes, .None, lim)?
+}

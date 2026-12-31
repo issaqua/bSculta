@@ -1,0 +1,107 @@
+// developer@task/t_d5b1e45e — bSculta import slice I1 tests (WP-05).
+// Ports sculta import.rs mod tests: PosWeldTable growth/-0.0 welding and the
+// outward-winding closed/open-shell cases, plus OBJ parse error texts, limits,
+// yup header detection/conversion, record continuations and index forms.
+
+test "import I1: OBJ cube parses welded with outward winding" {
+    let obj: str = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\nf 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n"
+    let mesh: bsculpta.PolyMesh = read_obj_bytes(obj, imp_default_limits())?
+    assert mesh.verts.len() == 8
+    assert mesh.faces.len() == 6
+    let inv: bsculpta.MeshInvariants = bsculpta.MeshInvariants.compute(mesh)
+    assert inv.watertight
+    assert inv.signed_volume > 0.9
+}
+
+test "import I1: duplicate and negative-zero vertices weld to one" {
+    // 8 cube verts then 8 duplicates (second copies use -0.0 where zero);
+    // faces reference the originals, and one extra face references the
+    // duplicate block — -0.0 copies must weld onto the original entries.
+    let obj: str = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\nv -0 -0 -0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv -0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\nf 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\nf 9 12 11 10\n"
+    let mesh: bsculpta.PolyMesh = read_obj_bytes(obj, imp_default_limits())?
+    assert mesh.verts.len() == 8
+    assert mesh.faces.len() == 7
+}
+
+test "import I1: OBJ error texts match Rust" {
+    let v3: str = "v 0 0 0\nv 1 0 0\nv 1 1 0\n"
+    let m1: str = try { let _m: bsculpta.PolyMesh = read_obj_bytes("${v3}f 1 2 x\n", imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m1 == "OBJ face index 'x': invalid digit found in string"
+    let m2: str = try { let _m: bsculpta.PolyMesh = read_obj_bytes("${v3}f 0 2 3\n", imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m2 == "OBJ vertex index 0 is invalid"
+    let m3: str = try { let _m: bsculpta.PolyMesh = read_obj_bytes("${v3}f 1 2 9\n", imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m3 == "OBJ vertex index 9 out of range"
+    let m4: str = try { let _m: bsculpta.PolyMesh = read_obj_bytes("${v3}f -9 -8 -7\n", imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m4 == "OBJ negative vertex index -9 out of range"
+    let m5: str = try { let _m: bsculpta.PolyMesh = read_obj_bytes("${v3}f 1 2 12345678901234567890\n", imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m5 == "OBJ face index '12345678901234567890': number too large to fit in target type"
+    let m6: str = try { let _m: bsculpta.PolyMesh = read_obj_bytes("v 0 0 0\nv 1 0 0\n", imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m6 == "OBJ contained no valid faces"
+    let lim_b: imp_limits = imp_with_overrides(imp_default_limits(), .Some(4), .None)
+    let m7: str = try { let _m: bsculpta.PolyMesh = read_obj_bytes("${v3}f 1 2 3\n", lim_b)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m7 == "OBJ exceeds max size (4 bytes)"
+    let lim_f: imp_limits = imp_with_overrides(imp_default_limits(), .None, .Some(0))
+    let cube: str = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\nf 1 4 3 2\n"
+    let m8: str = try { let _m: bsculpta.PolyMesh = read_obj_bytes(cube, lim_f)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m8 == "OBJ exceeds max face budget (0)"
+}
+
+test "import I1: outward winding flips inverted closed, preserves open shell" {
+    // Outward closed box: stays positive.
+    let ok_box: bsculpta.PolyMesh = bsculpta.make_box(2.0, 2.0, 2.0, 1)
+    let fixed: bsculpta.PolyMesh = ensure_outward_winding_if_closed(ok_box.clone())?
+    assert bsculpta.MeshInvariants.compute(fixed).signed_volume > 7.9
+    // Inverted closed box: must flip back to positive volume.
+    let inv_box: bsculpta.PolyMesh = bsculpta.PolyMesh.flip_winding(ok_box)
+    assert bsculpta.MeshInvariants.compute(inv_box).signed_volume < -7.9
+    let fixed2: bsculpta.PolyMesh = ensure_outward_winding_if_closed(inv_box)?
+    assert bsculpta.MeshInvariants.compute(fixed2).signed_volume > 7.9
+    // Open inverted shell (one face missing): boundary edges exist, must NOT flip.
+    let open_obj: str = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 0 0 1\nv 1 0 1\nv 1 1 1\nv 0 1 1\nf 2 3 4 1\nf 8 7 6 5\nf 5 6 2 1\nf 6 7 3 2\nf 8 5 1 4\n"
+    let open_inv: bsculpta.PolyMesh = read_obj_bytes(open_obj, imp_default_limits())?
+    let before: f64 = bsculpta.MeshInvariants.compute(open_inv).signed_volume
+    assert before < 0.0
+    let after: bsculpta.PolyMesh = ensure_outward_winding_if_closed(open_inv)?
+    assert bsculpta.MeshInvariants.compute(after).signed_volume == before
+}
+
+test "import I1: yup header detection and conversion" {
+    let d1: Option<bool> = detect_obj_yup_header("# up: Y\nv 0 0 0\n")
+    let ok1: bool = false
+    if d1 is .Some(b) {
+        ok1 = b
+    }
+    assert ok1
+    let d2: Option<bool> = detect_obj_yup_header("# Up: Z-UP\nv 0 0 0\n")
+    let ok2: bool = true
+    if d2 is .Some(b) {
+        ok2 = b
+    }
+    assert !ok2
+    let d3: Option<bool> = detect_obj_yup_header("v 0 0 0\n# up: y\n")
+    assert d3.is_none()
+    // Y-up conversion maps (x, y, z) -> (x, -z, y).
+    let obj: str = "# up: y\nv 1 2 3\nv 4 5 6\nv 7 8 9\nf 1 2 3\n"
+    let mesh: bsculpta.PolyMesh = read_obj_bytes(obj, imp_default_limits())?
+    let p0: bsculpta.Vec3 = mesh.verts[0].clone()
+    assert p0.x == 1.0
+    assert p0.y == -3.0
+    assert p0.z == 2.0
+}
+
+test "import I1: obj_records joins continuations" {
+    let recs: Vec<str> = obj_records("v 0 0 0\\\nv 1 1 1\nf 1 2 3\n")?
+    assert recs.len() == 2
+    assert recs[0] == "v 0 0 0 v 1 1 1"
+    let m: str = try { let _r: Vec<str> = obj_records("a\\\n")?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m == "OBJ unfinished line continuation"
+}
+
+test "import I1: slash and negative face indices resolve" {
+    let obj: str = "v 0 0 0\nv 1 0 0\nv 1 1 0\nf -3 -2 -1\n"
+    let mesh: bsculpta.PolyMesh = read_obj_bytes(obj, imp_default_limits())?
+    assert mesh.faces.len() == 1
+    let obj2: str = "v 0 0 0\nv 1 0 0\nv 1 1 0\nf 1/1/1 2/2/2 3/3/3\n"
+    let mesh2: bsculpta.PolyMesh = read_obj_bytes(obj2, imp_default_limits())?
+    assert mesh2.faces.len() == 1
+}
