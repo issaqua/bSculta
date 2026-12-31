@@ -1,0 +1,582 @@
+// src/lang/val.blood — sculta-lang value model + expression helpers.
+//
+// Ports (sculta-lang crate):
+//   pipeline.rs :75-104   Tok (tokenizer variants; the parser itself lands with pipeline.blood)
+//   pipeline.rs :411-440  LambdaDef, Val
+//   pipeline.rs :442-642  Val impl: describe_to, as_num, as_bool, as_str, as_pivot,
+//                         into_concat_text, as_vec3, as_rgba, as_vec3_list, as_vec2,
+//                         as_vec2_list, as_region_2d, as_mesh, item_count, contains_mesh
+//   pipe_expr.rs          no_negative_zero, floored_div_rem, into_items, describe_non_list,
+//                         expand_range, expect_comp_list, unpack_comp_item, join_lists,
+//                         statement_if_error, statement_for_error, slash_comment_error (all)
+//   bare_expr.rs          discarded_expr_error, mark_operands (all)
+//
+// Deviations from Rust:
+//   D1  Arc<PolyMesh> -> owned PolyMesh (blood has no Arc); Val::as_mesh hands back the
+//       owned mesh (Rust clones out of the Arc).
+//   D2  &str returns -> owned str.
+//   D3  usize -> u64 (D10 pattern; bounds unchanged).
+//   D4  Result<T, String> -> fails { LangErr }; LangErr.msg carries the exact text.
+//   D5  f64 Display -> std.text.push_f64_shortest_compact (shortest round-trip, no
+//       trailing .0; parity with Rust format!("{n}") for normal-range values. Extreme
+//       magnitudes print scientific in blood, positional in Rust — recorded as a gap).
+//   D6  LambdaDef.toks Arc<[(Tok, usize)]> -> owned Vec<(Tok, u64)> clone.
+//   D7  Scene borrowed &mut in mark_operands -> owned Scene threaded by value with
+//       `mut` at callsites (blood scene methods take mut Scene).
+//   D8  join_lists clones items into the result (blood `for` borrows; Rust moves);
+//       pipe_into_items clones the list payload the same way.
+
+namespace bsculpta
+
+pub struct LangErr {
+    pub msg: str,
+}
+
+// pipeline.rs:75 — tokenizer variants. The parser (Tok -> statements) lands with
+// pipeline.blood; the enum + LambdaDef are ported now because Val::Lambda needs them.
+pub enum Tok {
+    Ident(str),
+    Num(f64),
+    Str(str),
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Comma,
+    Colon,
+    Eq,
+    EqEq,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Pipe,
+    Plus,
+    Minus,
+    Arrow,
+    Star,
+    StarStar,
+    Percent,
+    Slash,
+    SlashSlash,
+    Newline,
+    Eof,
+}
+
+// pipeline.rs:411 — first-class inline closure / macro reference (#167).
+pub struct LambdaDef {
+    pub params: Vec<str>,
+    pub toks: Vec<(Tok, u64)>,
+    pub body_start: u64,
+    pub body_end: u64,
+}
+
+// pipeline.rs:425 — the interpreter value.
+pub enum Val {
+    Num(f64),
+    /// Inline numeric 3-tuple `(x, y, z)` / `(r, g, b)`.
+    Num3([f64; 3]),
+    Bool(bool),
+    Str(str),
+    /// A selector is string-like, but numeric errors distinguish x from "x".
+    BareAxis(str),
+    List(Vec<Val>),
+    /// Owned (D1): Rust shares via Arc<PolyMesh> so a part read into a boolean
+    /// costs no mesh copy; blood hands back the owned mesh.
+    Mesh(PolyMesh),
+    /// First-class inline closure `(p, n) -> expr` or macro reference for
+    /// `uv(fn=...)` / `vcolor(fn=...)` (#167).
+    Lambda(LambdaDef),
+}
+
+// ---- pipeline.rs:442-642 Val impl ----
+
+/// Describe this argument to an operation key: a word for its kind, then its
+/// content. A Num3 is written exactly like the list of three numbers it stands for.
+pub fn Val.describe_to(v: Val, mut b: OpKeyBuilder) {
+    let number: u64 = 1
+    let kind: u64 = 0
+    if v is .Num(_) {
+        kind = number
+    } else if v is .Bool(bv) {
+        let bit: u64 = if bv { 1 } else { 0 }
+        kind = 2 | (bit << 8)
+    } else if v is .Str(_) {
+        kind = 3
+    } else if v is .BareAxis(_) {
+        kind = 4
+    } else if v is .Num3(arr) {
+        kind = 5 | (3 << 8)
+    } else if v is .List(items) {
+        kind = 5 | (items.len() << 8)
+    } else if v is .Mesh(_) {
+        kind = 6
+    } else if v is .Lambda(_) {
+        kind = 7
+    }
+    OpKeyBuilder.word(mut b, kind)
+    if v is .Bool(_) {
+        // no content to hash
+    } else if v is .Num(n) {
+        OpKeyBuilder.word(mut b, n.to_bits())
+    } else if v is .Num3(arr) {
+        let i: u64 = 0
+        while i < 3 {
+            OpKeyBuilder.word(mut b, number)
+            OpKeyBuilder.word(mut b, arr[i].to_bits())
+            i += 1
+        }
+    } else if v is .Str(text) {
+        OpKeyBuilder.text(mut b, text)
+    } else if v is .BareAxis(text) {
+        OpKeyBuilder.text(mut b, text)
+    } else if v is .List(items) {
+        for item in items {
+            Val.describe_to(item, mut b)
+        }
+    } else if v is .Mesh(mesh) {
+        op_cache_describe_mesh(mut b, mesh)
+    } else if v is .Lambda(_) {
+        // A closure has no content that identifies it across scripts.
+        OpKeyBuilder.reject(mut b)
+    }
+}
+
+pub fn Val.as_num(v: Val, ctx: str) -> f64 fails { LangErr } {
+    if v is .Num(n) {
+        return n
+    }
+    if v is .BareAxis(s) {
+        fail LangErr { msg: "${ctx}: expected number, got axis name '${s}' (assign a number to '${s}' before use)" }
+    }
+    fail LangErr { msg: "${ctx}: expected number" }
+}
+
+pub fn Val.as_bool(v: Val, ctx: str) -> bool fails { LangErr } {
+    if v is .Bool(b) {
+        return b
+    }
+    if v is .Num(n) {
+        return n != 0.0
+    }
+    fail LangErr { msg: "${ctx}: expected bool" }
+}
+
+pub fn Val.as_str(v: Val, ctx: str) -> str fails { LangErr } {
+    if v is .Str(s) {
+        return s.clone()
+    }
+    if v is .BareAxis(s) {
+        return s.clone()
+    }
+    fail LangErr { msg: "${ctx}: expected string" }
+}
+
+pub fn Val.as_pivot(v: Val, ctx: str) -> Pivot fails { LangErr } {
+    if v is .Num3(arr) {
+        return Pivot.Point(arr)
+    }
+    if v is .List(_) {
+        let p: Vec3 = Val.as_vec3(v, ctx)?
+        return Pivot.Point([p.x, p.y, p.z])
+    }
+    let (pv, err) = Pivot.parse(Val.as_str(v, ctx)?)
+    if err is .Some(t) {
+        fail LangErr { msg: "${ctx}: ${t}" }
+    }
+    return pv
+}
+
+pub fn Val.into_concat_text(v: Val, ctx: str) -> str fails { LangErr } {
+    if v is .Str(s) {
+        return s.clone()
+    }
+    if v is .Num(n) && n.is_finite() {
+        let out: str = ""
+        std.text.push_f64_shortest_compact(mut out, pipe_no_negative_zero(n))
+        return out
+    }
+    fail LangErr { msg: "${ctx}: expected number" }
+}
+
+pub fn Val.as_vec3(v: Val, ctx: str) -> Vec3 fails { LangErr } {
+    if v is .Num3(arr) {
+        return Vec3.new(arr[0], arr[1], arr[2])
+    }
+    if v is .List(items) && items.len() == 3 {
+        let a: f64 = Val.as_num(items[0], ctx)?
+        let b: f64 = Val.as_num(items[1], ctx)?
+        let c: f64 = Val.as_num(items[2], ctx)?
+        return Vec3.new(a, b, c)
+    }
+    fail LangErr { msg: "${ctx}: expected 3-tuple (x, y, z)" }
+}
+
+pub fn Val.as_rgba(v: Val, ctx: str) -> [f32; 4] fails { LangErr } {
+    if v is .Num3(arr) {
+        return [arr[0].to_f32(), arr[1].to_f32(), arr[2].to_f32(), 1.0]
+    }
+    if v is .List(items) && items.len() == 3 {
+        let a: f64 = Val.as_num(items[0], ctx)?
+        let b: f64 = Val.as_num(items[1], ctx)?
+        let c: f64 = Val.as_num(items[2], ctx)?
+        return [a.to_f32(), b.to_f32(), c.to_f32(), 1.0]
+    }
+    if v is .List(items) && items.len() == 4 {
+        let a: f64 = Val.as_num(items[0], ctx)?
+        let b: f64 = Val.as_num(items[1], ctx)?
+        let c: f64 = Val.as_num(items[2], ctx)?
+        let d: f64 = Val.as_num(items[3], ctx)?
+        return [a.to_f32(), b.to_f32(), c.to_f32(), d.to_f32()]
+    }
+    fail LangErr { msg: "${ctx}: expected RGB (r, g, b) or RGBA (r, g, b, a) tuple" }
+}
+
+pub fn Val.as_vec3_list(v: Val, ctx: str) -> Vec<Vec3> fails { LangErr } {
+    if v is .Num3(arr) {
+        return [Vec3.new(arr[0], arr[1], arr[2])]
+    }
+    // Three elements with no tuple among them can only be one point, so a wrong
+    // element is reported as such, wherever it sits.
+    if v is .List(items) && items.len() == 3 {
+        let first_num: bool = items[0] is .Num(_)
+        let any_nested: bool = false
+        for e in items {
+            if e is .List(_) || e is .Num3(_) {
+                any_nested = true
+            }
+        }
+        if first_num || !any_nested {
+            return [Val.as_vec3(v, ctx)?]
+        }
+    }
+    if v is .List(items) {
+        let out: Vec<Vec3> = Vec.new()
+        for it in items {
+            out.push(Val.as_vec3(it, ctx)?)
+        }
+        return out
+    }
+    fail LangErr { msg: "${ctx}: expected (x,y,z) or [(x,y,z), ...]" }
+}
+
+pub fn Val.as_vec2(v: Val, ctx: str) -> (f64, f64) fails { LangErr } {
+    if v is .List(p) && p.len() == 2 {
+        let a: f64 = Val.as_num(p[0], ctx)?
+        let b: f64 = Val.as_num(p[1], ctx)?
+        return (a, b)
+    }
+    fail LangErr { msg: "${ctx}: expected 2-tuple (x, y)" }
+}
+
+pub fn Val.as_vec2_list(v: Val, ctx: str) -> Vec<(f64, f64)> fails { LangErr } {
+    if v is .List(items) {
+        let out: Vec<(f64, f64)> = Vec.new()
+        for it in items {
+            if it is .List(p) && p.len() == 2 {
+                let a: f64 = Val.as_num(p[0], ctx)?
+                let b: f64 = Val.as_num(p[1], ctx)?
+                out.push((a, b))
+            } else {
+                fail LangErr { msg: "${ctx}: expected list of (a, b) pairs" }
+            }
+        }
+        return out
+    }
+    fail LangErr { msg: "${ctx}: expected list of (a, b) pairs" }
+}
+
+pub fn Val.as_region_2d(v: Val, ctx: str) -> Vec<Vec<(f64, f64)>> fails { LangErr } {
+    if v is .List(items) && items.len() == 0 {
+        return Vec.new()
+    }
+    if v is .List(items) {
+        // Single loop: [(x0, y0), (x1, y1), ...]
+        if items[0] is .List(first) && first.len() == 2 && first[0] is .Num(_) && first[1] is .Num(_) {
+            return [Val.as_vec2_list(v, ctx)?]
+        }
+        // Multi-loop region: [[(x,y), ...], [(x,y), ...]]
+        let loops: Vec<Vec<(f64, f64)>> = Vec.new()
+        for it in items {
+            loops.push(Val.as_vec2_list(it, ctx)?)
+        }
+        return loops
+    }
+    fail LangErr { msg: "${ctx}: expected 2D loop [(x,y),...] or region [[(x,y),...], ...]" }
+}
+
+pub fn Val.as_mesh(v: Val, ctx: str) -> PolyMesh fails { LangErr } {
+    if v is .Mesh(m) {
+        return m.clone()
+    }
+    fail LangErr { msg: "${ctx}: expected mesh" }
+}
+
+/// How many items a list has, or characters a string.
+pub fn Val.item_count(v: Val) -> Option<u64> {
+    if v is .Num3(_) {
+        return .Some(3)
+    }
+    if v is .List(items) {
+        return .Some(items.len())
+    }
+    if v is .Str(text) {
+        return .Some(std.text.char_count(text))
+    }
+    if v is .BareAxis(text) {
+        return .Some(std.text.char_count(text))
+    }
+    return .None
+}
+
+/// A mesh, or a list with a mesh at any depth.
+pub fn Val.contains_mesh(v: Val) -> bool {
+    if v is .Mesh(_) {
+        return true
+    }
+    if v is .List(items) {
+        for it in items {
+            if Val.contains_mesh(it) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// ---- pipe_expr.rs ----
+
+/// Largest magnitude accepted for a `range` argument.
+pub const PIPE_MAX_RANGE_VALUE: f64 = 1e9
+
+/// Turn `-0.0` into `0.0`; every other value is unchanged.
+pub fn pipe_no_negative_zero(v: f64) -> f64 {
+    // IEEE 754: the sum of zeros with different signs is positive zero.
+    return v + 0.0
+}
+
+/// `(a // b, a % b)` as Python computes them for floats, or None for a zero
+/// divisor. The remainder has the sign of `b`; the quotient is the one that goes
+/// with it, not the floor of the rounded `a / b`, so `1.0 // 0.1` is 9.
+pub fn pipe_floored_div_rem(a: f64, b: f64) -> Option<(f64, f64)> {
+    if b == 0.0 {
+        return .None
+    }
+    let rem: f64 = a % b
+    // `a - rem` is a multiple of `b`, so rounding only removes the error of the division.
+    let quotient: f64 = ((a - rem) / b).round()
+    // `%` truncates towards zero. Move a remainder on the wrong side of zero up by one divisor.
+    if (rem < 0.0 && b > 0.0) || (rem > 0.0 && b < 0.0) {
+        rem += b
+        quotient -= 1.0
+    }
+    return .Some((pipe_no_negative_zero(quotient), pipe_no_negative_zero(rem)))
+}
+
+/// The items of a list, or the value itself when it is not one.
+priv fn pipe_into_items(move v: Val) -> (Vec<Val>, Option<Val>) {
+    if v is .List(items) {
+        // D8b: blood pattern binding borrows; Rust moves the list out. Clone is
+        // behaviour-identical (mesh.blood clone-through-view precedent).
+        return (items.clone(), .None)
+    }
+    if v is .Num3(arr) {
+        return ([Val.Num(arr[0]), Val.Num(arr[1]), Val.Num(arr[2])], .None)
+    }
+    return (Vec.new(), .Some(v))
+}
+
+/// What an error message calls a value that is not a list. `quote` goes around
+/// numbers and bools.
+priv fn pipe_describe_non_list(v: Val, quote: str) -> str {
+    if v is .Num(n) {
+        let out: str = "number ${quote}"
+        std.text.push_f64_shortest_compact(mut out, n)
+        std.text.push(mut out, quote)
+        return out
+    }
+    if v is .Bool(b) {
+        let out: str = "bool ${quote}"
+        std.text.push_bool(mut out, b)
+        std.text.push(mut out, quote)
+        return out
+    }
+    if v is .Str(s) {
+        return "string \"${s}\""
+    }
+    if v is .BareAxis(s) {
+        return "string \"${s}\""
+    }
+    if v is .Mesh(_) {
+        return "a mesh"
+    }
+    if v is .Lambda(_) {
+        return "a function"
+    }
+    return "a list"
+}
+
+priv fn pipe_range_whole(v: Val, ctx: str) -> i64 fails { LangErr } {
+    let n: f64 = Val.as_num(v, ctx)?
+    if n.fract() == 0.0 && n.abs() <= PIPE_MAX_RANGE_VALUE {
+        return n.to_i64()
+    }
+    let out: str = "${ctx}: range() arguments must be whole integers from -1e9 to 1e9 (got "
+    std.text.push_f64_shortest_compact(mut out, n)
+    std.text.push(mut out, ")")
+    fail LangErr { msg: out }
+}
+
+/// The numbers of `range(stop)`, `range(start, stop)` or `range(start, stop, step)`.
+pub fn pipe_expand_range(args: Vec<Val>, has_keywords: bool, max: u64, ctx: str) -> Vec<Val> fails { LangErr } {
+    if has_keywords {
+        fail LangErr { msg: "${ctx}: range() takes positional arguments only: range(stop) or range(start, stop, step)" }
+    }
+    let start: i64 = 0
+    let stop: i64 = 0
+    let step: i64 = 1
+    if args.len() == 1 {
+        stop = pipe_range_whole(args[0], ctx)?
+    } else if args.len() == 2 {
+        start = pipe_range_whole(args[0], ctx)?
+        stop = pipe_range_whole(args[1], ctx)?
+    } else if args.len() == 3 {
+        start = pipe_range_whole(args[0], ctx)?
+        stop = pipe_range_whole(args[1], ctx)?
+        step = pipe_range_whole(args[2], ctx)?
+    } else {
+        fail LangErr { msg: "${ctx}: range() takes 1 to 3 arguments, got ${args.len()}" }
+    }
+    if step == 0 {
+        fail LangErr { msg: "${ctx}: range() step must not be 0" }
+    }
+    let span: i64 = if step > 0 { stop - start } else { start - stop }
+    let stride: i64 = if step >= 0 { step } else { -step }
+    let count: i64 = if span > 0 { (span + stride - 1) / stride } else { 0 }
+    if count > max.to_i64() {
+        fail LangErr { msg: "${ctx}: range count (${count}) exceeds limit (${max}). Split into ranges of ${max} or fewer, one call each" }
+    }
+    let out: Vec<Val> = Vec.new()
+    let i: i64 = 0
+    while i < count {
+        out.push(Val.Num((start + i * step).to_f64()))
+        i += 1
+    }
+    return out
+}
+
+/// The items a comprehension clause walks over when its iterable is not a
+/// `range(...)`.
+pub fn pipe_expect_comp_list(move v: Val, max: u64, ctx: str) -> Vec<Val> fails { LangErr } {
+    let (items, err) = pipe_into_items(v)
+    if err is .Some(other) {
+        let got: str = pipe_describe_non_list(other, "")
+        fail LangErr { msg: "${ctx}: expected 'range(...)' or list after 'in', got ${got}" }
+    }
+    if items.len() > max {
+        fail LangErr { msg: "${ctx}: list length (${items.len()}) exceeds limit (${max}). Split the list into chunks of ${max} or fewer" }
+    }
+    return items
+}
+
+/// The `want` values of one comprehension element (`index` counts from 0, of
+/// `count` in all).
+pub fn pipe_unpack_comp_item(move item: Val, want: u64, index: u64, count: u64, ctx: str) -> Vec<Val> fails { LangErr } {
+    let (values, err) = pipe_into_items(item)
+    if err is .Some(other) {
+        let plural: str = if want == 1 { "" } else { "s" }
+        let desc: str = pipe_describe_non_list(other, "'")
+        let el: u64 = index + 1
+        fail LangErr { msg: "${ctx}: element ${el} of ${count} is ${desc}, expected ${want} value${plural}" }
+    }
+    if values.len() == want {
+        return values
+    }
+    let el: u64 = index + 1
+    fail LangErr { msg: "${ctx}: element ${el} of ${count} has ${values.len()} values, expected ${want}" }
+}
+
+/// `left + right` for two lists of at most `max` items together.
+pub fn pipe_join_lists(mut left: Vec<Val>, right: Vec<Val>, max: u64, ctx: str) -> Val fails { LangErr } {
+    let total: u64 = left.len() + right.len()
+    if total > max {
+        fail LangErr { msg: "${ctx}: joined list of ${total} items exceeds limit (${max}). Keep lists within ${max} items, or split the work into separate statements" }
+    }
+    for x in right {
+        // D8: blood `for` iteration borrows, so items are cloned into `left`
+        // (Rust `left.extend(right)` moves). Behaviour identical; meshes copy.
+        left.push(x.clone())
+    }
+    // `left` is a mut (borrowed) place: hand back an owned copy (Rust moves it).
+    return Val.List(left.clone())
+}
+
+/// Actionable error for statement-level `if cond:` pointing to conditional
+/// expressions and filters.
+pub fn pipe_statement_if_error(stmt_line: u64) -> str {
+    return "line ${stmt_line}: Sculta-Pipe has no imperative 'if' block; use a conditional expression (a if cond else b) or a comprehension filter ([expr for x in xs if cond])"
+}
+
+/// Error for a statement that starts like a loop header.
+pub fn pipe_statement_for_error(line: u64) -> str {
+    return "line ${line}: Sculta-Pipe has no 'for' statement. Build a list with [expr for x in range(n)] or [expr for x in list], e.g. row = union([box(1, 1, 1, at=(2*i, 0, 0)) for i in range(4)])"
+}
+
+/// Error for a C-style comment line.
+pub fn pipe_slash_comment_error(line: u64) -> str {
+    return "line ${line}: '//' is floor division, not a comment; start comments with '#'"
+}
+
+// ---- bare_expr.rs ----
+
+/// Error for a bare mesh expression whose geometry nothing would keep. `head`
+/// describes a statement of the form `part | op(...)`: the part, the first op,
+/// and whether more ops follow.
+pub fn bare_discarded_expr_error(line: u64, head: Option<(str, str, bool)>) -> str {
+    let fix: str = ""
+    if head is .Some(t) {
+        let part: str = t.0
+        let op: str = t.1
+        let more: bool = t.2
+        let rest: str = if more { " | ..." } else { "" }
+        fix = "prefix the statement with '${part} = ' (e.g. '${part} = ${part} | ${op}(...)${rest}')"
+    } else {
+        fix = "give it a part name (e.g. 'name = ...')"
+    }
+    return "line ${line}: this standalone mesh expression would be discarded; to keep the geometry, ${fix}"
+}
+
+/// After `dst` is stored, mark the parts that went into it as consumed helpers,
+/// and empty both lists.
+///
+/// A boolean operand always counts. A part that was only refined counts when the
+/// result still occupies some of the same space; a refined copy moved elsewhere
+/// leaves its source in use.
+pub fn bare_mark_operands(mut scene: Scene, dst: str, boolean_reads: Vec<str>, refined_reads: Vec<str>) {
+    for name in boolean_reads {
+        if name != dst {
+            Scene.mark_consumed_operand(mut scene, name)
+        }
+    }
+    if refined_reads.len() == 0 {
+        return
+    }
+    let dst_mesh: Option<PolyMesh> = Scene.try_get_part(scene, dst)
+    let dst_box: Option<Aabb> = .None
+    if dst_mesh is .Some(m) {
+        let bb: Aabb = PolyMesh.aabb(m)
+        if bb.is_valid() {
+            dst_box = .Some(bb)
+        }
+    }
+    for name in refined_reads {
+        let src_mesh: Option<PolyMesh> = Scene.try_get_part(scene, name)
+        if dst_box is .Some(db) && src_mesh is .Some(sm) {
+            let sb: Aabb = PolyMesh.aabb(sm)
+            if name != dst && Aabb.overlaps(db, sb, 0.0) {
+                Scene.mark_consumed_operand(mut scene, name)
+            }
+        }
+    }
+}

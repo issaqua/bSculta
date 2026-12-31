@@ -1,0 +1,136 @@
+// src/lang/val_tests.blood — parity tests for val.blood helpers (pipe_expr.rs /
+// bare_expr.rs / Val impl error texts).
+
+test "val: floored_div_rem python parity" {
+    let r1 = bsculpta.pipe_floored_div_rem(5.0, 2.0)
+    assert r1 is .Some((qa1, qb1)) && qa1 == 2.0 && qb1 == 1.0
+    let r2 = bsculpta.pipe_floored_div_rem(-5.0, 2.0)
+    assert r2 is .Some((qa2, qb2)) && qa2 == -3.0 && qb2 == 1.0
+    let r3 = bsculpta.pipe_floored_div_rem(5.0, -2.0)
+    assert r3 is .Some((qa3, qb3)) && qa3 == -3.0 && qb3 == -1.0
+    // 1.0 // 0.1 is 9 (the quotient that goes with the remainder, not the floor)
+    let r4 = bsculpta.pipe_floored_div_rem(1.0, 0.1)
+    assert r4 is .Some((qa4, qb4)) && qa4 == 9.0 && qb4 > 0.099 && qb4 < 0.1
+    assert bsculpta.pipe_floored_div_rem(1.0, 0.0) is .None
+}
+
+test "val: no_negative_zero normalises -0.0" {
+    let nz = bsculpta.pipe_no_negative_zero(-0.0)
+    let z: f64 = 0.0
+    assert nz.to_bits() == z.to_bits()
+    assert bsculpta.pipe_no_negative_zero(1.5) == 1.5
+}
+
+test "val: expand_range golden + limit errors" {
+    let a = bsculpta.pipe_expand_range([bsculpta.Val.Num(3.0)], false, 512, "ctx")?
+    assert a.len() == 3
+    let an0: f64 = bsculpta.Val.as_num(a[0], "ctx")?
+    assert an0 == 0.0
+    let an2: f64 = bsculpta.Val.as_num(a[2], "ctx")?
+    assert an2 == 2.0
+    let b = bsculpta.pipe_expand_range([bsculpta.Val.Num(1.0), bsculpta.Val.Num(4.0)], false, 512, "ctx")?
+    assert b.len() == 3
+    let c = bsculpta.pipe_expand_range([bsculpta.Val.Num(0.0), bsculpta.Val.Num(10.0), bsculpta.Val.Num(3.0)], false, 512, "ctx")?
+    assert c.len() == 4
+    let d = bsculpta.pipe_expand_range([bsculpta.Val.Num(3.0), bsculpta.Val.Num(0.0), bsculpta.Val.Num(-1.0)], false, 512, "ctx")?
+    assert d.len() == 3
+    let e0: str = try { let _x = bsculpta.pipe_expand_range([bsculpta.Val.Num(1.0), bsculpta.Val.Num(2.0), bsculpta.Val.Num(0.0)], false, 512, "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e0 == "ctx: range() step must not be 0"
+    let e1: str = try { let _x = bsculpta.pipe_expand_range([bsculpta.Val.Num(0.0), bsculpta.Val.Num(1000.0)], false, 512, "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e1 == "ctx: range count (1000) exceeds limit (512). Split into ranges of 512 or fewer, one call each"
+    let e2: str = try { let _x = bsculpta.pipe_expand_range([bsculpta.Val.Num(1.5)], false, 512, "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "ctx: range() arguments must be whole integers from -1e9 to 1e9 (got 1.5)"
+    let e3: str = try { let _x = bsculpta.pipe_expand_range([bsculpta.Val.Num(1.0), bsculpta.Val.Num(2.0), bsculpta.Val.Num(3.0), bsculpta.Val.Num(4.0)], false, 512, "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e3 == "ctx: range() takes 1 to 3 arguments, got 4"
+    let e4: str = try { let _x = bsculpta.pipe_expand_range([bsculpta.Val.Num(1.0)], true, 512, "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e4 == "ctx: range() takes positional arguments only: range(stop) or range(start, stop, step)"
+}
+
+test "val: join_lists limit + statement error texts" {
+    let j = bsculpta.pipe_join_lists(mut [bsculpta.Val.Num(1.0), bsculpta.Val.Num(2.0)], [bsculpta.Val.Num(3.0)], 3, "ctx")?
+    let jc = bsculpta.Val.item_count(j)
+    assert jc is .Some(jn) && jn == 3
+    let e: str = try { let _x = bsculpta.pipe_join_lists(mut [bsculpta.Val.Num(1.0), bsculpta.Val.Num(2.0)], [bsculpta.Val.Num(3.0)], 2, "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "ctx: joined list of 3 items exceeds limit (2). Keep lists within 2 items, or split the work into separate statements"
+    assert bsculpta.pipe_statement_if_error(3) == "line 3: Sculta-Pipe has no imperative 'if' block; use a conditional expression (a if cond else b) or a comprehension filter ([expr for x in xs if cond])"
+    assert bsculpta.pipe_statement_for_error(5) == "line 5: Sculta-Pipe has no 'for' statement. Build a list with [expr for x in range(n)] or [expr for x in list], e.g. row = union([box(1, 1, 1, at=(2*i, 0, 0)) for i in range(4)])"
+    assert bsculpta.pipe_slash_comment_error(2) == "line 2: '//' is floor division, not a comment; start comments with '#'"
+}
+
+test "val: item_count / contains_mesh" {
+    let ic1 = bsculpta.Val.item_count(bsculpta.Val.List([bsculpta.Val.Num(1.0), bsculpta.Val.Num(2.0), bsculpta.Val.Num(3.0)]))
+    assert ic1 is .Some(n1) && n1 == 3
+    let ic2 = bsculpta.Val.item_count(bsculpta.Val.Num3([1.0, 2.0, 3.0]))
+    assert ic2 is .Some(n2) && n2 == 3
+    let ic3 = bsculpta.Val.item_count(bsculpta.Val.Str("héllo"))
+    assert ic3 is .Some(n3) && n3 == 5
+    assert bsculpta.Val.item_count(bsculpta.Val.Num(1.0)) is .None
+    let box = bsculpta.make_box(1.0, 1.0, 1.0, 1)
+    assert bsculpta.Val.contains_mesh(bsculpta.Val.Mesh(box.clone()))
+    assert bsculpta.Val.contains_mesh(bsculpta.Val.List([bsculpta.Val.Num(1.0), bsculpta.Val.List([bsculpta.Val.Mesh(box)])]))
+    assert !bsculpta.Val.contains_mesh(bsculpta.Val.List([bsculpta.Val.Num(1.0)]))
+}
+
+test "val: as_num / as_bool / as_str error texts" {
+    let n1: f64 = bsculpta.Val.as_num(bsculpta.Val.Num(2.5), "ctx")?
+    assert n1 == 2.5
+    let b1: bool = bsculpta.Val.as_bool(bsculpta.Val.Num(1.0), "ctx")?
+    assert b1
+    let b2: bool = bsculpta.Val.as_bool(bsculpta.Val.Num(0.0), "ctx")?
+    assert !b2
+    let e1: str = try { let _x = bsculpta.Val.as_num(bsculpta.Val.BareAxis("x"), "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e1 == "ctx: expected number, got axis name 'x' (assign a number to 'x' before use)"
+    let e2: str = try { let _x = bsculpta.Val.as_num(bsculpta.Val.List([bsculpta.Val.Num(1.0)]), "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "ctx: expected number"
+    let e3: str = try { let _x = bsculpta.Val.as_bool(bsculpta.Val.Str("s"), "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e3 == "ctx: expected bool"
+}
+
+test "val: as_vec3 / as_vec2 / as_pivot" {
+    let v1: bsculpta.Vec3 = bsculpta.Val.as_vec3(bsculpta.Val.Num3([1.0, 2.0, 3.0]), "ctx")?
+    assert v1 == bsculpta.Vec3.new(1.0, 2.0, 3.0)
+    let v2: bsculpta.Vec3 = bsculpta.Val.as_vec3(bsculpta.Val.List([bsculpta.Val.Num(1.0), bsculpta.Val.Num(2.0), bsculpta.Val.Num(3.0)]), "ctx")?
+    assert v2 == bsculpta.Vec3.new(1.0, 2.0, 3.0)
+    let e1: str = try { let _x = bsculpta.Val.as_vec3(bsculpta.Val.List([bsculpta.Val.Num(1.0), bsculpta.Val.Num(2.0)]), "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e1 == "ctx: expected 3-tuple (x, y, z)"
+    let p2: (f64, f64) = bsculpta.Val.as_vec2(bsculpta.Val.List([bsculpta.Val.Num(1.0), bsculpta.Val.Num(2.0)]), "ctx")?
+    assert p2 == (1.0, 2.0)
+    let pv1: bsculpta.Pivot = bsculpta.Val.as_pivot(bsculpta.Val.Num3([1.0, 2.0, 3.0]), "ctx")?
+    assert pv1 == bsculpta.Pivot.Point([1.0, 2.0, 3.0])
+    let pv2: bsculpta.Pivot = bsculpta.Val.as_pivot(bsculpta.Val.Str("center"), "ctx")?
+    assert pv2 == bsculpta.Pivot.Center
+    let e2: str = try { let _x = bsculpta.Val.as_pivot(bsculpta.Val.Str("bogus"), "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2.contains("unknown pivot 'bogus'")
+}
+
+test "val: into_concat_text shortest float display" {
+    let s1: str = bsculpta.Val.into_concat_text(bsculpta.Val.Num(1.5), "ctx")?
+    assert s1 == "1.5"
+    let s2: str = bsculpta.Val.into_concat_text(bsculpta.Val.Num(0.1), "ctx")?
+    assert s2 == "0.1"
+    let s3: str = bsculpta.Val.into_concat_text(bsculpta.Val.Num(-0.0), "ctx")?
+    assert s3 == "0"
+    let s4: str = bsculpta.Val.into_concat_text(bsculpta.Val.Str("s"), "ctx")?
+    assert s4 == "s"
+    let e: str = try { let _x = bsculpta.Val.into_concat_text(bsculpta.Val.List([bsculpta.Val.Num(1.0)]), "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "ctx: expected number"
+}
+
+test "val: describe_to op-key parity" {
+    let b = bsculpta.OpKeyBuilder.new()
+    bsculpta.Val.describe_to(bsculpta.Val.Num(1.0), mut b)
+    assert bsculpta.OpKeyBuilder.is_usable(b)
+    let ld: bsculpta.LambdaDef = bsculpta.LambdaDef { params: Vec.new(), toks: Vec.new(), body_start: 0, body_end: 0 }
+    let b2 = bsculpta.OpKeyBuilder.new()
+    bsculpta.Val.describe_to(bsculpta.Val.Lambda(ld), mut b2)
+    assert !bsculpta.OpKeyBuilder.is_usable(b2)
+}
+
+test "val: bare_discarded_expr_error texts" {
+    let e1 = bsculpta.bare_discarded_expr_error(4, .Some(("p", "op", false)))
+    assert e1 == "line 4: this standalone mesh expression would be discarded; to keep the geometry, prefix the statement with 'p = ' (e.g. 'p = p | op(...)')"
+    let e2 = bsculpta.bare_discarded_expr_error(4, .Some(("p", "op", true)))
+    assert e2 == "line 4: this standalone mesh expression would be discarded; to keep the geometry, prefix the statement with 'p = ' (e.g. 'p = p | op(...) | ...')"
+    let e3 = bsculpta.bare_discarded_expr_error(9, .None)
+    assert e3 == "line 9: this standalone mesh expression would be discarded; to keep the geometry, give it a part name (e.g. 'name = ...')"
+}
