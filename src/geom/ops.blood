@@ -4785,14 +4785,16 @@ pub fn grid_on_faces(mesh: PolyMesh, sel: FaceSelector, opts: FaceGridOptions, o
 // try_bevel_z_rims; try_bevel_z_rims_footprint.
 //
 // NOT ported — loud stubs (no silent fallback), WP-04 remainder:
-//   bevel_general_polyhedron_multi (ops.rs:2834): general edge chamfer/fillet.
 //   bevel_pro::bevel_edge_pairs_profiled: profiled superellipse engine (slice B).
-// Both fire only for selectors outside {Vertical, TopRim, BottomRim, OuterRim}
-// (or a custom shape on a non-prism mesh), which the specialized paths cover.
+// Fires only for custom_shape selections; the specialized + general paths cover
+// every other selector.
 //
 // Deviations: warning texts render f64 with blood defaults (Rust used {:.4});
 // the self-intersection guard omits the Rust witness "near (x, y, z)" suffix
 // (blood check_self_intersections returns OverlapCheck only, no witness point).
+// The general path (bvg_*) ports ops.rs:2834 with plain Vecs instead of CSR
+// tables + unsafe set_len, a chain-only rail cache (ctrl/w recomputed on hit —
+// identical values), and thread-through ownership instead of &mut.
 // ============================================================================
 
 priv fn bv_rev_u64(v: Vec<u64>) -> Vec<u64> {
@@ -5890,8 +5892,9 @@ priv fn bv_try_bevel_z_rims_footprint(mesh: PolyMesh, width: f64, segments: u64,
     return .Some((m, clamped_w, holes.len()))
 }
 
-/// sculta ops.rs:1063 — bevel dispatch (specialized exact paths; general path
-/// and profiled superellipse engine are loud stubs pending WP-04 remainder).
+/// sculta ops.rs:1063 — bevel dispatch (specialized exact paths + general
+/// polyhedron path ported; the profiled superellipse engine is a loud stub
+/// pending bevel_pro slice B).
 priv fn bv_bevel_unchecked(mesh: PolyMesh, sel: EdgeSelector, width: f64, segments: u64, shape: f64, op_id: u32) -> (PolyMesh, Option<str>) fails { MeshErr } {
     if width <= 1e-7 {
         return (mesh.clone(), .None)

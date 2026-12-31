@@ -126,7 +126,7 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
      no panics, certificates consistent. G-05 mitigation.
   5. Repair/remesh fixtures produce sculta-equivalent invariant summaries.
 
-## WP-04 — Primitives, ops, curves, sketch2d, ttf, deform, bevel, topology
+## WP-04 — Primitives, ops, curves, sketch2d, ttf, deform, bevel, topology — PARTIAL (ported: primitives, ops extrude/inset/mirror/array/subsurf/shell/scatter/hull/imprint/offset/conform/grid, curves COMPLETE, sketch2d COMPLETE, ttf, topology modules, print_facets, deform solidify slice, bevel entry+specialized+general — commits 7c6d0cf..39e46dc; container gate at 39e46dc: blood check green, native 272/272. Remaining: bevel_pro slice B profiled engine (loud stub ops.blood ~5970), ops decimate (deferred to WP-07 spatial::CornerColorField), deform.rs remainder: subdivide_for_deform/shear/simple/curve/lattice/taper/wave/noise/map_surface)
 
 - **Ports**: `primitives.rs` → `src/geom/primitives.blood` (all generators, Z-up tagged
   watertight, chord-tol sizing, analytic refs), `ops.rs` → `ops.blood` (extrude/inset/bevel/
