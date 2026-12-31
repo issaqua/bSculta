@@ -1,0 +1,338 @@
+// bSculta src/geom/sketch2d.blood — port of sculta sketch2d.rs: 2D parametric sketch
+// primitives, corner fillets/chamfers, polygon offsets, exact planar-arrangement 2D
+// polygon booleans. All primitives return clean CCW closed 2D loops usable in extrude2d.
+// developer@task/t_d5b1e45e
+//
+// Port deviations (documented):
+// - `Pt2` type alias -> raw `(f64, f64)` tuples.
+// - `Result<T, String>` -> `fails { MeshErr }` with `MeshErr { msg }`.
+// - usize -> u64; i32 winding counts -> i64; inclusive ranges `0..=n` -> `0..(n + 1)`.
+// - BTreeMap/HashMap -> sorted Vec / std.Map (observable order reproduced).
+// - Labeled break `'outer` -> flag variable.
+// - f64 Display in error messages via blood `$var` interpolation (documented deviation).
+
+namespace bsculpta
+
+/// 2D boolean operation kind (sculta `BoolOp2d`).
+pub enum BoolOp2d {
+    Union,
+    Difference,
+    Intersection,
+}
+
+/// Corner join style for 2D polygon offsetting (sculta `JoinStyle2d`; Miter is the default).
+pub enum JoinStyle2d {
+    Miter,
+    Round,
+}
+
+/// Parse a join style name ("miter"/"sharp" -> Miter, "round"/"arc" -> Round).
+pub fn join_style_parse(s: str) -> JoinStyle2d fails { MeshErr } {
+    let k: str = std.text.ascii_lower_str(s.trim())
+    if k == "miter" || k == "sharp" {
+        return .Miter
+    }
+    if k == "round" || k == "arc" {
+        return .Round
+    }
+    fail MeshErr { msg: "offset2d: unknown join '$k' (expected \"miter\" or \"round\")" }
+}
+
+/// Signed area of a closed 2D polygon (positive = CCW, negative = CW).
+pub fn signed_area_2d(poly: Vec<(f64, f64)>) -> f64 {
+    if poly.len() < 3 {
+        return 0.0
+    }
+    let a2: f64 = 0.0
+    for i in 0..poly.len() {
+        let (x0, y0): (f64, f64) = poly[i]
+        let (x1, y1): (f64, f64) = poly[(i + 1) % poly.len()]
+        a2 = a2 + x0 * y1 - x1 * y0
+    }
+    return 0.5 * a2
+}
+
+/// Remove consecutive duplicate and non-finite vertices from a closed 2D polygon.
+pub fn clean_loop_2d(pts: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.with_capacity(pts.len())
+    for i in 0..pts.len() {
+        let (x, y): (f64, f64) = pts[i]
+        if !x.is_finite() || !y.is_finite() {
+            continue
+        }
+        if out.len() >= 1 {
+            let (px, py): (f64, f64) = out[out.len() - 1]
+            if (x - px).hypot(y - py) < 1e-9 {
+                continue
+            }
+        }
+        out.push((x, y))
+    }
+    while out.len() >= 2 {
+        let a: (f64, f64) = out[0]
+        let b: (f64, f64) = out[out.len() - 1]
+        if (a.0 - b.0).hypot(a.1 - b.1) < 1e-9 {
+            let _dp: (f64, f64) = out.pop() ?? (0.0, 0.0)
+        } else {
+            break
+        }
+    }
+    return out
+}
+
+/// Even-odd ray-casting point-in-polygon test for a single closed 2D loop.
+pub fn point_in_loop_2d(p: (f64, f64), poly: Vec<(f64, f64)>) -> bool {
+    let inside: bool = false
+    let n: u64 = poly.len()
+    let j: u64 = if n >= 1 { n - 1 } else { 0 }
+    for i in 0..n {
+        let (xi, yi): (f64, f64) = poly[i]
+        let (xj, yj): (f64, f64) = poly[j]
+        let crosses: bool = (yi > p.1) != (yj > p.1)
+        if crosses {
+            let x_int: f64 = (xj - xi) * (p.1 - yi) / (yj - yi) + xi
+            if p.0 < x_int {
+                inside = !inside
+            }
+        }
+        j = i
+    }
+    return inside
+}
+
+/// Even-odd point-in-region test for a multi-loop 2D region (outer contours + holes).
+pub fn point_in_region_2d(p: (f64, f64), loops: Vec<Vec<(f64, f64)>>) -> bool {
+    let inside: bool = false
+    for li in 0..loops.len() {
+        if point_in_loop_2d(p, loops[li]) {
+            inside = !inside
+        }
+    }
+    return inside
+}
+
+/// Centered 2D rectangle of width `w` and height `h` at `center`, with optional corner radius.
+pub fn rect_2d(w: f64, h: f64, center: (f64, f64), radius: f64, segs: u64) -> Vec<(f64, f64)> fails { MeshErr } {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        fail MeshErr { msg: "rect2d: w and h must be > 0 (got w=$w, h=$h)" }
+    }
+    let (cx, cy): (f64, f64) = center
+    if !cx.is_finite() || !cy.is_finite() {
+        fail MeshErr { msg: "rect2d: center must be finite" }
+    }
+    if !radius.is_finite() || radius < 0.0 {
+        fail MeshErr { msg: "rect2d: radius must be >= 0 (got $radius)" }
+    }
+    let hw: f64 = 0.5 * w
+    let hh: f64 = 0.5 * h
+    let base: Vec<(f64, f64)> = Vec.new()
+    base.push((cx - hw, cy - hh))
+    base.push((cx + hw, cy - hh))
+    base.push((cx + hw, cy + hh))
+    base.push((cx - hw, cy + hh))
+    if radius > 1e-9 {
+        return fillet_2d(base, radius, prim_clamp_u64(segs, 2, 256))?
+    }
+    return base
+}
+
+/// Closed 2D CCW circle of radius `r` centered at `center`.
+pub fn circle_2d(r: f64, center: (f64, f64), segs: u64) -> Vec<(f64, f64)> fails { MeshErr } {
+    if !r.is_finite() || r <= 0.0 {
+        fail MeshErr { msg: "circle2d: r must be > 0 (got $r)" }
+    }
+    let (ccx, ccy): (f64, f64) = center
+    if !ccx.is_finite() || !ccy.is_finite() {
+        fail MeshErr { msg: "circle2d: center must be finite" }
+    }
+    let n: u64 = prim_clamp_u64(segs, 3, MAX_CHORD_SEGS)
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        let a: f64 = 2.0 * std.f64.PI * i.to_f64() / n.to_f64()
+        out.push((ccx + r * (a).cos(), ccy + r * (a).sin()))
+    }
+    return out
+}
+
+/// Closed 2D CCW ellipse with semi-axes `(rx, ry)` centered at `center`.
+pub fn ellipse_2d(rx: f64, ry: f64, center: (f64, f64), segs: u64) -> Vec<(f64, f64)> fails { MeshErr } {
+    if !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 {
+        fail MeshErr { msg: "ellipse2d: rx and ry must be > 0 (got rx=$rx, ry=$ry)" }
+    }
+    let (ccx, ccy): (f64, f64) = center
+    if !ccx.is_finite() || !ccy.is_finite() {
+        fail MeshErr { msg: "ellipse2d: center must be finite" }
+    }
+    let n: u64 = prim_clamp_u64(segs, 6, MAX_CHORD_SEGS)
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        let a: f64 = 2.0 * std.f64.PI * i.to_f64() / n.to_f64()
+        out.push((ccx + rx * (a).cos(), ccy + ry * (a).sin()))
+    }
+    return out
+}
+
+/// Closed 2D CCW stadium/pill slot along X with overall `length >= width` and `width > 0`.
+pub fn slot_2d(length: f64, width: f64, center: (f64, f64), segs: u64) -> Vec<(f64, f64)> fails { MeshErr } {
+    if !length.is_finite() || !width.is_finite() || length <= 0.0 || width <= 0.0 {
+        fail MeshErr { msg: "slot2d: length and width must be > 0 (got length=$length, width=$width)" }
+    }
+    if length + 1e-9 < width {
+        fail MeshErr { msg: "slot2d: overall length ($length) must be >= width ($width)" }
+    }
+    let (ccx, ccy): (f64, f64) = center
+    if !ccx.is_finite() || !ccy.is_finite() {
+        fail MeshErr { msg: "slot2d: center must be finite" }
+    }
+    let r: f64 = 0.5 * width
+    let diff: f64 = length - width
+    let half_straight: f64 = 0.5 * diff.max(0.0)
+    if half_straight <= 1e-9 {
+        let sg: u64 = if segs > 12 { segs } else { 12 }
+        return circle_2d(r, center, sg * 2)?
+    }
+    let arc_steps: u64 = prim_clamp_u64(segs, 4, 64)
+    let pts: Vec<(f64, f64)> = Vec.with_capacity(arc_steps * 2 + 2)
+    // Right semicircle: -pi/2 -> +pi/2 around (cx + half_straight, cy)
+    for i in 0..(arc_steps + 1) {
+        let a: f64 = -0.5 * std.f64.PI + std.f64.PI * i.to_f64() / arc_steps.to_f64()
+        pts.push((ccx + half_straight + r * (a).cos(), ccy + r * (a).sin()))
+    }
+    // Left semicircle: +pi/2 -> 3*pi/2 around (cx - half_straight, cy)
+    for i in 0..(arc_steps + 1) {
+        let a: f64 = 0.5 * std.f64.PI + std.f64.PI * i.to_f64() / arc_steps.to_f64()
+        pts.push((ccx - half_straight + r * (a).cos(), ccy + r * (a).sin()))
+    }
+    return clean_loop_2d(pts)
+}
+
+/// Closed 2D CCW regular n-gon inscribed in circle of radius `r`, rotated by `rot_deg`.
+pub fn regpoly_2d(sides: u64, r: f64, center: (f64, f64), rot_deg: f64) -> Vec<(f64, f64)> fails { MeshErr } {
+    if sides < 3 || sides > 256 {
+        fail MeshErr { msg: "regpoly2d: sides must be in 3..=256 (got $sides)" }
+    }
+    if !r.is_finite() || r <= 0.0 {
+        fail MeshErr { msg: "regpoly2d: r must be > 0 (got $r)" }
+    }
+    let (ccx, ccy): (f64, f64) = center
+    if !ccx.is_finite() || !ccy.is_finite() || !rot_deg.is_finite() {
+        fail MeshErr { msg: "regpoly2d: center and rot must be finite" }
+    }
+    let rot: f64 = rot_deg * (std.f64.PI / 180.0)
+    let out: Vec<(f64, f64)> = Vec.with_capacity(sides)
+    for i in 0..sides {
+        let a: f64 = rot + 2.0 * std.f64.PI * i.to_f64() / sides.to_f64()
+        out.push((ccx + r * (a).cos(), ccy + r * (a).sin()))
+    }
+    return out
+}
+
+/// Round every corner of a closed 2D polygon by `radius` (clamped safely per corner so
+/// adjacent fillets never overlap or self-intersect). Handles convex and concave corners.
+pub fn fillet_2d(pts: Vec<(f64, f64)>, radius: f64, segs: u64) -> Vec<(f64, f64)> fails { MeshErr } {
+    if !radius.is_finite() || radius < 0.0 {
+        fail MeshErr { msg: "fillet2d: radius must be >= 0 (got $radius)" }
+    }
+    let loop_pts: Vec<(f64, f64)> = clean_loop_2d(pts)
+    let n: u64 = loop_pts.len()
+    if n < 3 {
+        fail MeshErr { msg: "fillet2d: polygon requires at least 3 distinct vertices" }
+    }
+    if radius <= 1e-9 {
+        return loop_pts
+    }
+    let arc_segs: u64 = prim_clamp_u64(segs, 2, 256)
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n * (arc_segs + 1))
+    for i in 0..n {
+        let prev: (f64, f64) = loop_pts[(i + n - 1) % n]
+        let curr: (f64, f64) = loop_pts[i]
+        let next: (f64, f64) = loop_pts[(i + 1) % n]
+        let v1: (f64, f64) = (prev.0 - curr.0, prev.1 - curr.1)
+        let v2: (f64, f64) = (next.0 - curr.0, next.1 - curr.1)
+        let l1: f64 = (v1.0).hypot(v1.1)
+        let l2: f64 = (v2.0).hypot(v2.1)
+        if l1 < 1e-9 || l2 < 1e-9 {
+            out.push(curr)
+            continue
+        }
+        let u1: (f64, f64) = (v1.0 / l1, v1.1 / l1)
+        let u2: (f64, f64) = (v2.0 / l2, v2.1 / l2)
+        let dot: f64 = (u1.0 * u2.0 + u1.1 * u2.1).clamp(-1.0, 1.0)
+        let cross: f64 = u1.0 * u2.1 - u1.1 * u2.0
+        let angle: f64 = (dot).acos()
+        if angle < 1e-3 || (std.f64.PI - angle) < 1e-3 || (cross).abs() < 1e-9 {
+            out.push(curr)
+            continue
+        }
+        let half: f64 = 0.5 * angle
+        let max_t: f64 = 0.48 * l1.min(l2)
+        let req_t: f64 = radius / (half).tan()
+        let t: f64 = req_t.min(max_t)
+        let eff_r: f64 = t * (half).tan()
+        if eff_r <= 1e-9 {
+            out.push(curr)
+            continue
+        }
+        let t1: (f64, f64) = (curr.0 + u1.0 * t, curr.1 + u1.1 * t)
+        let t2: (f64, f64) = (curr.0 + u2.0 * t, curr.1 + u2.1 * t)
+        // Bisector from curr toward fillet center
+        let bx: f64 = u1.0 + u2.0
+        let by: f64 = u1.1 + u2.1
+        let bl: f64 = (bx).hypot(by)
+        if bl < 1e-12 {
+            out.push(curr)
+            continue
+        }
+        let dist_c: f64 = eff_r / (half).sin()
+        let center: (f64, f64) = (curr.0 + (bx / bl) * dist_c, curr.1 + (by / bl) * dist_c)
+        let a1: f64 = (t1.1 - center.1).atan2(t1.0 - center.0)
+        let a2: f64 = (t2.1 - center.1).atan2(t2.0 - center.0)
+        let sweep0: f64 = a2 - a1
+        // Shortest arc between tangent points (always < pi)
+        let sweep: f64 = if sweep0 > std.f64.PI {
+            sweep0 - 2.0 * std.f64.PI
+        } else if sweep0 < -std.f64.PI {
+            sweep0 + 2.0 * std.f64.PI
+        } else {
+            sweep0
+        }
+        for k in 0..(arc_segs + 1) {
+            let a: f64 = a1 + sweep * k.to_f64() / arc_segs.to_f64()
+            out.push((center.0 + eff_r * (a).cos(), center.1 + eff_r * (a).sin()))
+        }
+    }
+    return clean_loop_2d(out)
+}
+
+/// Chamfer every corner of a closed 2D polygon by setback distance `dist` (clamped safely).
+pub fn chamfer_2d(pts: Vec<(f64, f64)>, dist: f64) -> Vec<(f64, f64)> fails { MeshErr } {
+    if !dist.is_finite() || dist < 0.0 {
+        fail MeshErr { msg: "chamfer2d: dist must be >= 0 (got $dist)" }
+    }
+    let loop_pts: Vec<(f64, f64)> = clean_loop_2d(pts)
+    let n: u64 = loop_pts.len()
+    if n < 3 {
+        fail MeshErr { msg: "chamfer2d: polygon requires at least 3 distinct vertices" }
+    }
+    if dist <= 1e-9 {
+        return loop_pts
+    }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n * 2)
+    for i in 0..n {
+        let prev: (f64, f64) = loop_pts[(i + n - 1) % n]
+        let curr: (f64, f64) = loop_pts[i]
+        let next: (f64, f64) = loop_pts[(i + 1) % n]
+        let v1: (f64, f64) = (prev.0 - curr.0, prev.1 - curr.1)
+        let v2: (f64, f64) = (next.0 - curr.0, next.1 - curr.1)
+        let l1: f64 = (v1.0).hypot(v1.1)
+        let l2: f64 = (v2.0).hypot(v2.1)
+        if l1 < 1e-9 || l2 < 1e-9 {
+            out.push(curr)
+            continue
+        }
+        let d: f64 = dist.min(0.48 * l1.min(l2))
+        out.push((curr.0 + v1.0 * (d / l1), curr.1 + v1.1 * (d / l1)))
+        out.push((curr.0 + v2.0 * (d / l2), curr.1 + v2.1 * (d / l2)))
+    }
+    return clean_loop_2d(out)
+}

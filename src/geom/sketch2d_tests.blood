@@ -1,0 +1,110 @@
+// bSculta src/geom/sketch2d_tests.blood — sketch2d primitives/fillet/chamfer tests.
+// developer@task/t_d5b1e45e
+
+namespace bsculpta
+
+/// sculta sketch2d.rs rect_2d: CCW rectangle, exact area; corner radius rounds corners.
+test "sketch2d rect_2d ccw + radius" {
+    let r4: Vec<(f64, f64)> = rect_2d(2.0, 1.0, (0.0, 0.0), 0.0, 4)?
+    assert r4.len() == 4
+    let a0: f64 = signed_area_2d(r4)
+    assert a0 > 0.0
+    assert (a0 - 2.0).abs() < 1e-12
+    let rr: Vec<(f64, f64)> = rect_2d(2.0, 1.0, (0.0, 0.0), 0.25, 8)?
+    assert rr.len() > 4
+    let a1: f64 = signed_area_2d(rr)
+    assert a1 < 2.0 && a1 > 1.5
+}
+
+/// sculta sketch2d.rs circle_2d: CCW circle, segs clamp to >= 3, radius exact.
+test "sketch2d circle_2d ccw + clamp" {
+    let c: Vec<(f64, f64)> = circle_2d(1.0, (0.0, 0.0), 8)?
+    assert c.len() == 8
+    let a: f64 = signed_area_2d(c)
+    assert a > 2.7 && a < 2.9
+    for i in 0..c.len() {
+        let (x, y): (f64, f64) = c[i]
+        assert ((x * x + y * y).sqrt() - 1.0).abs() < 1e-12
+    }
+    let c3: Vec<(f64, f64)> = circle_2d(1.0, (0.0, 0.0), 1)?
+    assert c3.len() == 3
+}
+
+/// sculta sketch2d.rs ellipse_2d/slot_2d/regpoly_2d: areas and bboxes match golden geometry.
+test "sketch2d ellipse slot regpoly" {
+    let e: Vec<(f64, f64)> = ellipse_2d(2.0, 1.0, (0.0, 0.0), 64)?
+    let ea: f64 = signed_area_2d(e)
+    assert (ea - 6.28318).abs() < 0.05
+    let s: Vec<(f64, f64)> = slot_2d(4.0, 2.0, (0.0, 0.0), 8)?
+    let minx: f64 = std.f64.INFINITY
+    let maxx: f64 = -std.f64.INFINITY
+    let miny: f64 = std.f64.INFINITY
+    let maxy: f64 = -std.f64.INFINITY
+    for i in 0..s.len() {
+        let (x, y): (f64, f64) = s[i]
+        minx = minx.min(x)
+        maxx = maxx.max(x)
+        miny = miny.min(y)
+        maxy = maxy.max(y)
+    }
+    assert (maxx - minx - 4.0).abs() < 1e-9
+    assert (maxy - miny - 2.0).abs() < 1e-9
+    let h: Vec<(f64, f64)> = regpoly_2d(6, 1.0, (0.0, 0.0), 0.0)?
+    assert h.len() == 6
+    let ha: f64 = signed_area_2d(h)
+    assert (ha - 2.598076).abs() < 1e-4
+}
+
+/// sculta sketch2d.rs fillet_2d/chamfer_2d: rounded corners shrink area; chamfer of a
+/// 2x2 square by 0.5 gives an octagon of area 3.5.
+test "sketch2d fillet chamfer" {
+    let sq: Vec<(f64, f64)> = Vec.new()
+    sq.push((-1.0, -1.0))
+    sq.push((1.0, -1.0))
+    sq.push((1.0, 1.0))
+    sq.push((-1.0, 1.0))
+    let f: Vec<(f64, f64)> = fillet_2d(sq, 0.5, 8)?
+    assert f.len() > 4
+    let fa: f64 = signed_area_2d(f)
+    assert fa < 4.0 && fa > 3.0
+    let ch: Vec<(f64, f64)> = chamfer_2d(sq, 0.5)?
+    assert ch.len() == 8
+    let cha: f64 = signed_area_2d(ch)
+    assert (cha - 3.5).abs() < 1e-9
+}
+
+/// sculta sketch2d.rs clean_loop_2d/point_in_loop_2d/point_in_region_2d: dedup, finite
+/// filter, wrap-duplicate removal; even-odd inside/outside and hole XOR.
+test "sketch2d clean_loop point_in" {
+    let dirty: Vec<(f64, f64)> = Vec.new()
+    dirty.push((0.0, 0.0))
+    dirty.push((1.0, 0.0))
+    dirty.push((1.0, 0.0))
+    dirty.push((1.0, 1.0))
+    dirty.push((0.0, 0.0))
+    let cl: Vec<(f64, f64)> = clean_loop_2d(dirty)
+    assert cl.len() == 3
+    assert point_in_loop_2d((0.5, 0.5), cl)
+    assert !point_in_loop_2d((2.0, 2.0), cl)
+    let outer: Vec<(f64, f64)> = rect_2d(4.0, 4.0, (0.0, 0.0), 0.0, 4)?
+    let hole: Vec<(f64, f64)> = rect_2d(1.0, 1.0, (0.0, 0.0), 0.0, 4)?
+    let reg: Vec<Vec<(f64, f64)>> = Vec.new()
+    reg.push(outer)
+    reg.push(hole)
+    assert !point_in_region_2d((0.0, 0.0), reg)
+    assert point_in_region_2d((1.5, 1.5), reg)
+    assert !point_in_region_2d((3.0, 3.0), reg)
+}
+
+/// sculta sketch2d.rs error texts: quote-free messages exact; f64-rendered messages
+/// asserted by prefix (blood interpolation is a documented deviation).
+test "sketch2d error texts" {
+    let m1: str = try { rect_2d(0.0, 1.0, (0.0, 0.0), 0.0, 4)?; "" } catch { MeshErr { msg: m } => m }
+    assert std.text.starts_with(m1, "rect2d: w and h must be > 0")
+    let m2: str = try { join_style_parse("bevel")?; "" } catch { MeshErr { msg: m } => m }
+    assert m2 == "offset2d: unknown join 'bevel' (expected \"miter\" or \"round\")"
+    let m3: str = try { fillet_2d(Vec.new(), 0.5, 8)?; "" } catch { MeshErr { msg: m } => m }
+    assert m3 == "fillet2d: polygon requires at least 3 distinct vertices"
+    let m4: str = try { circle_2d(-1.0, (0.0, 0.0), 8)?; "" } catch { MeshErr { msg: m } => m }
+    assert std.text.starts_with(m4, "circle2d: r must be > 0")
+}
