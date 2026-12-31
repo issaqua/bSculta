@@ -1,0 +1,902 @@
+// step_brep.blood — port of sculta-core `step_brep.rs` (4145 ln; developer@task/t_d5b1e45e).
+//
+// StepWriter AP214 entity writer (:91-453), half-edge machinery (:453-1116),
+// analytic lifting engine (:1116-3844), sphere/torus emitters, tests (:3844+).
+//
+// Deviations from Rust:
+//   D1 usize→u64; u32 half-edge indices→u64 under enforced bounds
+//      (nv < 2^31, tris < 2^29 keep the 31-bit packing semantics of
+//      HALF_EDGE_PAIRED_BIT = 2^31 and (ti<<2)|k); SmallVec→Vec;
+//      BTreeMap→sorted Vec pairs; u16 mat ids→u64.
+//   D2 thread_local StepScratch + StepScratchGuard (Drop trim to u32::MAX)
+//      → a fresh StepScratch per call threaded through the call chain
+//      (TLS reuse is perf-only; guard trimming is u32-range hygiene that
+//      the u64 bounds checks already cover).
+//   D3 push_usize_str/push_fixed8_str/push_fixed10_str (export.rs:3211-3360,
+//      DEC2 byte routines) → std.text.push_u64 / push_f64_ties_even(8/10);
+//      ties_even matches Dragonbox round-half-even (ops.blood precedent);
+//      Rust's fallback path was format!("{:.N}") anyway.
+//   D4 unsafe spare_capacity_mut twin buffer → pre-filled Vec<u64> +
+//      indexed assignment (every slot written exactly once on the success
+//      path; on failure the caller discards the scratch).
+//   D5 #[cfg(test)] HalfEdgeView head/edges debug fields + get_he +
+//      StepScratch.face_tris → omitted (test-only debug view).
+//   D6 Vec3 scalar div (cross / len) → Vec3.scale by reciprocal.
+//   D7 sb_push_escaped_str: byte-level ASCII handling; C1 (U+0080..U+009F)
+//      chars pass through instead of '_' (pathological inputs only;
+//      xml_formats D4 precedent).
+//   D8 if-as-expression tuples → initialized let + reassignment.
+//   D9 `x as u32`/`as usize` casts → direct u64 arithmetic under bounds checks.
+//   D10 insert_sorted_pair_u32/insert_sorted_u32 (step_brep.rs:1080-1108)
+//      → sb_insert_sorted_pair_u64/sb_insert_sorted_u64: copy-out/copy-in
+//      rebuild (no positional Vec.insert in blood); Rust's exact-hit early
+//      return is a fast path — duplicate-skip inserts yield the same vector.
+//   D11 build_half_edges_into: Rust takes &mut head/&mut edges/&mut twin_he
+//      as separate args; blood mut-places cannot alias StepScratch fields,
+//      so the port threads the whole scratch (mut s) and mutates
+//      s.head/s.edges/s.twin_he in place; behaviour identical.
+
+namespace bsculpta
+
+pub const SB_HALF_EDGE_PAIRED_BIT: u64 = 2147483648
+
+/// Metadata returned when emitting one `MANIFOLD_SOLID_BREP` solid into STEP.
+pub struct StepSolidInfo {
+    pub msb_id: u64,
+    /// `(advanced_face_entity_id, mesh_mat_id)` for every emitted `ADVANCED_FACE`.
+    pub face_mats: Vec<(u64, u64)>,
+}
+
+/// Work triangle extracted from `PolyMesh`, carrying validated canonical surface assignment.
+@derive(Copy) pub struct WorkTri {
+    pub v: [u64; 3],
+    pub surf: Option<SurfaceRef>,
+    pub mat_id: u64,
+    /// Non-zero for zero-depth imprinted/split planar regions so coplanar split faces stay
+    /// distinct `ADVANCED_FACE`s in STEP instead of merging back across imprinted curves (#793).
+    pub split_id: u64,
+}
+
+/// Connected component of triangles sharing one canonical analytic surface (or one untagged facet).
+/// Triangle indices live in a flat `StepScratch::region_tris` buffer (`[tri_start..tri_start+tri_len]`).
+@derive(Copy) pub struct BRepRegion {
+    pub surf: Option<SurfaceRef>,
+    pub tri_start: u64,
+    pub tri_len: u64,
+}
+
+/// Directed maximal boundary chain along a region's perimeter.
+/// Vertex indices live in `StepScratch::chain_verts` (`[v_start..v_start+v_len]`).
+@derive(Copy) pub struct DirChain {
+    pub v_start: u64,
+    pub v_len: u64,
+    /// First and last directed boundary half-edge indices (`ti * 3 + k`) along this chain.
+    pub first_he: u64,
+    pub last_he: u64,
+    pub is_closed: bool,
+    pub reg_left: u64,
+    pub reg_right: u64,
+}
+
+/// Deduplicated undirected B-Rep edge linking two regions.
+pub struct BRepEdge {
+    /// Range in `StepScratch::chain_verts` holding canonical vertex polyline `[v_0, ..., v_m]`.
+    pub v_start: u64,
+    pub v_len: u64,
+    pub is_closed: bool,
+    pub reg_a: u64,
+    pub reg_b: u64,
+    pub step_edge_curve_id: u64,
+    /// True when the emitted STEP edge curve is a straight `LINE` (ignoring interior mesh vertices).
+    pub is_line: bool,
+}
+
+/// OrientedChain = (usize, bool, usize, usize) — Rust type alias (step_brep.rs:80);
+/// blood has no type aliases, so the tuple type is written inline.
+pub struct BRepLoop {
+    /// `(edge_idx, same_sense_vs_canonical_edge)`
+    pub edges: Vec<(u64, bool)>,
+    /// Range in `StepScratch::loop_pts` holding representative snapped vertices for outer-vs-hole check.
+    pub pts_start: u64,
+    pub pts_len: u64,
+}
+
+@derive(Copy) pub struct BoundaryHe {
+    pub u: u64,
+    pub v: u64,
+    pub rl: u64,
+    pub rr: u64,
+    pub h: u64,
+}
+
+pub struct StepScratch {
+    pub tris: Vec<WorkTri>,
+    pub band_mask: Vec<(u64, u64)>,
+    pub head: Vec<u64>,
+    pub edges: Vec<[u64; 3]>,
+    pub twin_he: Vec<u64>,
+    pub tri_region: Vec<u64>,
+    pub region_tris: Vec<u64>,
+    pub chain_verts: Vec<u64>,
+    pub loop_pts: Vec<Vec3>,
+    pub stage: str,
+    pub boundary_hes: Vec<BoundaryHe>,
+    pub bhe_sorted: Vec<BoundaryHe>,
+    pub bhe_counts: Vec<u64>,
+    pub vert_regions: Vec<Vec<u64>>,
+    pub vert_undir_deg: Vec<u64>,
+    pub vert_nbrs: Vec<[(u64, u64); 2]>,
+    pub is_brep_vert: Vec<bool>,
+    pub brep_verts: Vec<u64>,
+    pub visited_he: Vec<bool>,
+    pub he_map: Vec<u64>,
+    pub he_map_touched: Vec<u64>,
+    pub snapped_verts: Vec<Vec3>,
+    pub vert_step_ids: Vec<(u64, u64)>,
+    pub edge_poly: Vec<Vec3>,
+    pub edge_use_counts: Vec<(u8, u8)>,
+    pub canon_map: Vec<Option<SurfaceRef>>,
+    pub canon_surfs: Vec<AnalyticSurface>,
+    pub surf_tols: Vec<(f64, f64)>,
+    pub regions: Vec<BRepRegion>,
+    pub reg_dir_chains: Vec<Vec<DirChain>>,
+    pub brep_edges: Vec<BRepEdge>,
+    pub reg_oriented_chains: Vec<Vec<(u64, bool, u64, u64)>>,
+    pub canon_surf_step_id: Vec<Option<u64>>,
+    pub face_ids: Vec<u64>,
+    pub loops_buf: Vec<BRepLoop>,
+    pub bound_ids: Vec<u64>,
+    pub oe_ids: Vec<u64>,
+}
+
+pub fn StepScratch.new() -> StepScratch {
+    return StepScratch {
+        tris: Vec.new(),
+        band_mask: Vec.new(),
+        head: Vec.new(),
+        edges: Vec.new(),
+        twin_he: Vec.new(),
+        tri_region: Vec.new(),
+        region_tris: Vec.new(),
+        chain_verts: Vec.new(),
+        loop_pts: Vec.new(),
+        stage: "",
+        boundary_hes: Vec.new(),
+        bhe_sorted: Vec.new(),
+        bhe_counts: Vec.new(),
+        vert_regions: Vec.new(),
+        vert_undir_deg: Vec.new(),
+        vert_nbrs: Vec.new(),
+        is_brep_vert: Vec.new(),
+        brep_verts: Vec.new(),
+        visited_he: Vec.new(),
+        he_map: Vec.new(),
+        he_map_touched: Vec.new(),
+        snapped_verts: Vec.new(),
+        vert_step_ids: Vec.new(),
+        edge_poly: Vec.new(),
+        edge_use_counts: Vec.new(),
+        canon_map: Vec.new(),
+        canon_surfs: Vec.new(),
+        surf_tols: Vec.new(),
+        regions: Vec.new(),
+        reg_dir_chains: Vec.new(),
+        brep_edges: Vec.new(),
+        reg_oriented_chains: Vec.new(),
+        canon_surf_step_id: Vec.new(),
+        face_ids: Vec.new(),
+        loops_buf: Vec.new(),
+        bound_ids: Vec.new(),
+        oe_ids: Vec.new(),
+    }
+}
+
+/// Normalize signed zero: Rust `clean_zero` (step_brep.rs:453-455).
+pub fn sb_clean_zero(x: f64) -> f64 {
+    if x.abs() < 1e-13 {
+        return 0.0
+    }
+    return x
+}
+
+/// Rust `push_step_escaped_str` (step_brep.rs:458-468); D7.
+pub fn sb_push_escaped_str(move out: str, move s: str) -> str {
+    let b: Vec<u8> = std.text.into_bytes(s.clone()).into_vec()
+    let fast: bool = sb_escaped_fast(b)
+    if fast {
+        out.push(s)
+        return out
+    }
+    let esc: str = std.text.with_capacity(s.len())
+    let bi: u64 = 0
+    while bi < b.len() {
+        let bb: u8 = b[bi]
+        if bb == 39 || bb < 32 || bb == 127 {
+            esc.push("_")
+        } else {
+            std.text.push_byte(mut esc, bb)
+        }
+        bi += 1
+    }
+    return esc
+}
+
+priv fn sb_escaped_fast(b: Vec<u8>) -> bool {
+    let bi: u64 = 0
+    while bi < b.len() {
+        let bb: u8 = b[bi]
+        if bb > 127 || bb == 39 || bb < 32 || bb == 127 {
+            return false
+        }
+        bi += 1
+    }
+    return true
+}
+
+/// Maximum legitimate chord sagitta for a `segs >= 16` polyhedral mesh face split by CSG.
+/// Rust `surface_validation_tol` (step_brep.rs:469-500).
+pub fn sb_surface_validation_tol(surf: AnalyticSurface, char_len: f64) -> (f64, f64) {
+    let base: f64 = 1e-4 * char_len
+    match surf {
+        AnalyticSurface.Plane { .. } => (base, base),
+        AnalyticSurface.Cylinder { radius, .. } => (base.max(0.036 * radius), base),
+        AnalyticSurface.Sphere { radius, .. } => (base.max(0.036 * radius), base),
+        AnalyticSurface.Cone { base_radius, semi_angle, .. } => {
+            let eff_r: f64 = base_radius.max(char_len * 0.25 * semi_angle.sin())
+            (base.max(0.036 * eff_r), base)
+        }
+        AnalyticSurface.Torus { major_radius, minor_radius, .. } => {
+            (base.max(0.036 * (major_radius + minor_radius)), base)
+        }
+    }
+}
+
+/// Unpack a pre-paired half-edge index: Rust `unpack_he_idx` (step_brep.rs:553-555).
+pub fn sb_unpack_he_idx(p: u64) -> u64 {
+    return p & 1073741823
+}
+
+pub fn sb_twin_of(twin_he: Vec<u64>, h: u64) -> u64 {
+    return twin_he[h]
+}
+
+pub fn sb_twin_he_of(twin_he: Vec<u64>, p: u64) -> u64 {
+    return twin_he[sb_unpack_he_idx(p)]
+}
+pub struct StepWriterCtx {
+    pub out: str,
+    pub next_id: u64,
+}
+
+pub fn StepWriterCtx.new() -> StepWriterCtx {
+    return StepWriterCtx { out: "", next_id: 1 }
+}
+
+pub fn sb_point(move w: StepWriterCtx, p: Vec3) -> (u64, StepWriterCtx) {
+    let id: u64 = w.next_id
+    w.next_id = id + 1
+    let out: str = w.out
+    out.push("#")
+    std.text.push_u64(mut out, id)
+    out.push("=CARTESIAN_POINT('',(")
+    std.text.push_f64_ties_even(mut out, sb_clean_zero(p.x), 8)
+    out.push(",")
+    std.text.push_f64_ties_even(mut out, sb_clean_zero(p.y), 8)
+    out.push(",")
+    std.text.push_f64_ties_even(mut out, sb_clean_zero(p.z), 8)
+    out.push("));\n")
+    w.out = out
+    return (id, w)
+}
+
+pub fn sb_direction(move w: StepWriterCtx, d: Vec3) -> (u64, StepWriterCtx) {
+    let u: Vec3 = V3_X
+    if Vec3.len_sq(d) > 1e-24 {
+        u = Vec3.normalized(d)
+    }
+    let id: u64 = w.next_id
+    w.next_id = id + 1
+    let out: str = w.out
+    out.push("#")
+    std.text.push_u64(mut out, id)
+    out.push("=DIRECTION('',(")
+    std.text.push_f64_ties_even(mut out, u.x, 8)
+    out.push(",")
+    std.text.push_f64_ties_even(mut out, u.y, 8)
+    out.push(",")
+    std.text.push_f64_ties_even(mut out, u.z, 8)
+    out.push("));\n")
+    w.out = out
+    return (id, w)
+}
+
+pub fn sb_axis2(move w: StepWriterCtx, origin: Vec3, axis: Vec3, ref_dir: Vec3) -> (u64, StepWriterCtx) {
+    let a: Vec3 = V3_Z
+    if Vec3.len_sq(axis) > 1e-24 {
+        a = Vec3.normalized(axis)
+    }
+    let r: Vec3 = ortho_ref_dir(a, .Some(ref_dir))
+    let (p_id, w1): (u64, StepWriterCtx) = sb_point(w, origin)
+    let (a_id, w2): (u64, StepWriterCtx) = sb_direction(w1, a)
+    let (r_id, w3): (u64, StepWriterCtx) = sb_direction(w2, r)
+    let ax_id: u64 = w3.next_id
+    w3.next_id = ax_id + 1
+    let out: str = w3.out
+    out.push("#")
+    std.text.push_u64(mut out, ax_id)
+    out.push("=AXIS2_PLACEMENT_3D('',#")
+    std.text.push_u64(mut out, p_id)
+    out.push(",#")
+    std.text.push_u64(mut out, a_id)
+    out.push(",#")
+    std.text.push_u64(mut out, r_id)
+    out.push(");\n")
+    w3.out = out
+    return (ax_id, w3)
+}
+
+pub fn sb_vertex_point(move w: StepWriterCtx, p: Vec3) -> (u64, u64, StepWriterCtx) {
+    let (cp_id, w1): (u64, StepWriterCtx) = sb_point(w, p)
+    let vp_id: u64 = w1.next_id
+    w1.next_id = vp_id + 1
+    let out: str = w1.out
+    out.push("#")
+    std.text.push_u64(mut out, vp_id)
+    out.push("=VERTEX_POINT('',#")
+    std.text.push_u64(mut out, cp_id)
+    out.push(");\n")
+    w1.out = out
+    return (cp_id, vp_id, w1)
+}
+
+pub fn sb_surface(move w: StepWriterCtx, surf: AnalyticSurface) -> (u64, StepWriterCtx) {
+    match surf {
+        AnalyticSurface.Plane { origin, normal, ref_dir, .. } => {
+            let (ax_id, w1): (u64, StepWriterCtx) = sb_axis2(w, origin, normal, ref_dir)
+            let id: u64 = w1.next_id
+            w1.next_id = id + 1
+            let out: str = w1.out
+            out.push("#")
+            std.text.push_u64(mut out, id)
+            out.push("=PLANE('',#")
+            std.text.push_u64(mut out, ax_id)
+            out.push(");\n")
+            w1.out = out
+            return (id, w1)
+        }
+        AnalyticSurface.Cylinder { origin, axis, ref_dir, radius, .. } => {
+            let (ax_id, w1): (u64, StepWriterCtx) = sb_axis2(w, origin, axis, ref_dir)
+            let id: u64 = w1.next_id
+            w1.next_id = id + 1
+            let out: str = w1.out
+            out.push("#")
+            std.text.push_u64(mut out, id)
+            out.push("=CYLINDRICAL_SURFACE('',#")
+            std.text.push_u64(mut out, ax_id)
+            out.push(",")
+            std.text.push_f64_ties_even(mut out, radius, 10)
+            out.push(");\n")
+            w1.out = out
+            return (id, w1)
+        }
+        AnalyticSurface.Sphere { center, axis, ref_dir, radius, .. } => {
+            let (ax_id, w1): (u64, StepWriterCtx) = sb_axis2(w, center, axis, ref_dir)
+            let id: u64 = w1.next_id
+            w1.next_id = id + 1
+            let out: str = w1.out
+            out.push("#")
+            std.text.push_u64(mut out, id)
+            out.push("=SPHERICAL_SURFACE('',#")
+            std.text.push_u64(mut out, ax_id)
+            out.push(",")
+            std.text.push_f64_ties_even(mut out, radius, 10)
+            out.push(");\n")
+            w1.out = out
+            return (id, w1)
+        }
+        AnalyticSurface.Cone { origin, axis, ref_dir, base_radius, semi_angle, .. } => {
+            let (ax_id, w1): (u64, StepWriterCtx) = sb_axis2(w, origin, axis, ref_dir)
+            let id: u64 = w1.next_id
+            w1.next_id = id + 1
+            let out: str = w1.out
+            out.push("#")
+            std.text.push_u64(mut out, id)
+            out.push("=CONICAL_SURFACE('',#")
+            std.text.push_u64(mut out, ax_id)
+            out.push(",")
+            std.text.push_f64_ties_even(mut out, base_radius, 10)
+            out.push(",")
+            std.text.push_f64_ties_even(mut out, semi_angle, 10)
+            out.push(");\n")
+            w1.out = out
+            return (id, w1)
+        }
+        AnalyticSurface.Torus { center, axis, ref_dir, major_radius, minor_radius, .. } => {
+            let (ax_id, w1): (u64, StepWriterCtx) = sb_axis2(w, center, axis, ref_dir)
+            let id: u64 = w1.next_id
+            w1.next_id = id + 1
+            let out: str = w1.out
+            out.push("#")
+            std.text.push_u64(mut out, id)
+            out.push("=TOROIDAL_SURFACE('',#")
+            std.text.push_u64(mut out, ax_id)
+            out.push(",")
+            std.text.push_f64_ties_even(mut out, major_radius, 10)
+            out.push(",")
+            std.text.push_f64_ties_even(mut out, minor_radius, 10)
+            out.push(");\n")
+            w1.out = out
+            return (id, w1)
+        }
+    }
+}
+
+pub fn sb_line_curve(move w: StepWriterCtx, cp_start: u64, p_start: Vec3, p_end: Vec3) -> (u64, StepWriterCtx) {
+    let diff: Vec3 = Vec3.sub(p_end, p_start)
+    let (dir_id, w1): (u64, StepWriterCtx) = sb_direction(w, diff)
+    let vec_id: u64 = w1.next_id
+    w1.next_id = vec_id + 1
+    let out: str = w1.out
+    out.push("#")
+    std.text.push_u64(mut out, vec_id)
+    out.push("=VECTOR('',#")
+    std.text.push_u64(mut out, dir_id)
+    out.push(",1.0);\n")
+    let line_id: u64 = w1.next_id
+    w1.next_id = line_id + 1
+    out.push("#")
+    std.text.push_u64(mut out, line_id)
+    out.push("=LINE('',#")
+    std.text.push_u64(mut out, cp_start)
+    out.push(",#")
+    std.text.push_u64(mut out, vec_id)
+    out.push(");\n")
+    w1.out = out
+    return (line_id, w1)
+}
+
+pub fn sb_circle_curve(move w: StepWriterCtx, center: Vec3, axis: Vec3, ref_dir: Vec3, radius: f64) -> (u64, StepWriterCtx) {
+    let (ax_id, w1): (u64, StepWriterCtx) = sb_axis2(w, center, axis, ref_dir)
+    let id: u64 = w1.next_id
+    w1.next_id = id + 1
+    let out: str = w1.out
+    out.push("#")
+    std.text.push_u64(mut out, id)
+    out.push("=CIRCLE('',#")
+    std.text.push_u64(mut out, ax_id)
+    out.push(",")
+    std.text.push_f64_ties_even(mut out, radius, 10)
+    out.push(");\n")
+    w1.out = out
+    return (id, w1)
+}
+
+pub fn sb_ellipse_curve(move w: StepWriterCtx, center: Vec3, axis: Vec3, major_dir: Vec3, semi_major: f64, semi_minor: f64) -> (u64, StepWriterCtx) {
+    let (ax_id, w1): (u64, StepWriterCtx) = sb_axis2(w, center, axis, major_dir)
+    let id: u64 = w1.next_id
+    w1.next_id = id + 1
+    let out: str = w1.out
+    out.push("#")
+    std.text.push_u64(mut out, id)
+    out.push("=ELLIPSE('',#")
+    std.text.push_u64(mut out, ax_id)
+    out.push(",")
+    std.text.push_f64_ties_even(mut out, semi_major, 10)
+    out.push(",")
+    std.text.push_f64_ties_even(mut out, semi_minor, 10)
+    out.push(");\n")
+    w1.out = out
+    return (id, w1)
+}
+
+pub fn sb_bspline_cubic_curve(move w: StepWriterCtx, ctrl_pts: Vec<Vec3>, knots: Vec<f64>, mults: Vec<u64>, closed: bool) -> (u64, StepWriterCtx) {
+    let cp_ids: Vec<u64> = Vec.with_capacity(ctrl_pts.len())
+    let ci: u64 = 0
+    while ci < ctrl_pts.len() {
+        let (cp, w1): (u64, StepWriterCtx) = sb_point(w, ctrl_pts[ci])
+        cp_ids.push(cp)
+        w = w1
+        ci += 1
+    }
+    let ss: str = ".F."
+    if closed {
+        ss = ".T."
+    }
+    let id: u64 = w.next_id
+    w.next_id = id + 1
+    let out: str = w.out
+    out.push("#")
+    std.text.push_u64(mut out, id)
+    out.push("=B_SPLINE_CURVE_WITH_KNOTS('',3,(")
+    let i: u64 = 0
+    while i < cp_ids.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("#")
+        std.text.push_u64(mut out, cp_ids[i])
+        i += 1
+    }
+    out.push("),.UNSPECIFIED.,")
+    out.push(ss)
+    out.push(",.F.,(")
+    let mi: u64 = 0
+    while mi < mults.len() {
+        if mi > 0 {
+            out.push(",")
+        }
+        std.text.push_u64(mut out, mults[mi])
+        mi += 1
+    }
+    out.push("),(")
+    let ki: u64 = 0
+    while ki < knots.len() {
+        if ki > 0 {
+            out.push(",")
+        }
+        std.text.push_f64_ties_even(mut out, knots[ki], 10)
+        ki += 1
+    }
+    out.push("),.UNSPECIFIED);\n")
+    w.out = out
+    return (id, w)
+}
+
+pub fn sb_edge_curve(move w: StepWriterCtx, vp_start: u64, vp_end: u64, curve_id: u64) -> (u64, StepWriterCtx) {
+    let id: u64 = w.next_id
+    w.next_id = id + 1
+    let out: str = w.out
+    out.push("#")
+    std.text.push_u64(mut out, id)
+    out.push("=EDGE_CURVE('',#")
+    std.text.push_u64(mut out, vp_start)
+    out.push(",#")
+    std.text.push_u64(mut out, vp_end)
+    out.push(",#")
+    std.text.push_u64(mut out, curve_id)
+    out.push(",.T.);\n")
+    w.out = out
+    return (id, w)
+}
+
+pub fn sb_oriented_edge(move w: StepWriterCtx, ec_id: u64, same_sense: bool) -> (u64, StepWriterCtx) {
+    let ss: str = ".F."
+    if same_sense {
+        ss = ".T."
+    }
+    let id: u64 = w.next_id
+    w.next_id = id + 1
+    let out: str = w.out
+    out.push("#")
+    std.text.push_u64(mut out, id)
+    out.push("=ORIENTED_EDGE('',*,#")
+    std.text.push_u64(mut out, ec_id)
+    out.push(",")
+    out.push(ss)
+    out.push(");\n")
+    w.out = out
+    return (id, w)
+}
+
+pub fn sb_edge_loop(move w: StepWriterCtx, oe_ids: Vec<u64>) -> (u64, StepWriterCtx) {
+    let id: u64 = w.next_id
+    w.next_id = id + 1
+    let out: str = w.out
+    out.push("#")
+    std.text.push_u64(mut out, id)
+    out.push("=EDGE_LOOP('',(")
+    let i: u64 = 0
+    while i < oe_ids.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("#")
+        std.text.push_u64(mut out, oe_ids[i])
+        i += 1
+    }
+    out.push("));\n")
+    w.out = out
+    return (id, w)
+}
+
+pub fn sb_vertex_loop(move w: StepWriterCtx, vp_id: u64) -> (u64, StepWriterCtx) {
+    let id: u64 = w.next_id
+    w.next_id = id + 1
+    let out: str = w.out
+    out.push("#")
+    std.text.push_u64(mut out, id)
+    out.push("=VERTEX_LOOP('',#")
+    std.text.push_u64(mut out, vp_id)
+    out.push(");\n")
+    w.out = out
+    return (id, w)
+}
+
+pub fn sb_face_bound(move w: StepWriterCtx, loop_id: u64, outer: bool) -> (u64, StepWriterCtx) {
+    let kw: str = "=FACE_BOUND('',#"
+    if outer {
+        kw = "=FACE_OUTER_BOUND('',#"
+    }
+    let id: u64 = w.next_id
+    w.next_id = id + 1
+    let out: str = w.out
+    out.push("#")
+    std.text.push_u64(mut out, id)
+    out.push(kw)
+    std.text.push_u64(mut out, loop_id)
+    out.push(",.T.);\n")
+    w.out = out
+    return (id, w)
+}
+
+pub fn sb_advanced_face(move w: StepWriterCtx, bound_ids: Vec<u64>, surf_id: u64, same_sense: bool) -> (u64, StepWriterCtx) {
+    let ss: str = ".F."
+    if same_sense {
+        ss = ".T."
+    }
+    let id: u64 = w.next_id
+    w.next_id = id + 1
+    let out: str = w.out
+    out.push("#")
+    std.text.push_u64(mut out, id)
+    out.push("=ADVANCED_FACE('',(")
+    let i: u64 = 0
+    while i < bound_ids.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("#")
+        std.text.push_u64(mut out, bound_ids[i])
+        i += 1
+    }
+    out.push("),#")
+    std.text.push_u64(mut out, surf_id)
+    out.push(",")
+    out.push(ss)
+    out.push(");\n")
+    w.out = out
+    return (id, w)
+}
+
+/// Rust `build_half_edges_into` (step_brep.rs:859-939); D4 — pre-filled twin buffer.
+pub fn build_half_edges_into(mut s: StepScratch, nv: u64, tris: Vec<WorkTri>) -> bool {
+    if tris.len() > std.u64.MAX / 3 {
+        return false
+    }
+    let n_he: u64 = tris.len() * 3
+    if (n_he & 1) != 0 || nv >= 2147483648 || tris.len() >= 536870912 {
+        return false
+    }
+    let max_edges: u64 = n_he / 2
+    while s.head.len() < nv {
+        s.head.push(std.u64.MAX)
+    }
+    while s.edges.len() < max_edges {
+        s.edges.push([0, 0, 0])
+    }
+    let twin: Vec<u64> = Vec.with_capacity(n_he)
+    while twin.len() < n_he {
+        twin.push(0)
+    }
+    s.twin_he = twin
+    let matched: u64 = 0
+    let n_edges: u64 = 0
+    let ti: u64 = 0
+    while ti < tris.len() {
+        let t: WorkTri = tris[ti]
+        let base: u64 = ti * 3
+        let ti_shift: u64 = ti << 2
+        let pairs: [[u64; 2]; 3] = [[t.v[0], t.v[1]], [t.v[1], t.v[2]], [t.v[2], t.v[0]]]
+        let k: u64 = 0
+        while k < 3 {
+            let u: u64 = pairs[k][0]
+            let v: u64 = pairs[k][1]
+            let lo: u64 = u
+            let key: u64 = v << 1
+            if !(u < v) {
+                lo = v
+                key = (u << 1) | 1
+            }
+            let h: u64 = base + k
+            let packed_h: u64 = ti_shift | k
+            let cur: u64 = s.head[lo]
+            let paired: bool = false
+            while cur != std.u64.MAX {
+                let e: [u64; 3] = s.edges[cur]
+                let diff: u64 = e[0] ^ key
+                if diff <= 1 {
+                    if diff == 0 {
+                        return false
+                    }
+                    let orig_p: u64 = e[2]
+                    if (orig_p & SB_HALF_EDGE_PAIRED_BIT) != 0 {
+                        return false
+                    }
+                    let e2: [u64; 3] = e
+                    e2[2] = orig_p | SB_HALF_EDGE_PAIRED_BIT
+                    s.edges[cur] = e2
+                    let orig_h: u64 = sb_unpack_he_idx(orig_p)
+                    s.twin_he[h] = orig_p
+                    s.twin_he[orig_h] = packed_h
+                    matched += 1
+                    paired = true
+                    break
+                }
+                cur = e[1]
+            }
+            if !paired {
+                if n_edges == max_edges {
+                    return false
+                }
+                let prev: u64 = s.head[lo]
+                s.edges[n_edges] = [key, prev, packed_h]
+                s.head[lo] = n_edges
+                n_edges += 1
+            }
+            k += 1
+        }
+        ti += 1
+    }
+    if matched == max_edges {
+        return true
+    }
+    return false
+}
+
+/// Rust `in_surface_band` (step_brep.rs:942-999).
+pub fn sb_in_surface_band(s: AnalyticSurface, p: Vec3, in_tol: f64, out_tol: f64) -> bool {
+    match s {
+        AnalyticSurface.Plane { origin, normal, .. } => {
+            let d: f64 = Vec3.dot(Vec3.sub(p, origin), normal)
+            return d >= -in_tol && d <= out_tol
+        }
+        AnalyticSurface.Sphere { center, radius, .. } => {
+            let d_sq: f64 = Vec3.len_sq(Vec3.sub(p, center))
+            let r_lo: f64 = (radius - in_tol).max(0.0)
+            let r_hi: f64 = radius + out_tol
+            let lo_sq: f64 = r_lo * r_lo
+            let hi_sq: f64 = r_hi * r_hi
+            if d_sq >= lo_sq * (1.0 + 1e-12) && d_sq <= hi_sq * (1.0 - 1e-12) {
+                return true
+            }
+            if d_sq < lo_sq * (1.0 - 1e-12) || d_sq > hi_sq * (1.0 + 1e-12) {
+                return false
+            }
+            let d: f64 = d_sq.sqrt() - radius
+            return d >= -in_tol && d <= out_tol
+        }
+        AnalyticSurface.Cylinder { origin, axis, radius, .. } => {
+            let v: Vec3 = Vec3.sub(p, origin)
+            let radial_sq: f64 = Vec3.len_sq(Vec3.sub(v, Vec3.scale(axis, Vec3.dot(v, axis))))
+            let r_lo: f64 = (radius - in_tol).max(0.0)
+            let r_hi: f64 = radius + out_tol
+            let lo_sq: f64 = r_lo * r_lo
+            let hi_sq: f64 = r_hi * r_hi
+            if radial_sq >= lo_sq * (1.0 + 1e-12) && radial_sq <= hi_sq * (1.0 - 1e-12) {
+                return true
+            }
+            if radial_sq < lo_sq * (1.0 - 1e-12) || radial_sq > hi_sq * (1.0 + 1e-12) {
+                return false
+            }
+            let d: f64 = radial_sq.sqrt() - radius
+            return d >= -in_tol && d <= out_tol
+        }
+        _ => {
+            let d: f64 = s.signed_distance(p)
+            return d >= -in_tol && d <= out_tol
+        }
+    }
+}
+
+/// Rust `tri_normal_aligned` (step_brep.rs:1003-1078).
+pub fn sb_tri_normal_aligned(s: AnalyticSurface, same_sense: bool, cross: Vec3, cl_sq: f64, pa: Vec3, pb: Vec3, pc: Vec3) -> bool {
+    match s {
+        AnalyticSurface.Plane { normal, .. } => {
+            let raw: f64 = Vec3.dot(cross, normal)
+            let s_dot: f64 = raw
+            if !same_sense {
+                s_dot = 0.0 - raw
+            }
+            if s_dot <= 0.0 {
+                return false
+            }
+            let sq: f64 = s_dot * s_dot
+            if sq > 0.43 * cl_sq {
+                return true
+            }
+            if sq < 0.415 * cl_sq {
+                return false
+            }
+            return s_dot / cl_sq.sqrt() > 0.65
+        }
+        AnalyticSurface.Sphere { center, .. } => {
+            let centroid: Vec3 = Vec3.scale(Vec3.add(Vec3.add(pa, pb), pc), 1.0 / 3.0)
+            let u: Vec3 = Vec3.sub(centroid, center)
+            let u_sq: f64 = Vec3.len_sq(u)
+            if u_sq > 1e-24 {
+                let raw: f64 = Vec3.dot(cross, u)
+                let s_dot: f64 = raw
+                if !same_sense {
+                    s_dot = 0.0 - raw
+                }
+                if s_dot <= 0.0 {
+                    return false
+                }
+                let sq: f64 = s_dot * s_dot
+                let prod: f64 = cl_sq * u_sq
+                if sq > 0.43 * prod {
+                    return true
+                }
+                if sq < 0.415 * prod {
+                    return false
+                }
+            }
+            let n_tri: Vec3 = Vec3.scale(cross, 1.0 / cl_sq.sqrt())
+            return Vec3.dot(n_tri, s.oriented_normal(centroid, same_sense)) > 0.65
+        }
+        AnalyticSurface.Cylinder { origin, axis, .. } => {
+            let centroid: Vec3 = Vec3.scale(Vec3.add(Vec3.add(pa, pb), pc), 1.0 / 3.0)
+            let off: Vec3 = Vec3.sub(centroid, origin)
+            let u: Vec3 = Vec3.sub(off, Vec3.scale(axis, Vec3.dot(off, axis)))
+            let u_sq: f64 = Vec3.len_sq(u)
+            if u_sq > 1e-24 {
+                let raw: f64 = Vec3.dot(cross, u)
+                let s_dot: f64 = raw
+                if !same_sense {
+                    s_dot = 0.0 - raw
+                }
+                if s_dot <= 0.0 {
+                    return false
+                }
+                let sq: f64 = s_dot * s_dot
+                let prod: f64 = cl_sq * u_sq
+                if sq > 0.43 * prod {
+                    return true
+                }
+                if sq < 0.415 * prod {
+                    return false
+                }
+            }
+            let n_tri: Vec3 = Vec3.scale(cross, 1.0 / cl_sq.sqrt())
+            return Vec3.dot(n_tri, s.oriented_normal(centroid, same_sense)) > 0.65
+        }
+        _ => {
+            let centroid: Vec3 = Vec3.scale(Vec3.add(Vec3.add(pa, pb), pc), 1.0 / 3.0)
+            let n_tri: Vec3 = Vec3.scale(cross, 1.0 / cl_sq.sqrt())
+            return Vec3.dot(n_tri, s.oriented_normal(centroid, same_sense)) > 0.65
+        }
+    }
+}
+
+/// Rust `insert_sorted_u32` (step_brep.rs:1096-1108); D10 — copy-out/copy-in rebuild.
+pub fn sb_insert_sorted_u64(v: Vec<u64>, x: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(v.len() + 1)
+    let dup: bool = false
+    let before: bool = false
+    let i: u64 = 0
+    while i < v.len() {
+        let cur: u64 = v[i]
+        if cur == x {
+            dup = true
+        }
+        if cur > x && !dup && !before {
+            out.push(x)
+            before = true
+        }
+        out.push(cur)
+        i += 1
+    }
+    if !dup && !before {
+        out.push(x)
+    }
+    return out
+}
+
+/// Rust `insert_sorted_pair_u32` (step_brep.rs:1080-1094); D10 — Rust's exact-hit
+/// early return is a fast path; duplicate-skip inserts give the same result.
+pub fn sb_insert_sorted_pair_u64(v: Vec<u64>, a: u64, b: u64) -> Vec<u64> {
+    let lo: u64 = if a < b { a } else { b }
+    let hi: u64 = if a < b { b } else { a }
+    let v1: Vec<u64> = sb_insert_sorted_u64(v, lo)
+    return sb_insert_sorted_u64(v1, hi)
+}
