@@ -3416,3 +3416,1051 @@ pub fn conform_profile_onto_mesh(
     let (_, w_out): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut out)
     return w_out
 }
+
+// ============================================================================
+// ops.rs slice: imprint (extract_mesh_imprint_segments + imprint_curves_on_faces)
+// ============================================================================
+
+/// A 2D or 3D polyline/loop to imprint onto planar faces at zero depth
+/// (sculta ops.rs:5362 `ImprintCurve`).
+pub enum ImprintCurve {
+    /// 2D curve `(x, y)` in the target planar face's tangent frame (or world XY for horizontal faces).
+    Poly2D {
+        pts: Vec<(f64, f64)>,
+        closed: bool,
+    },
+    /// 3D curve `(x, y, z)` projected orthogonally onto the target planar face(s).
+    Poly3D {
+        pts: Vec<Vec3>,
+        closed: bool,
+    },
+    /// Exact 2D boundary segments (typically extracted from `text(...)` or a planar-capped solid),
+    /// where odd-even parity classifies interior imprinted regions.
+    Segments2D(Vec<((f64, f64), (f64, f64))>),
+}
+
+/// Even-odd horizontal ray parity test against a set of 2D boundary segments
+/// (sculta ops.rs:6093 `point_in_segments_even_odd`).
+priv fn point_in_segments_even_odd(p: (f64, f64), segs: Vec<((f64, f64), (f64, f64))>) -> bool {
+    let inside: bool = false
+    for s in segs {
+        let a: (f64, f64) = s.0
+        let b: (f64, f64) = s.1
+        if (a.1 > p.1) != (b.1 > p.1) {
+            let x_cross: f64 = a.0 + (p.1 - a.1) * (b.0 - a.0) / (b.1 - a.1)
+            if p.0 < x_cross {
+                inside = !inside
+            }
+        }
+    }
+    return inside
+}
+
+/// Clip 2D segments to the closed interior of a simple 2D polygon by splitting each segment
+/// at all crossings with `poly`'s edges and keeping sub-segments whose midpoint is inside or
+/// on `poly` (sculta ops.rs:6109 `clip_segments_to_polygon_2d`).
+priv fn clip_segments_to_polygon_2d(
+    segs: Vec<((f64, f64), (f64, f64))>,
+    poly: Vec<(f64, f64)>,
+    tol: f64,
+) -> Vec<((f64, f64), (f64, f64))> {
+    let pn: u64 = poly.len()
+    let out: Vec<((f64, f64), (f64, f64))> = Vec.new()
+    for s in segs {
+        let a: (f64, f64) = s.0
+        let b: (f64, f64) = s.1
+        let ab0: f64 = b.0 - a.0
+        let ab1: f64 = b.1 - a.1
+        let len: f64 = ab0.hypot(ab1)
+        if len <= tol {
+            continue
+        }
+        let ts: Vec<f64> = Vec.new()
+        ts.push(0.0)
+        ts.push(1.0)
+        for i in 0..pn {
+            let c: (f64, f64) = poly[i]
+            let d: (f64, f64) = poly[(i + 1) % pn]
+            let cd0: f64 = d.0 - c.0
+            let cd1: f64 = d.1 - c.1
+            let den: f64 = ab0 * cd1 - ab1 * cd0
+            if den.abs() > 1e-18 {
+                let t: f64 = ((c.0 - a.0) * cd1 - (c.1 - a.1) * cd0) / den
+                let u: f64 = ((c.0 - a.0) * ab1 - (c.1 - a.1) * ab0) / den
+                if t > 1e-9 && t < 1.0 - 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9 {
+                    ts.push(t)
+                }
+            }
+        }
+        ts.sort_by(|x: f64, y: f64| -> std.Ordering {
+            return std.Ord.cmp(f64_ord_u64(x), f64_ord_u64(y))
+        })
+        for i in 0..ts.len() - 1 {
+            let t0: f64 = ts[i]
+            let t1: f64 = ts[i + 1]
+            if (t1 - t0) * len <= tol {
+                continue
+            }
+            let tm: f64 = 0.5 * (t0 + t1)
+            let mid: (f64, f64) = (a.0 + ab0 * tm, a.1 + ab1 * tm)
+            if pt_in_poly_2d(mid, poly.clone()) || point_near_poly_boundary_2d(mid, poly.clone(), tol) {
+                let p0: (f64, f64) = (a.0 + ab0 * t0, a.1 + ab1 * t0)
+                let p1: (f64, f64) = (a.0 + ab0 * t1, a.1 + ab1 * t1)
+                out.push((p0, p1))
+            }
+        }
+    }
+    return out
+}
+
+/// Distance-to-polygon-edge test (sculta ops.rs:6150 `point_near_poly_boundary_2d`).
+priv fn point_near_poly_boundary_2d(p: (f64, f64), poly: Vec<(f64, f64)>, tol: f64) -> bool {
+    let n: u64 = poly.len()
+    let tol_sq: f64 = tol * tol
+    for i in 0..n {
+        let a: (f64, f64) = poly[i]
+        let b: (f64, f64) = poly[(i + 1) % n]
+        let ab0: f64 = b.0 - a.0
+        let ab1: f64 = b.1 - a.1
+        let l2: f64 = ab0 * ab0 + ab1 * ab1
+        let t: f64 = 0.0
+        if l2 > 1e-24 {
+            t = (((p.0 - a.0) * ab0 + (p.1 - a.1) * ab1) / l2).clamp(0.0, 1.0)
+        }
+        let q0: f64 = a.0 + ab0 * t
+        let q1: f64 = a.1 + ab1 * t
+        if (p.0 - q0) * (p.0 - q0) + (p.1 - q1) * (p.1 - q1) <= tol_sq {
+            return true
+        }
+    }
+    return false
+}
+
+/// Split pairwise crossing 2D segments at their intersection points so constrained Delaunay
+/// triangulation never receives crossing constraints (sculta ops.rs:6178).
+priv fn split_crossing_segments_2d(
+    segs: Vec<((f64, f64), (f64, f64))>,
+    tol: f64,
+) -> Vec<((f64, f64), (f64, f64))> {
+    let n: u64 = segs.len()
+    let splits: Vec<Vec<f64>> = Vec.new()
+    for i in 0..n {
+        let si: Vec<f64> = Vec.new()
+        si.push(0.0)
+        si.push(1.0)
+        splits.push(si)
+    }
+    for i in 0..n {
+        let a: (f64, f64) = segs[i].0
+        let b: (f64, f64) = segs[i].1
+        let ab0: f64 = b.0 - a.0
+        let ab1: f64 = b.1 - a.1
+        for j in (i + 1)..n {
+            let c: (f64, f64) = segs[j].0
+            let d: (f64, f64) = segs[j].1
+            let cd0: f64 = d.0 - c.0
+            let cd1: f64 = d.1 - c.1
+            let den: f64 = ab0 * cd1 - ab1 * cd0
+            if den.abs() <= 1e-18 {
+                continue
+            }
+            let t: f64 = ((c.0 - a.0) * cd1 - (c.1 - a.1) * cd0) / den
+            let u: f64 = ((c.0 - a.0) * ab1 - (c.1 - a.1) * ab0) / den
+            if t >= 0.0 && t <= 1.0 && u >= 0.0 && u <= 1.0 {
+                if t > 1e-7 && t < 1.0 - 1e-7 {
+                    splits[i].push(t)
+                }
+                if u > 1e-7 && u < 1.0 - 1e-7 {
+                    splits[j].push(u)
+                }
+            }
+        }
+    }
+    let out: Vec<((f64, f64), (f64, f64))> = Vec.new()
+    for i in 0..n {
+        let ts: Vec<f64> = splits[i]
+        ts.sort_by(|x: f64, y: f64| -> std.Ordering {
+            return std.Ord.cmp(f64_ord_u64(x), f64_ord_u64(y))
+        })
+        let a: (f64, f64) = segs[i].0
+        let b: (f64, f64) = segs[i].1
+        let ab0: f64 = b.0 - a.0
+        let ab1: f64 = b.1 - a.1
+        let len: f64 = ab0.hypot(ab1)
+        for w in 0..ts.len() - 1 {
+            if (ts[w + 1] - ts[w]) * len > tol {
+                out.push((
+                    (a.0 + ab0 * ts[w], a.1 + ab1 * ts[w]),
+                    (a.0 + ab0 * ts[w + 1], a.1 + ab1 * ts[w + 1]),
+                ))
+            }
+        }
+    }
+    return out
+}
+
+/// Frame projections for imprint curves (sculta `to_2d` / `to_3d` closures).
+priv fn imprint_to_2d(p: Vec3, origin: Vec3, u_axis: Vec3, v_axis: Vec3) -> (f64, f64) {
+    let d: Vec3 = Vec3.sub(p, origin)
+    return (Vec3.dot(d, u_axis), Vec3.dot(d, v_axis))
+}
+
+priv fn imprint_to_3d(u: f64, v: f64, origin: Vec3, u_axis: Vec3, v_axis: Vec3) -> Vec3 {
+    return Vec3.add(Vec3.add(origin, Vec3.scale(u_axis, u)), Vec3.scale(v_axis, v))
+}
+
+/// A boundary-edge split recorded while snapping imprint endpoints onto face boundary edges.
+priv struct EdgeSplit {
+    pub u: u64,
+    pub v: u64,
+    pub t: f64,
+}
+
+/// Curve -> (raw segments, closed-region parity segments) in the face 2D frame
+/// (sculta ops.rs:5723 curve match, lifted to a match-expression helper).
+priv fn curve_segs_2d(
+    curve: ImprintCurve,
+    origin: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
+) -> (Vec<((f64, f64), (f64, f64))>, Vec<((f64, f64), (f64, f64))>) {
+    return match curve {
+        ImprintCurve.Poly2D { pts, closed } => {
+            let raw: Vec<((f64, f64), (f64, f64))> = Vec.new()
+            let cls: Vec<((f64, f64), (f64, f64))> = Vec.new()
+            if pts.len() >= 2 {
+                let n: u64 = pts.len()
+                let count: u64 = if closed && n >= 3 { n } else { n - 1 }
+                for i in 0..count {
+                    let a: (f64, f64) = pts[i]
+                    let b: (f64, f64) = pts[(i + 1) % n]
+                    if (b.0 - a.0).hypot(b.1 - a.1) > 1e-9 {
+                        raw.push((a, b))
+                        if closed && n >= 3 {
+                            cls.push((a, b))
+                        }
+                    }
+                }
+            }
+            (raw, cls)
+        }
+        ImprintCurve.Poly3D { pts, closed } => {
+            let raw: Vec<((f64, f64), (f64, f64))> = Vec.new()
+            let cls: Vec<((f64, f64), (f64, f64))> = Vec.new()
+            if pts.len() >= 2 {
+                let proj: Vec<(f64, f64)> = Vec.new()
+                for p in pts {
+                    proj.push(imprint_to_2d(p, origin, u_axis, v_axis))
+                }
+                let n: u64 = proj.len()
+                let count: u64 = if closed && n >= 3 { n } else { n - 1 }
+                for i in 0..count {
+                    let a: (f64, f64) = proj[i]
+                    let b: (f64, f64) = proj[(i + 1) % n]
+                    if (b.0 - a.0).hypot(b.1 - a.1) > 1e-9 {
+                        raw.push((a, b))
+                        if closed && n >= 3 {
+                            cls.push((a, b))
+                        }
+                    }
+                }
+            }
+            (raw, cls)
+        }
+        ImprintCurve.Segments2D(segs) => {
+            let raw: Vec<((f64, f64), (f64, f64))> = Vec.new()
+            let cls: Vec<((f64, f64), (f64, f64))> = Vec.new()
+            for s in segs {
+                let a: (f64, f64) = s.0
+                let b: (f64, f64) = s.1
+                if (b.0 - a.0).hypot(b.1 - a.1) > 1e-9 {
+                    raw.push((a, b))
+                    cls.push((a, b))
+                }
+            }
+            (raw, cls)
+        }
+    }
+}
+
+/// Extract exact 2D XY silhouette boundary segments from the `+Z` (`top`) cap faces of a mesh
+/// (sculta ops.rs:5382 `extract_mesh_imprint_segments`). Shared interior grid edges cancel out
+/// automatically so strokes and counter holes stay exact.
+pub fn extract_mesh_imprint_segments(mesh: PolyMesh) -> Vec<((f64, f64), (f64, f64))> fails { MeshErr } {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        fail MeshErr { msg: "imprint: source mesh is empty" }
+    }
+    let pts_2d: Vec<(f64, f64)> = Vec.new()
+    let pt_map: std.Map<(i64, i64), u64> = std.Map.new()
+
+    // Prefer `+Z` top faces; fall back to `-Z` bottom faces if no top faces exist.
+    let cap_faces: Vec<u64> = Vec.new()
+    for fi in 0..mesh.faces.len() {
+        if PolyMesh.face_normal(mesh.clone(), fi).z > 0.7 {
+            cap_faces.push(fi)
+        }
+    }
+    if cap_faces.len() == 0 {
+        for fi in 0..mesh.faces.len() {
+            if PolyMesh.face_normal(mesh.clone(), fi).z < -0.7 {
+                cap_faces.push(fi)
+            }
+        }
+    }
+    if cap_faces.len() == 0 {
+        fail MeshErr { msg: "imprint: source mesh has no horizontal cap faces to project" }
+    }
+
+    // Directed-edge multiset with reverse-edge cancellation (HashMap<(usize,usize), i32>).
+    let dir_counts: std.Map<(u64, u64), i32> = std.Map.new()
+    for fi in cap_faces {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let k: u64 = fv.len()
+        for i in 0..k {
+            let va: Vec3 = mesh.verts[fv[i]]
+            let vb: Vec3 = mesh.verts[fv[(i + 1) % k]]
+            // intern(va) / intern(vb): quantized point interning (1e7 grid).
+            let ka: (i64, i64) = ((va.x * 1e7).round().to_i64(), (va.y * 1e7).round().to_i64())
+            let kb: (i64, i64) = ((vb.x * 1e7).round().to_i64(), (vb.y * 1e7).round().to_i64())
+            let fa: Option<u64> = std.Map.lookup(pt_map, ka)
+            let u: u64 = 0
+            if fa is .Some(x) {
+                u = x
+            } else {
+                u = pts_2d.len()
+                pts_2d.push((va.x, va.y))
+                std.Map.insert(mut pt_map, ka, u)
+            }
+            let fb: Option<u64> = std.Map.lookup(pt_map, kb)
+            let v: u64 = 0
+            if fb is .Some(x) {
+                v = x
+            } else {
+                v = pts_2d.len()
+                pts_2d.push((vb.x, vb.y))
+                std.Map.insert(mut pt_map, kb, v)
+            }
+            if u == v {
+                continue
+            }
+            let rev: (u64, u64) = (v, u)
+            let rc: Option<i32> = std.Map.lookup(dir_counts, rev)
+            if rc is .Some(c0) {
+                let c1: i32 = c0 - 1
+                if c1 == 0 {
+                    let _rm: Option<i32> = std.Map.remove(mut dir_counts, rev)
+                } else {
+                    std.Map.insert(mut dir_counts, rev, c1)
+                }
+            } else {
+                let cur: i32 = std.Map.lookup(dir_counts, (u, v)) ?? 0
+                std.Map.insert(mut dir_counts, (u, v), cur + 1)
+            }
+        }
+    }
+
+    // The segment order decides how the target face is triangulated, so sort away the map's order.
+    let outline: Vec<((u64, u64), i32)> = Vec.new()
+    for key in std.Map.keys(dir_counts) {
+        let c: i32 = std.Map.lookup(dir_counts, key) ?? 0
+        outline.push((key, c))
+    }
+    outline.sort_by(|a: ((u64, u64), i32), b: ((u64, u64), i32)| -> std.Ordering {
+        return pair_cmp(a.0, b.0)
+    })
+    let segs: Vec<((f64, f64), (f64, f64))> = Vec.new()
+    for item in outline {
+        let uv: (u64, u64) = item.0
+        let count: i32 = item.1
+        if count > 0 {
+            let a: (f64, f64) = pts_2d[uv.0]
+            let b: (f64, f64) = pts_2d[uv.1]
+            if (b.0 - a.0).hypot(b.1 - a.1) > 1e-9 {
+                segs.push((a, b))
+            }
+        }
+    }
+    if segs.len() == 0 {
+        fail MeshErr { msg: "imprint: source mesh produced no boundary edges" }
+    }
+    return segs
+}
+
+/// Snap a 2D point onto the nearest face boundary edge within `merge_sq`, recording the
+/// boundary split (sculta ops.rs:5880 `snap_bnd` closure).
+priv fn snap_boundary_point(
+    p: (f64, f64),
+    poly_2d: Vec<(f64, f64)>,
+    bn: u64,
+    bnd_vert_ids: Vec<u64>,
+    merge_sq: f64,
+) -> ((f64, f64), Option<EdgeSplit>) {
+    let best_d2: f64 = std.f64.INFINITY
+    let best_proj: (f64, f64) = p
+    let best_split: Option<EdgeSplit> = .None
+    for i in 0..bn {
+        let a: (f64, f64) = poly_2d[i]
+        let b: (f64, f64) = poly_2d[(i + 1) % bn]
+        let ab0: f64 = b.0 - a.0
+        let ab1: f64 = b.1 - a.1
+        let l2: f64 = ab0 * ab0 + ab1 * ab1
+        if l2 <= 1e-24 {
+            continue
+        }
+        let t: f64 = ((p.0 - a.0) * ab0 + (p.1 - a.1) * ab1) / l2
+        if t > 1e-6 && t < 1.0 - 1e-6 {
+            let proj0: f64 = a.0 + ab0 * t
+            let proj1: f64 = a.1 + ab1 * t
+            let d2: f64 = (p.0 - proj0) * (p.0 - proj0) + (p.1 - proj1) * (p.1 - proj1)
+            if d2 <= merge_sq && d2 < best_d2 {
+                best_d2 = d2
+                best_proj = (proj0, proj1)
+                best_split = .Some(EdgeSplit {
+                    u: bnd_vert_ids[i],
+                    v: bnd_vert_ids[(i + 1) % bn],
+                    t: t,
+                })
+            }
+        }
+    }
+    return (best_proj, best_split)
+}
+
+/// Insert one planar CDT point, merging into an already-inserted point within `merge_sq`
+/// and mapping fresh CDT vertices to new mesh vertices (sculta ops.rs:5806 `insert_cdt_pt`).
+priv fn insert_cdt_pt(
+    mut scratch: CdtScratch,
+    mut cdt_to_mesh: Vec<Option<u64>>,
+    mut inserted_pts: Vec<([f64; 2], u32)>,
+    mut verts_buf: Vec<Vec3>,
+    origin: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
+    p: (f64, f64),
+    existing_mesh_vi: Option<u64>,
+    merge_sq: f64,
+) -> u32 fails { MeshErr } {
+    let q: [f64; 2] = [p.0, p.1]
+    for e in inserted_pts {
+        let e0: f64 = e.0[0] - q[0]
+        let e1: f64 = e.0[1] - q[1]
+        if e0 * e0 + e1 * e1 <= merge_sq {
+            return e.1
+        }
+    }
+    let vi_o: Option<u32> = scratch.cdt.insert(q)
+    let .Some(vi) = vi_o else {
+        fail MeshErr { msg: "imprint: failed to insert planar vertex into CDT" }
+    }
+    let vyi: u64 = vi.to_u64()
+    while cdt_to_mesh.len() <= vyi {
+        cdt_to_mesh.push(.None)
+    }
+    if cdt_to_mesh[vyi] is .None {
+        let mvi: u64 = 0
+        if existing_mesh_vi is .Some(m) {
+            mvi = m
+        } else {
+            verts_buf.push(imprint_to_3d(p.0, p.1, origin, u_axis, v_axis))
+            mvi = verts_buf.len() - 1
+        }
+        cdt_to_mesh[vyi] = .Some(mvi)
+    }
+    inserted_pts.push((q, vi))
+    return vi
+}
+
+/// 3D points of a Poly3D curve (None for other variants) — selector-less target pick.
+priv fn curve_pts3(curve: ImprintCurve) -> Option<Vec<Vec3>> {
+    return match curve {
+        ImprintCurve.Poly2D { pts, closed } => {
+            let _u1: u64 = pts.len()
+            let _u2: bool = closed
+            .None
+        }
+        ImprintCurve.Poly3D { pts, closed } => {
+            let _u3: bool = closed
+            .Some(pts.clone())
+        }
+        ImprintCurve.Segments2D(segs) => {
+            let _u4: u64 = segs.len()
+            .None
+        }
+    }
+}
+
+/// Imprint one planar target face with constrained Delaunay subdivision (sculta ops.rs:5636
+/// `imprint_single_planar_face`). Returns None when the face is not imprintable or no curve
+/// touches it; otherwise the replacement face list. Threads the output vertex/surface tables
+/// and the shared boundary-split map by `mut` (blood write-through args).
+priv fn imprint_single_planar_face(
+    mesh: PolyMesh,
+    fi: u64,
+    curves: Vec<ImprintCurve>,
+    imprint_tag: str,
+    op_id: u32,
+    mut verts_buf: Vec<Vec3>,
+    mut surf_buf: Vec<AnalyticSurface>,
+    mut edge_splits: std.Map<(u64, u64), Vec<(f64, u64)>>,
+) -> Option<Vec<Face>> fails { MeshErr } {
+    let f: Face = mesh.faces[fi].clone()
+    let k: u64 = f.verts.len()
+    if k < 3 {
+        return .None
+    }
+    let normal: Vec3 = PolyMesh.face_normal(mesh.clone(), fi)
+    if Vec3.len_sq(normal) < 0.5 {
+        return .None
+    }
+    let p0: Vec3 = mesh.verts[f.verts[0]]
+    // Verify face is planar.
+    let mn: Vec3 = p0
+    let mx: Vec3 = p0
+    for vi in f.verts {
+        let p: Vec3 = mesh.verts[vi]
+        mn = Vec3.min(mn, p)
+        mx = Vec3.max(mx, p)
+    }
+    let face_bb_diag: f64 = Vec3.len(Vec3.sub(mx, mn)).max(1e-6)
+    let planar_tol: f64 = 1e-4 * face_bb_diag
+    let nonplanar: bool = false
+    for vi in f.verts {
+        if Vec3.dot(Vec3.sub(mesh.verts[vi], p0), normal).abs() > planar_tol {
+            nonplanar = true
+        }
+    }
+    if nonplanar {
+        return .None
+    }
+
+    // Build an orthonormal 2D frame on the face plane. For horizontal faces, align with world
+    // +X/+Y (or +X/-Y on bottom) around the world XY origin so 2D coords align with world XY.
+    let origin: Vec3 = V3_ZERO
+    let u_axis: Vec3 = V3_ZERO
+    let v_axis: Vec3 = V3_ZERO
+    if normal.z > 0.99 {
+        origin = Vec3.new(0.0, 0.0, p0.z)
+        u_axis = V3_X
+        v_axis = V3_Y
+    } else if normal.z < -0.99 {
+        origin = Vec3.new(0.0, 0.0, p0.z)
+        u_axis = V3_X
+        v_axis = Vec3.neg(V3_Y)
+    } else {
+        origin = PolyMesh.face_centroid(mesh.clone(), fi)
+        if normal.z.abs() < 0.9 {
+            u_axis = Vec3.cross(V3_Z, normal).normalized()
+        } else {
+            u_axis = Vec3.cross(V3_X, normal).normalized()
+        }
+        v_axis = Vec3.cross(normal, u_axis).normalized()
+    }
+
+    let poly_2d: Vec<(f64, f64)> = Vec.new()
+    for vi in f.verts {
+        poly_2d.push(imprint_to_2d(mesh.verts[vi], origin, u_axis, v_axis))
+    }
+    let poly_area: f64 = poly_area_2d(poly_2d.clone())
+    if poly_area.abs() <= 1e-12 {
+        return .None
+    }
+    let bnd_vert_ids: Vec<u64> = f.verts.clone()
+    if poly_area < 0.0 {
+        poly_2d.reverse()
+        bnd_vert_ids.reverse()
+    }
+
+    // Collect 2D imprint segments & closed-region parity segments in this face's 2D frame.
+    let raw_segs: Vec<((f64, f64), (f64, f64))> = Vec.new()
+    let closed_segs: Vec<((f64, f64), (f64, f64))> = Vec.new()
+    for curve in curves {
+        let (rc, cc) = curve_segs_2d(curve, origin, u_axis, v_axis)
+        for s in rc {
+            raw_segs.push(s)
+        }
+        for s in cc {
+            closed_segs.push(s)
+        }
+    }
+
+    // Clip every raw segment against the 2D face polygon boundary so nothing extends outside.
+    let clip_tol: f64 = 1e-8 * face_bb_diag
+    let clipped: Vec<((f64, f64), (f64, f64))> = clip_segments_to_polygon_2d(raw_segs, poly_2d.clone(), clip_tol)
+    if clipped.len() == 0 {
+        return .None
+    }
+
+    // Split any mutually crossing clipped segments so every constraint is non-crossing for CDT.
+    let clean_segs: Vec<((f64, f64), (f64, f64))> = split_crossing_segments_2d(clipped, clip_tol)
+    if clean_segs.len() == 0 {
+        return .None
+    }
+
+    // Build a super-triangle enclosing the face polygon and run constrained Delaunay triangulation.
+    let min_u: f64 = std.f64.INFINITY
+    let max_u: f64 = 0.0 - std.f64.INFINITY
+    let min_v: f64 = std.f64.INFINITY
+    let max_v: f64 = 0.0 - std.f64.INFINITY
+    for pt in poly_2d {
+        if pt.0 < min_u {
+            min_u = pt.0
+        }
+        if pt.0 > max_u {
+            max_u = pt.0
+        }
+        if pt.1 < min_v {
+            min_v = pt.1
+        }
+        if pt.1 > max_v {
+            max_v = pt.1
+        }
+    }
+    let span: f64 = (max_u - min_u).max(max_v - min_v).max(1e-3)
+    let cu: f64 = 0.5 * (min_u + max_u)
+    let cv: f64 = 0.5 * (min_v + max_v)
+    let pad: f64 = span * 4.0
+    let super_tri: [[f64; 2]; 3] = [
+        [cu - 2.0 * pad, cv - pad],
+        [cu + 2.0 * pad, cv - pad],
+        [cu, cv + 2.5 * pad],
+    ]
+    let tol: f64 = (1e-8 * span).max(1e-11)
+    let merge_tol: f64 = (1e-6 * span).max(1e-9)
+    let scratch: CdtScratch = CdtScratch.with_capacity(
+        poly_2d.len() + clean_segs.len() * 2 + 8,
+        (poly_2d.len() + clean_segs.len()) * 3 + 16,
+    )
+    let reset_ok: bool = scratch.cdt.reset(super_tri, tol)
+    if !reset_ok {
+        fail MeshErr { msg: "imprint: failed to initialize planar CDT" }
+    }
+
+    // Map CDT vertex index -> mesh vertex index (None for the 3 super-triangle corners).
+    let cdt_to_mesh: Vec<Option<u64>> = Vec.new()
+    cdt_to_mesh.push(.None)
+    cdt_to_mesh.push(.None)
+    cdt_to_mesh.push(.None)
+    let inserted_pts: Vec<([f64; 2], u32)> = Vec.new()
+    let merge_sq: f64 = merge_tol * merge_tol
+
+    // 1. Insert original face boundary vertices and constrain boundary edges.
+    let bnd_cdt: Vec<u32> = Vec.new()
+    for i in 0..poly_2d.len() {
+        let ci: u32 = insert_cdt_pt(
+            mut scratch, mut cdt_to_mesh, mut inserted_pts, mut verts_buf,
+            origin, u_axis, v_axis, poly_2d[i], .Some(bnd_vert_ids[i]), merge_sq)?
+        bnd_cdt.push(ci)
+    }
+    let bn: u64 = bnd_cdt.len()
+    for i in 0..bn {
+        let a: u32 = bnd_cdt[i]
+        let b: u32 = bnd_cdt[(i + 1) % bn]
+        if a != b {
+            let cr: Option<()> = scratch.constrain(a, b)
+            if cr is .None {
+                fail MeshErr { msg: "imprint: failed to constrain face boundary edge" }
+            }
+        }
+    }
+
+    // 2. Insert imprint segment endpoints, snapping points within merge_tol of a face boundary
+    //    edge onto that exact boundary edge and recording boundary splits for adjacent faces.
+    let imprint_edges: Vec<(u32, u32)> = Vec.new()
+    for s in clean_segs {
+        let pa: (f64, f64) = s.0
+        let pb: (f64, f64) = s.1
+        let (pa_s, split_a) = snap_boundary_point(pa, poly_2d.clone(), bn, bnd_vert_ids.clone(), merge_sq)
+        let (pb_s, split_b) = snap_boundary_point(pb, poly_2d.clone(), bn, bnd_vert_ids.clone(), merge_sq)
+        let va: u32 = insert_cdt_pt(
+            mut scratch, mut cdt_to_mesh, mut inserted_pts, mut verts_buf,
+            origin, u_axis, v_axis, pa_s, .None, merge_sq)?
+        let vb: u32 = insert_cdt_pt(
+            mut scratch, mut cdt_to_mesh, mut inserted_pts, mut verts_buf,
+            origin, u_axis, v_axis, pb_s, .None, merge_sq)?
+        if split_a is .Some(sp) {
+            let mo: Option<u64> = cdt_to_mesh[va.to_u64()]
+            if mo is .Some(mvi) {
+                if mvi != sp.u && mvi != sp.v {
+                    let key: (u64, u64) = (sp.u, sp.v)
+                    let entry: Vec<(f64, u64)> = std.Map.lookup(edge_splits, key) ?? Vec.new()
+                    let dup: bool = false
+                    for e in entry {
+                        if e.1 == mvi {
+                            dup = true
+                        }
+                    }
+                    if !dup {
+                        entry.push((sp.t, mvi))
+                        edge_splits.insert(key, entry)
+                    }
+                }
+            }
+        }
+        if split_b is .Some(sp) {
+            let mo: Option<u64> = cdt_to_mesh[vb.to_u64()]
+            if mo is .Some(mvi) {
+                if mvi != sp.u && mvi != sp.v {
+                    let key: (u64, u64) = (sp.u, sp.v)
+                    let entry: Vec<(f64, u64)> = std.Map.lookup(edge_splits, key) ?? Vec.new()
+                    let dup: bool = false
+                    for e in entry {
+                        if e.1 == mvi {
+                            dup = true
+                        }
+                    }
+                    if !dup {
+                        entry.push((sp.t, mvi))
+                        edge_splits.insert(key, entry)
+                    }
+                }
+            }
+        }
+        if va != vb {
+            let cr: Option<()> = scratch.constrain(va, vb)
+            if cr is .None {
+                fail MeshErr { msg: "imprint: failed to recover imprint curve constraint" }
+            }
+            imprint_edges.push((va, vb))
+        }
+    }
+
+    // 3. Classify CDT regions bounded by constrained edges and keep only triangles inside poly_2d.
+    let n_regions: u64 = scratch.compute_regions()
+    let nt: u64 = scratch.cdt.t.len()
+    let region_inside_face: Vec<bool> = Vec.filled(n_regions, false)
+    let region_is_imprint: Vec<bool> = Vec.filled(n_regions, false)
+    let region_best_tri: Vec<(f64, u64)> = Vec.filled(n_regions, (-1.0, std.u64.MAX))
+    for ti in 0..nt {
+        let tri: [u32; 3] = scratch.cdt.t[ti]
+        if tri[0] < 3 || tri[1] < 3 || tri[2] < 3 {
+            continue
+        }
+        // Inline 2D double area (Cdt.area2 would move the non-Copy Cdt; boolean.blood pattern).
+        let pa: [f64; 2] = scratch.cdt.p[tri[0].to_u64()]
+        let pb: [f64; 2] = scratch.cdt.p[tri[1].to_u64()]
+        let pc: [f64; 2] = scratch.cdt.p[tri[2].to_u64()]
+        let a2: f64 = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0])
+        if a2 <= 1e-18 {
+            continue
+        }
+        let reg: u64 = scratch.label[ti].to_u64()
+        if a2 > region_best_tri[reg].0 {
+            region_best_tri[reg] = (a2, ti)
+        }
+    }
+    for reg in 0..n_regions {
+        let ti: u64 = region_best_tri[reg].1
+        if ti == std.u64.MAX {
+            continue
+        }
+        let tri: [u32; 3] = scratch.cdt.t[ti]
+        let cp0: [f64; 2] = scratch.cdt.p[tri[0].to_u64()]
+        let cp1: [f64; 2] = scratch.cdt.p[tri[1].to_u64()]
+        let cp2: [f64; 2] = scratch.cdt.p[tri[2].to_u64()]
+        let c: (f64, f64) = ((cp0[0] + cp1[0] + cp2[0]) / 3.0, (cp0[1] + cp1[1] + cp2[1]) / 3.0)
+        if pt_in_poly_2d(c, poly_2d.clone()) {
+            region_inside_face[reg] = true
+            if closed_segs.len() > 0 && point_in_segments_even_odd(c, closed_segs.clone()) {
+                region_is_imprint[reg] = true
+            }
+        }
+    }
+
+    // Assign a distinct coplanar AnalyticSurface per distinct region inside the face so STEP
+    // export emits each imprinted/split sub-face as its own ADVANCED_FACE.
+    let region_surface: Vec<Option<SurfaceRef>> = Vec.filled(n_regions, .None)
+    let first_outer_used: bool = false
+    for reg in 0..n_regions {
+        if !region_inside_face[reg] {
+            continue
+        }
+        if !region_is_imprint[reg] && !first_outer_used {
+            first_outer_used = true
+            if f.surface is .Some(orig_sr) {
+                region_surface[reg] = .Some(orig_sr)
+                continue
+            }
+        }
+        let sid: u32 = surf_buf.len().to_u32()
+        surf_buf.push(AnalyticSurface.plane(p0, normal))
+        region_surface[reg] = .Some(SurfaceRef.new(sid, true))
+    }
+
+    // For open polylines that did not split the face into multiple regions, mark triangles
+    // touching an imprint edge with the imprint tag.
+    let inside_region_count: u64 = 0
+    for b in region_inside_face {
+        if b {
+            inside_region_count = inside_region_count + 1
+        }
+    }
+    let open_edge_set: std.Set<(u64, u64)> = std.Set.new()
+    if closed_segs.len() == 0 && inside_region_count <= 1 {
+        for e in imprint_edges {
+            let a: u32 = e.0
+            let b: u32 = e.1
+            if a < b {
+                open_edge_set.insert((a.to_u64(), b.to_u64()))
+            } else {
+                open_edge_set.insert((b.to_u64(), a.to_u64()))
+            }
+        }
+    }
+
+    let out_faces: Vec<Face> = Vec.new()
+    for ti in 0..nt {
+        let tri: [u32; 3] = scratch.cdt.t[ti]
+        if tri[0] < 3 || tri[1] < 3 || tri[2] < 3 {
+            continue
+        }
+        let reg: u64 = scratch.label[ti].to_u64()
+        if !region_inside_face[reg] {
+            continue
+        }
+        let .Some(m0) = cdt_to_mesh[tri[0].to_u64()] else { continue }
+        let .Some(m1) = cdt_to_mesh[tri[1].to_u64()] else { continue }
+        let .Some(m2) = cdt_to_mesh[tri[2].to_u64()] else { continue }
+        if m0 == m1 || m1 == m2 || m2 == m0 {
+            continue
+        }
+        // Orient triangle to match the original face normal.
+        let v0: Vec3 = verts_buf[m0]
+        let v1: Vec3 = verts_buf[m1]
+        let v2: Vec3 = verts_buf[m2]
+        let tri_n: Vec3 = Vec3.cross(Vec3.sub(v1, v0), Vec3.sub(v2, v0))
+        if Vec3.len_sq(tri_n) <= 1e-24 {
+            continue
+        }
+        let vs: Vec<u64> = Vec.new()
+        if Vec3.dot(tri_n, normal) >= 0.0 {
+            vs.push(m0)
+            vs.push(m1)
+            vs.push(m2)
+        } else {
+            vs.push(m0)
+            vs.push(m2)
+            vs.push(m1)
+        }
+        let nf: Face = Face.new(vs, f.lineage, op_id)
+        nf.tags = f.tags.clone()
+        nf.mat_id = f.mat_id
+        nf.surface = region_surface[reg]
+        let touches_open: bool = false
+        if open_edge_set.len() > 0 {
+            let pairs: [[u32; 2]; 3] = [[tri[0], tri[1]], [tri[1], tri[2]], [tri[2], tri[0]]]
+            for pr in pairs {
+                let ka: u64 = pr[0].to_u64()
+                let kb: u64 = pr[1].to_u64()
+                let key: (u64, u64) = if ka < kb { (ka, kb) } else { (kb, ka) }
+                if open_edge_set.contains(key) {
+                    touches_open = true
+                }
+            }
+        }
+        if region_is_imprint[reg] || touches_open {
+            nf = Face.add_tag(nf, Tag.from("imprint"))
+            if imprint_tag.len() > 0 && imprint_tag != "imprint" {
+                nf = Face.add_tag(nf, Tag.from(imprint_tag))
+            }
+        } else if region_surface[reg] != f.surface {
+            nf = Face.add_tag(nf, Tag.from("imprint_split"))
+        }
+        out_faces.push(nf)
+    }
+    if out_faces.len() == 0 {
+        return .None
+    }
+    return .Some(out_faces)
+}
+
+/// Zero-depth planar-face imprint: projects 2D/3D polylines or mesh/text outlines onto selected
+/// planar faces, subdividing each target face with constrained Delaunay triangulation so the
+/// exact curve edges become coplanar mesh edges while preserving watertightness and exact volume
+/// (sculta ops.rs:5462 `imprint_curves_on_faces`).
+pub fn imprint_curves_on_faces(
+    mesh: PolyMesh,
+    curves: Vec<ImprintCurve>,
+    selector: Option<FaceSelector>,
+    imprint_tag: str,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr } {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        fail MeshErr { msg: "imprint: target mesh is empty" }
+    }
+    if curves.len() == 0 {
+        fail MeshErr { msg: "imprint: no curves provided" }
+    }
+
+    // 1. Choose candidate target faces.
+    let target_faces: Vec<u64> = Vec.new()
+    if selector is .Some(sel) {
+        target_faces = FaceSelector.select(sel, mesh.clone())
+    } else {
+        // No explicit selector: 3D curves pick the closest planar face; otherwise FaceSelector::Top.
+        let pts3: Vec<Vec3> = Vec.new()
+        for c in curves {
+            let p3o: Option<Vec<Vec3>> = curve_pts3(c)
+            if p3o is .Some(ps) {
+                for p in ps {
+                    pts3.push(p)
+                }
+            }
+        }
+        if pts3.len() > 0 {
+            let bb: Aabb = PolyMesh.aabb(mesh.clone())
+            let diag: f64 = Vec3.len(Aabb.size(bb)).max(1.0)
+            let plane_tol: f64 = 1e-3 * diag
+            let matched: Vec<u64> = Vec.new()
+            let best_fi: Option<(f64, u64)> = .None
+            for fi in 0..mesh.faces.len() {
+                let n: Vec3 = PolyMesh.face_normal(mesh.clone(), fi)
+                if Vec3.len_sq(n) < 0.5 || mesh.faces[fi].verts.len() < 3 {
+                    continue
+                }
+                let p0: Vec3 = mesh.verts[mesh.faces[fi].verts[0]]
+                let max_d: f64 = 0.0
+                for p in pts3 {
+                    let d: f64 = Vec3.dot(Vec3.sub(p, p0), n).abs()
+                    if d > max_d {
+                        max_d = d
+                    }
+                }
+                if max_d <= plane_tol {
+                    matched.push(fi)
+                }
+                let cur_best: Option<(f64, u64)> = best_fi
+                if cur_best is .None {
+                    best_fi = .Some((max_d, fi))
+                } else {
+                    if cur_best is .Some(bd_fi) {
+                        if max_d < bd_fi.0 {
+                            best_fi = .Some((max_d, fi))
+                        }
+                    }
+                }
+            }
+            if matched.len() > 0 {
+                target_faces = matched
+            } else if best_fi is .Some(bfi) {
+                target_faces.push(bfi.1)
+            }
+        } else {
+            target_faces = FaceSelector.select(FaceSelector.Top, mesh.clone())
+        }
+    }
+
+    if target_faces.len() == 0 {
+        fail MeshErr { msg: "imprint: face selector matched 0 faces" }
+    }
+    let target_set: std.Set<u64> = std.Set.new()
+    for fi in target_faces {
+        target_set.insert(fi)
+    }
+
+    let out: PolyMesh = PolyMesh.new()
+    out.materials = mesh.materials.clone()
+    out.smooth_angle_deg = mesh.smooth_angle_deg
+    out.weighted_normals = mesh.weighted_normals
+    out.pivot = mesh.pivot.clone()
+    out.render_meta = mesh.render_meta.clone()
+    out.placement_count = mesh.placement_count
+    let verts_buf: Vec<Vec3> = mesh.verts.clone()
+    let surf_buf: Vec<AnalyticSurface> = mesh.surfaces.clone()
+    // Boundary edges (u, v) split on any target face so adjacent untouched faces receive the
+    // exact same intermediate collinear vertices (preserving 0 boundary / 0 T-junctions).
+    let edge_splits: std.Map<(u64, u64), Vec<(f64, u64)>> = std.Map.new()
+    let any_imprinted: bool = false
+    for fi in 0..mesh.faces.len() {
+        if !target_set.contains(fi) {
+            out.faces.push(mesh.faces[fi].clone())
+            continue
+        }
+        let split_faces: Option<Vec<Face>> = imprint_single_planar_face(
+            mesh.clone(), fi, curves.clone(), imprint_tag.clone(), op_id,
+            mut verts_buf, mut surf_buf, mut edge_splits)?
+        if split_faces is .Some(sf) {
+            any_imprinted = true
+            for nf in sf {
+                out.faces.push(nf.clone())
+            }
+        } else {
+            out.faces.push(mesh.faces[fi].clone())
+        }
+    }
+    out.verts = verts_buf
+    out.surfaces = surf_buf
+
+    if !any_imprinted {
+        fail MeshErr { msg: "imprint: curves did not intersect any selected planar face" }
+    }
+
+    // Splice boundary split vertices into adjacent faces sharing the reversed edge (v, u).
+    if edge_splits.len() > 0 {
+        for fi in 0..out.faces.len() {
+            let f: Face = out.faces[fi].clone()
+            if f.op_id == op_id {
+                continue
+            }
+            let k: u64 = f.verts.len()
+            let changed: bool = false
+            let new_verts: Vec<u64> = Vec.new()
+            let new_uvs: Vec<[f32; 2]> = Vec.new()
+            let new_colors: Vec<[f32; 4]> = Vec.new()
+            let has_uvs: bool = f.uvs.len() == k
+            let has_colors: bool = f.colors.len() == k
+            for i in 0..k {
+                let u: u64 = f.verts[i]
+                let v: u64 = f.verts[(i + 1) % k]
+                new_verts.push(u)
+                if has_uvs {
+                    new_uvs.push(f.uvs[i])
+                }
+                if has_colors {
+                    new_colors.push(f.colors[i])
+                }
+                // Our edge is (u, v); the split target face owned (v, u), so t runs from v to u.
+                let splits_o: Option<Vec<(f64, u64)>> = std.Map.lookup(edge_splits, (v, u))
+                if splits_o is .Some(splits) {
+                    changed = true
+                    let ordered: Vec<(f64, u64)> = splits
+                    ordered.sort_by(|a: (f64, u64), b: (f64, u64)| -> std.Ordering {
+                        return std.Ord.cmp(f64_ord_u64(b.0), f64_ord_u64(a.0))
+                    })
+                    for sp in ordered {
+                        new_verts.push(sp.1)
+                        let t: f64 = 1.0 - sp.0
+                        let tf: f32 = t.to_f32()
+                        if has_uvs {
+                            let j: u64 = (i + 1) % k
+                            new_uvs.push([
+                                f.uvs[i][0] + (f.uvs[j][0] - f.uvs[i][0]) * tf,
+                                f.uvs[i][1] + (f.uvs[j][1] - f.uvs[i][1]) * tf,
+                            ])
+                        }
+                        if has_colors {
+                            let j: u64 = (i + 1) % k
+                            new_colors.push([
+                                f.colors[i][0] + (f.colors[j][0] - f.colors[i][0]) * tf,
+                                f.colors[i][1] + (f.colors[j][1] - f.colors[i][1]) * tf,
+                                f.colors[i][2] + (f.colors[j][2] - f.colors[i][2]) * tf,
+                                f.colors[i][3] + (f.colors[j][3] - f.colors[i][3]) * tf,
+                            ])
+                        }
+                    }
+                }
+            }
+            if changed {
+                let fcur: Face = f
+                fcur.verts = new_verts
+                if has_uvs {
+                    fcur.uvs = new_uvs
+                }
+                if has_colors {
+                    fcur.colors = new_colors
+                }
+                out.faces[fi] = fcur
+            }
+        }
+    }
+    return out
+}

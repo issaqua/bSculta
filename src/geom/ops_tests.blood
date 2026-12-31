@@ -192,3 +192,62 @@ test "ops conform validation error texts" {
     let m3: str = try { conform_profile_onto_mesh(pmiss, bx, Vec3.new(0.0, 0.0, -1.0), 0.2, 0.0, 0)?; "" } catch { MeshErr { msg: m } => m }
     assert m3 == "conform: profile point (5.000, 5.000) missed target surface along projection ray"
 }
+
+/// sculta extract_mesh_imprint_segments: box top-cap silhouette = 4 footprint boundary
+/// segments (interior cap-grid edges cancel by parity).
+test "ops imprint extract box top segments" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 1.0, 3)
+    let segs: Vec<((f64, f64), (f64, f64))> = extract_mesh_imprint_segments(bx)?
+    assert segs.len() == 4
+    for s in segs {
+        for pt in [s.0, s.1] {
+            assert (pt.0.abs() - 1.0).abs() < 1e-9 && (pt.1.abs() - 1.0).abs() < 1e-9
+        }
+    }
+}
+
+/// sculta imprint_curves_on_faces: interior closed square imprints the box top face —
+/// watertight, exact volume preserved, imprint-tagged faces exist.
+test "ops imprint closed square splits box top" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 1.0, 3)
+    let inv0: MeshInvariants = MeshInvariants.compute(bx)
+    let n0: u64 = bx.faces.len()
+    let prof: Vec<(f64, f64)> = Vec.new()
+    prof.push((0.0, 0.0))
+    prof.push((1.0, 0.0))
+    prof.push((1.0, 1.0))
+    prof.push((0.0, 1.0))
+    let curves: Vec<ImprintCurve> = Vec.new()
+    curves.push(ImprintCurve.Poly2D { pts: prof, closed: true })
+    let out: PolyMesh = imprint_curves_on_faces(bx.clone(), curves, .Some(FaceSelector.Top), "imprint", 5)?
+    let inv: MeshInvariants = MeshInvariants.compute(out)
+    assert inv.watertight && inv.non_manifold_edges == 0
+    assert (inv.signed_volume - inv0.signed_volume).abs() < 1e-9
+    let n_imp: u64 = 0
+    for f in out.faces {
+        if f.has_tag("imprint") {
+            n_imp = n_imp + 1
+        }
+    }
+    assert n_imp > 0
+    assert out.faces.len() > n0
+}
+
+/// sculta imprint validation error texts (empty source, no curves, no intersection).
+test "ops imprint validation error texts" {
+    let e: PolyMesh = PolyMesh.new()
+    let m1: str = try { extract_mesh_imprint_segments(e)?; "" } catch { MeshErr { msg: m } => m }
+    assert m1 == "imprint: source mesh is empty"
+    let bx: PolyMesh = make_box(2.0, 2.0, 1.0, 3)
+    let curves_empty: Vec<ImprintCurve> = Vec.new()
+    let m2: str = try { imprint_curves_on_faces(bx.clone(), curves_empty, .None, "", 0)?; "" } catch { MeshErr { msg: m } => m }
+    assert m2 == "imprint: no curves provided"
+    let far: Vec<(f64, f64)> = Vec.new()
+    far.push((10.0, 10.0))
+    far.push((11.0, 10.0))
+    far.push((11.0, 11.0))
+    let curves_far: Vec<ImprintCurve> = Vec.new()
+    curves_far.push(ImprintCurve.Poly2D { pts: far, closed: true })
+    let m3: str = try { imprint_curves_on_faces(bx, curves_far, .Some(FaceSelector.Top), "imprint", 0)?; "" } catch { MeshErr { msg: m } => m }
+    assert m3 == "imprint: curves did not intersect any selected planar face"
+}
