@@ -2739,8 +2739,7 @@ priv fn collect_z_cylinder_surfaces(mesh: PolyMesh) -> Vec<(AnalyticSurface, boo
 
 /// sculta ops.rs:4207 — Hollow a solid: Z-prism fast path offsets the footprint inward and
 /// subtracts the cavity; snaps cavity verts onto exact analytic cylinder radii.
-/// Deviation: the non-prism fallback (`deform::solidify_mesh`) is not ported yet — loud
-/// TODO(WP-04 deform) error instead (sculta behavior preserved only on the Z-prism path).
+/// Non-prism fallback: deform::solidify_mesh (ported, deform.blood).
 pub fn shell_solid(mesh: PolyMesh, thickness: f64, open_top: bool, op_id: u32) -> PolyMesh fails { MeshErr, BoolErr } {
     if !thickness.is_finite() || thickness <= 1e-9 {
         fail MeshErr { msg: "shell thickness must be positive" }
@@ -2899,7 +2898,7 @@ pub fn shell_solid(mesh: PolyMesh, thickness: f64, open_top: bool, op_id: u32) -
         }
         return boolean_op(mesh, cavity, BoolOp.Difference, .Some("cavity"), op_id)?
     }
-    fail MeshErr { msg: "shell_solid: non-prism solidify path not ported yet — TODO(WP-04 deform: sculta deform.rs solidify_mesh)" }
+    return solidify_mesh(mesh, thickness, -1.0, open_top, op_id)?
 }
 
 // ============================================================================

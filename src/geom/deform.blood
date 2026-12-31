@@ -1,0 +1,1182 @@
+// bSculta src/geom/deform.blood — sculta deform.rs solidify path (deform.rs:235 solidify_mesh).
+// developer@task/t_d5b1e45e
+//
+// Port deviations (see docs/gap-register.md conventions):
+// - Rust `Vec<Option<usize>>` index maps -> Vec<Option<u64>>; usize -> u64 throughout.
+// - `SmallVec` -> Vec; `vec![x; n]` -> Vec.filled(n, x) (flat types only; nested Vecs built by loop).
+// - BTreeMap iteration order reproduced with sorted Vecs + binary/linear search (parity-sensitive
+//   rim/loop ordering); order-irrelevant maps use std.Map.
+// - `HashMap`/counting buckets that are never iterated in order use std.Map.
+// - `.expect("msg")` panic -> fail MeshErr with the same message text (documented deviation).
+// - Error f64 Display via blood interpolation ($var) — documented deviation.
+// - Closures threading mutable state -> priv fns with `mut` write-through args.
+
+namespace bsculpta
+
+/// Rust `.expect(msg)` on an Option index map: panic equivalent fails with the same text.
+priv fn need_opt(v: Option<u64>, msg: str) -> u64 fails { MeshErr } {
+    if v is .Some(x) {
+        return x
+    }
+    fail MeshErr { msg: msg.clone() }
+}
+
+/// sculta mesh.rs:684 `edge_key`: canonical (min, max) undirected edge key.
+priv fn edge_key2(a: u64, b: u64) -> (u64, u64) {
+    if a <= b {
+        return (a, b)
+    }
+    return (b, a)
+}
+
+priv fn orient2(p: (f64, f64), q: (f64, f64), r: (f64, f64)) -> f64 {
+    return (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0)
+}
+
+/// sculta deform.rs:572 `segs_intersect_2d`: proper crossing of (a,b) and (c,d).
+priv fn segs_intersect_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let o1: f64 = orient2(a, b, c)
+    let o2: f64 = orient2(a, b, d)
+    let o3: f64 = orient2(c, d, a)
+    let o4: f64 = orient2(c, d, b)
+    return o1 * o2 < 0.0 && o3 * o4 < 0.0
+}
+
+/// sculta deform.rs:584 `loop_self_intersects_2d`: any non-adjacent self-intersecting edge pair.
+priv fn loop_self_intersects_2d(pts: Vec<(f64, f64)>) -> bool {
+    let n: u64 = pts.len()
+    if n < 4 {
+        return false
+    }
+    for i in 0..n {
+        let a: (f64, f64) = pts[i]
+        let b: (f64, f64) = pts[(i + 1) % n]
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue
+            }
+            let c: (f64, f64) = pts[j]
+            let d: (f64, f64) = pts[(j + 1) % n]
+            if segs_intersect_2d(a, b, c, d) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Solidify a shell/solid mesh into a thickened solid by 1-to-1 vertex miter offset
+/// (sculta deform.rs:235 `solidify_mesh`). `offset` in [-1, +1]: -1 inward, 0 centered,
+/// +1 outward. Falls back to planar-trimmed Z caps when the miter offset folds cap rims.
+pub fn solidify_mesh(
+    mesh: PolyMesh,
+    thickness: f64,
+    offset: f64,
+    open_top: bool,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr } {
+    if thickness.abs() < 1e-9 {
+        fail MeshErr { msg: "solidify thickness must be non-zero" }
+    }
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        fail MeshErr { msg: "solidify: empty mesh" }
+    }
+
+    let bb: Aabb = PolyMesh.aabb(mesh.clone())
+    let z_tol: f64 = (1e-4 * bb.size().z).max(1e-9)
+    let keep_faces: Vec<u64> = Vec.new()
+    let skipped_top: u64 = 0
+    for fi in 0..mesh.faces.len() {
+        let f: Face = mesh.faces[fi].clone()
+        if open_top {
+            let n: Vec3 = PolyMesh.face_normal(mesh.clone(), fi)
+            let z_sum: f64 = 0.0
+            for vi in f.verts {
+                z_sum = z_sum + mesh.verts[vi].z
+            }
+            let nvk: u64 = if f.verts.len() < 1 { 1u64 } else { f.verts.len() }
+        let z_avg: f64 = z_sum / nvk.to_f64()
+            let all_at_top: bool = true
+            for vi in f.verts {
+                if (mesh.verts[vi].z - bb.max.z).abs() >= z_tol {
+                    all_at_top = false
+                }
+            }
+            if (n.z > 0.85 && (z_avg - bb.max.z).abs() < z_tol) || (Vec3.len_sq(n) < 1e-12 && all_at_top) {
+                skipped_top = skipped_top + 1
+                continue
+            }
+        }
+        keep_faces.push(fi)
+    }
+    if open_top && skipped_top == 0 {
+        fail MeshErr { msg: "open_top=true found no flat top face to open (cut a flat top first or pass open_top=false)" }
+    }
+    if keep_faces.len() == 0 {
+        fail MeshErr { msg: "solidify: no faces left after removing top" }
+    }
+
+    // Angle-weighted vertex pseudonormals & even-thickness miter scale factor.
+    let nv: u64 = mesh.verts.len()
+    let v_norm: Vec<Vec3> = Vec.filled(nv, V3_ZERO)
+    let v_face_normals: Vec<Vec<Vec3>> = Vec.new()
+    for i in 0..nv {
+        v_face_normals.push(Vec.new())
+    }
+    let keep_normals: Vec<Vec3> = Vec.new()
+    for kfi in 0..keep_faces.len() {
+        let fi: u64 = keep_faces[kfi]
+        let f: Face = mesh.faces[fi].clone()
+        let fnrm: Vec3 = PolyMesh.face_normal(mesh.clone(), fi)
+        keep_normals.push(fnrm)
+        if Vec3.len_sq(fnrm) < 1e-12 {
+            continue
+        }
+        let k: u64 = f.verts.len()
+        if k >= 3 {
+            let e1: Vec3 = Vec3.normalized(Vec3.sub(mesh.verts[f.verts[k - 1]], mesh.verts[f.verts[0]]))
+            for ci in 0..k {
+                let vi: u64 = f.verts[ci]
+                let p: Vec3 = mesh.verts[vi]
+                let next: Vec3 = mesh.verts[f.verts[(ci + 1) % k]]
+                let e2: Vec3 = Vec3.normalized(Vec3.sub(next, p))
+                let ang: f64 = Vec3.dot(e1, e2).clamp(-1.0, 1.0).acos().max(1e-4)
+                v_norm[vi] = Vec3.add(v_norm[vi], Vec3.scale(fnrm, ang))
+                v_face_normals[vi].push(fnrm)
+                e1 = Vec3.neg(e2)
+            }
+        }
+    }
+
+    // Even-thickness offset: d_v = thickness / mean(dot(n_v, n_f)), miter-clamped to [1.0, 2.2].
+    let v_disp: Vec<Vec3> = Vec.filled(nv, V3_ZERO)
+    for vi in 0..nv {
+        let n: Vec3 = Vec3.normalized(v_norm[vi])
+        if Vec3.len_sq(n) < 1e-12 {
+            continue
+        }
+        let min_dot: f64 = 1.0
+        for fnrm in v_face_normals[vi] {
+            let d: f64 = Vec3.dot(n, fnrm)
+            if d > 0.1 {
+                min_dot = min_dot.min(d)
+            }
+        }
+        let miter: f64 = (1.0 / min_dot.max(0.45)).clamp(1.0, 2.2)
+        v_disp[vi] = Vec3.scale(n, thickness * miter)
+    }
+
+    let off: f64 = offset.clamp(-1.0, 1.0)
+    let outer_fac: f64 = (off + 1.0) * 0.5
+    let inner_fac: f64 = (off - 1.0) * 0.5
+
+    let out: PolyMesh = PolyMesh.new()
+    out.materials = mesh.materials.clone()
+    out.smooth_angle_deg = mesh.smooth_angle_deg
+    out.weighted_normals = mesh.weighted_normals
+    out.pivot = mesh.pivot.clone()
+
+    // Precompute exact offset analytic surfaces for outer and inner shells.
+    let nsurf: u64 = mesh.surfaces.len()
+    let outer_surf_map: Vec<Option<u32>> = Vec.filled(nsurf, .None)
+    let inner_surf_map: Vec<Option<u32>> = Vec.filled(nsurf, .None)
+    let outer_surf_neg_map: Vec<Option<u32>> = Vec.filled(nsurf, .None)
+    let inner_surf_neg_map: Vec<Option<u32>> = Vec.filled(nsurf, .None)
+    if nsurf > 0 {
+        for idx in 0..nsurf {
+            let s: AnalyticSurface = mesh.surfaces[idx]
+            let os: Option<AnalyticSurface> = s.offset(thickness * outer_fac)
+            if os is .Some(osv) {
+                let (sid, w): (u32, PolyMesh) = PolyMesh.add_surface(out, osv)
+                out = w
+                outer_surf_map[idx] = .Some(sid)
+            }
+            let is2: Option<AnalyticSurface> = s.offset(thickness * inner_fac)
+            if is2 is .Some(isv) {
+                let (sid, w): (u32, PolyMesh) = PolyMesh.add_surface(out, isv)
+                out = w
+                inner_surf_map[idx] = .Some(sid)
+            }
+            let osn: Option<AnalyticSurface> = s.offset(0.0 - thickness * outer_fac)
+            if osn is .Some(osnv) {
+                let (sid, w): (u32, PolyMesh) = PolyMesh.add_surface(out, osnv)
+                out = w
+                outer_surf_neg_map[idx] = .Some(sid)
+            }
+            let isn: Option<AnalyticSurface> = s.offset(0.0 - thickness * inner_fac)
+            if isn is .Some(isnv) {
+                let (sid, w): (u32, PolyMesh) = PolyMesh.add_surface(out, isnv)
+                out = w
+                inner_surf_neg_map[idx] = .Some(sid)
+            }
+        }
+    }
+
+    let outer_map: Vec<Option<u64>> = Vec.filled(nv, .None)
+    let inner_map: Vec<Option<u64>> = Vec.filled(nv, .None)
+    for kfi in 0..keep_faces.len() {
+        let fi: u64 = keep_faces[kfi]
+        let f: Face = mesh.faces[fi].clone()
+        for vi in f.verts {
+            if outer_map[vi] is .None {
+                let p_out: Vec3 = Vec3.add(mesh.verts[vi], Vec3.scale(v_disp[vi], outer_fac))
+                let p_in: Vec3 = Vec3.add(mesh.verts[vi], Vec3.scale(v_disp[vi], inner_fac))
+                let (oid, w): (u64, PolyMesh) = PolyMesh.add_vert(out, p_out)
+                out = w
+                outer_map[vi] = .Some(oid)
+                let (iid, w2): (u64, PolyMesh) = PolyMesh.add_vert(out, p_in)
+                out = w2
+                inner_map[vi] = .Some(iid)
+            }
+        }
+    }
+
+    // Track directed boundary edges of the kept face set via O(V + E) counting buckets.
+    let outer_tag: Tag = Tag.from("outer")
+    let cavity_tag: Tag = Tag.from("cavity")
+    let rim_tag: Tag = Tag.from("rim")
+    let edge_counts: Vec<u32> = Vec.filled(nv, 0u32)
+    let total_he: u64 = 0
+    let has_pinched_face: bool = false
+    let turned_inside_out: bool = false
+    for kfi in 0..keep_faces.len() {
+        let fi: u64 = keep_faces[kfi]
+        let f: Face = mesh.faces[fi].clone()
+        let k: u64 = f.verts.len()
+        let ov: Vec<u64> = Vec.new()
+        let iv: Vec<u64> = Vec.new()
+        for vi in f.verts {
+            let oa: u64 = need_opt(outer_map[vi], "solidify: kept-face vertex mapped to outer shell")?
+            ov.push(oa)
+            let ia: u64 = need_opt(inner_map[vi], "solidify: kept-face vertex mapped to inner shell")?
+            iv.push(ia)
+        }
+        let (ofi, w): (u64, PolyMesh) = PolyMesh.add_face_with_tag(out, ov, op_id, .Some(outer_tag.clone()))
+        out = w
+        out.faces[ofi].mat_id = f.mat_id
+        for t in f.tags {
+            out.faces[ofi] = Face.add_tag(out.faces[ofi], t.clone())
+        }
+        if f.surface is .Some(sr) {
+            let oid: Option<u32> = .None
+            if sr.same_sense {
+                if sr.id.to_u64() < outer_surf_map.len() {
+                    oid = outer_surf_map[sr.id.to_u64()]
+                }
+            } else {
+                if sr.id.to_u64() < outer_surf_neg_map.len() {
+                    oid = outer_surf_neg_map[sr.id.to_u64()]
+                }
+            }
+            if oid is .Some(id) {
+                out.faces[ofi].surface = .Some(SurfaceRef.new(id, sr.same_sense))
+            }
+        }
+
+        // Inner shell face (reversed winding).
+        iv.reverse()
+        let (ifi, w2): (u64, PolyMesh) = PolyMesh.add_face_with_tag(out, iv, op_id, .Some(cavity_tag.clone()))
+        out = w2
+        out.faces[ifi].mat_id = f.mat_id
+        if f.surface is .Some(sr) {
+            let iid: Option<u32> = .None
+            if sr.same_sense {
+                if sr.id.to_u64() < inner_surf_map.len() {
+                    iid = inner_surf_map[sr.id.to_u64()]
+                }
+            } else {
+                if sr.id.to_u64() < inner_surf_neg_map.len() {
+                    iid = inner_surf_neg_map[sr.id.to_u64()]
+                }
+            }
+            if iid is .Some(id) {
+                out.faces[ifi].surface = .Some(SurfaceRef.new(id, !sr.same_sense))
+            }
+        }
+
+        // Guard against excessive thickness folding/inverting outer or inner offset faces.
+        let orig_n: Vec3 = keep_normals[kfi]
+        if Vec3.len_sq(orig_n) > 1e-12 {
+            let out_n: Vec3 = PolyMesh.face_normal(out.clone(), ofi)
+            let in_n: Vec3 = PolyMesh.face_normal(out.clone(), ifi)
+            if Vec3.dot(out_n, orig_n) <= 1e-4 {
+                fail MeshErr { msg: "solidify thickness ($thickness) inverts outer offset faces / self-intersects; reduce thickness" }
+            }
+            if Vec3.len_sq(in_n) < 1e-12 {
+                has_pinched_face = true
+            } else if Vec3.dot(Vec3.neg(in_n), orig_n) <= 1e-4 {
+                if thickness > 0.0 && inner_fac < -1e-9 {
+                    let trimmed: Option<PolyMesh> = solidify_trimmed_z_caps(
+                        mesh.clone(), keep_faces.clone(), v_disp.clone(),
+                        thickness, outer_fac, inner_fac, open_top, op_id)
+                    if trimmed is .Some(tm) {
+                        return tm
+                    }
+                }
+                fail MeshErr { msg: "solidify thickness ($thickness) inverts offset faces / self-intersects; reduce thickness" }
+            }
+        }
+
+        for ci in 0..k {
+            let a: u64 = f.verts[ci]
+            let b: u64 = f.verts[(ci + 1) % k]
+            let lo: u64 = if a <= b { a } else { b }
+            edge_counts[lo] = edge_counts[lo] + 1
+            total_he = total_he + 1
+
+            // A rim can fold past the axis without flipping a face normal or producing a
+            // detectable intersection. Check before welding changes vertex IDs.
+            if !turned_inside_out && inner_fac != 0.0 {
+                let orig: Vec3 = Vec3.sub(mesh.verts[b], mesh.verts[a])
+                let len_sq: f64 = Vec3.len_sq(orig)
+                let ia2: u64 = need_opt(inner_map[a], "solidify: kept-face vertex mapped to inner shell")?
+                let ib2: u64 = need_opt(inner_map[b], "solidify: kept-face vertex mapped to inner shell")?
+                turned_inside_out = len_sq >= 1e-18 && Vec3.dot(Vec3.sub(out.verts[ib2], out.verts[ia2]), orig) < 0.0 - 1e-9 * len_sq
+            }
+        }
+    }
+
+    // Bridge every naked boundary half-edge (a -> b used once where b -> a is absent) in
+    // ascending (a, b) order via CSR buckets (Rust insertion-sort <=16 / unstable sort above).
+    let fill: Vec<u32> = edge_counts.clone()
+    let acc: u32 = 0
+    for u in 0..nv {
+        fill[u] = acc
+        acc = acc + edge_counts[u]
+    }
+    let grouped: Vec<(u32, u8)> = Vec.filled(total_he, (0u32, 0u8))
+    for kfi in 0..keep_faces.len() {
+        let fv: Vec<u64> = mesh.faces[keep_faces[kfi]].verts.clone()
+        let k: u64 = fv.len()
+        for ci in 0..k {
+            let a: u64 = fv[ci]
+            let b: u64 = fv[(ci + 1) % k]
+            let (u, v, dir_bit): (u64, u64, u8) = if a <= b { (a, b, 1u8) } else { (b, a, 2u8) }
+            let pos: u32 = fill[u]
+            fill[u] = pos + 1
+            grouped[pos.to_u64()] = (v.to_u32(), dir_bit)
+        }
+    }
+    let rim_edges: Vec<(u64, u64)> = Vec.new()
+    let start: u32 = 0
+    for u in 0..nv {
+        let end: u32 = fill[u]
+        let bstart: u64 = start.to_u64()
+        let bend: u64 = end.to_u64()
+        start = end
+        if bend <= bstart {
+            continue
+        }
+        let bucket: Vec<(u32, u8)> = Vec.new()
+        for gi in bstart..bend {
+            bucket.push(grouped[gi])
+        }
+        bucket.sort_by(|a: (u32, u8), b: (u32, u8)| -> std.Ordering {
+            return std.Ord.cmp(a.0, b.0)
+        })
+        let blen: u64 = bucket.len()
+        let i: u64 = 0
+        while i < blen {
+            let v: u32 = bucket[i].0
+            let fwd: u32 = 0
+            let rev: u32 = 0
+            let j: u64 = i
+            while j < blen && bucket[j].0 == v {
+                if bucket[j].1 == 1u8 {
+                    fwd = fwd + 1
+                } else {
+                    rev = rev + 1
+                }
+                j = j + 1
+            }
+            if u != v.to_u64() {
+                if fwd == 1 && rev == 0 {
+                    rim_edges.push((u, v.to_u64()))
+                } else if rev == 1 && fwd == 0 {
+                    rim_edges.push((v.to_u64(), u))
+                }
+            }
+            i = j
+        }
+    }
+    rim_edges.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+        if a.0 != b.0 {
+            return std.Ord.cmp(a.0, b.0)
+        }
+        return std.Ord.cmp(a.1, b.1)
+    })
+    for re in rim_edges {
+        let a: u64 = re.0
+        let b: u64 = re.1
+        let oa: u64 = need_opt(outer_map[a], "solidify: boundary vertex mapped to outer shell")?
+        let ob: u64 = need_opt(outer_map[b], "solidify: boundary vertex mapped to outer shell")?
+        let ib: u64 = need_opt(inner_map[b], "solidify: boundary vertex mapped to inner shell")?
+        let ia: u64 = need_opt(inner_map[a], "solidify: boundary vertex mapped to inner shell")?
+        // Outer face uses (oa -> ob), inner reversed face uses (ib -> ia), so rim uses (ob -> oa -> ia -> ib).
+        let rv: Vec<u64> = Vec.new()
+        rv.push(ob)
+        rv.push(oa)
+        rv.push(ia)
+        rv.push(ib)
+        let (rf, w): (u64, PolyMesh) = PolyMesh.add_face_with_tag(out, rv, op_id, .Some(rim_tag.clone()))
+        out = w
+    }
+
+    if has_pinched_face {
+        let tol: f64 = (bb.size().len() * 1e-7).clamp(1e-9, 1e-6)
+        let (cleaned, _ok): (PolyMesh, bool) = PolyMesh.weld_and_clean(out, tol)
+        out = cleaned
+    }
+
+    let (_, w): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut out)
+    out = w
+    if out.faces.len() <= 8000 {
+        if has_self_intersections(out.clone()) {
+            fail MeshErr { msg: "solidify thickness ($thickness) produces a self-intersecting shell; reduce thickness" }
+        }
+        out = PolyMesh.add_certificates(out, true, false)
+    }
+    if turned_inside_out {
+        fail MeshErr { msg: "solidify thickness ($thickness) turns the inner wall inside out. Reduce the thickness" }
+    }
+    return out
+}
+
+/// remesh.rs boundary-loop helpers (local copies — priv fns are crate-visible).
+priv fn cc_first_nonempty(nm: Vec<(u64, Vec<u64>)>) -> u64 {
+    for i in 0..nm.len() {
+        if nm[i].1.len() > 0 {
+            return i
+        }
+    }
+    return nm.len()
+}
+
+priv fn cc_find_entry(nm: Vec<(u64, Vec<u64>)>, k: u64) -> u64 {
+    for i in 0..nm.len() {
+        if nm[i].0 == k {
+            return i
+        }
+    }
+    return nm.len()
+}
+
+priv fn cc_remove_at(v: Vec<u64>, i: u64) -> Vec<u64> {
+    let r: Vec<u64> = Vec.new()
+    for j in 0..v.len() {
+        if j != i {
+            r.push(v[j])
+        }
+    }
+    return r
+}
+
+/// sculta deform.rs:658 `proj2d` closure: vertex projected onto the cut-plane 2D basis.
+priv fn cc_proj2d(verts: Vec<Vec3>, vi: u64, bu: Vec3, bv: Vec3) -> (f64, f64) {
+    return (Vec3.dot(verts[vi], bu), Vec3.dot(verts[vi], bv))
+}
+
+/// sculta deform.rs:640 `get_kept_v` closure: map (creating) an untouched wall vertex.
+priv fn cc_get_kept_v(
+    wall: PolyMesh,
+    sd: Vec<f64>,
+    eps: f64,
+    z_plane: f64,
+    mut vert_map: Vec<Option<u64>>,
+    mut out: PolyMesh,
+    vi: u64,
+) -> u64 {
+    if vert_map[vi] is .Some(id) {
+        return id
+    }
+    let p: Vec3 = wall.verts[vi]
+    let p2: Vec3 = if sd[vi].abs() <= eps { Vec3.new(p.x, p.y, z_plane) } else { p }
+    let (id, w): (u64, PolyMesh) = PolyMesh.add_vert(out, p2)
+    vert_map[vi] = .Some(id)
+    out = w
+    return id
+}
+
+/// sculta deform.rs:651 `get_cut_v` closure: clip-point on wall edge (u, v) at z_plane.
+priv fn cc_get_cut_v(
+    wall: PolyMesh,
+    sd: Vec<f64>,
+    eps: f64,
+    z_plane: f64,
+    u: u64,
+    v: u64,
+    mut edge_cut: std.Map<(u64, u64), u64>,
+    mut vert_map: Vec<Option<u64>>,
+    mut out: PolyMesh,
+) -> u64 {
+    if sd[u].abs() <= eps {
+        return cc_get_kept_v(wall, sd, eps, z_plane, mut vert_map, mut out, u)
+    }
+    if sd[v].abs() <= eps {
+        return cc_get_kept_v(wall, sd, eps, z_plane, mut vert_map, mut out, v)
+    }
+    let key: (u64, u64) = edge_key2(u, v)
+    let ex: Option<u64> = std.Map.lookup(edge_cut, key)
+    if ex is .Some(id) {
+        return id
+    }
+    let (a, b): (u64, u64) = if u < v { (u, v) } else { (v, u) }
+    let t: f64 = (sd[a] / (sd[a] - sd[b])).clamp(0.0, 1.0)
+    let p: Vec3 = Vec3.lerp(wall.verts[a], wall.verts[b], t)
+    let p2: Vec3 = Vec3.new(p.x, p.y, z_plane)
+    let (id, w): (u64, PolyMesh) = PolyMesh.add_vert(out, p2)
+    out = w
+    edge_cut.insert(key, id)
+    return id
+}
+
+/// sculta deform.rs:672 `emit` closure: add a clipped triangle preserving material and the
+/// original normal; degenerate triples dropped; flipped-winding triangles abort the clip.
+priv fn cc_emit(
+    mut out: PolyMesh,
+    mut out_normals: Vec<Vec3>,
+    a: u64,
+    b: u64,
+    c: u64,
+    orig_n: Vec3,
+    mat_id: u16,
+    op_id: u32,
+) -> bool {
+    if a == b || b == c || c == a {
+        return true
+    }
+    let n: Vec3 = Vec3.cross(Vec3.sub(out.verts[b], out.verts[a]), Vec3.sub(out.verts[c], out.verts[a]))
+    let nl: f64 = Vec3.len(n)
+    if nl > 1e-14 && Vec3.len_sq(orig_n) > 1e-12 && Vec3.dot(Vec3.normalized(n), orig_n) <= 1e-4 {
+        return false
+    }
+    let tv: Vec<u64> = Vec.new()
+    tv.push(a)
+    tv.push(b)
+    tv.push(c)
+    let (id, w): (u64, PolyMesh) = PolyMesh.add_face(out, tv, op_id, .None)
+    out = w
+    out.faces[id].mat_id = mat_id
+    out_normals.push(orig_n)
+    return true
+}
+
+/// Clip an open triangle mesh against half-space `dir · p <= d_plane` (dir = ±Z), cap the
+/// resulting open loop(s) on `z = z_plane` with outward normal `+dir`, and preserve the
+/// vertex-index map for untouched vertices (sculta deform.rs:609 `clip_and_cap_wall_z`).
+priv fn clip_and_cap_wall_z(
+    wall: PolyMesh,
+    orig_normals: Vec<Vec3>,
+    orig_to_wall: Vec<Option<u64>>,
+    z_plane: f64,
+    keep_above: bool,
+    cap_mat_id: u16,
+    op_id: u32,
+) -> (Option<PolyMesh>, Vec<Vec3>) {
+    let bb: Aabb = PolyMesh.aabb(wall.clone())
+    if !Aabb.is_valid(bb) {
+        return (.None, Vec.new())
+    }
+    let eps: f64 = (1e-6 * bb.size().len()).max(1e-10)
+    let dir: Vec3 = if keep_above { V3_Z.neg() } else { V3_Z }
+    let sd: Vec<f64> = Vec.new()
+    for v in wall.verts {
+        if keep_above {
+            sd.push(z_plane - v.z)
+        } else {
+            sd.push(v.z - z_plane)
+        }
+    }
+
+    let out: PolyMesh = PolyMesh.new()
+    out.materials = wall.materials.clone()
+    let out_normals: Vec<Vec3> = Vec.new()
+    let vert_map: Vec<Option<u64>> = Vec.filled(wall.verts.len(), .None)
+    let edge_cut: std.Map<(u64, u64), u64> = std.Map.new()
+
+    for fi in 0..wall.faces.len() {
+        let f: Face = wall.faces[fi].clone()
+        if f.verts.len() != 3 {
+            continue
+        }
+        let tri: [u64; 3] = [f.verts[0], f.verts[1], f.verts[2]]
+        let orig_n: Vec3 = orig_normals[fi]
+        let mat_id: u16 = f.mat_id
+        let k0: bool = sd[tri[0]] <= eps
+        let k1: bool = sd[tri[1]] <= eps
+        let k2: bool = sd[tri[2]] <= eps
+        let n_kept: u64 = 0
+        if k0 {
+            n_kept = n_kept + 1
+        }
+        if k1 {
+            n_kept = n_kept + 1
+        }
+        if k2 {
+            n_kept = n_kept + 1
+        }
+        if n_kept == 3 {
+            if sd[tri[0]] < -eps || sd[tri[1]] < -eps || sd[tri[2]] < -eps {
+                let a: u64 = cc_get_kept_v(wall, sd, eps, z_plane, mut vert_map, mut out, tri[0])
+                let b: u64 = cc_get_kept_v(wall, sd, eps, z_plane, mut vert_map, mut out, tri[1])
+                let c: u64 = cc_get_kept_v(wall, sd, eps, z_plane, mut vert_map, mut out, tri[2])
+                let ok: bool = cc_emit(mut out, mut out_normals, a, b, c, orig_n, mat_id, op_id)
+                if !ok {
+                    return (.None, Vec.new())
+                }
+            }
+        } else if n_kept == 1 {
+            let k: u64 = if k0 { 0 } else if k1 { 1 } else { 2 }
+            let a_orig: u64 = tri[k]
+            let b_orig: u64 = tri[(k + 1) % 3]
+            let c_orig: u64 = tri[(k + 2) % 3]
+            if sd[a_orig] < -eps {
+                let a: u64 = cc_get_kept_v(wall, sd, eps, z_plane, mut vert_map, mut out, a_orig)
+                let p_ab: u64 = cc_get_cut_v(wall, sd, eps, z_plane, a_orig, b_orig, mut edge_cut, mut vert_map, mut out)
+                let p_ac: u64 = cc_get_cut_v(wall, sd, eps, z_plane, a_orig, c_orig, mut edge_cut, mut vert_map, mut out)
+                let ok: bool = cc_emit(mut out, mut out_normals, a, p_ab, p_ac, orig_n, mat_id, op_id)
+                if !ok {
+                    return (.None, Vec.new())
+                }
+            }
+        } else if n_kept == 2 {
+            let c_pos: u64 = if !k0 { 0 } else if !k1 { 1 } else { 2 }
+            let a_orig: u64 = tri[(c_pos + 1) % 3]
+            let b_orig: u64 = tri[(c_pos + 2) % 3]
+            let c_orig: u64 = tri[c_pos]
+            if sd[a_orig].abs() <= eps && sd[b_orig].abs() <= eps {
+                continue
+            }
+            let a: u64 = cc_get_kept_v(wall, sd, eps, z_plane, mut vert_map, mut out, a_orig)
+            let b: u64 = cc_get_kept_v(wall, sd, eps, z_plane, mut vert_map, mut out, b_orig)
+            let p_bc: u64 = cc_get_cut_v(wall, sd, eps, z_plane, b_orig, c_orig, mut edge_cut, mut vert_map, mut out)
+            let p_ac: u64 = cc_get_cut_v(wall, sd, eps, z_plane, a_orig, c_orig, mut edge_cut, mut vert_map, mut out)
+            let ok1: bool = cc_emit(mut out, mut out_normals, a, b, p_bc, orig_n, mat_id, op_id)
+            if !ok1 {
+                return (.None, Vec.new())
+            }
+            let ok2: bool = cc_emit(mut out, mut out_normals, a, p_bc, p_ac, orig_n, mat_id, op_id)
+            if !ok2 {
+                return (.None, Vec.new())
+            }
+        }
+    }
+
+    if out.faces.len() == 0 {
+        return (.None, Vec.new())
+    }
+
+    let otw: Vec<Option<u64>> = orig_to_wall.clone()
+    for i in 0..otw.len() {
+        if otw[i] is .Some(old_vi) {
+            otw[i] = vert_map[old_vi]
+        }
+    }
+
+    // Directed boundary half-edges at z_plane -> next_map (BTreeMap order: sorted keys).
+    let plane_tol: f64 = (2.0 * eps).max(1e-9)
+    let he: Vec<(u64, u64)> = Vec.new()
+    for f in out.faces {
+        let n: u64 = f.verts.len()
+        for i in 0..n {
+            he.push((f.verts[i], f.verts[(i + 1) % n]))
+        }
+    }
+    he.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+        if a.0 != b.0 {
+            return std.Ord.cmp(a.0, b.0)
+        }
+        return std.Ord.cmp(a.1, b.1)
+    })
+    let dkeys: Vec<(u64, u64)> = Vec.new()
+    let dcnts: Vec<u64> = Vec.new()
+    for e in he {
+        if dkeys.len() == 0 || dkeys[dkeys.len() - 1] != e {
+            dkeys.push(e)
+            dcnts.push(1)
+        } else {
+            dcnts[dcnts.len() - 1] = dcnts[dcnts.len() - 1] + 1
+        }
+    }
+    let pairs: Vec<(u64, u64)> = Vec.new()
+    let boundary_count: u64 = 0
+    for di in 0..dkeys.len() {
+        let u: u64 = dkeys[di].0
+        let v: u64 = dkeys[di].1
+        let cnt: u64 = dcnts[di]
+        let rev_cnt: u64 = 0
+        for rj in 0..dkeys.len() {
+            if dkeys[rj] == (v, u) {
+                rev_cnt = dcnts[rj]
+            }
+        }
+        if cnt > rev_cnt && (out.verts[u].z - z_plane).abs() <= plane_tol && (out.verts[v].z - z_plane).abs() <= plane_tol {
+            if cnt - rev_cnt != 1 {
+                return (.None, Vec.new())
+            }
+            pairs.push((v, u))
+            boundary_count = boundary_count + 1
+        }
+    }
+    if boundary_count < 3 {
+        return (.None, Vec.new())
+    }
+
+    let bu: Vec3 = V3_X
+    let bv: Vec3 = Vec3.cross(dir, V3_X)
+    pairs.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+        if a.0 != b.0 {
+            return std.Ord.cmp(a.0, b.0)
+        }
+        return std.Ord.cmp(a.1, b.1)
+    })
+    let next_map: Vec<(u64, Vec<u64>)> = Vec.new()
+    let pi: u64 = 0
+    while pi < pairs.len() {
+        let key: u64 = pairs[pi].0
+        let vals: Vec<u64> = Vec.new()
+        let pj: u64 = pi
+        while pj < pairs.len() && pairs[pj].0 == key {
+            vals.push(pairs[pj].1)
+            pj = pj + 1
+        }
+        next_map.push((key, vals))
+        pi = pj
+    }
+
+    let loops: Vec<Vec<u64>> = Vec.new()
+    while true {
+        let si: u64 = cc_first_nonempty(next_map)
+        if si == next_map.len() {
+            break
+        }
+        let start: u64 = next_map[si].0
+        let first_next: u64 = next_map[si].1[0]
+        next_map[si] = (start, cc_remove_at(next_map[si].1, 0))
+        let loop_v: Vec<u64> = Vec.new()
+        loop_v.push(start)
+        let prev: u64 = start
+        let cur: u64 = first_next
+        let guard: u64 = boundary_count + 2
+        let failed: bool = false
+        while cur != start && guard > 0 {
+            guard = guard - 1
+            loop_v.push(cur)
+            let ci: u64 = cc_find_entry(next_map, cur)
+            if ci == next_map.len() {
+                failed = true
+                break
+            }
+            let cands: Vec<u64> = next_map[ci].1
+            if cands.len() == 0 {
+                failed = true
+                break
+            }
+            let pick: u64 = 0
+            if cands.len() > 1 {
+                let p_prev: (f64, f64) = cc_proj2d(out.verts, prev, bu, bv)
+                let p_cur: (f64, f64) = cc_proj2d(out.verts, cur, bu, bv)
+                let in_ang: f64 = (p_prev.1 - p_cur.1).atan2(p_prev.0 - p_cur.0)
+                let best_ang: f64 = std.f64.INFINITY
+                let best_i: u64 = 0
+                let cj: u64 = 0
+                while cj < cands.len() {
+                    let pn: (f64, f64) = cc_proj2d(out.verts, cands[cj], bu, bv)
+                    let ang: f64 = (pn.1 - p_cur.1).atan2(pn.0 - p_cur.0)
+                    let diff: f64 = ang - in_ang
+                    let dd: f64 = diff
+                    while dd <= 0.0 {
+                        dd = dd + 2.0 * std.f64.PI
+                    }
+                    if dd < best_ang {
+                        best_ang = dd
+                        best_i = cj
+                    }
+                    cj = cj + 1
+                }
+                pick = best_i
+            }
+            let nxt: u64 = cands[pick]
+            next_map[ci] = (cur, cc_remove_at(cands, pick))
+            prev = cur
+            cur = nxt
+        }
+        if failed {
+            return (.None, Vec.new())
+        }
+        if cur != start || loop_v.len() < 3 {
+            return (.None, Vec.new())
+        }
+        loops.push(loop_v)
+    }
+
+    let outers: Vec<(Vec<(f64, f64)>, Vec<u64>, f64)> = Vec.new()
+    let holes: Vec<(Vec<(f64, f64)>, Vec<u64>)> = Vec.new()
+    for lv in loops {
+        let pts: Vec<(f64, f64)> = Vec.new()
+        for vi in lv {
+            pts.push(cc_proj2d(out.verts, vi, bu, bv))
+        }
+        if loop_self_intersects_2d(pts) {
+            return (.None, Vec.new())
+        }
+        let area: f64 = poly_area_2d(pts)
+        if area > 1e-12 {
+            outers.push((pts.clone(), lv.clone(), area))
+        } else if area < -1e-12 {
+            holes.push((pts.clone(), lv.clone()))
+        }
+    }
+    if outers.len() == 0 {
+        return (.None, Vec.new())
+    }
+
+    let assigned_holes: Vec<Vec<(Vec<(f64, f64)>, Vec<u64>)>> = Vec.new()
+    for i in 0..outers.len() {
+        assigned_holes.push(Vec.new())
+    }
+    for h in holes {
+        let h_pts: Vec<(f64, f64)> = h.0
+        let probe: (f64, f64) = h_pts[0]
+        let best_outer: Option<(u64, f64)> = .None
+        for oi in 0..outers.len() {
+            let o_pts: Vec<(f64, f64)> = outers[oi].0
+            let o_area: f64 = outers[oi].2
+            if pt_in_poly_2d(probe, o_pts) {
+                let cur_best: Option<(u64, f64)> = best_outer
+                if cur_best is .None {
+                    best_outer = .Some((oi, o_area))
+                } else {
+                    if cur_best is .Some(ba) {
+                        if o_area < ba.1 {
+                            best_outer = .Some((oi, o_area))
+                        }
+                    }
+                }
+            }
+        }
+        if best_outer is .None {
+            return (.None, Vec.new())
+        }
+        if best_outer is .Some(bo) {
+            assigned_holes[bo.0].push((h_pts.clone(), h.1.clone()))
+        }
+    }
+
+    for oi in 0..outers.len() {
+        let o_pts: Vec<(f64, f64)> = outers[oi].0
+        let o_idx: Vec<u64> = outers[oi].1
+        let hp: Vec<Vec<(f64, f64)>> = Vec.new()
+        let hi: Vec<Vec<u64>> = Vec.new()
+        for h in assigned_holes[oi] {
+            hp.push(h.0.clone())
+            hi.push(h.1.clone())
+        }
+        let cap_tris: Vec<[u64; 3]> = triangulate_polygon_with_holes_2d(o_pts, o_idx, hp, hi)
+        if cap_tris.len() == 0 {
+            return (.None, Vec.new())
+        }
+        for t in cap_tris {
+            let tv: Vec<u64> = Vec.new()
+            tv.push(t[0])
+            tv.push(t[1])
+            tv.push(t[2])
+            let (cfi, w): (u64, PolyMesh) = PolyMesh.add_face(out, tv, op_id, .None)
+            out = w
+            out.faces[cfi].mat_id = cap_mat_id
+            out_normals.push(dir)
+        }
+    }
+
+    return (.Some(out), out_normals)
+}
+
+/// Planar-trimmed cavity fallback for solidify_mesh on solids with flat Z bottom/top caps
+/// meeting densely spaced side rings (sculta deform.rs:892 `solidify_trimmed_z_caps`).
+priv fn solidify_trimmed_z_caps(
+    mesh: PolyMesh,
+    keep_faces: Vec<u64>,
+    outer_v_disp: Vec<Vec3>,
+    thickness: f64,
+    outer_fac: f64,
+    inner_fac: f64,
+    open_top: bool,
+    op_id: u32,
+) -> Option<PolyMesh> {
+    let bb: Aabb = PolyMesh.aabb(mesh.clone())
+    let z_tol: f64 = (1e-4 * bb.size().z).max(1e-9)
+    let inward: f64 = thickness * (0.0 - inner_fac)
+    if inward <= 1e-12 || inward >= bb.size().z - 2.0 * z_tol {
+        return .None
+    }
+
+    let bot_faces: Vec<u64> = Vec.new()
+    let top_faces: Vec<u64> = Vec.new()
+    let side_faces: Vec<u64> = Vec.new()
+    for fi in keep_faces {
+        let f: Face = mesh.faces[fi].clone()
+        let n: Vec3 = PolyMesh.face_normal(mesh.clone(), fi)
+        let z_sum: f64 = 0.0
+        for vi in f.verts {
+            z_sum = z_sum + mesh.verts[vi].z
+        }
+        let nvk: u64 = if f.verts.len() < 1 { 1u64 } else { f.verts.len() }
+        let z_avg: f64 = z_sum / nvk.to_f64()
+        let all_bot: bool = true
+        for vi in f.verts {
+            if (mesh.verts[vi].z - bb.min.z).abs() >= z_tol {
+                all_bot = false
+            }
+        }
+        let all_top: bool = true
+        for vi in f.verts {
+            if (mesh.verts[vi].z - bb.max.z).abs() >= z_tol {
+                all_top = false
+            }
+        }
+        if (n.z < -0.85 && (z_avg - bb.min.z).abs() < z_tol) || (Vec3.len_sq(n) < 1e-12 && all_bot) {
+            bot_faces.push(fi)
+        } else if !open_top && ((n.z > 0.85 && (z_avg - bb.max.z).abs() < z_tol) || (Vec3.len_sq(n) < 1e-12 && all_top)) {
+            top_faces.push(fi)
+        } else {
+            side_faces.push(fi)
+        }
+    }
+    if side_faces.len() == 0 || (bot_faces.len() == 0 && top_faces.len() == 0) {
+        return .None
+    }
+
+    let z_floor: Option<f64> = if bot_faces.len() > 0 { .Some(bb.min.z + inward) } else { .None }
+    let z_ceil: Option<f64> = if top_faces.len() > 0 { .Some(bb.max.z - inward) } else { .None }
+    if z_floor is .Some(zf) {
+        if z_ceil is .Some(zc) {
+            if zf >= zc - 2.0 * z_tol {
+                return .None
+            }
+        }
+    }
+
+    // Side-only pseudonormals + miter displacement.
+    let nv: u64 = mesh.verts.len()
+    let v_norm: Vec<Vec3> = Vec.filled(nv, V3_ZERO)
+    let v_face_normals: Vec<Vec<Vec3>> = Vec.new()
+    for i in 0..nv {
+        v_face_normals.push(Vec.new())
+    }
+    for fi in side_faces {
+        let f: Face = mesh.faces[fi].clone()
+        let fnrm: Vec3 = PolyMesh.face_normal(mesh.clone(), fi)
+        if Vec3.len_sq(fnrm) < 1e-12 {
+            continue
+        }
+        let k: u64 = f.verts.len()
+        for ci in 0..k {
+            let vi: u64 = f.verts[ci]
+            let p: Vec3 = mesh.verts[vi]
+            let prev: Vec3 = mesh.verts[f.verts[(ci + k - 1) % k]]
+            let next: Vec3 = mesh.verts[f.verts[(ci + 1) % k]]
+            let e1: Vec3 = Vec3.normalized(Vec3.sub(prev, p))
+            let e2: Vec3 = Vec3.normalized(Vec3.sub(next, p))
+            let ang: f64 = Vec3.dot(e1, e2).clamp(-1.0, 1.0).acos().max(1e-4)
+            v_norm[vi] = Vec3.add(v_norm[vi], Vec3.scale(fnrm, ang))
+            v_face_normals[vi].push(fnrm)
+        }
+    }
+    let v_disp_side: Vec<Vec3> = Vec.filled(nv, V3_ZERO)
+    for vi in 0..nv {
+        let n: Vec3 = Vec3.normalized(v_norm[vi])
+        if Vec3.len_sq(n) < 1e-12 {
+            continue
+        }
+        let min_dot: f64 = 1.0
+        for fnrm in v_face_normals[vi] {
+            let d: f64 = Vec3.dot(n, fnrm)
+            if d > 0.1 {
+                min_dot = min_dot.min(d)
+            }
+        }
+        let miter: f64 = (1.0 / min_dot.max(0.45)).clamp(1.0, 2.2)
+        v_disp_side[vi] = Vec3.scale(n, thickness * miter)
+    }
+
+    // Triangulated side walls offset inward, then clipped/capped at the offset Z planes.
+    let wall: PolyMesh = PolyMesh.new()
+    wall.materials = mesh.materials.clone()
+    let orig_to_wall: Vec<Option<u64>> = Vec.filled(nv, .None)
+    let wall_orig_normals: Vec<Vec3> = Vec.new()
+    for fi in side_faces {
+        let f: Face = mesh.faces[fi].clone()
+        let mat_id: u16 = f.mat_id
+        let tris: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh.clone(), fi)
+        for t in tris {
+            let a: u64 = t[0]
+            let b: u64 = t[1]
+            let c: u64 = t[2]
+            let orig_n: Vec3 = Vec3.normalized(Vec3.cross(Vec3.sub(mesh.verts[b], mesh.verts[a]), Vec3.sub(mesh.verts[c], mesh.verts[a])))
+            let tv: Vec<u64> = Vec.new()
+            for vi in [a, b, c] {
+                if orig_to_wall[vi] is .Some(id) {
+                    tv.push(id)
+                } else {
+                    let p_in: Vec3 = Vec3.add(mesh.verts[vi], Vec3.scale(v_disp_side[vi], inner_fac))
+                    let (id, w): (u64, PolyMesh) = PolyMesh.add_vert(wall, p_in)
+                    wall = w
+                    orig_to_wall[vi] = .Some(id)
+                    tv.push(id)
+                }
+            }
+            let (nfi, w): (u64, PolyMesh) = PolyMesh.add_face(wall, tv, op_id, .None)
+            wall = w
+            wall.faces[nfi].mat_id = mat_id
+            wall_orig_normals.push(orig_n)
+        }
+    }
+
+    if z_floor is .Some(zf) {
+        let bot_mat: u16 = mesh.faces[bot_faces[0]].mat_id
+        let (cc, csn): (Option<PolyMesh>, Vec<Vec3>) = clip_and_cap_wall_z(wall, wall_orig_normals.clone(), orig_to_wall.clone(), zf, true, bot_mat, op_id)
+        if cc is .None {
+            return .None
+        }
+        if cc is .Some(p) {
+            wall = p
+            wall_orig_normals = csn
+        }
+    }
+    if z_ceil is .Some(zc) {
+        let top_mat: u16 = mesh.faces[top_faces[0]].mat_id
+        let (cc, csn): (Option<PolyMesh>, Vec<Vec3>) = clip_and_cap_wall_z(wall, wall_orig_normals.clone(), orig_to_wall.clone(), zc, false, top_mat, op_id)
+        if cc is .None {
+            return .None
+        }
+        if cc is .Some(p) {
+            wall = p
+        }
+    }
+
+    let out: PolyMesh = PolyMesh.new()
+    out.materials = mesh.materials.clone()
+    out.smooth_angle_deg = mesh.smooth_angle_deg
+    out.weighted_normals = mesh.weighted_normals
+
+    let outer_map: Vec<Option<u64>> = Vec.filled(nv, .None)
+    let he: Vec<(u64, u64)> = Vec.new()
+    for fi in keep_faces {
+        let f: Face = mesh.faces[fi].clone()
+        let k: u64 = f.verts.len()
+        let ov: Vec<u64> = Vec.new()
+        for vi in f.verts {
+            if outer_map[vi] is .Some(id) {
+                ov.push(id)
+            } else {
+                let p_out: Vec3 = Vec3.add(mesh.verts[vi], Vec3.scale(outer_v_disp[vi], outer_fac))
+                let (oid, w): (u64, PolyMesh) = PolyMesh.add_vert(out, p_out)
+                out = w
+                outer_map[vi] = .Some(oid)
+                ov.push(oid)
+            }
+        }
+        let (ofi, w): (u64, PolyMesh) = PolyMesh.add_face(out, ov, op_id, .Some("outer"))
+        out = w
+        out.faces[ofi].mat_id = f.mat_id
+        for t in f.tags {
+            out.faces[ofi] = Face.add_tag(out.faces[ofi], t.clone())
+        }
+        let orig_n: Vec3 = PolyMesh.face_normal(mesh.clone(), fi)
+        if Vec3.len_sq(orig_n) > 1e-12 && Vec3.dot(PolyMesh.face_normal(out.clone(), ofi), orig_n) <= 1e-4 {
+            return .None
+        }
+        for ci in 0..k {
+            he.push((f.verts[ci], f.verts[(ci + 1) % k]))
+        }
+    }
+
+    let inner_base: u64 = out.verts.len()
+    for v in wall.verts {
+        let (_, w): (u64, PolyMesh) = PolyMesh.add_vert(out, v)
+        out = w
+    }
+    for f in wall.faces {
+        let iv: Vec<u64> = Vec.new()
+        for vi in f.verts {
+            iv.push(vi + inner_base)
+        }
+        iv.reverse()
+        let (ifi, w): (u64, PolyMesh) = PolyMesh.add_face(out, iv, op_id, .Some("cavity"))
+        out = w
+        out.faces[ifi].mat_id = f.mat_id
+    }
+
+    // Rim faces for naked boundary half-edges (BTreeMap ascending (a, b) order).
+    he.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+        if a.0 != b.0 {
+            return std.Ord.cmp(a.0, b.0)
+        }
+        return std.Ord.cmp(a.1, b.1)
+    })
+    let dkeys: Vec<(u64, u64)> = Vec.new()
+    let dcnts: Vec<u64> = Vec.new()
+    for e in he {
+        if dkeys.len() == 0 || dkeys[dkeys.len() - 1] != e {
+            dkeys.push(e)
+            dcnts.push(1)
+        } else {
+            dcnts[dcnts.len() - 1] = dcnts[dcnts.len() - 1] + 1
+        }
+    }
+    for di in 0..dkeys.len() {
+        let a: u64 = dkeys[di].0
+        let b: u64 = dkeys[di].1
+        if dcnts[di] != 1 {
+            continue
+        }
+        let has_rev: bool = false
+        for rj in 0..dkeys.len() {
+            if dkeys[rj] == (b, a) {
+                has_rev = true
+            }
+        }
+        if has_rev {
+            continue
+        }
+        if outer_map[a] is .None {
+            return .None
+        }
+        if outer_map[b] is .None {
+            return .None
+        }
+        if orig_to_wall[a] is .None {
+            return .None
+        }
+        if orig_to_wall[b] is .None {
+            return .None
+        }
+        if outer_map[a] is .Some(oa) {
+            if outer_map[b] is .Some(ob) {
+                if orig_to_wall[a] is .Some(iaw) {
+                    if orig_to_wall[b] is .Some(ibw) {
+                        let rv: Vec<u64> = Vec.new()
+                        rv.push(ob)
+                        rv.push(oa)
+                        rv.push(inner_base + iaw)
+                        rv.push(inner_base + ibw)
+                        let (_, w): (u64, PolyMesh) = PolyMesh.add_face(out, rv, op_id, .Some("rim"))
+                        out = w
+                    }
+                }
+            }
+        }
+    }
+
+    let (_, w): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut out)
+    out = w
+    let inv: MeshInvariants = MeshInvariants.compute(out.clone())
+    if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges != 0 || inv.boundary_edges != 0 || inv.signed_volume <= 0.0 {
+        return .None
+    }
+    let sic: OverlapCheck = check_self_intersections(out.clone(), 4000000)
+    if sic is .Overlap {
+        return .None
+    }
+    return .Some(out)
+}

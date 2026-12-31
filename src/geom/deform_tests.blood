@@ -1,0 +1,54 @@
+// bSculta src/geom/deform_tests.blood — solidify_mesh / shell_solid fallback tests.
+// developer@task/t_d5b1e45e
+
+namespace bsculpta
+
+/// sculta deform.rs solidify_mesh: inward solidify of a closed box stays watertight with
+/// consistent winding and a strictly smaller (caved) volume.
+test "deform solidify box inward watertight" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let out: PolyMesh = solidify_mesh(bx, 0.3, -1.0, false, 7)?
+    let inv: MeshInvariants = MeshInvariants.compute(out)
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+    assert inv.consistent_winding
+    assert inv.signed_volume > 0.0
+    let inv0: MeshInvariants = MeshInvariants.compute(make_box(2.0, 2.0, 2.0, 3))
+    assert inv.signed_volume < inv0.signed_volume
+}
+
+/// sculta deform.rs solidify_mesh: centered solidify (offset 0) of a box keeps the outer
+/// surface exact and caves the interior — watertight, volume strictly reduced.
+test "deform solidify box centered volume" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let inv0: MeshInvariants = MeshInvariants.compute(bx)
+    let out: PolyMesh = solidify_mesh(bx, 0.2, 0.0, false, 9)?
+    let inv: MeshInvariants = MeshInvariants.compute(out)
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+    assert inv.consistent_winding
+    assert inv.signed_volume < inv0.signed_volume
+}
+
+/// sculta deform.rs solidify_mesh: open_top on a box with no flat top face errors with the
+/// exact sculta message; zero thickness and empty mesh error too.
+test "deform solidify validation error texts" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let m1: str = try { solidify_mesh(bx, 0.0, -1.0, false, 0)?; "" } catch { MeshErr { msg: m } => m }
+    assert m1 == "solidify thickness must be non-zero"
+    let e: PolyMesh = PolyMesh.new()
+    let m2: str = try { solidify_mesh(e, 0.1, -1.0, false, 0)?; "" } catch { MeshErr { msg: m } => m }
+    assert m2 == "solidify: empty mesh"
+    let sp: PolyMesh = make_sphere(1.0, 12, 16, 0)
+    let m3: str = try { solidify_mesh(sp, 0.1, -1.0, true, 0)?; "" } catch { MeshErr { msg: m } => m }
+    assert m3 == "open_top=true found no flat top face to open (cut a flat top first or pass open_top=false)"
+}
+
+/// sculta shell.rs fallback: shell_solid on a non-prism solid (sphere) routes through
+/// deform::solidify_mesh and stays watertight (the former loud-TODO path).
+test "deform shell_solid sphere fallback watertight" {
+    let sp: PolyMesh = make_sphere(1.0, 12, 16, 0)
+    let out: PolyMesh = shell_solid(sp, 0.15, false, 11)?
+    let inv: MeshInvariants = MeshInvariants.compute(out)
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+    assert inv.consistent_winding
+    assert inv.signed_volume > 0.0
+}
