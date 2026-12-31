@@ -1,0 +1,77 @@
+// fbx_tests.blood — inline tests for src/io/fbx.blood (WP-05 fbx slice).
+// Harness mirrors cad2d_tests/glb_tests: provide block + bare `?` (test blocks
+// need no fails row); error-text parity captured via try/catch MeshErr.
+
+test "fbx: ASCII triangle imports as one named part with Y-up->Z-up conversion" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let fbx: str = "Objects: {\nGeometry: 100, \"cube\" {\nVertices: *9 {\na: 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0\n}\nPolygonVertexIndex: *4 {\na: 0, 1, 2, -3\n}\n}\n}\n";
+        let input: Vec<u8> = std.text.into_bytes(fbx).into_vec();
+        let res: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = read_fbx_parts(input)?;
+        assert(res.1); // default UpAxis 1 => is_yup
+        assert(res.2.len() == 1);
+        let part: (str, bsculpta.PolyMesh) = res.2[0].clone();
+        assert(part.0 == "cube");
+        let mesh: bsculpta.PolyMesh = part.1;
+        assert(mesh.faces.len() == 1);
+        assert(mesh.verts.len() == 3);
+        // (0,1,0) -> yup conversion (x, -z, y) => (0, 0, 1)
+        let v2: bsculpta.Vec3 = mesh.verts[2];
+        assert(v2.x == 0.0);
+        assert(v2.y == 0.0);
+        assert(v2.z == 1.0);
+    }
+}
+
+test "fbx: Model Lcl Translation + OO connection renames and moves the part" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let fbx: str = "Objects: {\nGeometry: 100, \"cube\" {\nVertices: *9 {\na: 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0\n}\nPolygonVertexIndex: *4 {\na: 0, 1, 2, -3\n}\n}\nModel: 200, \"Moved\" {\nProperties70: {\nP: \"Lcl Translation\", \"\", \"A\", \"\", 10, 0, 0\n}\n}\n}\nConnections: {\nC: \"OO\", 100, 200\n}\n";
+        let input: Vec<u8> = std.text.into_bytes(fbx).into_vec();
+        let res: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = read_fbx_parts(input)?;
+        assert(res.2.len() == 1);
+        let part: (str, bsculpta.PolyMesh) = res.2[0].clone();
+        assert(part.0 == "Moved");
+        let mesh: bsculpta.PolyMesh = part.1;
+        // raw (0,1,0) + translation (10,0,0) => (10,1,0) -> yup => (10, 0, 1)
+        let v2: bsculpta.Vec3 = mesh.verts[2];
+        assert(v2.x == 10.0);
+        assert(v2.y == 0.0);
+        assert(v2.z == 1.0);
+    }
+}
+
+test "fbx: non-FBX input fails with the no-valid-meshes text" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let input: Vec<u8> = std.text.into_bytes("plain text, not fbx").into_vec();
+        let m: str = try { read_fbx_parts(input)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm };
+        assert(m == "FBX contained no valid polygon meshes");
+    }
+}
+
+test "fbx: binary magic with short header fails with the header-too-short text" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let b: Vec<u8> = std.text.into_bytes("Kaydara FBX Binary  ").into_vec();
+        b.push(0); // 21-byte magic
+        b.push(1);
+        b.push(2);
+        b.push(3);
+        b.push(4);
+        b.push(5); // 26 bytes < 27
+        let m: str = try { read_fbx_parts(b)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm };
+        assert(m == "binary FBX header too short");
+    }
+}
+
+test "fbx: convert_bytes FBX->GLB round-trips the triangle part" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let fbx: str = "Objects: {\nGeometry: 100, \"cube\" {\nVertices: *9 {\na: 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0\n}\nPolygonVertexIndex: *4 {\na: 0, 1, 2, -3\n}\n}\n}\n";
+        let input: Vec<u8> = std.text.into_bytes(fbx).into_vec();
+        let opts: ConvertOptions = ConvertOptions.new();
+        let (out, report): (Vec<u8>, ConvertReport) = convert_bytes(input, .Fbx, .Glb, opts)?;
+        assert(out.len() > 12);
+        assert(report.parts == 1);
+        assert(report.verts == 3);
+        assert(report.faces == 1);
+        assert(report.input_format == "fbx");
+        assert(report.output_format == "glb");
+    }
+}

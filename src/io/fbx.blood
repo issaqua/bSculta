@@ -1,0 +1,1412 @@
+// ============================================================================
+// fbx.blood — Pure-blood Autodesk FBX (Binary v7.1–7.7 & ASCII) mesh importer.
+// Full port of sculta-core formats/fbx.rs (914 ln): FbxProp/FbxNode tree,
+// binary cursor + LE decoders, zlib array decode (codecs.blood inflate_zlib),
+// ASCII tokenizer/recursive-descent parser, Model Lcl transforms + euler XYZ,
+// Connections OO links, GlobalSettings unit/up-axis, read_fbx_parts,
+// read_fbx_bytes merge.
+//
+// Shared helpers extracted from formats/mod.rs into formats_common.blood:
+//  mat4_identity/mul/det3/apply/from_axis_angle (mod.rs:113-176),
+//  push_unique_name (mod.rs:82-100), unit_from_meters (mod.rs:178-197).
+// ensure_outward_winding_if_closed + pos_key_hash reuse import.blood.
+//
+// Deviations (port-plan standing rules):
+//  D1 I32Arr stored as Vec<i64> (blood i32 unverified; FBX PVI fits i64,
+//     semantics identical: negative index marks face end via !idx).
+//  D2 HashMap/HashSet -> std.Map / Vec linear scans; insertion order preserved
+//     so vertex/part indices match Rust.
+//  D3 BinCursor struct -> (data, pos) pair threading; take fails MeshErr with
+//     the identical "truncated binary FBX" text.
+//  D4 SmallVec ring -> Vec with last-element dedup guard; std::mem::take ->
+//     clone + reset.
+//  D5 String::from_utf8_lossy -> std.text.Builder push_utf8_lossy + to_str
+//     (same U+FFFD replacement semantics) for binary FBX names.
+//  D6 format!("...0x{other:02X}") -> fbx_hex2 upper-case 2-digit helper.
+//  D7 usize -> u64 throughout (convert.blood convention).
+//  D8 PositionWelder -> fbx_weld open-addressed table (import.blood ImpWeld
+//     pattern); key = bit pattern with -0.0 (2^63) normalised to 0, matching
+//     mod.rs:62-80 bit-identical-with-minus-zero rule.
+// ============================================================================
+
+priv const FBX_MAX_IMPORT_BYTES: u64 = 33554432 // 32 * 1024 * 1024 (mod.rs:42)
+priv const FBX_MAX_IMPORT_FACES: u64 = 200000 // mod.rs:43
+priv const FBX_MAX_IMPORT_VERTS: u64 = 600000 // mod.rs:44 (MAX_IMPORT_FACES * 3)
+priv const FBX_MAX_BIN_DEPTH: u64 = 64
+priv const FBX_MAX_ASCII_DEPTH: u64 = 64
+priv const FBX_MAX_PROPS: u64 = 4096
+priv const FBX_MAX_CHILDREN: u64 = 4096
+
+priv enum FbxProp {
+    I64(i64),
+    F64(f64),
+    Str(str),
+    F64Arr(Vec<f64>),
+    I64Arr(Vec<i64>),
+    Other,
+}
+
+priv struct FbxNode {
+    name: str,
+    props: Vec<FbxProp>,
+    children: Vec<FbxNode>,
+}
+
+priv fn fbx_node_child(n: FbxNode, name: str) -> Option<FbxNode> {
+    let i: u64 = 0
+    while i < n.children.len() {
+        if n.children[i].name == name {
+            return .Some(n.children[i].clone())
+        }
+        i += 1
+    }
+    return .None
+}
+
+priv fn fbx_prop_i64(n: FbxNode, idx: u64) -> Option<i64> {
+    if idx >= n.props.len() {
+        return .None
+    }
+    return match n.props[idx].clone() {
+        FbxProp.I64(v) => .Some(v),
+        FbxProp.F64(v) => if v.is_finite() { .Some(v.to_i64()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn fbx_prop_f64(n: FbxNode, idx: u64) -> Option<f64> {
+    if idx >= n.props.len() {
+        return .None
+    }
+    return match n.props[idx].clone() {
+        FbxProp.F64(v) => if v.is_finite() { .Some(v) } else { .None },
+        FbxProp.I64(v) => .Some(v.to_f64()),
+        _ => .None,
+    }
+}
+
+priv fn fbx_prop_str(n: FbxNode, idx: u64) -> Option<str> {
+    if idx >= n.props.len() {
+        return .None
+    }
+    return match n.props[idx].clone() {
+        FbxProp.Str(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+priv fn fbx_prop_f64_arr(n: FbxNode, idx: u64) -> Option<Vec<f64>> {
+    if idx >= n.props.len() {
+        return .None
+    }
+    return match n.props[idx].clone() {
+        FbxProp.F64Arr(a) => .Some(a),
+        _ => .None,
+    }
+}
+
+priv fn fbx_prop_i64_arr(n: FbxNode, idx: u64) -> Option<Vec<i64>> {
+    if idx >= n.props.len() {
+        return .None
+    }
+    return match n.props[idx].clone() {
+        FbxProp.I64Arr(a) => .Some(a),
+        _ => .None,
+    }
+}
+
+/// sculta fbx.rs:67 clean_fbx_name: "Name\0\x01Class" / "Class::Name" -> bare name.
+priv fn fbx_clean_name(raw: str) -> str {
+    let b: Vec<u8> = std.text.into_bytes(raw.clone()).into_vec()
+    let n: u64 = b.len()
+    // split('\0').next: bytes before the first NUL.
+    let cut: u64 = n
+    let i: u64 = 0
+    while i < n {
+        if b[i] == 0 {
+            cut = i
+            break
+        }
+        i += 1
+    }
+    let head: Vec<u8> = Vec.with_capacity(cut)
+    i = 0
+    while i < cut {
+        head.push(b[i])
+        i += 1
+    }
+    let before_nul: str = try { std.text.from_utf8(head)? } catch { _ => raw.clone() }
+    // rsplit("::").next: bytes after the LAST "::".
+    let hb: Vec<u8> = std.text.into_bytes(before_nul.clone()).into_vec()
+    let hn: u64 = hb.len()
+    let last: u64 = 0
+    let found: bool = false
+    i = 0
+    while i + 1 < hn {
+        if hb[i] == 58 && hb[i + 1] == 58 {
+            last = i + 2
+            found = true
+        }
+        i += 1
+    }
+    let after_ns: str = if found {
+        let tail: Vec<u8> = Vec.with_capacity(hn - last)
+        i = last
+        while i < hn {
+            tail.push(hb[i])
+            i += 1
+        }
+        try { std.text.from_utf8(tail)? } catch { _ => before_nul.clone() }
+    } else {
+        before_nul.clone()
+    }
+    let trimmed: str = after_ns.trim()
+    if trimmed.len() == 0 {
+        return "mesh"
+    }
+    return trimmed
+}
+
+// ---------------------------------------------------------------------------
+// Binary FBX parser (v7100..v7700+) — fbx.rs:81-166
+// ---------------------------------------------------------------------------
+
+/// sculta BinCursor::take (fbx.rs:88): bounds-checked slice + advance.
+priv fn fbx_take(data: [u8], mut pos: u64, n: u64) -> (Vec<u8>, u64) fails { bsculpta.MeshErr } {
+    if pos > data.len() || n > data.len() - pos {
+        fail bsculpta.MeshErr { msg: "truncated binary FBX" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(data[pos + i])
+        i += 1
+    }
+    return (out, pos + n)
+}
+
+priv fn fbx_le_u16(b: [u8]) -> u64 {
+    return b[0].to_u64() + b[1].to_u64() * 256
+}
+
+priv fn fbx_le_i16(b: [u8]) -> i64 {
+    let u: u64 = fbx_le_u16(b)
+    if u >= 32768 {
+        return u.to_i64() - 65536
+    }
+    return u.to_i64()
+}
+
+priv fn fbx_le_u32(b: [u8]) -> u64 {
+    let v: u64 = 0
+    let m: u64 = 1
+    let i: u64 = 0
+    while i < 4 {
+        v = v + b[i].to_u64() * m
+        m = m * 256
+        i += 1
+    }
+    return v
+}
+
+priv fn fbx_le_i32(b: [u8]) -> i64 {
+    let u: u64 = fbx_le_u32(b)
+    if u >= 2147483648 {
+        return u.to_i64() - 4294967296
+    }
+    return u.to_i64()
+}
+
+priv fn fbx_le_u64(b: [u8]) -> u64 {
+    let v: u64 = 0
+    let m: u64 = 1
+    let i: u64 = 0
+    while i < 8 {
+        v = v + b[i].to_u64() * m
+        m = m * 256
+        i += 1
+    }
+    return v
+}
+
+priv fn fbx_le_i64(b: [u8]) -> i64 {
+    let v: i64 = 0
+    let m: i64 = 1
+    let i: u64 = 0
+    while i < 7 {
+        v = v + b[i].to_i64() * m
+        m = m * 256
+        i += 1
+    }
+    let top: u64 = b[7].to_u64()
+    let ts: i64 = if top >= 128 { top.to_i64() - 256 } else { top.to_i64() }
+    return v + ts * m
+}
+
+priv fn fbx_le_f64(b: [u8]) -> f64 {
+    return std.f64.from_bits(fbx_le_u64(b))
+}
+
+priv fn fbx_le_f32(b: [u8]) -> f32 {
+    return std.f32.from_bits(fbx_le_u32(b).to_u32())
+}
+
+/// Upper-case 2-digit hex for the "0x{:02X}" property-type error text (D6).
+priv fn fbx_hex2(v: u64) -> str {
+    let digits: str = "0123456789ABCDEF"
+    let db: Vec<u8> = std.text.into_bytes(digits).into_vec()
+    let hi: u64 = (v >> 4) & 15
+    let lo: u64 = v & 15
+    let b: Vec<u8> = Vec.new()
+    if v < 16 {
+        b.push(48) // '0' pad for :02X
+    }
+    b.push(db[hi])
+    b.push(db[lo])
+    return try { std.text.from_utf8(b)? } catch { _ => "??" }
+}
+
+/// sculta read_bin_array_bytes (fbx.rs:140-166).
+priv fn fbx_read_bin_array_bytes(data: [u8], mut pos: u64, elem_size: u64) -> (u64, Vec<u8>, u64) fails { bsculpta.MeshErr } {
+    let (lb, p1): (Vec<u8>, u64) = fbx_take(data, mut pos, 4)?
+    let arr_len: u64 = fbx_le_u32(lb)
+    let (eb, p2): (Vec<u8>, u64) = fbx_take(data, mut p1, 4)?
+    let encoding: u64 = fbx_le_u32(eb)
+    let (cb, p3): (Vec<u8>, u64) = fbx_take(data, mut p2, 4)?
+    let comp_len: u64 = fbx_le_u32(cb)
+    let max_bytes: u64 = FBX_MAX_IMPORT_BYTES * 2
+    if elem_size == 0 || arr_len > max_bytes / elem_size {
+        fail bsculpta.MeshErr { msg: "binary FBX array exceeds size budget" }
+    }
+    let expected: u64 = arr_len * elem_size
+    let (raw, p4): (Vec<u8>, u64) = fbx_take(data, mut p3, comp_len)?
+    let decoded: Vec<u8> = if encoding == 0 {
+        raw
+    } else if encoding == 1 {
+        inflate_zlib(raw, max_bytes)?
+    } else {
+        fail bsculpta.MeshErr { msg: "unsupported binary FBX array encoding ${encoding}" }
+    };
+    if decoded.len() < expected {
+        fail bsculpta.MeshErr { msg: "truncated binary FBX array data" }
+    }
+    return (arr_len, decoded, p4)
+}
+
+/// sculta read_bin_prop (fbx.rs:168-283).
+priv fn fbx_read_bin_prop(data: [u8], mut pos: u64, keep_arrays: bool) -> (FbxProp, u64) fails { bsculpta.MeshErr } {
+    let (tb, p1): (Vec<u8>, u64) = fbx_take(data, mut pos, 1)?
+    let ty: u64 = tb[0].to_u64()
+    if ty == 89 { // 'Y' i16
+        let (b, p): (Vec<u8>, u64) = fbx_take(data, mut p1, 2)?
+        return (FbxProp.I64(fbx_le_i16(b)), p)
+    }
+    if ty == 67 { // 'C' u8
+        let (b, p): (Vec<u8>, u64) = fbx_take(data, mut p1, 1)?
+        return (FbxProp.I64(b[0].to_i64()), p)
+    }
+    if ty == 73 { // 'I' i32
+        let (b, p): (Vec<u8>, u64) = fbx_take(data, mut p1, 4)?
+        return (FbxProp.I64(fbx_le_i32(b)), p)
+    }
+    if ty == 70 { // 'F' f32
+        let (b, p): (Vec<u8>, u64) = fbx_take(data, mut p1, 4)?
+        return (FbxProp.F64(fbx_le_f32(b).to_f64()), p)
+    }
+    if ty == 68 { // 'D' f64
+        let (b, p): (Vec<u8>, u64) = fbx_take(data, mut p1, 8)?
+        return (FbxProp.F64(fbx_le_f64(b)), p)
+    }
+    if ty == 76 { // 'L' i64
+        let (b, p): (Vec<u8>, u64) = fbx_take(data, mut p1, 8)?
+        return (FbxProp.I64(fbx_le_i64(b)), p)
+    }
+    if ty == 83 { // 'S' string
+        let (lb, p): (Vec<u8>, u64) = fbx_take(data, mut p1, 4)?
+        let len: u64 = fbx_le_u32(lb)
+        if len > FBX_MAX_IMPORT_BYTES {
+            fail bsculpta.MeshErr { msg: "binary FBX string exceeds size budget" }
+        }
+        let (raw, p2): (Vec<u8>, u64) = fbx_take(data, mut p, len)?
+        return (FbxProp.Str(fbx_lossy(raw)), p2)
+    }
+    if ty == 82 { // 'R' raw data
+        let (lb, p): (Vec<u8>, u64) = fbx_take(data, mut p1, 4)?
+        let len: u64 = fbx_le_u32(lb)
+        if len > FBX_MAX_IMPORT_BYTES {
+            fail bsculpta.MeshErr { msg: "binary FBX raw data exceeds size budget" }
+        }
+        let (_, p2): (Vec<u8>, u64) = fbx_take(data, mut p, len)?
+        return (FbxProp.Other, p2)
+    }
+    if ty == 100 || ty == 102 { // 'd' f64 arr / 'f' f32 arr
+        if !keep_arrays {
+            let (_, p): (Vec<u8>, u64) = fbx_take(data, mut pos, 12)?
+            let (cb, p2): (Vec<u8>, u64) = fbx_take(data, mut p, 4)?
+            let clen: u64 = fbx_le_u32(cb)
+            let (_, p3): (Vec<u8>, u64) = fbx_take(data, mut p2, clen)?
+            return (FbxProp.Other, p3)
+        }
+        let elem: u64 = if ty == 100 { 8 } else { 4 }
+        let (n, data2, p): (u64, Vec<u8>, u64) = fbx_read_bin_array_bytes(data, mut pos, elem)?
+        let out: Vec<f64> = Vec.with_capacity(n)
+        let ci: u64 = 0
+        while ci < n {
+            let chunk: Vec<u8> = fbx_slice_bytes(data2, ci * elem, ci * elem + elem)
+            let v: f64 = if ty == 100 { fbx_le_f64(chunk) } else { fbx_le_f32(chunk).to_f64() }
+            if !v.is_finite() {
+                fail bsculpta.MeshErr { msg: "FBX contains non-finite vertex coordinate" }
+            }
+            out.push(v)
+            ci += 1
+        }
+        return (FbxProp.F64Arr(out), p)
+    }
+    if ty == 105 {
+        let (n, data2, p): (u64, Vec<u8>, u64) = fbx_read_bin_array_bytes(data, mut pos, 4)?
+        let out: Vec<i64> = Vec.with_capacity(n)
+        let ci: u64 = 0
+        while ci < n {
+            let chunk: Vec<u8> = fbx_slice_bytes(data2, ci * 4, ci * 4 + 4)
+            out.push(fbx_le_i32(chunk))
+            ci += 1
+        }
+        return (FbxProp.I64Arr(out), p)
+    }
+    if ty == 108 || ty == 98 { // 'l' / 'b' skipped
+        let (_, p): (Vec<u8>, u64) = fbx_take(data, mut pos, 12)?
+        let (cb, p2): (Vec<u8>, u64) = fbx_take(data, mut p, 4)?
+        let clen: u64 = fbx_le_u32(cb)
+        let (_, p3): (Vec<u8>, u64) = fbx_take(data, mut p2, clen)?
+        return (FbxProp.Other, p3)
+    }
+    fail bsculpta.MeshErr { msg: "unsupported binary FBX property type 0x${fbx_hex2(ty)}" }
+}
+
+/// sculta read_bin_node (fbx.rs:285-341).
+priv fn fbx_read_bin_node(data: [u8], mut pos: u64, wide: bool, depth: u64) -> (Option<FbxNode>, u64) fails { bsculpta.MeshErr } {
+    if depth > FBX_MAX_BIN_DEPTH {
+        fail bsculpta.MeshErr { msg: "binary FBX node hierarchy exceeds max nesting depth" }
+    }
+    let sentinel_len: u64 = if wide { 25 } else { 13 }
+    if pos + sentinel_len > data.len() {
+        return (.None, pos)
+    }
+    let n_bytes: u64 = if wide { 8 } else { 4 }
+    let (b1, q1): (Vec<u8>, u64) = fbx_take(data, mut pos, n_bytes)?
+    let (b2, q2): (Vec<u8>, u64) = fbx_take(data, mut q1, n_bytes)?
+    let (b3, q3): (Vec<u8>, u64) = fbx_take(data, mut q2, n_bytes)?
+    let end_offset: u64 = if wide { fbx_le_u64(b1) } else { fbx_le_u32(b1) }
+    let num_props: u64 = if wide { fbx_le_u64(b2) } else { fbx_le_u32(b2) }
+    pos = q3
+    let (nb, p4): (Vec<u8>, u64) = fbx_take(data, mut pos, 1)?
+    let name_len: u64 = nb[0].to_u64()
+    pos = p4
+    if end_offset == 0 && num_props == 0 && name_len == 0 {
+        return (.None, pos)
+    }
+    if end_offset > data.len() || end_offset < pos + name_len {
+        fail bsculpta.MeshErr { msg: "binary FBX node end offset out of bounds" }
+    }
+    let (nameb, p5): (Vec<u8>, u64) = fbx_take(data, mut pos, name_len)?
+    pos = p5
+    let name: str = fbx_lossy(nameb)
+    let keep_arrays: bool = name == "Vertices" || name == "PolygonVertexIndex"
+    if num_props > 1024 {
+        fail bsculpta.MeshErr { msg: "binary FBX node has too many properties" }
+    }
+    let cap: u64 = if num_props < 16 { num_props } else { 16 }
+    let props: Vec<FbxProp> = Vec.with_capacity(cap)
+    let pi: u64 = 0
+    while pi < num_props {
+        let (pr, p6): (FbxProp, u64) = fbx_read_bin_prop(data, mut pos, keep_arrays)?
+        props.push(pr)
+        pos = p6
+        pi += 1
+    }
+    let children: Vec<FbxNode> = Vec.new()
+    while pos + sentinel_len <= end_offset {
+        let (child, p7): (Option<FbxNode>, u64) = fbx_read_bin_node(data, mut pos, wide, depth + 1)?
+        match child {
+            .Some(c) => {
+                children.push(c)
+                pos = p7
+            },
+            .None => break,
+        }
+    }
+    pos = end_offset
+    return (.Some(FbxNode { name, props, children }), pos)
+}
+
+/// sculta parse_fbx_binary (fbx.rs:343-359).
+pub fn fbx_parse_binary(bytes: Vec<u8>) -> Vec<FbxNode> fails { bsculpta.MeshErr } {
+    if bytes.len() < 27 {
+        fail bsculpta.MeshErr { msg: "binary FBX header too short" }
+    }
+    let (vb, _): (Vec<u8>, u64) = fbx_take(bytes, mut 23, 4)?
+    let version: u64 = fbx_le_u32(vb)
+    let wide: bool = version >= 7500
+    let roots: Vec<FbxNode> = Vec.new()
+    let pos: u64 = 27
+    loop {
+        let (node, p): (Option<FbxNode>, u64) = fbx_read_bin_node(bytes, mut pos, wide, 0)?
+        match node {
+            .Some(n) => {
+                roots.push(n)
+                pos = p
+            },
+            .None => break,
+        }
+    }
+    return roots
+}
+
+// ---------------------------------------------------------------------------
+// ASCII FBX parser (fbx.rs:361-420+)
+// ---------------------------------------------------------------------------
+
+priv enum AsciiTok {
+    LBrace,
+    RBrace,
+    Colon,
+    Comma,
+    Str(str),
+    Word(str),
+}
+
+priv fn fbx_slice_bytes(bytes: Vec<u8>, from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(to - from)
+    let i: u64 = from
+    while i < to {
+        out.push(bytes[i])
+        i += 1
+    }
+    return out
+}
+
+/// U+FFFD replacement decode for binary FBX names (D5).
+priv fn fbx_lossy(bytes: Vec<u8>) -> str {
+    let b: std.text.Builder = std.text.Builder.new()
+    std.text.Builder.push_utf8_lossy(mut b, bytes)
+    return std.text.Builder.to_str(b)
+}
+
+priv fn fbx_is_ascii_ws(c: u64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+/// sculta tokenize_fbx_ascii (fbx.rs:373-419).
+priv fn fbx_tokenize_ascii(src: str) -> Vec<AsciiTok> {
+    let bytes: Vec<u8> = std.text.into_bytes(src.clone()).into_vec()
+    let n: u64 = bytes.len()
+    let out: Vec<AsciiTok> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        let b: u64 = bytes[i].to_u64()
+        if fbx_is_ascii_ws(b) {
+            i += 1
+            continue
+        }
+        if b == 59 { // ';' line comment
+            while i < n && bytes[i].to_u64() != 10 {
+                i += 1
+            }
+            continue
+        }
+        if b == 123 {
+            out.push(AsciiTok.LBrace)
+            i += 1
+            continue
+        }
+        if b == 125 {
+            out.push(AsciiTok.RBrace)
+            i += 1
+            continue
+        }
+        if b == 58 {
+            out.push(AsciiTok.Colon)
+            i += 1
+            continue
+        }
+        if b == 44 {
+            out.push(AsciiTok.Comma)
+            i += 1
+            continue
+        }
+        if b == 34 {
+            i += 1
+            let start: u64 = i
+            while i < n && bytes[i].to_u64() != 34 {
+                i += 1
+            }
+            let sb: Vec<u8> = fbx_slice_bytes(bytes, start, i)
+            out.push(AsciiTok.Str(try { std.text.from_utf8(sb)? } catch { _ => "" }))
+            if i < n {
+                i += 1
+            }
+            continue
+        }
+        let start: u64 = i
+        while i < n {
+            let c: u64 = bytes[i].to_u64()
+            if fbx_is_ascii_ws(c) || c == 123 || c == 125 || c == 58 || c == 44 || c == 59 || c == 34 {
+                break
+            }
+            i += 1
+        }
+        let wb: Vec<u8> = fbx_slice_bytes(bytes, start, i)
+        out.push(AsciiTok.Word(try { std.text.from_utf8(wb)? } catch { _ => "" }))
+    }
+    return out
+}
+
+priv fn fbx_tok_is_colon(toks: [AsciiTok], i: u64) -> bool {
+    if i >= toks.len() {
+        return false
+    }
+    return match toks[i].clone() {
+        AsciiTok.Colon => true,
+        _ => false,
+    }
+}
+
+priv fn fbx_find_child(nodes: Vec<FbxNode>, name: str) -> Option<FbxNode> {
+    let i: u64 = 0
+    while i < nodes.len() {
+        if nodes[i].name == name {
+            return .Some(nodes[i].clone())
+        }
+        i += 1
+    }
+    return .None
+}
+
+/// Rust `w.parse::<i64>()` parity: optional sign + digits (D7: byte-loop sign strip).
+priv fn fbx_parse_i64(s: str) -> Option<i64> {
+    let b: Vec<u8> = std.text.into_bytes(s.clone()).into_vec()
+    let n: u64 = b.len()
+    let i: u64 = 0
+    let neg: bool = false
+    if n > 0 && b[0] == 45 {
+        neg = true
+        i = 1
+    } else if n > 0 && b[0] == 43 {
+        i = 1
+    }
+    let digits: Vec<u8> = fbx_slice_bytes(b, i, n)
+    let ds: str = try { std.text.from_utf8(digits)? } catch { _ => return .None }
+    let u: Option<u64> = try { .Some(std.num.parse_u64(ds)?) } catch { _ => .None }
+    match u {
+        .Some(v) => {
+            if neg {
+                return .Some(0 - v.to_i64())
+            }
+            return .Some(v.to_i64())
+        },
+        .None => return .None,
+    }
+}
+
+/// sculta parse_ascii_nodes (fbx.rs:421-528).
+priv fn fbx_parse_ascii_nodes(toks: [AsciiTok], pos_in: u64, depth: u64) -> (Vec<FbxNode>, u64) fails { bsculpta.MeshErr } {
+    let cur: u64 = pos_in
+    if depth > FBX_MAX_ASCII_DEPTH {
+        fail bsculpta.MeshErr { msg: "ASCII FBX hierarchy exceeds max nesting depth" }
+    }
+    let nodes: Vec<FbxNode> = Vec.new()
+    while cur < toks.len() {
+        let is_rbrace: bool = match toks[cur].clone() {
+            AsciiTok.RBrace => true,
+            _ => false,
+        }
+        if is_rbrace {
+            cur += 1
+            break
+        }
+        let name: str = match toks[cur].clone() {
+            AsciiTok.Word(w) => w,
+            _ => {
+                cur += 1
+                continue
+            },
+        }
+        cur += 1
+        if !fbx_tok_is_colon(toks, cur) {
+            continue
+        }
+        cur += 1
+        let props: Vec<FbxProp> = Vec.new()
+        let children: Vec<FbxNode> = Vec.new()
+        while cur < toks.len() {
+            match toks[cur].clone() {
+                AsciiTok.LBrace => {
+                    cur += 1
+                    if name == "Vertices" || name == "PolygonVertexIndex" {
+                        let (inner, ip): (Vec<FbxNode>, u64) = fbx_parse_ascii_nodes(toks, cur, depth + 1)?
+                        cur = ip
+                        let an: Option<FbxNode> = fbx_find_child(inner, "a")
+                        match an {
+                            .Some(a_node) => {
+                                if name == "Vertices" {
+                                    let arr: Vec<f64> = Vec.with_capacity(a_node.props.len())
+                                    let pi: u64 = 0
+                                    while pi < a_node.props.len() {
+                                        match a_node.props[pi].clone() {
+                                            FbxProp.F64(v) => {
+                                                if v.is_finite() {
+                                                    arr.push(v)
+                                                }
+                                            },
+                                            FbxProp.I64(v) => arr.push(v.to_f64()),
+                                            _ => {},
+                                        }
+                                        pi += 1
+                                    }
+                                    props = Vec.new()
+                                    props.push(FbxProp.F64Arr(arr))
+                                } else {
+                                    let arr: Vec<i64> = Vec.with_capacity(a_node.props.len())
+                                    let pi: u64 = 0
+                                    while pi < a_node.props.len() {
+                                        match a_node.props[pi].clone() {
+                                            FbxProp.I64(v) => arr.push(v),
+                                            FbxProp.F64(v) => {
+                                                if v.is_finite() {
+                                                    arr.push(v.to_i64())
+                                                }
+                                            },
+                                            _ => {},
+                                        }
+                                        pi += 1
+                                    }
+                                    props = Vec.new()
+                                    props.push(FbxProp.I64Arr(arr))
+                                }
+                            },
+                            .None => {
+                                let ni: u64 = 0
+                                while ni < inner.len() {
+                                    children.push(inner[ni].clone())
+                                    ni += 1
+                                }
+                            },
+                        }
+                    } else {
+                        let (inner, ip): (Vec<FbxNode>, u64) = fbx_parse_ascii_nodes(toks, cur, depth + 1)?
+                        cur = ip
+                        let ni: u64 = 0
+                        while ni < inner.len() {
+                            children.push(inner[ni].clone())
+                            ni += 1
+                        }
+                    }
+                    break
+                },
+                AsciiTok.RBrace => break,
+                AsciiTok.Comma => {
+                    cur += 1
+                },
+                AsciiTok.Str(s) => {
+                    props.push(FbxProp.Str(s))
+                    cur += 1
+                },
+                AsciiTok.Word(w) => {
+                    if fbx_tok_is_colon(toks, cur + 1) {
+                        break
+                    }
+                    let iv: Option<i64> = fbx_parse_i64(w.clone())
+                    match iv {
+                        .Some(x) => {
+                            props.push(FbxProp.I64(x))
+                            cur += 1
+                        },
+                        .None => {
+                            let fv: Option<f64> = try { .Some(std.num.parse_f64(w.clone())?) } catch { _ => .None }
+                            match fv {
+                                .Some(v) => {
+                                    if !v.is_finite() {
+                                        fail bsculpta.MeshErr { msg: "ASCII FBX contains non-finite number" }
+                                    }
+                                    props.push(FbxProp.F64(v))
+                                    cur += 1
+                                },
+                                .None => {
+                                    props.push(FbxProp.Str(w.clone()))
+                                    cur += 1
+                                },
+                            }
+                        },
+                    }
+                },
+                AsciiTok.Colon => {
+                    cur += 1
+                },
+            }
+        }
+        nodes.push(FbxNode { name, props, children })
+    }
+    return (nodes, cur)
+}
+
+/// sculta parse_fbx_ascii (fbx.rs:530-535). D4: UTF-8 error text is fixed
+/// (blood std.Malformed carries only a byte offset, not Rust's Utf8Error Display).
+pub fn fbx_parse_ascii(bytes: Vec<u8>) -> Vec<FbxNode> fails { bsculpta.MeshErr } {
+    let text: str = try { std.text.from_utf8(bytes)? } catch { _ => fail bsculpta.MeshErr { msg: "ASCII FBX invalid UTF-8" } }
+    let toks: Vec<AsciiTok> = fbx_tokenize_ascii(text)
+    let (nodes, _): (Vec<FbxNode>, u64) = fbx_parse_ascii_nodes(toks, 0, 0)?
+    return nodes
+}
+
+// ---------------------------------------------------------------------------
+// Scene extraction from parsed FBX node tree (fbx.rs:537-660)
+// ---------------------------------------------------------------------------
+
+priv struct FbxModel {
+    name: str,
+    local_xf: [[f64; 4]; 4],
+}
+
+priv fn fbx_to_rad(deg: f64) -> f64 {
+    return deg * std.f64.PI / 180.0
+}
+
+priv fn fbx_euler_xyz(deg: [f64; 3]) -> [[f64; 4]; 4] {
+    let rx: [[f64; 4]; 4] = fc_mat4_from_axis_angle(bsculpta.V3_X, fbx_to_rad(deg[0]))
+    let ry: [[f64; 4]; 4] = fc_mat4_from_axis_angle(bsculpta.V3_Y, fbx_to_rad(deg[1]))
+    let rz: [[f64; 4]; 4] = fc_mat4_from_axis_angle(bsculpta.V3_Z, fbx_to_rad(deg[2]))
+    return fc_mat4_mul(rz, fc_mat4_mul(ry, rx))
+}
+
+/// sculta parse_model_local_xf (fbx.rs:545-596).
+priv fn fbx_parse_model_local_xf(node: FbxNode) -> [[f64; 4]; 4] {
+    let trans: [f64; 3] = [0.0, 0.0, 0.0]
+    let pre_rot: [f64; 3] = [0.0, 0.0, 0.0]
+    let rot: [f64; 3] = [0.0, 0.0, 0.0]
+    let scale: [f64; 3] = [1.0, 1.0, 1.0]
+    let p70: Option<FbxNode> = match fbx_node_child(node.clone(), "Properties70") {
+        .Some(p) => .Some(p),
+        .None => fbx_node_child(node, "Properties60"),
+    }
+    match p70 {
+        .Some(g) => {
+            let ci: u64 = 0
+            while ci < g.children.len() {
+                let p: FbxNode = g.children[ci].clone()
+                if p.name != "P" && p.name != "Property" {
+                    ci += 1
+                    continue
+                }
+                let pname: Option<str> = fbx_prop_str(p.clone(), 0)
+                match pname {
+                    .Some(pn) => {
+                        let x: Option<f64> = fbx_prop_f64(p.clone(), 4)
+                        let y: Option<f64> = fbx_prop_f64(p.clone(), 5)
+                        let z: Option<f64> = fbx_prop_f64(p.clone(), 6)
+                        if x is .Some && y is .Some && z is .Some {
+                            let xv: f64 = x.unwrap_or(0.0)
+                            let yv: f64 = y.unwrap_or(0.0)
+                            let zv: f64 = z.unwrap_or(0.0)
+                            if pn == "Lcl Translation" {
+                                trans = [xv, yv, zv]
+                            } else if pn == "PreRotation" {
+                                pre_rot = [xv, yv, zv]
+                            } else if pn == "Lcl Rotation" {
+                                rot = [xv, yv, zv]
+                            } else if pn == "Lcl Scaling" {
+                                scale = [xv, yv, zv]
+                            }
+                        }
+                        ci += 1
+                    },
+                    .None => {
+                        ci += 1
+                    },
+                }
+            }
+        },
+        .None => {},
+    }
+    let tr: [[f64; 4]; 4] = fc_mat4_identity()
+    tr[0][3] = trans[0]
+    tr[1][3] = trans[1]
+    tr[2][3] = trans[2]
+    let r_pre: [[f64; 4]; 4] = fbx_euler_xyz(pre_rot)
+    let r_lcl: [[f64; 4]; 4] = fbx_euler_xyz(rot)
+    let sc: [[f64; 4]; 4] = fc_mat4_identity()
+    sc[0][0] = scale[0]
+    sc[1][1] = scale[1]
+    sc[2][2] = scale[2]
+    return fc_mat4_mul(tr, fc_mat4_mul(r_pre, fc_mat4_mul(r_lcl, sc)))
+}
+
+priv fn fbx_clamp01(v: f32) -> f32 {
+    if v < 0.0 {
+        return 0.0
+    }
+    if v > 1.0 {
+        return 1.0
+    }
+    return v
+}
+
+/// sculta parse_fbx_material_color (fbx.rs:598-633).
+priv fn fbx_parse_material_color(node: FbxNode) -> Option<[f32; 4]> {
+    let p70: Option<FbxNode> = match fbx_node_child(node.clone(), "Properties70") {
+        .Some(p) => .Some(p),
+        .None => fbx_node_child(node, "Properties60"),
+    }
+    match p70 {
+        .None => return .None,
+        .Some(g) => {
+            let rgb: Option<[f32; 3]> = .None
+            let alpha: f32 = 1.0
+            let ci: u64 = 0
+            while ci < g.children.len() {
+                let p: FbxNode = g.children[ci].clone()
+                if p.name != "P" && p.name != "Property" {
+                    ci += 1
+                    continue
+                }
+                let pn: Option<str> = fbx_prop_str(p.clone(), 0)
+                match pn {
+                    .Some(name) => {
+                        if name == "DiffuseColor" || name == "Diffuse" {
+                            let r: Option<f64> = fbx_prop_f64(p.clone(), 4)
+                            let gr: Option<f64> = fbx_prop_f64(p.clone(), 5)
+                            let b: Option<f64> = fbx_prop_f64(p.clone(), 6)
+                            if r is .Some && gr is .Some && b is .Some {
+                                rgb = .Some([
+                                    fbx_clamp01(r.unwrap_or(0.0).to_f32()),
+                                    fbx_clamp01(gr.unwrap_or(0.0).to_f32()),
+                                    fbx_clamp01(b.unwrap_or(0.0).to_f32()),
+                                ])
+                            }
+                        } else if name == "Opacity" {
+                            let v: Option<f64> = fbx_prop_f64(p.clone(), 4)
+                            if v is .Some {
+                                alpha = fbx_clamp01(v.unwrap_or(1.0).to_f32())
+                            }
+                        } else if name == "TransparencyFactor" {
+                            let v: Option<f64> = fbx_prop_f64(p.clone(), 4)
+                            if v is .Some {
+                                alpha = fbx_clamp01(1.0 - v.unwrap_or(0.0).to_f32())
+                            }
+                        }
+                        ci += 1
+                    },
+                    .None => {
+                        ci += 1
+                    },
+                }
+            }
+            match rgb {
+                .Some(c) => return .Some([c[0], c[1], c[2], alpha]),
+                .None => return .None,
+            }
+        },
+    }
+}
+
+/// sculta parse_global_settings (fbx.rs:635-668). FBX default: 1 cm scale, Y-up.
+pub fn fbx_parse_global_settings(roots: Vec<FbxNode>) -> (bsculpta.Unit, i64) {
+    let unit_scale_cm: f64 = 1.0
+    let up_axis: i64 = 1
+    let gi: u64 = 0
+    while gi < roots.len() {
+        if roots[gi].name == "GlobalSettings" {
+            let gs: FbxNode = roots[gi].clone()
+            let p70: Option<FbxNode> = match fbx_node_child(gs.clone(), "Properties70") {
+                .Some(p) => .Some(p),
+                .None => fbx_node_child(gs, "Properties60"),
+            }
+            match p70 {
+                .Some(g) => {
+                    let ci: u64 = 0
+                    while ci < g.children.len() {
+                        let p: FbxNode = g.children[ci].clone()
+                        if p.name != "P" && p.name != "Property" {
+                            ci += 1
+                            continue
+                        }
+                        let pn: Option<str> = fbx_prop_str(p.clone(), 0)
+                        match pn {
+                            .Some(name) => {
+                                if name == "UnitScaleFactor" {
+                                    let v: Option<f64> = fbx_prop_f64(p.clone(), 4)
+                                    if v is .Some && v.unwrap_or(0.0) > 0.0 {
+                                        unit_scale_cm = v.unwrap_or(1.0)
+                                    }
+                                } else if name == "UpAxis" {
+                                    let v: Option<i64> = fbx_prop_i64(p.clone(), 4)
+                                    if v is .Some {
+                                        up_axis = v.unwrap_or(1)
+                                    }
+                                }
+                                ci += 1
+                            },
+                            .None => {
+                                ci += 1
+                            },
+                        }
+                    }
+                },
+                .None => {},
+            }
+            break
+        }
+        gi += 1
+    }
+    return (fc_unit_from_meters(unit_scale_cm * 0.01), up_axis)
+}
+
+// ---------------------------------------------------------------------------
+// Scene assembly (fbx.rs:660-914)
+// ---------------------------------------------------------------------------
+
+priv struct FbxPlacement {
+    name: str,
+    xf: [[f64; 4]; 4],
+    mat: Option<(str, [f32; 4])>,
+}
+
+/// D8: PositionWelder (mod.rs:62-80) — open-addressed exact-key weld, the
+/// import.blood ImpWeld pattern; key = f64 bit pattern with -0.0 normalised.
+priv struct FbxWeld {
+    slots: Vec<u32>,
+    entries: Vec<([u64; 3], u32)>,
+    mask: u64,
+}
+
+priv fn fbx_next_pow2(n: u64) -> u64 {
+    let c2: u64 = 1
+    while c2 < n {
+        c2 = c2 * 2
+    }
+    return c2
+}
+
+priv fn fbx_weld_new(expected: u64) -> FbxWeld {
+    let dbl: u64 = expected * 2
+    let cap: u64 = fbx_next_pow2(if dbl > 64 { dbl } else { 64 })
+    return FbxWeld {
+        slots: Vec.filled(cap, 0u32),
+        entries: Vec.with_capacity(expected),
+        mask: cap - 1,
+    }
+}
+
+priv fn fbx_weld_grow(weld: FbxWeld) -> FbxWeld {
+    let dbl: u64 = weld.slots.len() * 2
+    let new_cap: u64 = if dbl > 64 { dbl } else { 64 }
+    let out: FbxWeld = FbxWeld {
+        slots: Vec.filled(new_cap, 0u32),
+        entries: weld.entries.clone(),
+        mask: new_cap - 1,
+    }
+    let ei: u64 = 0
+    while ei < out.entries.len() {
+        let ent: ([u64; 3], u32) = out.entries[ei].clone()
+        let idx: u64 = pos_key_hash(ent.0[0], ent.0[1], ent.0[2]) & out.mask
+        let ii: u64 = idx
+        while out.slots[ii] != 0 {
+            ii = (ii + 1) & out.mask
+        }
+        out.slots[ii] = (ei + 1).to_u32()
+    }
+    return out
+}
+
+priv fn fbx_weld_vertex(
+    move mesh: bsculpta.PolyMesh,
+    weld: FbxWeld,
+    p: bsculpta.Vec3,
+) -> (u64, bsculpta.PolyMesh, FbxWeld) fails { bsculpta.MeshErr } {
+    let w: FbxWeld = weld.clone()
+    if w.entries.len() * 10 >= w.slots.len() * 7 {
+        w = fbx_weld_grow(w)
+    }
+    let negz: u64 = 9223372036854775808
+    let bx: u64 = p.x.to_bits()
+    let by: u64 = p.y.to_bits()
+    let bz: u64 = p.z.to_bits()
+    let kx: u64 = if bx == negz { 0 } else { bx }
+    let ky: u64 = if by == negz { 0 } else { by }
+    let kz: u64 = if bz == negz { 0 } else { bz }
+    let key: [u64; 3] = [kx, ky, kz]
+    let mask: u64 = w.mask
+    let idx: u64 = pos_key_hash(key[0], key[1], key[2]) & mask
+    let ii: u64 = idx
+    loop {
+        let slot: u32 = w.slots[ii]
+        if slot == 0 {
+            let (vid, m2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_vert(mesh, p)
+            let ei: u32 = w.entries.len().to_u32()
+            w.entries.push((key, vid.to_u32()))
+            w.slots[ii] = ei + 1
+            return (vid, m2, w)
+        }
+        let ent: ([u64; 3], u32) = w.entries[(slot - 1).to_u64()].clone()
+        if ent.0 == key {
+            return (ent.1.to_u64(), mesh, w)
+        }
+        ii = (ii + 1) & mask
+    }
+}
+
+priv fn fbx_first_f64_arr(n: FbxNode) -> Option<Vec<f64>> {
+    if n.props.len() == 0 {
+        return .None
+    }
+    return match n.props[0].clone() {
+        FbxProp.F64Arr(a) => .Some(a),
+        _ => .None,
+    }
+}
+
+priv fn fbx_first_i64_arr(n: FbxNode) -> Option<Vec<i64>> {
+    if n.props.len() == 0 {
+        return .None
+    }
+    return match n.props[0].clone() {
+        FbxProp.I64Arr(a) => .Some(a),
+        _ => .None,
+    }
+}
+
+/// sculta world_xf_of closure (fbx.rs:771-789): parent-chain product, 64-link cap.
+priv fn fbx_world_xf(
+    model_id: i64,
+    models: std.Map<i64, FbxModel>,
+    model_parent: std.Map<i64, i64>,
+) -> [[f64; 4]; 4] {
+    let chain: Vec<[[f64; 4]; 4]> = Vec.new()
+    let seen: Vec<i64> = Vec.new()
+    let cur: i64 = model_id
+    loop {
+        let already: bool = false
+        let si: u64 = 0
+        while si < seen.len() {
+            if seen[si] == cur {
+                already = true
+                break
+            }
+            si += 1
+        }
+        if already || chain.len() >= 64 {
+            break
+        }
+        seen.push(cur)
+        let m0: Option<FbxModel> = std.Map.get_cloned(models, cur)
+        match m0 {
+            .Some(m) => chain.push(m.local_xf),
+            .None => {},
+        }
+        let p0: Option<i64> = std.Map.get_cloned(model_parent, cur)
+        match p0 {
+            .Some(p) => cur = p,
+            .None => break,
+        }
+    }
+    let xf: [[f64; 4]; 4] = fc_mat4_identity()
+    let ri: u64 = chain.len()
+    let k: u64 = 0
+    while k < ri {
+        let idx: u64 = ri - 1 - k
+        xf = fc_mat4_mul(xf, chain[idx])
+        k += 1
+    }
+    return xf
+}
+
+/// sculta read_fbx_parts (fbx.rs:656-880): (Unit, is_yup, NamedParts).
+pub fn read_fbx_parts(bytes: Vec<u8>) -> (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) fails { bsculpta.MeshErr } {
+    if bytes.len() > FBX_MAX_IMPORT_BYTES {
+        fail bsculpta.MeshErr { msg: "FBX exceeds max size (${FBX_MAX_IMPORT_BYTES} bytes)" }
+    }
+    let magic: [u8; 21] = [75, 97, 121, 100, 97, 114, 97, 32, 70, 66, 88, 32, 66, 105, 110, 97, 114, 121, 32, 32, 0]
+    let is_bin: bool = bytes.len() >= 21
+    let mi: u64 = 0
+    if is_bin {
+        while mi < 21 {
+            if bytes[mi] != magic[mi] {
+                is_bin = false
+                break
+            }
+            mi += 1
+        }
+    }
+    let roots: Vec<FbxNode> = if is_bin { fbx_parse_binary(bytes)? } else { fbx_parse_ascii(bytes)? }
+    let gs: (bsculpta.Unit, i64) = fbx_parse_global_settings(roots.clone())
+    let unit: bsculpta.Unit = gs.0
+    let up_axis: i64 = gs.1
+    let is_yup: bool = up_axis == 1
+    let is_xup: bool = up_axis == 0
+
+    let geom_map: std.Map<i64, (str, Vec<f64>, Vec<i64>)> = std.Map.new()
+    let geom_order: Vec<i64> = Vec.new()
+    let models: std.Map<i64, FbxModel> = std.Map.new()
+    let materials: std.Map<i64, (str, [f32; 4])> = std.Map.new()
+    let geom_to_models: std.Map<i64, Vec<i64>> = std.Map.new()
+    let model_to_mat: std.Map<i64, i64> = std.Map.new()
+    let model_parent: std.Map<i64, i64> = std.Map.new()
+
+    let objs: Option<FbxNode> = fbx_find_child(roots, "Objects")
+    match objs {
+        .None => {},
+        .Some(objs_node) => {
+            let synthetic_id: i64 = 0 - 1
+            let ci: u64 = 0
+            while ci < objs_node.children.len() {
+                let child: FbxNode = objs_node.children[ci].clone()
+                if child.name == "Geometry" {
+                    let id0: Option<i64> = fbx_prop_i64(child.clone(), 0)
+                    let gid: i64 = 0
+                    let name_idx: u64 = 1
+                    if id0 is .Some {
+                        gid = id0.unwrap_or(0)
+                    } else {
+                        gid = synthetic_id
+                        synthetic_id = synthetic_id - 1
+                        name_idx = 0
+                    }
+                    let nm: Option<str> = fbx_prop_str(child.clone(), name_idx)
+                    let gname: str = if nm is .Some { fbx_clean_name(nm.unwrap_or("mesh")) } else { "mesh" }
+                    let vch: Option<FbxNode> = fbx_node_child(child.clone(), "Vertices")
+                    let verts: Option<Vec<f64>> = match vch {
+                        .Some(v) => fbx_first_f64_arr(v),
+                        .None => .None,
+                    }
+                    let ich: Option<FbxNode> = fbx_node_child(child.clone(), "PolygonVertexIndex")
+                    let indices: Option<Vec<i64>> = match ich {
+                        .Some(v) => fbx_first_i64_arr(v),
+                        .None => .None,
+                    }
+                    if verts is .Some && indices is .Some {
+                        let vv: Vec<f64> = verts.unwrap_or(Vec.new())
+                        if vv.len() / 3 > FBX_MAX_IMPORT_VERTS {
+                            fail bsculpta.MeshErr { msg: "FBX exceeds max vertex budget (${FBX_MAX_IMPORT_VERTS})" }
+                        }
+                        std.Map.insert(mut geom_map, gid, (gname, vv, indices.unwrap_or(Vec.new())))
+                        geom_order.push(gid)
+                    }
+                } else if child.name == "Model" {
+                    let id0: Option<i64> = fbx_prop_i64(child.clone(), 0)
+                    if id0 is .Some {
+                        let mid: i64 = id0.unwrap_or(0)
+                        let nm: Option<str> = fbx_prop_str(child.clone(), 1)
+                        let mname: str = if nm is .Some { fbx_clean_name(nm.unwrap_or("")) } else { "model_${mid}" }
+                        let lxf: [[f64; 4]; 4] = fbx_parse_model_local_xf(child.clone())
+                        std.Map.insert(mut models, mid, FbxModel { name: mname, local_xf: lxf })
+                    }
+                } else if child.name == "Material" {
+                    let id0: Option<i64> = fbx_prop_i64(child.clone(), 0)
+                    if id0 is .Some {
+                        let rgba: Option<[f32; 4]> = fbx_parse_material_color(child.clone())
+                        if rgba is .Some {
+                            let mid: i64 = id0.unwrap_or(0)
+                            let nm: Option<str> = fbx_prop_str(child.clone(), 1)
+                            let matname: str = if nm is .Some { fbx_clean_name(nm.unwrap_or("")) } else { "fbx_mat_${mid}" }
+                            std.Map.insert(mut materials, mid, (matname, rgba.unwrap_or([0.0, 0.0, 0.0, 1.0])))
+                        }
+                    }
+                }
+                ci += 1
+            }
+        },
+    }
+
+    let conns: Option<FbxNode> = fbx_find_child(roots, "Connections")
+    match conns {
+        .None => {},
+        .Some(cn) => {
+            let ci: u64 = 0
+            while ci < cn.children.len() {
+                let c: FbxNode = cn.children[ci].clone()
+                if c.name != "C" && c.name != "Connect" {
+                    ci += 1
+                    continue
+                }
+                let t0: Option<str> = fbx_prop_str(c.clone(), 0)
+                let is_oo: bool = t0 is .Some && t0.unwrap_or("") == "OO"
+                if !is_oo {
+                    ci += 1
+                    continue
+                }
+                let s0: Option<i64> = fbx_prop_i64(c.clone(), 1)
+                let d0: Option<i64> = fbx_prop_i64(c.clone(), 2)
+                if s0 is .Some && d0 is .Some {
+                    let src: i64 = s0.unwrap_or(0)
+                    let dst: i64 = d0.unwrap_or(0)
+                    if std.Map.contains(geom_map, src) && std.Map.contains(models, dst) {
+                        let gmo: Option<Vec<i64>> = std.Map.get_cloned(geom_to_models, src)
+                        let gv: Vec<i64> = match gmo {
+                            .Some(v) => v,
+                            .None => Vec.new(),
+                        }
+                        gv.push(dst)
+                        std.Map.insert(mut geom_to_models, src, gv)
+                    } else if std.Map.contains(materials, src) && std.Map.contains(models, dst) {
+                        if !std.Map.contains(model_to_mat, dst) {
+                            std.Map.insert(mut model_to_mat, dst, src)
+                        }
+                    } else if std.Map.contains(models, src) && std.Map.contains(models, dst) {
+                        std.Map.insert(mut model_parent, src, dst)
+                    }
+                }
+                ci += 1
+            }
+        },
+    }
+
+    let parts: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    let used: Vec<str> = Vec.new()
+    let total_faces: u64 = 0
+    let gi: u64 = 0
+    while gi < geom_order.len() {
+        let gid: i64 = geom_order[gi]
+        let g0: Option<(str, Vec<f64>, Vec<i64>)> = std.Map.get_cloned(geom_map, gid)
+        match g0 {
+            .None => {},
+            .Some(gpair) => {
+                let gname: str = gpair.0
+                let verts: Vec<f64> = gpair.1
+                let pvi: Vec<i64> = gpair.2
+                let mids: Option<Vec<i64>> = std.Map.get_cloned(geom_to_models, gid)
+                let placements: Vec<FbxPlacement> = Vec.new()
+                match mids {
+                    .Some(mid_list) => {
+                        let mi: u64 = 0
+                        while mi < mid_list.len() {
+                            let mid: i64 = mid_list[mi]
+                            let m0: Option<FbxModel> = std.Map.get_cloned(models, mid)
+                            let pname: str = match m0 {
+                                .Some(m) => m.name.clone(),
+                                .None => gname.clone(),
+                            }
+                            let mat0: Option<i64> = std.Map.get_cloned(model_to_mat, mid)
+                            let mat: Option<(str, [f32; 4])> = match mat0 {
+                                .Some(mat_id) => std.Map.get_cloned(materials, mat_id),
+                                .None => .None,
+                            }
+                            placements.push(FbxPlacement {
+                                name: pname,
+                                xf: fbx_world_xf(mid, models.clone(), model_parent.clone()),
+                                mat: mat,
+                            })
+                            mi += 1
+                        }
+                    },
+                    .None => {},
+                }
+                if placements.len() == 0 {
+                    placements.push(FbxPlacement {
+                        name: gname.clone(),
+                        xf: fc_mat4_identity(),
+                        mat: .None,
+                    })
+                }
+                let npts: u64 = verts.len() / 3
+                let raw_pts: Vec<bsculpta.Vec3> = Vec.with_capacity(npts)
+                let pi: u64 = 0
+                while pi < npts {
+                    raw_pts.push(bsculpta.Vec3.new(verts[pi * 3], verts[pi * 3 + 1], verts[pi * 3 + 2]))
+                    pi += 1
+                }
+                let pl_i: u64 = 0
+                while pl_i < placements.len() {
+                    let pl: FbxPlacement = placements[pl_i].clone()
+                    let flip: bool = fc_mat4_det3(pl.xf) < 0.0
+                    let mesh: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+                    match pl.mat {
+                        .Some(mpair) => {
+                            let mat: bsculpta.Material = bsculpta.Material.default()
+                            mat.name = mpair.0
+                            mat.color = mpair.1
+                            mesh.materials.push(mat)
+                        },
+                        .None => {},
+                    }
+                    let expected: u64 = if raw_pts.len() > 64 { raw_pts.len() } else { 64 }
+                    let welder: FbxWeld = fbx_weld_new(expected)
+                    let tags: Vec<bsculpta.Tag> = Vec.new()
+                    tags.push(bsculpta.Tag.from("imported"))
+                    let ring: Vec<u64> = Vec.new()
+                    let wi: u64 = 0
+                    while wi < pvi.len() {
+                        let raw_idx: i64 = pvi[wi]
+                        let is_end: bool = raw_idx < 0
+                        let vi_raw: u64 = if is_end { (0 - 1 - raw_idx).to_u64() } else { raw_idx.to_u64() }
+                        if vi_raw >= raw_pts.len() {
+                            fail bsculpta.MeshErr { msg: "FBX PolygonVertexIndex out of bounds" }
+                        }
+                        let p0: bsculpta.Vec3 = raw_pts[vi_raw].clone()
+                        let wp: bsculpta.Vec3 = fc_mat4_apply(pl.xf, p0)
+                        let zp: bsculpta.Vec3 = if is_yup {
+                            bsculpta.Vec3.new(wp.x, 0.0 - wp.z, wp.y)
+                        } else if is_xup {
+                            bsculpta.Vec3.new(0.0 - wp.z, wp.y, wp.x)
+                        } else {
+                            wp
+                        }
+                        let wv: (u64, bsculpta.PolyMesh, FbxWeld) = fbx_weld_vertex(mesh, welder, zp)?
+                        mesh = wv.1
+                        welder = wv.2
+                        let vi: u64 = wv.0
+                        if ring.len() == 0 || ring[ring.len() - 1] != vi {
+                            ring.push(vi)
+                        }
+                        if is_end {
+                            if total_faces >= FBX_MAX_IMPORT_FACES {
+                                fail bsculpta.MeshErr { msg: "FBX exceeds max face budget (${FBX_MAX_IMPORT_FACES})" }
+                            }
+                            if ring.len() >= 3 && ring[0] == ring[ring.len() - 1] {
+                                let _ = ring.pop() ?? 0
+                            }
+                            if flip {
+                                ring.reverse()
+                            }
+                            if ring.len() >= 3 {
+                                let fv: (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_face_with_tags(mesh, ring.clone(), 0, .None, tags.clone())
+                                mesh = fv.1
+                                total_faces = total_faces + 1
+                                ring = Vec.new()
+                            } else {
+                                ring = Vec.new()
+                            }
+                        }
+                        wi += 1
+                    }
+                    if mesh.faces.len() > 0 {
+                        let mesh4: bsculpta.PolyMesh = ensure_outward_winding_if_closed(mesh)?
+                        let unique: str = fc_push_unique_name(pl.name.clone(), used.clone())
+                        used.push(unique.clone())
+                        parts.push((unique, mesh4))
+                    }
+                    pl_i += 1
+                }
+            },
+        }
+        gi += 1
+    }
+
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "FBX contained no valid polygon meshes" }
+    }
+    return (unit, is_yup, parts)
+}
+
+/// sculta read_fbx_bytes (fbx.rs:882-895): merged single mesh.
+pub fn read_fbx_bytes(bytes: Vec<u8>) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    let parts: Vec<(str, bsculpta.PolyMesh)> = read_fbx_parts(bytes)?.2
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "FBX contained no valid polygon meshes" }
+    }
+    let merged: bsculpta.PolyMesh = parts[0].1.clone()
+    let k: u64 = 1
+    while k < parts.len() {
+        merged = bsculpta.PolyMesh.append_mesh(mut merged, parts[k].1.clone())
+        k += 1
+    }
+    return merged
+}

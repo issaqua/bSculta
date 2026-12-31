@@ -780,8 +780,24 @@ pub fn cv_load_scene_internal(input: Vec<u8>, format: Format, base_dir: Option<s
         };
         let mesh2: bsculpta.PolyMesh = if opts.from_up == .YUp { cv_transform_verts(mesh, false) } else { mesh };
         parts.push((default_part_name.clone(), "", mesh2));
+    } else if format == .Fbx {
+        // fbx.rs:790-800: read_fbx_parts + apply_axis_override_if_needed;
+        // detected_source_up from the file's UpAxis (convert.rs:792).
+        let fbx_res: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = try { read_fbx_parts(input)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Import { msg: m },
+        };
+        detected_source_up = .Some(if fbx_res.1 { "y" } else { "z" });
+        let fbx_items: Vec<(str, str, bsculpta.PolyMesh)> = Vec.new();
+        let fi: u64 = 0;
+        while fi < fbx_res.2.len() {
+            let np: (str, bsculpta.PolyMesh) = fbx_res.2[fi].clone();
+            fbx_items.push((np.0.clone(), "", np.1.clone()));
+            fi += 1;
+        }
+        parts = cv_apply_axis_override(fbx_items, fbx_res.1, opts.from_up);
+        intrinsic_unit = .Some(fbx_res.0);
     } else {
-        // D1: 3mf/usda/usdz/dae/amf/x3d/wrl/fbx/vox/ply/off readers pending.
+        // D1: 3mf/usda/usdz/dae/amf/x3d/wrl/vox/ply/off readers pending.
         fail ConvertError.Import { msg: "TODO(WP-05 formats) ${Format.extension(format)} reader not ported (convert.rs load_scene_internal)" };
     }
     if parts.len() == 0 {

@@ -53,7 +53,7 @@ priv fn fc_rfind_byte(s: str, c: u8) -> Option<u64> {
 /// First absolute index of `sub` at or after `from`, or .None (Rust
 /// `s[from..].find(sub)`). Empty `sub` matches at `from` (Rust returns Some(0)
 /// on the empty slice — callers never pass empty needles here).
-priv fn fc_find_sub_from(s: str, sub: str, from: u64) -> Option<u64> {
+pub fn fc_find_sub_from(s: str, sub: str, from: u64) -> Option<u64> {
     let tb: [u8] = s
     let nb: [u8] = sub
     if nb.len() == 0 {
@@ -98,7 +98,7 @@ priv fn fc_contains_byte(s: str, c: u8) -> bool {
 }
 
 /// Rust `u8::is_ascii_whitespace`: 0x09..=0x0D and 0x20.
-priv fn fc_is_ws(b: u8) -> bool {
+pub fn fc_is_ws(b: u8) -> bool {
     return (b >= 9 && b <= 13) || b == 32
 }
 
@@ -442,4 +442,144 @@ pub fn fmt_coord(v: f64) -> str {
         }
     }
     return s
+}
+
+// ---------------------------------------------------------------------------
+// Extraction round 2 (fbx slice): mat4 family + name/unit helpers from
+// formats/mod.rs, consumed by fbx.blood; usd/wrl/xml_formats slices reuse.
+// ---------------------------------------------------------------------------
+
+/// sculta mat4_identity (mod.rs:113-124).
+pub fn fc_mat4_identity() -> [[f64; 4]; 4] {
+    return [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// sculta mat4_mul (mod.rs:126-137).
+pub fn fc_mat4_mul(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let out: [[f64; 4]; 4] = fc_mat4_identity()
+    let r: u64 = 0
+    while r < 4 {
+        let c: u64 = 0
+        while c < 4 {
+            let v: f64 = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + a[r][3] * b[3][c]
+            out[r][c] = v
+            c += 1
+        }
+        r += 1
+    }
+    return out
+}
+
+/// sculta mat4_det3 (mod.rs:139-144).
+pub fn fc_mat4_det3(m: [[f64; 4]; 4]) -> f64 {
+    return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+/// sculta mat4_apply (mod.rs:146-154).
+pub fn fc_mat4_apply(m: [[f64; 4]; 4], p: bsculpta.Vec3) -> bsculpta.Vec3 {
+    return bsculpta.Vec3.new(
+        m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3],
+        m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3],
+        m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + m[2][3],
+    )
+}
+
+/// sculta mat4_from_axis_angle (mod.rs:156-176); Rust `axis * (1/len)` written
+/// component-wise (Vec3 scalar mul not verified in-repo).
+pub fn fc_mat4_from_axis_angle(axis: bsculpta.Vec3, rad: f64) -> [[f64; 4]; 4] {
+    let len: f64 = axis.len()
+    if len <= 1e-12 {
+        return fc_mat4_identity()
+    }
+    let k: f64 = 1.0 / len
+    let u: bsculpta.Vec3 = bsculpta.Vec3.new(axis.x * k, axis.y * k, axis.z * k)
+    let s: f64 = rad.sin()
+    let c: f64 = rad.cos()
+    let t: f64 = 1.0 - c
+    return [
+        [
+            t * u.x * u.x + c,
+            t * u.x * u.y - s * u.z,
+            t * u.x * u.z + s * u.y,
+            0.0,
+        ],
+        [
+            t * u.x * u.y + s * u.z,
+            t * u.y * u.y + c,
+            t * u.y * u.z - s * u.x,
+            0.0,
+        ],
+        [
+            t * u.x * u.z - s * u.y,
+            t * u.y * u.z + s * u.x,
+            t * u.z * u.z + c,
+            0.0,
+        ],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// sculta push_unique_name (mod.rs:82-100); HashSet -> linear Vec scan
+/// (insertion order and _2/_3 suffix sequence identical).
+pub fn fc_push_unique_name(base: str, used: Vec<str>) -> str {
+    let cleaned: str = base.trim()
+    let root: str = if cleaned.len() == 0 { "part" } else { cleaned }
+    let i: u64 = 0
+    while i < used.len() {
+        if used[i] == root {
+            let suffix: u64 = 2
+            loop {
+                let candidate: str = "${root}_${suffix}"
+                let j: u64 = 0
+                let found: bool = false
+                while j < used.len() {
+                    if used[j] == candidate {
+                        found = true
+                        break
+                    }
+                    j += 1
+                }
+                if !found {
+                    return candidate
+                }
+                suffix = suffix + 1
+            }
+        }
+        i += 1
+    }
+    return root
+}
+
+/// sculta unit_from_meters (mod.rs:178-197): nearest declared unit by relative
+/// metres-per-unit error; ties resolve to the earlier variant (Meter default).
+pub fn fc_unit_from_meters(meters_per_unit: f64) -> bsculpta.Unit {
+    let all: [bsculpta.Unit; 6] = [
+        .Micrometer,
+        .Millimeter,
+        .Centimeter,
+        .Meter,
+        .Inch,
+        .Foot,
+    ]
+    let best: bsculpta.Unit = .Meter
+    let best_err: f64 = std.f64.INFINITY
+    let i: u64 = 0
+    while i < 6 {
+        let u: bsculpta.Unit = all[i]
+        let mp: f64 = bsculpta.Unit.meters_per_unit(u)
+        let rel: f64 = ((meters_per_unit - mp) / mp).abs()
+        if rel < best_err {
+            best_err = rel
+            best = u
+        }
+        i += 1
+    }
+    return best
 }
