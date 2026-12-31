@@ -125,7 +125,7 @@ pub struct StepScratch {
     pub bhe_counts: Vec<u64>,
     pub vert_regions: Vec<Vec<u64>>,
     pub vert_undir_deg: Vec<u64>,
-    pub vert_nbrs: Vec<[(u64, u64); 2]>,
+    pub vert_nbrs: Vec<[u64; 2]>,
     pub is_brep_vert: Vec<bool>,
     pub brep_verts: Vec<u64>,
     pub visited_he: Vec<bool>,
@@ -134,7 +134,7 @@ pub struct StepScratch {
     pub snapped_verts: Vec<Vec3>,
     pub vert_step_ids: Vec<(u64, u64)>,
     pub edge_poly: Vec<Vec3>,
-    pub edge_use_counts: Vec<(u8, u8)>,
+    pub edge_use_counts: Vec<(u64, u64)>,
     pub canon_map: Vec<Option<SurfaceRef>>,
     pub canon_surfs: Vec<AnalyticSurface>,
     pub surf_tols: Vec<(f64, f64)>,
@@ -147,6 +147,13 @@ pub struct StepScratch {
     pub loops_buf: Vec<BRepLoop>,
     pub bound_ids: Vec<u64>,
     pub oe_ids: Vec<u64>,
+    // Rust closure-captured state of `append_analytic_step_solid_inner`'s
+    // `push_tri_with_cross` closure (D12): blood has no capturing closures,
+    // so the four scalars live on the scratch.
+    pub any_valid_analytic: bool,
+    pub skipped_any: bool,
+    pub skipped_face: bool,
+    pub signed_vol6: f64,
 }
 
 pub fn StepScratch.new() -> StepScratch {
@@ -188,6 +195,10 @@ pub fn StepScratch.new() -> StepScratch {
         loops_buf: Vec.new(),
         bound_ids: Vec.new(),
         oe_ids: Vec.new(),
+        any_valid_analytic: false,
+        skipped_any: false,
+        skipped_face: false,
+        signed_vol6: 0.0,
     }
 }
 
@@ -199,26 +210,26 @@ pub fn sb_clean_zero(x: f64) -> f64 {
     return x
 }
 
-/// Rust `push_step_escaped_str` (step_brep.rs:458-468); D7.
-pub fn sb_push_escaped_str(move out: str, move s: str) -> str {
+/// Rust `push_step_escaped_str` (step_brep.rs:458-468); D7. Appends the
+/// escaped form to `out` (Rust mutates out in place) and returns out.
+pub fn sb_push_escaped_str(move out: str, s: str) -> str {
     let b: Vec<u8> = std.text.into_bytes(s.clone()).into_vec()
     let fast: bool = sb_escaped_fast(b)
     if fast {
         out.push(s)
         return out
     }
-    let esc: str = std.text.with_capacity(s.len())
     let bi: u64 = 0
     while bi < b.len() {
         let bb: u8 = b[bi]
         if bb == 39 || bb < 32 || bb == 127 {
-            esc.push("_")
+            out.push("_")
         } else {
-            std.text.push_byte(mut esc, bb)
+            std.text.push_byte(mut out, bb)
         }
         bi += 1
     }
-    return esc
+    return out
 }
 
 priv fn sb_escaped_fast(b: Vec<u8>) -> bool {
@@ -251,17 +262,58 @@ pub fn sb_surface_validation_tol(surf: AnalyticSurface, char_len: f64) -> (f64, 
     }
 }
 
-/// Unpack a pre-paired half-edge index: Rust `unpack_he_idx` (step_brep.rs:553-555).
+/// Unpack a packed twin half-edge `(ti << 2) | k` into linear `ti * 3 + k`.
+/// Rust `unpack_he_idx` (step_brep.rs:513-515). Section A initially masked the
+/// low 30 bits here; corrected to the Rust formula when the lifting engine
+/// landed (these helpers had no callers until then — engine needs exact
+/// twin semantics for region-loop assembly).
 pub fn sb_unpack_he_idx(p: u64) -> u64 {
-    return p & 1073741823
+    return (p >> 2) * 3 + (p & 3)
 }
 
-pub fn sb_twin_of(twin_he: Vec<u64>, h: u64) -> u64 {
-    return twin_he[h]
+/// Rust `HalfEdgeView::twin_of` (step_brep.rs:519-522): triangle index of the
+/// twin half-edge `(ti, k)`.
+pub fn sb_twin_of(twin_he: Vec<u64>, ti: u64, k: u64) -> u64 {
+    return twin_he[ti * 3 + k] >> 2
 }
 
-pub fn sb_twin_he_of(twin_he: Vec<u64>, p: u64) -> u64 {
-    return twin_he[sb_unpack_he_idx(p)]
+/// Rust `HalfEdgeView::twin_he_of` (step_brep.rs:524-527): linear half-edge
+/// index of the twin of half-edge `h`.
+pub fn sb_twin_he_of(twin_he: Vec<u64>, h: u64) -> u64 {
+    return sb_unpack_he_idx(twin_he[h])
+}
+
+/// Rust `HalfEdgeView::get_he` (step_brep.rs:530-557) — the test-only debug
+/// view D5 dropped, kept as a pub helper so the ported module tests can
+/// assert directed-edge lookup in both directions.
+pub fn sb_get_he(head: Vec<u64>, edges: Vec<[u64; 3]>, twin_he: Vec<u64>, u: u64, v: u64) -> Option<u64> {
+    let lo: u64 = u
+    let key: u64 = v << 1
+    if !(u < v) {
+        lo = v
+        key = (u << 1) | 1
+    }
+    let twin_key: u64 = key ^ 1
+    if lo >= head.len() {
+        return .None
+    }
+    let cur: u64 = head[lo]
+    while cur != std.u64.MAX {
+        let e: [u64; 3] = edges[cur]
+        if e[0] == key {
+            return .Some(sb_unpack_he_idx(e[2] & 2147483647))
+        }
+        if e[0] == twin_key {
+            let orig_h: u64 = sb_unpack_he_idx(e[2] & 2147483647)
+            let th: u64 = twin_he[orig_h]
+            if th != std.u64.MAX {
+                return .Some(sb_unpack_he_idx(th))
+            }
+            return .None
+        }
+        cur = e[1]
+    }
+    return .None
 }
 pub struct StepWriterCtx {
     pub out: str,
@@ -537,7 +589,7 @@ pub fn sb_bspline_cubic_curve(move w: StepWriterCtx, ctrl_pts: Vec<Vec3>, knots:
         std.text.push_f64_ties_even(mut out, knots[ki], 10)
         ki += 1
     }
-    out.push("),.UNSPECIFIED);\n")
+    out.push("),.UNSPECIFIED.);\n")
     w.out = out
     return (id, w)
 }
@@ -706,10 +758,13 @@ pub fn build_half_edges_into(mut s: StepScratch, nv: u64, tris: Vec<WorkTri>) ->
                 let diff: u64 = e[0] ^ key
                 if diff <= 1 {
                     if diff == 0 {
+                        // Rust leaves twin_he empty on failure (set_len only on success).
+                        s.twin_he = Vec.new()
                         return false
                     }
                     let orig_p: u64 = e[2]
                     if (orig_p & SB_HALF_EDGE_PAIRED_BIT) != 0 {
+                        s.twin_he = Vec.new()
                         return false
                     }
                     let e2: [u64; 3] = e
@@ -726,6 +781,7 @@ pub fn build_half_edges_into(mut s: StepScratch, nv: u64, tris: Vec<WorkTri>) ->
             }
             if !paired {
                 if n_edges == max_edges {
+                    s.twin_he = Vec.new()
                     return false
                 }
                 let prev: u64 = s.head[lo]
@@ -740,6 +796,7 @@ pub fn build_half_edges_into(mut s: StepScratch, nv: u64, tris: Vec<WorkTri>) ->
     if matched == max_edges {
         return true
     }
+    s.twin_he = Vec.new()
     return false
 }
 
@@ -899,4 +956,2853 @@ pub fn sb_insert_sorted_pair_u64(v: Vec<u64>, a: u64, b: u64) -> Vec<u64> {
     let hi: u64 = if a < b { b } else { a }
     let v1: Vec<u64> = sb_insert_sorted_u64(v, lo)
     return sb_insert_sorted_u64(v1, hi)
+}
+
+// ============================================================================
+// Section B — lifting engine (Rust step_brep.rs :1116-3844).
+//
+// Rust restructurings (all behaviour-preserving, recorded as D12+ in header):
+//  * `push_tri_with_cross` closure state (any_valid_analytic, skipped_any,
+//    skipped_face, signed_vol6) lives on StepScratch (D12).
+//  * Rust `match (surf_a, surf_b)` arms that emit STEP entities are restructured
+//    as variant field-extraction helpers + compute-then-emit, because blood
+//    match arms cannot thread the StepWriter.
+//  * TLS STEP_SCRATCH / staging string -> fresh StepScratch + local stage str
+//    (D2, already recorded for section A).
+// ============================================================================
+
+// -- variant tests + field extraction ---------------------------------------
+
+priv fn sb_is_plane(surf: AnalyticSurface) -> bool {
+    return match surf {
+        AnalyticSurface.Plane { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn sb_plane_fields(surf: AnalyticSurface) -> Option<(Vec3, Vec3, Vec3)> {
+    return match surf {
+        AnalyticSurface.Plane { origin, normal, ref_dir } => .Some((origin, normal, ref_dir)),
+        _ => .None,
+    }
+}
+
+priv fn sb_cyl_fields(surf: AnalyticSurface) -> Option<(Vec3, Vec3, f64)> {
+    return match surf {
+        AnalyticSurface.Cylinder { origin, axis, radius, .. } => .Some((origin, axis, radius)),
+        _ => .None,
+    }
+}
+
+priv fn sb_cone_fields(surf: AnalyticSurface) -> Option<(Vec3, Vec3, f64, f64)> {
+    return match surf {
+        AnalyticSurface.Cone { origin, axis, base_radius, semi_angle, .. } => .Some((origin, axis, base_radius, semi_angle)),
+        _ => .None,
+    }
+}
+
+priv fn sb_sphere_fields(surf: AnalyticSurface) -> Option<(Vec3, f64)> {
+    return match surf {
+        AnalyticSurface.Sphere { center, radius, .. } => .Some((center, radius)),
+        _ => .None,
+    }
+}
+
+priv fn sb_torus_fields(surf: AnalyticSurface) -> Option<(Vec3, Vec3, f64, f64)> {
+    return match surf {
+        AnalyticSurface.Torus { center, axis, major_radius, minor_radius, .. } => .Some((center, axis, major_radius, minor_radius)),
+        _ => .None,
+    }
+}
+
+/// `chain_verts[start..start+len]` rotated left by `k` (Rust
+/// `Vec::rotate_left` on the sub-range; only used with k = 0 or 1).
+priv fn sb_rotate_left(mut v: Vec<u64>, start: u64, len: u64, k: u64) {
+    if len == 0 {
+        return
+    }
+    let kk: u64 = k % len
+    if kk == 0 {
+        return
+    }
+    let out: Vec<u64> = Vec.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        out.push(v[start + (i + kk) % len])
+        i += 1
+    }
+    let j: u64 = 0
+    while j < len {
+        v[start + j] = out[j]
+        j += 1
+    }
+}
+
+/// Rust `rev_axis` in `shared_revolution_axis` (step_brep.rs:3356-3370):
+/// revolution axis of a cylinder/cone/torus (plane has none).
+priv fn sb_rev_axis(surf: AnalyticSurface) -> Option<Vec3> {
+    return match surf {
+        AnalyticSurface.Cylinder { axis, .. } => .Some(axis),
+        AnalyticSurface.Cone { axis, .. } => .Some(axis),
+        AnalyticSurface.Torus { axis, .. } => .Some(axis),
+        _ => .None,
+    }
+}
+
+// -- canonicalization + triangle validation ----------------------------------
+// Rust `canonicalize` / `check_v` / `push_tri_with_cross` closures (D12: the
+// four closure scalars live on StepScratch).
+
+priv fn sb_canonicalize(mut s: StepScratch, mut canon_planes: Vec<u64>, mut canon_quadrics: Vec<u64>, sr: SurfaceRef, mesh: PolyMesh, merge_tol: f64, char_len: f64) -> Option<SurfaceRef> {
+    let slot: u64 = sr.id.to_u64() * 2 + (if sr.same_sense { 1 } else { 0 })
+    if slot < s.canon_map.len() {
+        let mapped: Option<SurfaceRef> = s.canon_map[slot]
+        if mapped is .Some(m) {
+            return .Some(m)
+        }
+    }
+    if !(sr.id < mesh.surfaces.len()) {
+        return .None
+    }
+    let surf: AnalyticSurface = mesh.surfaces[sr.id]
+    if !AnalyticSurface.is_valid(surf) {
+        return .None
+    }
+    // Registered planes already face outward; quadrics keep their own orientation flag.
+    let is_plane: bool = sb_is_plane(surf)
+    let sense: bool = is_plane || sr.same_sense
+    let known_id: Option<u64> = .None
+    if is_plane {
+        let pi: u64 = 0
+        while pi < canon_planes.len() {
+            let id: u64 = canon_planes[pi]
+            let cs: AnalyticSurface = s.canon_surfs[id]
+            if AnalyticSurface.same_oriented_plane(cs, true, surf, sr.same_sense, merge_tol) {
+                known_id = .Some(id)
+                break
+            }
+            pi += 1
+        }
+    } else {
+        let qi: u64 = 0
+        while qi < canon_quadrics.len() {
+            let id: u64 = canon_quadrics[qi]
+            let cs: AnalyticSurface = s.canon_surfs[id]
+            if AnalyticSurface.same_oriented_quadric(cs, true, surf, true, merge_tol) {
+                known_id = .Some(id)
+                break
+            }
+            qi += 1
+        }
+    }
+    let id: u64 = 0
+    if known_id is .Some(k) {
+        id = k
+    } else {
+        id = s.canon_surfs.len()
+        let stored: AnalyticSurface = surf
+        if !sr.same_sense {
+            if sb_is_plane(surf) {
+                let pf: Option<(Vec3, Vec3, Vec3)> = sb_plane_fields(surf)
+                if pf is .Some(tri) {
+                    let nn: Vec3 = Vec3.neg(tri.1)
+                    stored = AnalyticSurface.Plane { origin: tri.0, normal: nn, ref_dir: ortho_ref_dir(nn, .Some(tri.2)) }
+                }
+            }
+        }
+        if is_plane {
+            canon_planes.push(id)
+        } else {
+            canon_quadrics.push(id)
+        }
+        s.surf_tols.push(sb_surface_validation_tol(stored, char_len))
+        s.canon_surfs.push(stored)
+    }
+    let mapped2: SurfaceRef = SurfaceRef.new(id.to_u32(), sense)
+    s.canon_map[slot] = .Some(mapped2)
+    return .Some(mapped2)
+}
+
+/// Rust `check_v` closure body (single-vertex band cache, step_brep.rs:1273-1288).
+priv fn sb_band_check(mut s: StepScratch, bit: u64, vi: u64, p: Vec3, surf: AnalyticSurface, in_tol: f64, out_tol: f64) -> bool {
+    let e: (u64, u64) = s.band_mask[vi]
+    if (e.0 & bit) != 0 {
+        return true
+    }
+    if (e.1 & bit) != 0 {
+        return false
+    }
+    let ok: bool = sb_in_surface_band(surf, p, in_tol, out_tol)
+    if ok {
+        s.band_mask[vi] = (e.0 | bit, e.1)
+    } else {
+        s.band_mask[vi] = (e.0, e.1 | bit)
+    }
+    return ok
+}
+
+/// Rust `push_tri_with_cross` closure (step_brep.rs:1243-1306).
+priv fn sb_push_tri_with_cross(mut s: StepScratch, a: u64, b: u64, c: u64, pa: Vec3, pb: Vec3, pc: Vec3, cross: Vec3, canon_sr: Option<SurfaceRef>, mat_id: u64, split_id: u64, require_single_positive: bool, vol_origin: Vec3) {
+    if a == b || b == c || c == a {
+        s.skipped_any = true
+        return
+    }
+    let cl_sq: f64 = cross.len_sq()
+    if !cl_sq.is_finite() || cl_sq <= 1e-48 {
+        s.skipped_any = true
+        return
+    }
+    if require_single_positive {
+        s.signed_vol6 = s.signed_vol6 + Vec3.dot(pa.sub(vol_origin), cross)
+    }
+    let validated: Option<SurfaceRef> = .None
+    let is_valid: bool = false
+    if canon_sr is .Some(sr) {
+        let sid: u64 = sr.id.to_u64()
+        let surf: AnalyticSurface = s.canon_surfs[sid]
+        let (in_tol, out_tol): (f64, f64) = s.surf_tols[sid]
+        let d_ok: bool = false
+        if sid < 64 {
+            let bit: u64 = 1 << sid
+            let ok_a: bool = sb_band_check(mut s, bit, a, pa, surf, in_tol, out_tol)
+            let ok_b: bool = false
+            if ok_a {
+                ok_b = sb_band_check(mut s, bit, b, pb, surf, in_tol, out_tol)
+            }
+            let ok_c: bool = false
+            if ok_a && ok_b {
+                ok_c = sb_band_check(mut s, bit, c, pc, surf, in_tol, out_tol)
+            }
+            d_ok = ok_a && ok_b && ok_c
+        } else {
+            d_ok = sb_in_surface_band(surf, pa, in_tol, out_tol)
+            if d_ok {
+                d_ok = sb_in_surface_band(surf, pb, in_tol, out_tol)
+            }
+            if d_ok {
+                d_ok = sb_in_surface_band(surf, pc, in_tol, out_tol)
+            }
+        }
+        if d_ok && sb_tri_normal_aligned(surf, sr.same_sense, cross, cl_sq, pa, pb, pc) {
+            validated = .Some(sr)
+            is_valid = true
+        }
+    }
+    if is_valid {
+        s.any_valid_analytic = true
+    }
+    s.tris.push(WorkTri { v: [a, b, c], surf: validated, mat_id: mat_id, split_id: split_id })
+}
+
+/// Rust `region_plane` closure (step_brep.rs:2129-2144).
+priv fn sb_region_plane(regions: Vec<BRepRegion>, ri: u64, tris: Vec<WorkTri>, region_tris: Vec<u64>, mesh: PolyMesh) -> Option<AnalyticSurface> {
+    let reg: BRepRegion = regions[ri]
+    if reg.tri_len == 0 {
+        return .None
+    }
+    let t: WorkTri = tris[region_tris[reg.tri_start]]
+    let p0: Vec3 = mesh.verts[t.v[0]]
+    let p1: Vec3 = mesh.verts[t.v[1]]
+    let p2: Vec3 = mesh.verts[t.v[2]]
+    let n: Vec3 = Vec3.normalized(p1.sub(p0).cross(p2.sub(p0)))
+    if n.len_sq() < 0.5 {
+        return .None
+    }
+    return .Some(AnalyticSurface.Plane { origin: p0, normal: n, ref_dir: ortho_ref_dir(n, .Some(p1.sub(p0))) })
+}
+
+// -- public wrappers (Rust step_brep.rs:1116-1135) ----------------------------
+
+pub fn sb_append_single_analytic_step_solid(mesh: PolyMesh, solid_name: str, w: StepWriterCtx) -> (Option<StepSolidInfo>, StepWriterCtx) {
+    return sb_append_analytic_step_solid_inner(mesh, solid_name, w, true)
+}
+
+pub fn sb_append_analytic_step_solid(mesh: PolyMesh, solid_name: str, w: StepWriterCtx) -> (Option<StepSolidInfo>, StepWriterCtx) {
+    return sb_append_analytic_step_solid_inner(mesh, solid_name, w, false)
+}
+
+// -- the lifting engine (Rust `append_analytic_step_solid_inner`, :1137-2355) --
+
+priv fn sb_append_analytic_step_solid_inner(mesh: PolyMesh, solid_name: str, w: StepWriterCtx, require_single_positive: bool) -> (Option<StepSolidInfo>, StepWriterCtx) {
+    if mesh.verts.len() == 0 || mesh.verts.len() > 4294967295 || mesh.faces.len() == 0 || mesh.surfaces.len() == 0 {
+        return (.None, w.clone())
+    }
+    let any_surf: bool = false
+    let fi_g: u64 = 0
+    while fi_g < mesh.faces.len() {
+        if mesh.faces[fi_g].surface != .None {
+            any_surf = true
+            break
+        }
+        fi_g += 1
+    }
+    if !any_surf {
+        return (.None, w.clone())
+    }
+    let bb: Aabb = mesh.aabb()
+    if !bb.is_valid() {
+        return (.None, w.clone())
+    }
+    let char_len: f64 = bb.size().len().max(1.0)
+    let merge_tol: f64 = 1e-6 * char_len
+    let s: StepScratch = StepScratch.new()
+
+    // 1. Canonicalize equivalent oriented surfaces.
+    let n_surf2: u64 = mesh.surfaces.len()
+    let ci: u64 = 0
+    while ci < n_surf2 * 2 {
+        s.canon_map.push(.None)
+        ci += 1
+    }
+    let canon_planes: Vec<u64> = Vec.new()
+    let canon_quadrics: Vec<u64> = Vec.new()
+
+    // 2. Canonicalize surfaces inline, triangulate, validate every triangle.
+    let vol_origin: Vec3 = V3_ZERO
+    let fi_v: u64 = 0
+    while fi_v < mesh.faces.len() {
+        let fv0: Vec<u64> = mesh.faces[fi_v].verts
+        if fv0.len() > 0 {
+            vol_origin = mesh.verts[fv0[0]]
+            break
+        }
+        fi_v += 1
+    }
+    let vi_b: u64 = 0
+    while vi_b < mesh.verts.len() {
+        s.band_mask.push((0, 0))
+        vi_b += 1
+    }
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let face: Face = mesh.faces[fi]
+        let canon_sr: Option<SurfaceRef> = .None
+        if face.surface is .Some(sr) {
+            canon_sr = sb_canonicalize(mut s, mut canon_planes, mut canon_quadrics, sr, mesh, merge_tol, char_len)
+        }
+        let split_id: u64 = 0
+        if Face.has_tag(face, "imprint") || Face.has_tag(face, "imprint_split") {
+            if face.surface is .Some(sr2) {
+                split_id = (sr2.id + 1).to_u64()
+            }
+        }
+        let fv: Vec<u64> = face.verts
+        let len: u64 = fv.len()
+        let mat_id: u64 = face.mat_id.to_u64()
+        if len == 3 {
+            let a: u64 = fv[0]
+            let b: u64 = fv[1]
+            let c: u64 = fv[2]
+            let pa: Vec3 = mesh.verts[a]
+            let pb: Vec3 = mesh.verts[b]
+            let pc: Vec3 = mesh.verts[c]
+            let cross: Vec3 = pb.sub(pa).cross(pc.sub(pa))
+            sb_push_tri_with_cross(mut s, a, b, c, pa, pb, pc, cross, canon_sr, mat_id, split_id, require_single_positive, vol_origin)
+        } else if len == 4 {
+            let i0: u64 = fv[0]
+            let i1: u64 = fv[1]
+            let i2: u64 = fv[2]
+            let i3: u64 = fv[3]
+            let v0: Vec3 = mesh.verts[i0]
+            let v1: Vec3 = mesh.verts[i1]
+            let v2: Vec3 = mesh.verts[i2]
+            let v3: Vec3 = mesh.verts[i3]
+            let e1: Vec3 = v1.sub(v0)
+            let e2: Vec3 = v2.sub(v0)
+            let e3: Vec3 = v3.sub(v0)
+            let c012: Vec3 = e1.cross(e2)
+            let c023: Vec3 = e2.cross(e3)
+            let n_approx: Vec3 = c012.add(c023)
+            let n_sq: f64 = n_approx.len_sq()
+            let c130: Vec3 = e1.cross(e3)
+            let d0: f64 = c012.dot(n_approx)
+            let d1: f64 = n_sq - d0
+            let d3: f64 = c130.dot(n_approx)
+            let d2: f64 = n_sq - d3
+            let eps: f64 = 1e-12 * n_sq
+            let split02_ok: bool = false
+            let split13_ok: bool = false
+            if n_sq > 1e-24 && d0.abs() > eps && d1.abs() > eps && d2.abs() > eps && d3.abs() > eps {
+                split02_ok = d0 >= 0.0 && d1 >= 0.0
+                split13_ok = d2 >= 0.0 && d3 >= 0.0
+            } else {
+                let normal: Vec3 = mesh.face_normal(fi)
+                let c123: Vec3 = v2.sub(v1).cross(v3.sub(v1))
+                split02_ok = c012.dot(normal) >= 0.0 && c023.dot(normal) >= 0.0
+                split13_ok = c123.dot(normal) >= 0.0 && c130.dot(normal) >= 0.0
+            }
+            let use_02: bool = false
+            if split02_ok && !split13_ok {
+                use_02 = true
+            } else if split02_ok || split13_ok {
+                use_02 = false
+            } else {
+                use_02 = e2.len_sq() <= e1.sub(e3).len_sq()
+            }
+            if use_02 {
+                sb_push_tri_with_cross(mut s, i0, i1, i2, v0, v1, v2, c012, canon_sr, mat_id, split_id, require_single_positive, vol_origin)
+                sb_push_tri_with_cross(mut s, i0, i2, i3, v0, v2, v3, c023, canon_sr, mat_id, split_id, require_single_positive, vol_origin)
+            } else {
+                let c123: Vec3 = n_approx.sub(c130)
+                sb_push_tri_with_cross(mut s, i1, i2, i3, v1, v2, v3, c123, canon_sr, mat_id, split_id, require_single_positive, vol_origin)
+                sb_push_tri_with_cross(mut s, i1, i3, i0, v1, v3, v0, c130, canon_sr, mat_id, split_id, require_single_positive, vol_origin)
+            }
+        } else if len > 4 {
+            let tl: Vec<[u64; 3]> = mesh.triangulate_face(fi)
+            let ti3: u64 = 0
+            while ti3 < tl.len() {
+                let t3: [u64; 3] = tl[ti3]
+                let pa: Vec3 = mesh.verts[t3[0]]
+                let pb: Vec3 = mesh.verts[t3[1]]
+                let pc: Vec3 = mesh.verts[t3[2]]
+                let cross: Vec3 = pb.sub(pa).cross(pc.sub(pa))
+                sb_push_tri_with_cross(mut s, t3[0], t3[1], t3[2], pa, pb, pc, cross, canon_sr, mat_id, split_id, require_single_positive, vol_origin)
+                ti3 += 1
+            }
+        } else {
+            s.skipped_face = true
+        }
+        fi += 1
+    }
+    if !s.any_valid_analytic || s.tris.len() < 4 || (require_single_positive && (s.skipped_any || s.skipped_face || s.signed_vol6 <= 0.0)) {
+        return (.None, w.clone())
+    }
+
+    // 3. Manifold half-edge table.
+    let nv: u64 = mesh.verts.len()
+    let tris_v: Vec<WorkTri> = s.tris
+    if !build_half_edges_into(mut s, nv, tris_v) {
+        return (.None, w.clone())
+    }
+
+    // 4. Cluster connected triangles sharing the same validated SurfaceRef.
+    let n_tris: u64 = s.tris.len()
+    let ti_r: u64 = 0
+    while ti_r < n_tris {
+        s.tri_region.push(std.u64.MAX)
+        ti_r += 1
+    }
+    let reg_parent: Vec<u64> = Vec.new()
+    let reg_components: u64 = 0
+    let start: u64 = 0
+    while start < n_tris {
+        if s.tri_region[start] != std.u64.MAX {
+            start += 1
+            continue
+        }
+        let reg_id: u64 = s.regions.len()
+        if require_single_positive {
+            reg_parent.push(reg_id)
+            reg_components += 1
+        }
+        let surf: Option<SurfaceRef> = s.tris[start].surf
+        let split_id: u64 = s.tris[start].split_id
+        let tri_start: u64 = s.region_tris.len()
+        if surf == .None {
+            s.tri_region[start] = reg_id
+            if require_single_positive {
+                let k: u64 = 0
+                while k < 3 {
+                    let nbr: u64 = sb_twin_of(s.twin_he, start, k)
+                    let nbr_reg: u64 = s.tri_region[nbr]
+                    if nbr_reg != std.u64.MAX && nbr_reg != reg_id {
+                        let ra: u64 = dsu_find(mut reg_parent, reg_id)
+                        let rb: u64 = dsu_find(mut reg_parent, nbr_reg)
+                        if ra != rb {
+                            reg_parent[rb] = ra
+                            reg_components -= 1
+                        }
+                    }
+                    k += 1
+                }
+            }
+            s.region_tris.push(start)
+            s.regions.push(BRepRegion { surf: .None, tri_start: tri_start, tri_len: 1 })
+            start += 1
+            continue
+        }
+        s.tri_region[start] = reg_id
+        let q_cur: u64 = s.region_tris.len()
+        s.region_tris.push(start)
+        while q_cur < s.region_tris.len() {
+            let ti: u64 = s.region_tris[q_cur]
+            q_cur += 1
+            let k: u64 = 0
+            while k < 3 {
+                let nbr: u64 = sb_twin_of(s.twin_he, ti, k)
+                let nbr_reg: u64 = s.tri_region[nbr]
+                if nbr_reg == std.u64.MAX {
+                    if s.tris[nbr].surf == surf && s.tris[nbr].split_id == split_id {
+                        s.tri_region[nbr] = reg_id
+                        s.region_tris.push(nbr)
+                    }
+                } else if require_single_positive && nbr_reg != reg_id {
+                    let ra: u64 = dsu_find(mut reg_parent, reg_id)
+                    let rb: u64 = dsu_find(mut reg_parent, nbr_reg)
+                    if ra != rb {
+                        reg_parent[rb] = ra
+                        reg_components -= 1
+                    }
+                }
+                k += 1
+            }
+        }
+        let tri_len: u64 = s.region_tris.len() - tri_start
+        s.regions.push(BRepRegion { surf: surf, tri_start: tri_start, tri_len: tri_len })
+        start += 1
+    }
+    if require_single_positive && reg_components != 1 {
+        return (.None, w.clone())
+    }
+
+    // Special case: closed periodic solid (complete sphere / torus) — emit directly.
+    if s.regions.len() == 1 {
+        let r0surf: Option<SurfaceRef> = s.regions[0].surf
+        if r0surf is .Some(sr) {
+            let default_mat: u64 = mesh.faces[0].mat_id.to_u64()
+            let cs: AnalyticSurface = s.canon_surfs[sr.id]
+            match cs {
+                AnalyticSurface.Sphere { center, axis, ref_dir, radius } => {
+                    let (info, w1): (StepSolidInfo, StepWriterCtx) = sb_emit_full_sphere_solid(w.clone(), solid_name.clone(), center, axis, ref_dir, radius, sr.same_sense, default_mat)
+                    return (.Some(info), w1)
+                }
+                AnalyticSurface.Torus { center, axis, ref_dir, major_radius, minor_radius } => {
+                    let (info, w1): (StepSolidInfo, StepWriterCtx) = sb_emit_full_torus_solid(w.clone(), solid_name.clone(), center, axis, ref_dir, major_radius, minor_radius, sr.same_sense, default_mat)
+                    return (.Some(info), w1)
+                }
+                _ => {}
+            }
+        }
+        return (.None, w.clone())
+    }
+
+    // Staging buffer (D2: local str instead of TLS; abort leaves `w` untouched).
+    let stage_id: u64 = w.next_id
+    let stage_out: str = ""
+    let sw: StepWriterCtx = StepWriterCtx { out: stage_out, next_id: stage_id }
+
+    // 5. Boundary half-edges + counting-bucket sort.
+    if s.vert_regions.len() < nv {
+        let vi2: u64 = 0
+        while vi2 < nv {
+            s.vert_regions.push(Vec.new())
+            vi2 += 1
+        }
+    }
+    let vi3: u64 = 0
+    while vi3 < nv {
+        s.vert_undir_deg.push(0)
+        s.vert_nbrs.push([std.u64.MAX, std.u64.MAX])
+        s.bhe_counts.push(0)
+        vi3 += 1
+    }
+    let ti_l: u64 = 0
+    while ti_l < n_tris {
+        let rl: u64 = s.tri_region[ti_l]
+        let base: u64 = ti_l * 3
+        let rr0: u64 = s.tri_region[sb_twin_of(s.twin_he, ti_l, 0)]
+        let rr1: u64 = s.tri_region[sb_twin_of(s.twin_he, ti_l, 1)]
+        let rr2: u64 = s.tri_region[sb_twin_of(s.twin_he, ti_l, 2)]
+        if rl == rr0 && rl == rr1 && rl == rr2 {
+            ti_l += 1
+            continue
+        }
+        let t: WorkTri = s.tris[ti_l]
+        let v0: u64 = t.v[0]
+        let v1: u64 = t.v[1]
+        let v2: u64 = t.v[2]
+        let kA: u64 = 0
+        let kB: u64 = 1
+        let kC: u64 = 2
+        let qs: Vec<(u64, u64, u64)> = [(kA, v0, v1), (kB, v1, v2), (kC, v2, v0)]
+        let rrs: Vec<u64> = [rr0, rr1, rr2]
+        let qi: u64 = 0
+        while qi < 3 {
+            let q: (u64, u64, u64) = qs[qi]
+            let k: u64 = q.0
+            let u: u64 = q.1
+            let v: u64 = q.2
+            let rr: u64 = rrs[qi]
+            if rl != rr {
+                s.boundary_hes.push(BoundaryHe { u: u, v: v, rl: rl, rr: rr, h: base + k })
+                s.bhe_counts[u] = s.bhe_counts[u] + 1
+                let vr: Vec<u64> = s.vert_regions[u]
+                s.vert_regions[u] = sb_insert_sorted_pair_u64(vr, rl, rr)
+                if u < v {
+                    s.vert_undir_deg[u] = s.vert_undir_deg[u] + 1
+                    s.vert_undir_deg[v] = s.vert_undir_deg[v] + 1
+                }
+                let nbrs: [u64; 2] = s.vert_nbrs[u]
+                let nb: [u64; 2] = nbrs
+                if nb[0] == std.u64.MAX {
+                    nb[0] = v
+                } else if nb[0] != v && nb[1] == std.u64.MAX {
+                    nb[1] = v
+                }
+                s.vert_nbrs[u] = nb
+            }
+            qi += 1
+        }
+        ti_l += 1
+    }
+    if s.boundary_hes.len() == 0 {
+        return (.None, w.clone())
+    }
+    let bhe_acc: u64 = 0
+    let slot_i: u64 = 0
+    while slot_i < nv {
+        let cnt: u64 = s.bhe_counts[slot_i]
+        s.bhe_counts[slot_i] = bhe_acc
+        bhe_acc = bhe_acc + cnt
+        slot_i += 1
+    }
+    let n_bhe: u64 = s.boundary_hes.len()
+    let ei: u64 = 0
+    while ei < n_bhe {
+        let e: BoundaryHe = s.boundary_hes[ei]
+        let pos: u64 = s.bhe_counts[e.u]
+        s.bhe_counts[e.u] = pos + 1
+        s.bhe_sorted.push(e)
+        ei += 1
+    }
+    // Per-bucket insertion sort on `v` (Rust uses sort_unstable beyond 16; manifold
+    // boundary buckets are len 1..2, so the stable result is identical).
+    let b_start: u64 = 0
+    let bi: u64 = 0
+    while bi < nv {
+        let b_end: u64 = s.bhe_counts[bi]
+        if b_end > b_start + 1 {
+            let bucket: Vec<BoundaryHe> = Vec.new()
+            let j: u64 = b_start
+            while j < b_end {
+                bucket.push(s.bhe_sorted[j])
+                j += 1
+            }
+            let idx: u64 = 1
+            while idx < bucket.len() {
+                let cur: BoundaryHe = bucket[idx]
+                let jj: u64 = idx
+                while jj > 0 && bucket[jj - 1].v > cur.v {
+                    bucket[jj] = bucket[jj - 1]
+                    jj -= 1
+                }
+                bucket[jj] = cur
+                idx += 1
+            }
+            let j2: u64 = b_start
+            while j2 < b_end {
+                s.bhe_sorted[j2] = bucket[j2 - b_start]
+                j2 += 1
+            }
+        }
+        b_start = b_end
+        bi += 1
+    }
+    let n_bhe2: u64 = s.bhe_sorted.len()
+
+    // 6. B-Rep topological corner vertices.
+    // Rust :1768-1769: clear + resize(nv, false) before corner discovery.
+    s.is_brep_vert = Vec.new()
+    let rbv: u64 = 0
+    while rbv < nv {
+        s.is_brep_vert.push(false)
+        rbv += 1
+    }
+    let brep_verts_unsorted: bool = false
+    let vi4: u64 = 0
+    while vi4 < nv {
+        let deg: u64 = s.vert_undir_deg[vi4]
+        if deg == 0 {
+            vi4 += 1
+            continue
+        }
+        let nvr: u64 = s.vert_regions[vi4].len()
+        if nvr >= 3 || deg != 2 {
+            s.is_brep_vert[vi4] = true
+            s.brep_verts.push(vi4)
+            vi4 += 1
+            continue
+        }
+        let nbr: [u64; 2] = s.vert_nbrs[vi4]
+        if nbr[0] != std.u64.MAX && nbr[1] != std.u64.MAX {
+            let p_vi: Vec3 = mesh.verts[vi4]
+            let v0: Vec3 = p_vi.sub(mesh.verts[nbr[0]])
+            let v1: Vec3 = mesh.verts[nbr[1]].sub(p_vi)
+            let l0_sq: f64 = v0.len_sq()
+            let l1_sq: f64 = v1.len_sq()
+            let sharp: bool = false
+            if l0_sq > 1e-30 && l1_sq > 1e-30 {
+                let dot: f64 = v0.dot(v1)
+                if dot <= 0.0 {
+                    sharp = true
+                } else {
+                    let dot_sq: f64 = dot * dot
+                    let prod: f64 = l0_sq * l1_sq
+                    if dot_sq < 0.4899 * prod {
+                        sharp = true
+                    } else if dot_sq <= 0.4901 * prod {
+                        let d0: Vec3 = Vec3.scale(v0, 1.0 / l0_sq.sqrt())
+                        let d1: Vec3 = Vec3.scale(v1, 1.0 / l1_sq.sqrt())
+                        sharp = d0.dot(d1) < 0.70
+                    }
+                }
+            } else {
+                let d0: Vec3 = v0.normalized()
+                let d1: Vec3 = v1.normalized()
+                sharp = d0.dot(d1) < 0.70
+            }
+            if sharp {
+                s.is_brep_vert[vi4] = true
+                s.brep_verts.push(vi4)
+            }
+        }
+        vi4 += 1
+    }
+
+    // 7. Trace maximal directed boundary chains.
+    let n_reg: u64 = s.regions.len()
+    let vi5: u64 = 0
+    while vi5 < n_tris * 3 {
+        s.visited_he.push(false)
+        vi5 += 1
+    }
+    if s.reg_dir_chains.len() < n_reg {
+        let ri2: u64 = 0
+        while ri2 < n_reg {
+            s.reg_dir_chains.push(Vec.new())
+            ri2 += 1
+        }
+    }
+
+    // 7a. Open chains from B-Rep corner vertices.
+    let bi2: u64 = 0
+    while bi2 < n_bhe2 {
+        let bhe: BoundaryHe = s.bhe_sorted[bi2]
+        let u0: u64 = bhe.u
+        let h0: u64 = bhe.h
+        if !s.is_brep_vert[u0] || s.visited_he[h0] {
+            bi2 += 1
+            continue
+        }
+        let v0: u64 = bhe.v
+        let rl: u64 = bhe.rl
+        let rr: u64 = bhe.rr
+        let v_start: u64 = s.chain_verts.len()
+        s.chain_verts.push(u0)
+        s.chain_verts.push(v0)
+        s.visited_he[h0] = true
+        let curr: u64 = v0
+        let curr_h: u64 = h0
+        let curr_ti: u64 = h0 / 3
+        let curr_k: u64 = h0 - curr_ti * 3
+        let is_closed: bool = false
+        while !s.is_brep_vert[curr] {
+            let res: Option<(u64, u64, u64, u64)> = sb_trace_fan_next_he_tik(s.tris, s.twin_he, s.tri_region, rl, mut curr_ti, mut curr_k)
+            if res is .Some(tup) {
+                let next: u64 = tup.0
+                let next_ti: u64 = tup.1
+                let next_k: u64 = tup.2
+                let twin_ti: u64 = tup.3
+                let next_h: u64 = next_ti * 3 + next_k
+                if s.tri_region[twin_ti] != rr || s.visited_he[next_h] {
+                    return (.None, w.clone())
+                }
+                s.visited_he[next_h] = true
+                s.chain_verts.push(next)
+                curr = next
+                curr_h = next_h
+                curr_ti = next_ti
+                curr_k = next_k
+                if curr == u0 {
+                    is_closed = true
+                    break
+                }
+            } else {
+                return (.None, w.clone())
+            }
+        }
+        if curr == u0 {
+            is_closed = true
+        }
+        let v_len: u64 = s.chain_verts.len() - v_start
+        let chains: Vec<DirChain> = s.reg_dir_chains[rl].clone()
+        let chains_m: Vec<DirChain> = chains
+        chains_m.push(DirChain { v_start: v_start, v_len: v_len, first_he: h0, last_he: curr_h, is_closed: is_closed, reg_left: rl, reg_right: rr })
+        s.reg_dir_chains[rl] = chains_m
+        bi2 += 1
+    }
+
+    // 7b. Remaining closed loops (cap circles, through-holes), canonicalized to min vertex.
+    let bi3: u64 = 0
+    while bi3 < n_bhe2 {
+        let bhe: BoundaryHe = s.bhe_sorted[bi3]
+        let h0: u64 = bhe.h
+        if s.visited_he[h0] {
+            bi3 += 1
+            continue
+        }
+        let u0: u64 = bhe.u
+        let v0: u64 = bhe.v
+        let rl: u64 = bhe.rl
+        let rr: u64 = bhe.rr
+        let v_start: u64 = s.chain_verts.len()
+        s.chain_verts.push(u0)
+        s.chain_verts.push(v0)
+        s.visited_he[h0] = true
+        let curr: u64 = v0
+        let curr_h: u64 = h0
+        let curr_ti: u64 = h0 / 3
+        let curr_k: u64 = h0 - curr_ti * 3
+        let min_vi: u64 = u0
+        let min_pos: u64 = 0
+        let first_he: u64 = h0
+        let last_he: u64 = 0
+        while curr != u0 {
+            let res: Option<(u64, u64, u64, u64)> = sb_trace_fan_next_he_tik(s.tris, s.twin_he, s.tri_region, rl, mut curr_ti, mut curr_k)
+            if res is .Some(tup) {
+                let next: u64 = tup.0
+                let next_ti: u64 = tup.1
+                let next_k: u64 = tup.2
+                let twin_ti: u64 = tup.3
+                let next_h: u64 = next_ti * 3 + next_k
+                if s.tri_region[twin_ti] != rr || s.visited_he[next_h] {
+                    return (.None, w.clone())
+                }
+                s.visited_he[next_h] = true
+                if curr < min_vi {
+                    min_vi = curr
+                    min_pos = s.chain_verts.len() - v_start - 1
+                    first_he = next_h
+                    last_he = curr_h
+                }
+                if next != u0 {
+                    s.chain_verts.push(next)
+                }
+                curr = next
+                curr_h = next_h
+                curr_ti = next_ti
+                curr_k = next_k
+            } else {
+                return (.None, w.clone())
+            }
+        }
+        if min_pos == 0 {
+            last_he = curr_h
+        }
+        let cv: Vec<u64> = s.chain_verts
+        sb_rotate_left(mut cv, v_start, cv.len() - v_start, min_pos)
+        s.chain_verts = cv
+        s.chain_verts.push(min_vi)
+        if !s.is_brep_vert[min_vi] {
+            s.is_brep_vert[min_vi] = true
+            s.brep_verts.push(min_vi)
+            brep_verts_unsorted = true
+        }
+        let v_len: u64 = s.chain_verts.len() - v_start
+        let chains: Vec<DirChain> = s.reg_dir_chains[rl].clone()
+        let chains_m: Vec<DirChain> = chains
+        chains_m.push(DirChain { v_start: v_start, v_len: v_len, first_he: first_he, last_he: last_he, is_closed: true, reg_left: rl, reg_right: rr })
+        s.reg_dir_chains[rl] = chains_m
+        bi3 += 1
+    }
+
+    // 8. Deduplicate directed chains into canonical undirected B-Rep edges.
+    let n_he: u64 = n_tris * 3
+    if s.he_map.len() < n_he {
+        let hi: u64 = 0
+        while hi < n_he {
+            s.he_map.push(std.u64.MAX)
+            hi += 1
+        }
+    }
+    if s.reg_oriented_chains.len() < n_reg {
+        let ri3: u64 = 0
+        while ri3 < n_reg {
+            s.reg_oriented_chains.push(Vec.new())
+            ri3 += 1
+        }
+    }
+    let rl8: u64 = 0
+    while rl8 < n_reg {
+        let chains8: Vec<DirChain> = s.reg_dir_chains[rl8]
+        let ci8: u64 = 0
+        while ci8 < chains8.len() {
+            let ch: DirChain = chains8[ci8]
+            if ch.v_len < 2 {
+                return (.None, w.clone())
+            }
+            let cv8: Vec<u64> = Vec.new()
+            let j8: u64 = ch.v_start
+            while j8 < ch.v_start + ch.v_len {
+                cv8.push(s.chain_verts[j8])
+                j8 += 1
+            }
+            let first_h: u64 = ch.first_he
+            let rev_first_h: u64 = sb_twin_he_of(s.twin_he, ch.last_he)
+            let existing: u64 = s.he_map[rev_first_h]
+            let e_idx: u64 = 0
+            let same_sense: bool = false
+            if existing != std.u64.MAX {
+                let idx: u64 = existing
+                let er: BRepEdge = s.brep_edges[idx]
+                let canonical: Vec<u64> = Vec.new()
+                let j9: u64 = er.v_start
+                while j9 < er.v_start + er.v_len {
+                    canonical.push(s.chain_verts[j9])
+                    j9 += 1
+                }
+                let rev_match: bool = canonical.len() == cv8.len()
+                if rev_match {
+                    let ri9: u64 = 0
+                    while ri9 < canonical.len() {
+                        if canonical[canonical.len() - 1 - ri9] != cv8[ri9] {
+                            rev_match = false
+                            break
+                        }
+                        ri9 += 1
+                    }
+                }
+                if !rev_match {
+                    return (.None, w.clone())
+                }
+                if s.he_map[first_h] == std.u64.MAX {
+                    s.he_map_touched.push(first_h)
+                }
+                s.he_map[first_h] = idx
+                e_idx = idx
+                same_sense = false
+            } else {
+                let idx: u64 = s.brep_edges.len()
+                s.brep_edges.push(BRepEdge { v_start: ch.v_start, v_len: ch.v_len, is_closed: ch.is_closed, reg_a: ch.reg_left, reg_b: ch.reg_right, step_edge_curve_id: 0, is_line: false })
+                if s.he_map[first_h] == std.u64.MAX {
+                    s.he_map_touched.push(first_h)
+                }
+                s.he_map[first_h] = idx
+                e_idx = idx
+                same_sense = true
+            }
+            let v_start8: u64 = cv8[0]
+            let v_end8: u64 = cv8[cv8.len() - 1]
+            let oc: Vec<(u64, bool, u64, u64)> = s.reg_oriented_chains[rl8].clone()
+            let oc_m: Vec<(u64, bool, u64, u64)> = oc
+            oc_m.push((e_idx, same_sense, v_start8, v_end8))
+            s.reg_oriented_chains[rl8] = oc_m
+            ci8 += 1
+        }
+        rl8 += 1
+    }
+    let hi2: u64 = 0
+    while hi2 < s.he_map_touched.len() {
+        s.he_map[s.he_map_touched[hi2]] = std.u64.MAX
+        hi2 += 1
+    }
+    s.he_map_touched = Vec.new()
+
+    // Verify every B-Rep edge has exact twin usage (1 true + 1 false).
+    let ei2: u64 = 0
+    while ei2 < s.brep_edges.len() {
+        s.edge_use_counts.push((0, 0))
+        ei2 += 1
+    }
+    let ri4: u64 = 0
+    while ri4 < n_reg {
+        let chains4: Vec<(u64, bool, u64, u64)> = s.reg_oriented_chains[ri4]
+        let ci4: u64 = 0
+        while ci4 < chains4.len() {
+            let oc4: (u64, bool, u64, u64) = chains4[ci4]
+            let c4: (u64, u64) = s.edge_use_counts[oc4.0]
+            if oc4.1 {
+                s.edge_use_counts[oc4.0] = (c4.0 + 1, c4.1)
+            } else {
+                s.edge_use_counts[oc4.0] = (c4.0, c4.1 + 1)
+            }
+            ci4 += 1
+        }
+        ri4 += 1
+    }
+    let ei3: u64 = 0
+    let use_bad: bool = false
+    while ei3 < s.edge_use_counts.len() {
+        let c5: (u64, u64) = s.edge_use_counts[ei3]
+        if c5.0 != 1 || c5.1 != 1 {
+            use_bad = true
+            break
+        }
+        ei3 += 1
+    }
+    if use_bad {
+        return (.None, w.clone())
+    }
+
+    // 9. Snap B-Rep corner vertices + emit VERTEX_POINT in vertex-index order.
+    if brep_verts_unsorted {
+        let bv: Vec<u64> = s.brep_verts
+        bv.sort()
+        s.brep_verts = bv
+    }
+    if s.snapped_verts.len() < nv {
+        let vi6: u64 = 0
+        while vi6 < nv {
+            s.snapped_verts.push(V3_ZERO)
+            vi6 += 1
+        }
+    }
+    if s.vert_step_ids.len() < nv {
+        let vi7: u64 = 0
+        while vi7 < nv {
+            s.vert_step_ids.push((0, 0))
+            vi7 += 1
+        }
+    }
+    let max_snap: f64 = 0.03 * char_len
+    let bvi: u64 = 0
+    while bvi < s.brep_verts.len() {
+        let vi: u64 = s.brep_verts[bvi]
+        let seed: Vec3 = mesh.verts[vi]
+        let touches_untagged: bool = false
+        let vrs: Vec<u64> = s.vert_regions[vi]
+        let ri5: u64 = 0
+        while ri5 < vrs.len() {
+            let reg: BRepRegion = s.regions[vrs[ri5]]
+            if reg.surf == .None {
+                touches_untagged = true
+                break
+            }
+            ri5 += 1
+        }
+        let p_final: Vec3 = seed
+        if !touches_untagged {
+            let inc_surfs: Vec<AnalyticSurface> = Vec.new()
+            let seen_ids: Vec<u64> = Vec.new()
+            let ri6: u64 = 0
+            while ri6 < vrs.len() {
+                let rsurf: Option<SurfaceRef> = s.regions[vrs[ri6]].surf
+                if rsurf is .Some(sr) {
+                    let sid: u64 = sr.id.to_u64()
+                    let seen: bool = false
+                    let sj: u64 = 0
+                    while sj < seen_ids.len() {
+                        if seen_ids[sj] == sid {
+                            seen = true
+                            break
+                        }
+                        sj += 1
+                    }
+                    if !seen {
+                        seen_ids.push(sid)
+                        inc_surfs.push(s.canon_surfs[sid])
+                    }
+                }
+                ri6 += 1
+            }
+            if inc_surfs.len() >= 3 {
+                let kk: u64 = 8
+                if inc_surfs.len() < 8 {
+                    kk = inc_surfs.len()
+                }
+                let best_a: u64 = 0
+                let best_b: u64 = 0
+                let best_c: u64 = 0
+                let best_det: f64 = 0.0
+                let have_best: bool = false
+                let a: u64 = 0
+                while a < kk {
+                    let ga: Vec3 = inc_surfs[a].unit_normal(seed)
+                    let b: u64 = a + 1
+                    while b < kk {
+                        let gb: Vec3 = inc_surfs[b].unit_normal(seed)
+                        let ab: Vec3 = ga.cross(gb)
+                        let off: u64 = 0
+                        while b + 1 + off < kk {
+                            let cc: u64 = b + 1 + off
+                            let det: f64 = ab.dot(inc_surfs[cc].unit_normal(seed)).abs()
+                            if !have_best || det > best_det {
+                                best_a = a
+                                best_b = b
+                                best_c = cc
+                                best_det = det
+                                have_best = true
+                            }
+                            off += 1
+                        }
+                        b += 1
+                    }
+                    a += 1
+                }
+                if have_best && best_det > 1e-4 {
+                    let snap_res: Option<Vec3> = snap_3_surfaces(inc_surfs[best_a], inc_surfs[best_b], inc_surfs[best_c], seed, max_snap)
+                    if snap_res is .Some(p) {
+                        let all_ok: bool = true
+                        let si: u64 = 0
+                        while si < inc_surfs.len() {
+                            if inc_surfs[si].signed_distance(p).abs() > 1e-6 * char_len {
+                                all_ok = false
+                                break
+                            }
+                            si += 1
+                        }
+                        if all_ok {
+                            p_final = p
+                        }
+                    }
+                } else {
+                    p_final = project_2_surfaces(inc_surfs[0], inc_surfs[1], seed, max_snap)
+                }
+            } else if inc_surfs.len() == 2 {
+                p_final = project_2_surfaces(inc_surfs[0], inc_surfs[1], seed, max_snap)
+            } else if inc_surfs.len() == 1 {
+                let proj: Vec3 = inc_surfs[0].project_point(seed)
+                if Vec3.len(proj.sub(seed)) <= max_snap {
+                    p_final = proj
+                }
+            }
+        }
+        s.snapped_verts[vi] = p_final
+        let vp_res: (u64, u64, StepWriterCtx) = sb_vertex_point(sw, p_final)
+        s.vert_step_ids[vi] = (vp_res.0, vp_res.1)
+        sw = vp_res.2
+        bvi += 1
+    }
+
+    // 10. EDGE_CURVE for every canonical B-Rep edge.
+    let curve_tol: f64 = 2e-4 * char_len
+    let ei4: u64 = 0
+    while ei4 < s.brep_edges.len() {
+        let edge: BRepEdge = s.brep_edges[ei4]
+        let edge_verts: Vec<u64> = Vec.new()
+        let j10: u64 = edge.v_start
+        while j10 < edge.v_start + edge.v_len {
+            edge_verts.push(s.chain_verts[j10])
+            j10 += 1
+        }
+        let v_start10: u64 = edge_verts[0]
+        let v_end10: u64 = edge_verts[edge_verts.len() - 1]
+        let vsi: (u64, u64) = s.vert_step_ids[v_start10]
+        let vei: (u64, u64) = s.vert_step_ids[v_end10]
+        let cp_start: u64 = vsi.0
+        let vp_start: u64 = vsi.1
+        let vp_end: u64 = vei.1
+        let p_start: Vec3 = s.snapped_verts[v_start10]
+        let p_end: Vec3 = s.snapped_verts[v_end10]
+        if !edge.is_closed && Vec3.len(p_start.sub(p_end)) <= 1e-7 * char_len {
+            return (.None, w.clone())
+        }
+        let ra10: BRepRegion = s.regions[edge.reg_a]
+        let rb10: BRepRegion = s.regions[edge.reg_b]
+        let surf_a: Option<AnalyticSurface> = .None
+        if ra10.surf is .Some(sr) {
+            surf_a = .Some(s.canon_surfs[sr.id])
+        }
+        let surf_b: Option<AnalyticSurface> = .None
+        if rb10.surf is .Some(sr) {
+            surf_b = .Some(s.canon_surfs[sr.id])
+        }
+        let eff_a: Option<AnalyticSurface> = surf_a
+        if eff_a is .None && surf_b is .Some(_) {
+            eff_a = sb_region_plane(s.regions, edge.reg_a, s.tris, s.region_tris, mesh)
+        }
+        let eff_b: Option<AnalyticSurface> = surf_b
+        if eff_b is .None && surf_a is .Some(_) {
+            eff_b = sb_region_plane(s.regions, edge.reg_b, s.tris, s.region_tris, mesh)
+        }
+        let a_missing: bool = false
+        if surf_a is .None {
+            a_missing = true
+        }
+        let b_missing: bool = false
+        if surf_b is .None {
+            b_missing = true
+        }
+        let has_untagged_side: bool = a_missing || b_missing
+        let lift_res: (Option<(u64, bool)>, StepWriterCtx) = sb_lift_edge_curve(sw, mesh, edge_verts, edge.is_closed, cp_start, p_start, p_end, eff_a, eff_b, has_untagged_side, char_len, curve_tol)
+        sw = lift_res.1
+        if lift_res.0 is .Some(pair) {
+            edge.is_line = pair.1
+            let ec_res: (u64, StepWriterCtx) = sb_edge_curve(sw, vp_start, vp_end, pair.0)
+            sw = ec_res.1
+            edge.step_edge_curve_id = ec_res.0
+        } else {
+            return (.None, w.clone())
+        }
+        s.brep_edges[ei4] = edge
+        ei4 += 1
+    }
+
+    // 11. Surfaces + ADVANCED_FACE per region.
+    // Rust :2190-2191: clear + resize(canon_surfs.len(), None) before face emit.
+    s.canon_surf_step_id = Vec.new()
+    let cssi: u64 = 0
+    while cssi < s.canon_surfs.len() {
+        s.canon_surf_step_id.push(.None)
+        cssi += 1
+    }
+    let face_mats: Vec<(u64, u64)> = Vec.new()
+    let ri11: u64 = 0
+    while ri11 < n_reg {
+        let rgn: BRepRegion = s.regions[ri11]
+        let reg_tris: Vec<u64> = Vec.new()
+        let j11: u64 = rgn.tri_start
+        while j11 < rgn.tri_start + rgn.tri_len {
+            reg_tris.push(s.region_tris[j11])
+            j11 += 1
+        }
+        if !sb_assemble_region_loops(mut s, ri11, mesh.verts) {
+            return (.None, w.clone())
+        }
+        if s.loops_buf.len() == 0 {
+            return (.None, w.clone())
+        }
+        let min_face_area: f64 = 1e-10 * char_len * char_len
+        let surf_step_id: u64 = 0
+        let same_sense: bool = false
+        let outer_idx: Option<u64> = .None
+        if rgn.surf is .Some(sr) {
+            let base_surf: AnalyticSurface = s.canon_surfs[sr.id]
+            if sb_is_plane(base_surf) {
+                let pf: Option<(Vec3, Vec3, Vec3)> = sb_plane_fields(base_surf)
+                if pf is .Some(tri) {
+                    if !sb_validate_snapped_plane_loops(tri.0, tri.1, tri.2, sr.same_sense, s.loops_buf, s.brep_edges, s.chain_verts, s.snapped_verts, s.is_brep_vert, mesh.verts, min_face_area) {
+                        return (.None, w.clone())
+                    }
+                }
+            }
+            let rotated: Option<AnalyticSurface> = sb_seam_free_surface_for_region(base_surf, reg_tris, s.tris, mesh)
+            if rotated is .Some(rot) {
+                let sur_res: (u64, StepWriterCtx) = sb_surface(sw, rot)
+                sw = sur_res.1
+                surf_step_id = sur_res.0
+            } else {
+                let cached: Option<u64> = s.canon_surf_step_id[sr.id]
+                if cached is .Some(cid) {
+                    surf_step_id = cid
+                } else {
+                    let sur_res: (u64, StepWriterCtx) = sb_surface(sw, base_surf)
+                    sw = sur_res.1
+                    surf_step_id = sur_res.0
+                    s.canon_surf_step_id[sr.id] = .Some(surf_step_id)
+                }
+            }
+            outer_idx = sb_pick_outer_loop_index(base_surf, sr.same_sense, s.loops_buf, s.loop_pts)
+            same_sense = sr.same_sense
+        } else {
+            let t: WorkTri = s.tris[reg_tris[0]]
+            let v0: u64 = t.v[0]
+            let v1: u64 = t.v[1]
+            let v2: u64 = t.v[2]
+            let p0: Vec3 = if s.is_brep_vert[v0] { s.snapped_verts[v0] } else { mesh.verts[v0] }
+            let p1: Vec3 = if s.is_brep_vert[v1] { s.snapped_verts[v1] } else { mesh.verts[v1] }
+            let p2: Vec3 = if s.is_brep_vert[v2] { s.snapped_verts[v2] } else { mesh.verts[v2] }
+            let cross: Vec3 = p1.sub(p0).cross(p2.sub(p0))
+            let area2: f64 = cross.len()
+            if !area2.is_finite() || 0.5 * area2 <= min_face_area {
+                return (.None, w.clone())
+            }
+            let n: Vec3 = cross.normalized()
+            let orig_n: Vec3 = mesh.verts[v1].sub(mesh.verts[v0]).cross(mesh.verts[v2].sub(mesh.verts[v0]))
+            if orig_n.dot(cross) <= 0.0 {
+                return (.None, w.clone())
+            }
+            let pl: AnalyticSurface = AnalyticSurface.Plane { origin: p0, normal: n, ref_dir: ortho_ref_dir(n, .Some(p1.sub(p0))) }
+            let sur_res: (u64, StepWriterCtx) = sb_surface(sw, pl)
+            sw = sur_res.1
+            surf_step_id = sur_res.0
+            same_sense = true
+            outer_idx = .Some(0)
+        }
+        s.bound_ids = Vec.new()
+        let li: u64 = 0
+        while li < s.loops_buf.len() {
+            s.oe_ids = Vec.new()
+            let lp: BRepLoop = s.loops_buf[li]
+            let ej: u64 = 0
+            while ej < lp.edges.len() {
+                let epr: (u64, bool) = lp.edges[ej]
+                let bre: BRepEdge = s.brep_edges[epr.0]
+                let oe_res: (u64, StepWriterCtx) = sb_oriented_edge(sw, bre.step_edge_curve_id, epr.1)
+                sw = oe_res.1
+                s.oe_ids.push(oe_res.0)
+                ej += 1
+            }
+            let el_res: (u64, StepWriterCtx) = sb_edge_loop(sw, s.oe_ids)
+            sw = el_res.1
+            let is_outer: bool = false
+            if outer_idx is .Some(oi2) {
+                is_outer = oi2 == li
+            }
+            let fb_res: (u64, StepWriterCtx) = sb_face_bound(sw, el_res.0, is_outer)
+            sw = fb_res.1
+            s.bound_ids.push(fb_res.0)
+            li += 1
+        }
+        if rgn.surf is .Some(sr) {
+            let apex: Option<Vec3> = sb_find_interior_singular_apex(s.canon_surfs[sr.id], reg_tris, s.tris, mesh, s.is_brep_vert, char_len)
+            if apex is .Some(ap) {
+                let vtp: (u64, u64, StepWriterCtx) = sb_vertex_point(sw, ap)
+                sw = vtp.2
+                let vl_res: (u64, StepWriterCtx) = sb_vertex_loop(sw, vtp.1)
+                sw = vl_res.1
+                let fb2: (u64, StepWriterCtx) = sb_face_bound(sw, vl_res.0, false)
+                sw = fb2.1
+                s.bound_ids.push(fb2.0)
+            }
+        }
+        let af_res: (u64, StepWriterCtx) = sb_advanced_face(sw, s.bound_ids, surf_step_id, same_sense)
+        sw = af_res.1
+        s.face_ids.push(af_res.0)
+        face_mats.push((af_res.0, sb_dominant_region_mat(reg_tris, s.tris)))
+        ri11 += 1
+    }
+    if s.face_ids.len() == 0 {
+        return (.None, w.clone())
+    }
+
+    // 12. CLOSED_SHELL + MANIFOLD_SOLID_BREP into the staging buffer, then commit.
+    let sh_id: u64 = sw.next_id
+    sw.next_id = sh_id + 1
+    let msb_id: u64 = sw.next_id
+    sw.next_id = msb_id + 1
+    let out_stage: str = sw.out
+    out_stage.push("#")
+    std.text.push_u64(mut out_stage, sh_id)
+    out_stage.push("=CLOSED_SHELL('',(")
+    let fi12: u64 = 0
+    while fi12 < s.face_ids.len() {
+        if fi12 > 0 {
+            out_stage.push(",")
+        }
+        out_stage.push("#")
+        std.text.push_u64(mut out_stage, s.face_ids[fi12])
+        fi12 += 1
+    }
+    out_stage.push("));\n#")
+    std.text.push_u64(mut out_stage, msb_id)
+    out_stage.push("=MANIFOLD_SOLID_BREP('")
+    out_stage = sb_push_escaped_str(out_stage, solid_name)
+    out_stage.push("',#")
+    std.text.push_u64(mut out_stage, sh_id)
+    out_stage.push(");\n")
+    let out_final: str = w.out.clone()
+    out_final.push(out_stage)
+    return (.Some(StepSolidInfo { msb_id: msb_id, face_mats: face_mats }), StepWriterCtx { out: out_final, next_id: stage_id })
+}
+
+// -- engine helpers (Rust step_brep.rs:2357-2833) ----------------------------
+
+/// Rust `dominant_region_mat` (BTreeMap max_by count-then-smallest-id).
+priv fn sb_dominant_region_mat(region_tris: Vec<u64>, tris: Vec<WorkTri>) -> u64 {
+    let first: u64 = 0
+    if region_tris.len() > 0 {
+        first = tris[region_tris[0]].mat_id
+    }
+    let all_same: bool = true
+    let i0: u64 = 0
+    while i0 < region_tris.len() {
+        if tris[region_tris[i0]].mat_id != first {
+            all_same = false
+            break
+        }
+        i0 += 1
+    }
+    if all_same {
+        return first
+    }
+    let keys: Vec<u64> = Vec.new()
+    let counts: Vec<u64> = Vec.new()
+    let i1: u64 = 0
+    while i1 < region_tris.len() {
+        let m: u64 = tris[region_tris[i1]].mat_id
+        let found: u64 = std.u64.MAX
+        let ki: u64 = 0
+        while ki < keys.len() {
+            if keys[ki] == m {
+                found = ki
+                break
+            }
+            ki += 1
+        }
+        if found == std.u64.MAX {
+            keys.push(m)
+            counts.push(1)
+        } else {
+            counts[found] = counts[found] + 1
+        }
+        i1 += 1
+    }
+    let best: u64 = first
+    let best_c: u64 = 0
+    let ki2: u64 = 0
+    while ki2 < keys.len() {
+        if counts[ki2] > best_c || (counts[ki2] == best_c && keys[ki2] < best) {
+            best = keys[ki2]
+            best_c = counts[ki2]
+        }
+        ki2 += 1
+    }
+    return best
+}
+
+/// Rust `trace_fan_next_he_tik` (step_brep.rs:2378-2403).
+priv fn sb_trace_fan_next_he_tik(tris: Vec<WorkTri>, twin_he: Vec<u64>, tri_region: Vec<u64>, rl: u64, mut ti: u64, mut k: u64) -> Option<(u64, u64, u64, u64)> {
+    if tri_region[ti] != rl {
+        return .None
+    }
+    let iter: u64 = 0
+    while iter < 256 {
+        let next_k: u64 = if k == 2 { 0 } else { k + 1 }
+        let h_vx: u64 = ti * 3 + next_k
+        let twin_packed: u64 = twin_he[h_vx]
+        let twin_ti: u64 = twin_packed >> 2
+        if tri_region[twin_ti] != rl {
+            let prev_k: u64 = if k == 0 { 2 } else { k - 1 }
+            return .Some((tris[ti].v[prev_k], ti, next_k, twin_ti))
+        }
+        ti = twin_ti
+        k = twin_packed & 3
+        iter += 1
+    }
+    return .None
+}
+
+/// Rust `trace_fan_next_he` (step_brep.rs:2407-2420).
+priv fn sb_trace_fan_next_he(tris: Vec<WorkTri>, twin_he: Vec<u64>, tri_region: Vec<u64>, rl: u64, h: u64) -> Option<(u64, u64, u64)> {
+    let ti: u64 = h / 3
+    let k: u64 = h - ti * 3
+    let res: Option<(u64, u64, u64, u64)> = sb_trace_fan_next_he_tik(tris, twin_he, tri_region, rl, mut ti, mut k)
+    if res is .Some(tup) {
+        return .Some((tup.0, tup.1 * 3 + tup.2, tup.3))
+    }
+    return .None
+}
+
+/// Rust `assemble_region_loops` (step_brep.rs:2428-2532).
+priv fn sb_assemble_region_loops(mut s: StepScratch, rl: u64, mesh_verts: Vec<Vec3>) -> bool {
+    s.loops_buf = Vec.new()
+    s.loop_pts = Vec.new()
+    let dir_chains: Vec<DirChain> = s.reg_dir_chains[rl]
+    let oriented_chains: Vec<(u64, bool, u64, u64)> = s.reg_oriented_chains[rl]
+    let n: u64 = dir_chains.len()
+    let used: Vec<bool> = Vec.new()
+    let ui: u64 = 0
+    while ui < n {
+        used.push(false)
+        ui += 1
+    }
+    let use_map: bool = n > 12
+    if use_map {
+        let ci0: u64 = 0
+        while ci0 < n {
+            let fh: u64 = dir_chains[ci0].first_he
+            if s.he_map[fh] == std.u64.MAX {
+                s.he_map_touched.push(fh)
+            }
+            s.he_map[fh] = ci0
+            ci0 += 1
+        }
+    }
+    let collect_pts: bool = n > 1
+    let ok: bool = true
+    let start_ci: u64 = 0
+    while start_ci < n && ok {
+        if used[start_ci] {
+            start_ci += 1
+            continue
+        }
+        let loop_edges: Vec<(u64, bool)> = Vec.new()
+        let pts_start: u64 = s.loop_pts.len()
+        let start_v: u64 = oriented_chains[start_ci].2
+        let ci: u64 = start_ci
+        let inner_done: bool = false
+        while !inner_done {
+            if used[ci] {
+                ok = false
+                inner_done = true
+                break
+            }
+            used[ci] = true
+            let oc: (u64, bool, u64, u64) = oriented_chains[ci]
+            loop_edges.push((oc.0, oc.1))
+            if collect_pts {
+                let ch: DirChain = dir_chains[ci]
+                let cv: Vec<u64> = Vec.new()
+                let j: u64 = ch.v_start
+                while j < ch.v_start + ch.v_len {
+                    cv.push(s.chain_verts[j])
+                    j += 1
+                }
+                if cv.len() > 0 {
+                    s.loop_pts.push(s.snapped_verts[cv[0]])
+                    let ri: u64 = 1
+                    while ri + 1 < cv.len() {
+                        let vi: u64 = cv[ri]
+                        if s.is_brep_vert[vi] {
+                            s.loop_pts.push(s.snapped_verts[vi])
+                        } else {
+                            s.loop_pts.push(mesh_verts[vi])
+                        }
+                        ri += 1
+                    }
+                }
+            }
+            if oc.3 == start_v {
+                inner_done = true
+            } else {
+                let h_in: u64 = dir_chains[ci].last_he
+                let res: Option<(u64, u64, u64)> = sb_trace_fan_next_he(s.tris, s.twin_he, s.tri_region, rl, h_in)
+                if res is .Some(tup) {
+                    let next_h: u64 = tup.1
+                    let next_ci: u64 = std.u64.MAX
+                    if use_map {
+                        let v: u64 = s.he_map[next_h]
+                        if v != std.u64.MAX {
+                            next_ci = v
+                        }
+                    } else {
+                        let pi: u64 = 0
+                        while pi < n {
+                            if dir_chains[pi].first_he == next_h {
+                                next_ci = pi
+                                break
+                            }
+                            pi += 1
+                        }
+                    }
+                    if next_ci == std.u64.MAX {
+                        ok = false
+                        inner_done = true
+                    } else {
+                        ci = next_ci
+                    }
+                } else {
+                    ok = false
+                    inner_done = true
+                }
+            }
+        }
+        if ok {
+            let pts_len: u64 = s.loop_pts.len() - pts_start
+            s.loops_buf.push(BRepLoop { edges: loop_edges, pts_start: pts_start, pts_len: pts_len })
+        }
+        start_ci += 1
+    }
+    if use_map {
+        let hi: u64 = 0
+        while hi < s.he_map_touched.len() {
+            s.he_map[s.he_map_touched[hi]] = std.u64.MAX
+            hi += 1
+        }
+        s.he_map_touched = Vec.new()
+    }
+    return ok
+}
+
+/// Rust `pick_outer_loop_index` (step_brep.rs:2539-2635).
+priv fn sb_pick_outer_loop_index(surf: AnalyticSurface, same_sense: bool, loops: Vec<BRepLoop>, loop_pts: Vec<Vec3>) -> Option<u64> {
+    if loops.len() == 1 {
+        return .Some(0)
+    }
+    if sb_is_plane(surf) {
+        let pf: Option<(Vec3, Vec3, Vec3)> = sb_plane_fields(surf)
+        if pf is .Some(tri) {
+            let n: Vec3 = if same_sense { tri.1 } else { Vec3.neg(tri.1) }
+            let u_ax: Vec3 = ortho_ref_dir(n, .Some(tri.2))
+            let v_ax: Vec3 = n.cross(u_ax).normalized()
+            let best_pos: Option<(u64, f64)> = .None
+            let li: u64 = 0
+            while li < loops.len() {
+                let lp: BRepLoop = loops[li]
+                let pts: Vec<Vec3> = Vec.new()
+                let j: u64 = lp.pts_start
+                while j < lp.pts_start + lp.pts_len {
+                    pts.push(loop_pts[j])
+                    j += 1
+                }
+                let m: u64 = pts.len()
+                if m < 3 {
+                    li += 1
+                    continue
+                }
+                let p0: Vec3 = pts[0].sub(tri.0)
+                let x0: f64 = p0.dot(u_ax)
+                let y0: f64 = p0.dot(v_ax)
+                let ax: f64 = x0
+                let ay: f64 = y0
+                let area2: f64 = 0.0
+                let pi: u64 = 1
+                while pi < m {
+                    let b: Vec3 = pts[pi].sub(tri.0)
+                    let bx: f64 = b.dot(u_ax)
+                    let by: f64 = b.dot(v_ax)
+                    area2 = area2 + ax * by - ay * bx
+                    ax = bx
+                    ay = by
+                    pi += 1
+                }
+                area2 = area2 + ax * y0 - ay * x0
+                if area2 > 0.0 {
+                    let better: bool = false
+                    if best_pos is .None {
+                        better = true
+                    }
+                    if best_pos is .Some(bp) {
+                        better = area2 > bp.1
+                    }
+                    if better {
+                        best_pos = .Some((li, area2))
+                    }
+                }
+                li += 1
+            }
+            if best_pos is .Some(pair) {
+                return .Some(pair.0)
+            }
+            return .Some(0)
+        }
+    }
+    // Periodic cylinder/cone: >= 2 full rings -> no single outer bound.
+    let cf: Option<(Vec3, Vec3, f64)> = sb_cyl_fields(surf)
+    let kf: Option<(Vec3, Vec3, f64, f64)> = sb_cone_fields(surf)
+    let frame: Option<(Vec3, Vec3)> = .None
+    if cf is .Some(c) {
+        frame = .Some((c.0, c.1))
+    }
+    if kf is .Some(k) {
+        frame = .Some((k.0, k.1))
+    }
+    if frame is .Some(fr) {
+        let origin: Vec3 = fr.0
+        let axis: Vec3 = fr.1
+        let u_ax: Vec3 = ortho_ref_dir(axis, .None)
+        let v_ax: Vec3 = axis.cross(u_ax).normalized()
+        let full_rings: u64 = 0
+        let li2: u64 = 0
+        while li2 < loops.len() {
+            let lp: BRepLoop = loops[li2]
+            let pts: Vec<Vec3> = Vec.new()
+            let j: u64 = lp.pts_start
+            while j < lp.pts_start + lp.pts_len {
+                pts.push(loop_pts[j])
+                j += 1
+            }
+            if pts.len() == 0 {
+                li2 += 1
+                continue
+            }
+            let total: f64 = 0.0
+            let i: u64 = 0
+            while i < pts.len() {
+                let a: Vec3 = pts[i].sub(origin)
+                let b: Vec3 = pts[(i + 1) % pts.len()].sub(origin)
+                let ang0: f64 = a.dot(v_ax).atan2(a.dot(u_ax))
+                let ang1: f64 = b.dot(v_ax).atan2(b.dot(u_ax))
+                let d: f64 = ang1 - ang0
+                if d > std.f64.PI {
+                    d -= std.f64.TAU
+                } else if d < -std.f64.PI {
+                    d += std.f64.TAU
+                }
+                total = total + d
+                i += 1
+            }
+            if total.abs() > 1.5 * std.f64.PI {
+                full_rings += 1
+            }
+            li2 += 1
+        }
+        if full_rings >= 2 {
+            return .None
+        }
+    }
+    // Curved surfaces: pick largest spatial span.
+    let best_i: u64 = 0
+    let best_span: f64 = -1.0
+    let li3: u64 = 0
+    while li3 < loops.len() {
+        let lp: BRepLoop = loops[li3]
+        let bb: Aabb = Aabb.empty()
+        let j: u64 = lp.pts_start
+        while j < lp.pts_start + lp.pts_len {
+            Aabb.include(mut bb, loop_pts[j])
+        }
+        let span: f64 = 0.0
+        if bb.is_valid() {
+            span = bb.size().len()
+        }
+        if span > best_span {
+            best_span = span
+            best_i = li3
+        }
+        li3 += 1
+    }
+    return .Some(best_i)
+}
+
+/// Rust `validate_snapped_plane_loops` (step_brep.rs:2645-2721).
+priv fn sb_validate_snapped_plane_loops(origin: Vec3, normal: Vec3, ref_dir: Vec3, same_sense: bool, loops: Vec<BRepLoop>, brep_edges: Vec<BRepEdge>, chain_verts: Vec<u64>, snapped_verts: Vec<Vec3>, is_brep_vert: Vec<bool>, mesh_verts: Vec<Vec3>, min_area: f64) -> bool {
+    let n: Vec3 = if same_sense { normal } else { Vec3.neg(normal) }
+    let u_ax: Vec3 = ortho_ref_dir(n, .Some(ref_dir))
+    let v_ax: Vec3 = n.cross(u_ax).normalized()
+    let pos_count: u64 = 0
+    let net_area: f64 = 0.0
+    let pts: Vec<Vec3> = Vec.new()
+    let li: u64 = 0
+    while li < loops.len() {
+        pts = Vec.new()
+        let lp: BRepLoop = loops[li]
+        let ej: u64 = 0
+        while ej < lp.edges.len() {
+            let epr: (u64, bool) = lp.edges[ej]
+            let e: BRepEdge = brep_edges[epr.0]
+            let ss: bool = epr.1
+            let ev: Vec<u64> = Vec.new()
+            let j: u64 = e.v_start
+            while j < e.v_start + e.v_len {
+                ev.push(chain_verts[j])
+                j += 1
+            }
+            if e.is_line {
+                let vi: u64 = ev[0]
+                if !ss {
+                    if ev.len() == 0 {
+                        return false
+                    }
+                    vi = ev[ev.len() - 1]
+                }
+                if is_brep_vert[vi] {
+                    pts.push(snapped_verts[vi])
+                } else {
+                    pts.push(mesh_verts[vi])
+                }
+            } else if ss {
+                let ri: u64 = 0
+                while ri + 1 < ev.len() {
+                    let vi: u64 = ev[ri]
+                    if is_brep_vert[vi] {
+                        pts.push(snapped_verts[vi])
+                    } else {
+                        pts.push(mesh_verts[vi])
+                    }
+                    ri += 1
+                }
+            } else {
+                let ri: u64 = ev.len()
+                while ri > 1 {
+                    ri -= 1
+                    let vi: u64 = ev[ri]
+                    if is_brep_vert[vi] {
+                        pts.push(snapped_verts[vi])
+                    } else {
+                        pts.push(mesh_verts[vi])
+                    }
+                }
+            }
+            ej += 1
+        }
+        let m: u64 = pts.len()
+        if m < 3 {
+            return false
+        }
+        let area2: f64 = 0.0
+        let i: u64 = 0
+        while i < m {
+            let a: Vec3 = pts[i].sub(origin)
+            let b: Vec3 = pts[(i + 1) % m].sub(origin)
+            area2 = area2 + a.dot(u_ax) * b.dot(v_ax) - a.dot(v_ax) * b.dot(u_ax)
+            i += 1
+        }
+        let area: f64 = 0.5 * area2
+        if !area.is_finite() || area.abs() <= min_area {
+            return false
+        }
+        if area > 0.0 {
+            pos_count += 1
+        }
+        net_area = net_area + area
+        li += 1
+    }
+    return pos_count >= 1 && net_area > min_area
+}
+
+/// Rust `seam_free_surface_for_region` (step_brep.rs:2726-2800).
+priv fn sb_seam_free_surface_for_region(surf: AnalyticSurface, region_tris: Vec<u64>, tris: Vec<WorkTri>, mesh: PolyMesh) -> Option<AnalyticSurface> {
+    let cf: Option<(Vec3, Vec3, f64)> = sb_cyl_fields(surf)
+    let kf: Option<(Vec3, Vec3, f64, f64)> = sb_cone_fields(surf)
+    let origin: Vec3 = V3_ZERO
+    let axis: Vec3 = V3_ZERO
+    let found: bool = false
+    if cf is .Some(c) {
+        origin = c.0
+        axis = c.1.normalized()
+        found = true
+    }
+    if kf is .Some(k) {
+        origin = k.0
+        axis = k.1.normalized()
+        found = true
+    }
+    if !found {
+        return .None
+    }
+    let u: Vec3 = ortho_ref_dir(axis, .None)
+    let v: Vec3 = axis.cross(u).normalized()
+    let angles: Vec<f64> = Vec.new()
+    let ti: u64 = 0
+    while ti < region_tris.len() {
+        let tv: [u64; 3] = tris[region_tris[ti]].v
+        let vi: u64 = 0
+        while vi < 3 {
+            let d: Vec3 = mesh.verts[tv[vi]].sub(origin)
+            let rad: Vec3 = d.sub(axis.scale(d.dot(axis)))
+            if rad.len_sq() > 1e-18 {
+                angles.push(rad.dot(v).atan2(rad.dot(u)))
+            }
+            vi += 1
+        }
+        ti += 1
+    }
+    if angles.len() < 3 {
+        return .None
+    }
+    angles.sort()
+    let max_gap: f64 = 0.0
+    let gap_mid: f64 = 0.0
+    let i: u64 = 0
+    while i < angles.len() {
+        let a0: f64 = angles[i]
+        let a1: f64 = 0.0
+        let gap: f64 = 0.0
+        if i + 1 < angles.len() {
+            a1 = angles[i + 1]
+            gap = angles[i + 1] - a0
+        } else {
+            let g: f64 = std.f64.TAU + angles[0] - a0
+            a1 = a0 + g
+            gap = g
+        }
+        if gap > max_gap {
+            max_gap = gap
+            gap_mid = 0.5 * (a0 + a1)
+        }
+        i += 1
+    }
+    if max_gap <= 0.25 {
+        return .None
+    }
+    let (sm, cm): (f64, f64) = gap_mid.sin_cos()
+    let new_ref: Vec3 = u.scale(cm).add(v.scale(sm)).normalized()
+    if cf is .Some(c) {
+        return .Some(AnalyticSurface.Cylinder { origin: c.0, axis: c.1, ref_dir: new_ref, radius: c.2 })
+    }
+    if kf is .Some(k) {
+        return .Some(AnalyticSurface.Cone { origin: k.0, axis: k.1, ref_dir: new_ref, base_radius: k.2, semi_angle: k.3 })
+    }
+    return .None
+}
+
+/// Rust `find_interior_singular_apex` (step_brep.rs:2804-2833).
+priv fn sb_find_interior_singular_apex(surf: AnalyticSurface, region_tris: Vec<u64>, tris: Vec<WorkTri>, mesh: PolyMesh, is_brep_vert: Vec<bool>, char_len: f64) -> Option<Vec3> {
+    let kf: Option<(Vec3, Vec3, f64, f64)> = sb_cone_fields(surf)
+    if kf == .None {
+        return .None
+    }
+    if kf is .Some(k) {
+        let apex: Vec3 = k.0.sub(k.1.scale(k.2 / k.3.tan()))
+        let tol: f64 = 1e-4 * char_len
+        let ti: u64 = 0
+        while ti < region_tris.len() {
+            let tv: [u64; 3] = tris[region_tris[ti]].v
+            let vi: u64 = 0
+            while vi < 3 {
+                let vtx: u64 = tv[vi]
+                if !is_brep_vert[vtx] && Vec3.len(mesh.verts[vtx].sub(apex)) <= tol {
+                    return .Some(apex)
+                }
+                vi += 1
+            }
+            ti += 1
+        }
+    }
+    return .None
+}
+
+/// Rust `is_polyline_collinear` (step_brep.rs:2916-2933).
+priv fn sb_is_polyline_collinear(poly: Vec<Vec3>, tol: f64) -> bool {
+    if poly.len() <= 2 {
+        return true
+    }
+    let a: Vec3 = poly[0]
+    let b: Vec3 = poly[poly.len() - 1]
+    let ab: Vec3 = b.sub(a)
+    let len: f64 = ab.len()
+    if len <= 1e-12 {
+        return false
+    }
+    let dir: Vec3 = ab.scale(1.0 / len)
+    let i: u64 = 1
+    while i + 1 < poly.len() {
+        let d: Vec3 = poly[i].sub(a)
+        let perp: Vec3 = d.sub(dir.scale(d.dot(dir)))
+        if perp.len() > tol {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Rust `orient_ccw_axis` (step_brep.rs:2936-2945).
+priv fn sb_orient_ccw_axis(center: Vec3, axis: Vec3, poly: Vec<Vec3>) -> Vec3 {
+    let a: Vec3 = axis.normalized()
+    let signed_sweep: f64 = 0.0
+    let i: u64 = 0
+    while i + 1 < poly.len() {
+        let r0: Vec3 = poly[i].sub(center)
+        let r1: Vec3 = poly[i + 1].sub(center)
+        signed_sweep = signed_sweep + r0.cross(r1).dot(a)
+        i += 1
+    }
+    if signed_sweep < 0.0 {
+        return Vec3.neg(a)
+    }
+    return a
+}
+
+/// Rust `verify_circle_poly` (step_brep.rs:2948-2959).
+priv fn sb_verify_circle_poly(center: Vec3, axis: Vec3, radius: f64, poly: Vec<Vec3>, tol: f64) -> bool {
+    if !radius.is_finite() || radius <= 1e-9 {
+        return false
+    }
+    let a: Vec3 = axis.normalized()
+    let i: u64 = 0
+    while i < poly.len() {
+        let d: Vec3 = poly[i].sub(center)
+        let z: f64 = d.dot(a)
+        let r: f64 = d.sub(a.scale(z)).len()
+        if z.abs() > tol || (r - radius).abs() > tol {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Rust `verify_ellipse_poly` (step_brep.rs:2962-2993).
+priv fn sb_verify_ellipse_poly(center: Vec3, axis: Vec3, major_dir: Vec3, semi_major: f64, semi_minor: f64, poly: Vec<Vec3>, tol: f64) -> bool {
+    if !semi_major.is_finite() || !semi_minor.is_finite() || semi_minor <= 1e-9 || semi_major < semi_minor - 1e-12 {
+        return false
+    }
+    let z_ax: Vec3 = axis.normalized()
+    let x_ax: Vec3 = major_dir.normalized()
+    let y_ax: Vec3 = z_ax.cross(x_ax).normalized()
+    let i: u64 = 0
+    while i < poly.len() {
+        let d: Vec3 = poly[i].sub(center)
+        let z: f64 = d.dot(z_ax)
+        if z.abs() > tol {
+            return false
+        }
+        let u: f64 = d.dot(x_ax)
+        let vv: f64 = d.dot(y_ax)
+        let q: f64 = (u / semi_major).hypot(vv / semi_minor)
+        if (q - 1.0).abs() * semi_minor > tol * 2.0 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Rust `verify_ellipse_arc_monotonic` (step_brep.rs:3002-3058).
+priv fn sb_verify_ellipse_arc_monotonic(center: Vec3, axis: Vec3, major_dir: Vec3, semi_major: f64, semi_minor: f64, poly: Vec<Vec3>, is_closed: bool, sa: AnalyticSurface, sb: AnalyticSurface, tol: f64) -> bool {
+    if poly.len() < 2 {
+        return false
+    }
+    let z_ax: Vec3 = axis.normalized()
+    let x_ax: Vec3 = major_dir.normalized()
+    let y_ax: Vec3 = z_ax.cross(x_ax).normalized()
+    let t0: f64 = {
+        let d: Vec3 = poly[0].sub(center)
+        (d.dot(y_ax) / semi_minor).atan2(d.dot(x_ax) / semi_major)
+    }
+    let prev: f64 = 0.0
+    let i: u64 = 1
+    while i < poly.len() {
+        let d: Vec3 = poly[i].sub(center)
+        let t: f64 = (d.dot(y_ax) / semi_minor).atan2(d.dot(x_ax) / semi_major)
+        let dt: f64 = t - t0 - prev
+        while dt < -1e-6 {
+            dt += std.f64.TAU
+        }
+        while dt >= std.f64.TAU - 1e-6 {
+            dt -= std.f64.TAU
+        }
+        if dt <= 1e-6 || dt >= std.f64.PI - 1e-3 {
+            return false
+        }
+        prev = prev + dt
+        i += 1
+    }
+    if is_closed {
+        if (prev - std.f64.TAU).abs() > 0.1 {
+            return false
+        }
+    } else {
+        if prev <= 1e-4 || prev >= std.f64.TAU - 1e-3 {
+            return false
+        }
+        let t_mid: f64 = t0 + 0.5 * prev
+        let (sm, cm): (f64, f64) = t_mid.sin_cos()
+        let p_mid: Vec3 = center.add(x_ax.scale(semi_major * cm)).add(y_ax.scale(semi_minor * sm))
+        if sa.signed_distance(p_mid).abs() > tol * 2.0 || sb.signed_distance(p_mid).abs() > tol * 2.0 {
+            return false
+        }
+    }
+    return true
+}
+
+/// Rust `lift_edge_curve` (step_brep.rs:2841-2914), compute-then-emit restructure.
+priv fn sb_lift_edge_curve(move w: StepWriterCtx, mesh: PolyMesh, verts: Vec<u64>, is_closed: bool, cp_start: u64, p_start: Vec3, p_end: Vec3, surf_a: Option<AnalyticSurface>, surf_b: Option<AnalyticSurface>, has_untagged_side: bool, char_len: f64, curve_tol: f64) -> (Option<(u64, bool)>, StepWriterCtx) {
+    if surf_a is .Some(sa_v) && surf_b is .Some(sb_v) {
+        // Polyline with snapped endpoints and original interior witnesses.
+        let poly: Vec<Vec3> = Vec.new()
+        let k: u64 = 0
+        while k < verts.len() {
+            if k == 0 {
+                poly.push(p_start)
+            } else if k + 1 == verts.len() {
+                poly.push(p_end)
+            } else {
+                poly.push(mesh.verts[verts[k]])
+            }
+            k += 1
+        }
+        // 1. Plane ∩ Plane -> LINE (if collinear).
+        if sb_is_plane(sa_v) && sb_is_plane(sb_v) {
+            if !is_closed && sb_is_polyline_collinear(poly, curve_tol) {
+                let (lc, w1): (u64, StepWriterCtx) = sb_line_curve(w, cp_start, p_start, p_end)
+                return (.Some((lc, true)), w1)
+            }
+            return (.None, w)
+        }
+        // 2. Closed-form analytic intersection (LINE / CIRCLE / ELLIPSE).
+        let (cf_res, w1): (Option<(u64, bool)>, StepWriterCtx) = sb_try_closed_form_curve(w, sa_v, sb_v, poly, is_closed, cp_start, curve_tol)
+        if cf_res != .None {
+            return (cf_res, w1)
+        }
+        // 2b. Tangent/ruling straight-line intersection -> exact LINE.
+        if !is_closed && sb_is_polyline_collinear(poly, curve_tol) {
+            let mid: Vec3 = p_start.add(p_end).scale(0.5)
+            if sa_v.signed_distance(mid).abs() <= curve_tol && sb_v.signed_distance(mid).abs() <= curve_tol {
+                let (lc, w2): (u64, StepWriterCtx) = sb_line_curve(w1, cp_start, p_start, p_end)
+                return (.Some((lc, true)), w2)
+            }
+        }
+        // 3. General curved-curved SSI -> C1 Hermite cubic B_SPLINE_CURVE_WITH_KNOTS.
+        let (bs_res, w2): (Option<u64>, StepWriterCtx) = sb_lift_implicit_hermite_bspline(w1, sa_v, sb_v, poly, is_closed, char_len, curve_tol)
+        if bs_res is .Some(cid) {
+            return (.Some((cid, false)), w2)
+        }
+        // Fallback for short straight edges on mixed untagged-facet seams.
+        if has_untagged_side && !is_closed && verts.len() == 2 {
+            let (lc, w3): (u64, StepWriterCtx) = sb_line_curve(w2, cp_start, p_start, p_end)
+            return (.Some((lc, true)), w3)
+        }
+        return (.None, w2)
+    }
+    // Both sides untagged -> straight LINE segment.
+    if is_closed || verts.len() > 2 {
+        return (.None, w)
+    }
+    let (lc, w1): (u64, StepWriterCtx) = sb_line_curve(w, cp_start, p_start, p_end)
+    return (.Some((lc, true)), w1)
+}
+
+/// Rust `try_closed_form_curve` (step_brep.rs:3061-3354), compute-then-emit
+/// restructure: geometry selection sets `kind`/params, one emit at the end.
+priv fn sb_try_closed_form_curve(move w: StepWriterCtx, sa: AnalyticSurface, sb: AnalyticSurface, poly: Vec<Vec3>, is_closed: bool, cp_start: u64, tol: f64) -> (Option<(u64, bool)>, StepWriterCtx) {
+    if poly.len() == 0 {
+        return (.None, w)
+    }
+    let p_start: Vec3 = poly[0]
+    let p_end: Vec3 = poly[poly.len() - 1]
+    // Normalize Plane-first ordering when one operand is a Plane.
+    let s0: AnalyticSurface = sa
+    let s1: AnalyticSurface = sb
+    if sb_is_plane(s1) && !sb_is_plane(s0) {
+        s0 = sb
+        s1 = sa
+    }
+    let kind: u64 = 0
+    let c_center: Vec3 = V3_ZERO
+    let c_axis: Vec3 = V3_ZERO
+    let c_ref: Vec3 = V3_ZERO
+    let c_r: f64 = 0.0
+    let e_major: Vec3 = V3_ZERO
+    let e_a: f64 = 0.0
+    let e_b: f64 = 0.0
+    if sb_is_plane(s0) {
+        let pf: Option<(Vec3, Vec3, Vec3)> = sb_plane_fields(s0)
+        if pf is .Some(p) {
+            let cf: Option<(Vec3, Vec3, f64)> = sb_cyl_fields(s1)
+            if cf is .Some(c) {
+                // Plane ∩ Cylinder
+                let denom: f64 = c.1.dot(p.1)
+                if denom.abs() < 1e-8 {
+                    if !is_closed && sb_is_polyline_collinear(poly, tol) {
+                        kind = 1
+                    }
+                } else {
+                    let t: f64 = p.0.sub(c.0).dot(p.1) / denom
+                    let center: Vec3 = c.0.add(c.1.scale(t))
+                    if denom.abs() > 1.0 - 1e-8 {
+                        if sb_verify_circle_poly(center, c.1, c.2, poly, tol) {
+                            let axis: Vec3 = sb_orient_ccw_axis(center, c.1, poly)
+                            c_center = center
+                            c_axis = axis
+                            c_ref = ortho_ref_dir(axis, .Some(p_start.sub(center)))
+                            c_r = c.2
+                            kind = 2
+                        }
+                    } else {
+                        let minor_dir: Vec3 = p.1.cross(c.1).normalized()
+                        let major_dir: Vec3 = p.1.cross(minor_dir).normalized()
+                        let semi_minor: f64 = c.2
+                        let semi_major: f64 = c.2 / denom.abs()
+                        let axis: Vec3 = sb_orient_ccw_axis(center, p.1, poly)
+                        if sb_verify_ellipse_poly(center, axis, major_dir, semi_major, semi_minor, poly, tol) {
+                            c_center = center
+                            c_axis = axis
+                            e_major = major_dir
+                            e_a = semi_major
+                            e_b = semi_minor
+                            kind = 3
+                        }
+                    }
+                }
+            } else {
+                let kf: Option<(Vec3, Vec3, f64, f64)> = sb_cone_fields(s1)
+                if kf is .Some(k) {
+                    // Plane ∩ Cone
+                    let denom: f64 = k.1.dot(p.1)
+                    if denom.abs() > 1.0 - 1e-8 {
+                        let z: f64 = p.0.sub(k.0).dot(p.1) / denom
+                        let center: Vec3 = k.0.add(k.1.scale(z))
+                        let r: f64 = k.2 + z * k.3.tan()
+                        if r > 1e-9 && sb_verify_circle_poly(center, k.1, r, poly, tol) {
+                            let axis: Vec3 = sb_orient_ccw_axis(center, k.1, poly)
+                            c_center = center
+                            c_axis = axis
+                            c_ref = ortho_ref_dir(axis, .Some(p_start.sub(center)))
+                            c_r = r
+                            kind = 2
+                        }
+                    } else if !is_closed && sb_is_polyline_collinear(poly, tol) {
+                        kind = 1
+                    }
+                } else {
+                    let sf: Option<(Vec3, f64)> = sb_sphere_fields(s1)
+                    if sf is .Some(sp) {
+                        // Plane ∩ Sphere
+                        let d: f64 = p.0.sub(sp.0).dot(p.1)
+                        let r2: f64 = sp.1 * sp.1 - d * d
+                        if r2 > 1e-18 {
+                            let cr: f64 = r2.sqrt()
+                            let center: Vec3 = sp.0.add(p.1.scale(d))
+                            if sb_verify_circle_poly(center, p.1, cr, poly, tol) {
+                                let axis: Vec3 = sb_orient_ccw_axis(center, p.1, poly)
+                                c_center = center
+                                c_axis = axis
+                                c_ref = ortho_ref_dir(axis, .Some(p_start.sub(center)))
+                                c_r = cr
+                                kind = 2
+                            }
+                        }
+                    } else {
+                        let tf: Option<(Vec3, Vec3, f64, f64)> = sb_torus_fields(s1)
+                        if tf is .Some(t) {
+                            // Plane ∩ Torus
+                            let ta: Vec3 = t.1
+                            if ta.dot(p.1).abs() > 1.0 - 1e-8 {
+                                let z: f64 = p.0.sub(t.0).dot(ta)
+                                let rem: f64 = t.3 * t.3 - z * z
+                                if rem >= -1e-12 {
+                                    let dr: f64 = rem.max(0.0).sqrt()
+                                    let center: Vec3 = t.0.add(ta.scale(z))
+                                    let d_ps: Vec3 = p_start.sub(center)
+                                    let r_sample: f64 = d_ps.sub(ta.scale(d_ps.dot(ta))).len()
+                                    let r_outer: f64 = t.2 + dr
+                                    let r_inner: f64 = t.2 - dr
+                                    let cr: f64 = if (r_sample - r_outer).abs() <= (r_sample - r_inner).abs() { r_outer } else { r_inner }
+                                    if sb_verify_circle_poly(center, ta, cr, poly, tol) {
+                                        let axis: Vec3 = sb_orient_ccw_axis(center, ta, poly)
+                                        c_center = center
+                                        c_axis = axis
+                                        c_ref = ortho_ref_dir(axis, .Some(p_start.sub(center)))
+                                        c_r = cr
+                                        kind = 2
+                                    }
+                                }
+                            } else if ta.dot(p.1).abs() < 1e-8 && p.0.sub(t.0).dot(p.1).abs() <= tol {
+                                let rad_dir: Vec3 = p.1.cross(ta).normalized()
+                                let side: f64 = if p_start.sub(t.0).dot(rad_dir) >= 0.0 { 1.0 } else { -1.0 }
+                                let center: Vec3 = t.0.add(rad_dir.scale(side * t.2))
+                                if sb_verify_circle_poly(center, p.1, t.3, poly, tol) {
+                                    let axis: Vec3 = sb_orient_ccw_axis(center, p.1, poly)
+                                    c_center = center
+                                    c_axis = axis
+                                    c_ref = ortho_ref_dir(axis, .Some(p_start.sub(center)))
+                                    c_r = t.3
+                                    kind = 2
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if sb_cyl_fields(s0) is .Some(ca) && sb_cyl_fields(s1) is .Some(cb) && (ca.2 - cb.2).abs() <= tol && ca.1.cross(cb.1).len() > 1e-6 {
+        // Intersecting equal-radius cylinders -> planar ELLIPSE in a bisector plane.
+        let cross: Vec3 = ca.1.cross(cb.1)
+        let denom: f64 = cross.len_sq()
+        let diff: Vec3 = cb.0.sub(ca.0)
+        let skew: f64 = diff.dot(cross).abs() / denom.sqrt()
+        if skew <= tol {
+            let t_a: f64 = diff.cross(cb.1).dot(cross) / denom
+            let center: Vec3 = ca.0.add(ca.1.scale(t_a))
+            let minor_dir: Vec3 = cross.normalized()
+            let bis_sum: Vec3 = ca.1.add(cb.1)
+            let bis_diff: Vec3 = ca.1.sub(cb.1)
+            for bis in [bis_sum, bis_diff] {
+                if bis.len_sq() < 1e-12 {
+                    continue
+                }
+                let pn: Vec3 = bis.normalized()
+                let cos_ang: f64 = ca.1.dot(pn).abs()
+                if cos_ang <= 1e-6 {
+                    continue
+                }
+                let semi_minor: f64 = 0.5 * (ca.2 + cb.2)
+                let semi_major: f64 = semi_minor / cos_ang
+                let major_dir: Vec3 = pn.cross(minor_dir).normalized()
+                let axis: Vec3 = sb_orient_ccw_axis(center, pn, poly)
+                if sb_verify_ellipse_poly(center, axis, major_dir, semi_major, semi_minor, poly, tol) && sb_verify_ellipse_arc_monotonic(center, axis, major_dir, semi_major, semi_minor, poly, is_closed, s0, s1, tol) {
+                    c_center = center
+                    c_axis = axis
+                    e_major = major_dir
+                    e_a = semi_major
+                    e_b = semi_minor
+                    kind = 3
+                    break
+                }
+            }
+        }
+    } else if sb_sphere_fields(s0) is .Some(spa) && sb_sphere_fields(s1) is .Some(spb) {
+        // Coaxial sphere ∩ sphere circle.
+        let diff: Vec3 = spb.0.sub(spa.0)
+        let d: f64 = diff.len()
+        if d > 1e-9 && d < spa.1 + spb.1 && d > (spa.1 - spb.1).abs() {
+            let ax: Vec3 = diff.scale(1.0 / d)
+            let x: f64 = (d * d - spb.1 * spb.1 + spa.1 * spa.1) / (2.0 * d)
+            let cr2: f64 = spa.1 * spa.1 - x * x
+            if cr2 > 1e-18 {
+                let cr: f64 = cr2.sqrt()
+                let center: Vec3 = spa.0.add(ax.scale(x))
+                if sb_verify_circle_poly(center, ax, cr, poly, tol) {
+                    let axis: Vec3 = sb_orient_ccw_axis(center, ax, poly)
+                    c_center = center
+                    c_axis = axis
+                    c_ref = ortho_ref_dir(axis, .Some(p_start.sub(center)))
+                    c_r = cr
+                    kind = 2
+                }
+            }
+        }
+    } else {
+        // Exact coaxial circle solver fallback.
+        let ra: Option<(Vec3, Vec3)> = sb_shared_revolution_axis(s0, s1, tol)
+        if ra is .Some(pair) {
+            let ax: Vec3 = pair.0
+            let ax_orig: Vec3 = pair.1
+            let sum: f64 = 0.0
+            let pi: u64 = 0
+            while pi < poly.len() {
+                sum = sum + poly[pi].sub(ax_orig).dot(ax)
+                pi += 1
+            }
+            let z_hint: f64 = sum / poly.len().to_f64()
+            let ec_res: Option<(f64, f64)> = sb_exact_coaxial_circle(s0, s1, ax, ax_orig, z_hint)
+            let z_exact: f64 = z_hint
+            let r_exact: f64 = 0.0
+            if ec_res is .Some(zr) {
+                z_exact = zr.0
+                r_exact = zr.1
+            } else {
+                let c: Vec3 = ax_orig.add(ax.scale(z_hint))
+                let rsum: f64 = 0.0
+                let pj: u64 = 0
+                while pj < poly.len() {
+                    let d: Vec3 = poly[pj].sub(c)
+                    rsum = rsum + d.sub(ax.scale(d.dot(ax))).len()
+                    pj += 1
+                }
+                r_exact = rsum / poly.len().to_f64()
+            }
+            let center: Vec3 = ax_orig.add(ax.scale(z_exact))
+            if sb_verify_circle_poly(center, ax, r_exact, poly, tol) {
+                let axis: Vec3 = sb_orient_ccw_axis(center, ax, poly)
+                c_center = center
+                c_axis = axis
+                c_ref = ortho_ref_dir(axis, .Some(p_start.sub(center)))
+                c_r = r_exact
+                kind = 2
+            }
+        }
+    }
+    if kind == 1 {
+        let (lc, w1): (u64, StepWriterCtx) = sb_line_curve(w, cp_start, p_start, p_end)
+        return (.Some((lc, true)), w1)
+    }
+    if kind == 2 {
+        let (cc, w1): (u64, StepWriterCtx) = sb_circle_curve(w, c_center, c_axis, c_ref, c_r)
+        return (.Some((cc, false)), w1)
+    }
+    if kind == 3 {
+        let (ec, w1): (u64, StepWriterCtx) = sb_ellipse_curve(w, c_center, c_axis, e_major, e_a, e_b)
+        return (.Some((ec, false)), w1)
+    }
+    return (.None, w)
+}
+
+/// Rust `shared_revolution_axis` (step_brep.rs:3356-3399).
+priv fn sb_rev_axis_orig(surf: AnalyticSurface) -> Option<(Vec3, Vec3)> {
+    return match surf {
+        AnalyticSurface.Cylinder { origin, axis, .. } => .Some((axis, origin)),
+        AnalyticSurface.Cone { origin, axis, .. } => .Some((axis, origin)),
+        AnalyticSurface.Torus { center, axis, .. } => .Some((axis, center)),
+        _ => .None,
+    }
+}
+
+priv fn sb_shared_revolution_axis(sa: AnalyticSurface, sb: AnalyticSurface, tol: f64) -> Option<(Vec3, Vec3)> {
+    let ra: Option<(Vec3, Vec3)> = sb_rev_axis_orig(sa)
+    let rb: Option<(Vec3, Vec3)> = sb_rev_axis_orig(sb)
+    if ra is .Some(pa) && rb is .Some(pb) {
+        if pa.0.dot(pb.0).abs() > 1.0 - 1e-8 {
+            let d: Vec3 = pb.1.sub(pa.1)
+            if Vec3.len(d.sub(pa.0.scale(d.dot(pa.0)))) <= tol {
+                return .Some((pa.0, pa.1))
+            }
+        }
+        return .None
+    }
+    if ra is .Some(pa) {
+        let sf: Option<(Vec3, f64)> = sb_sphere_fields(sb)
+        if sf is .Some(sp) {
+            let d: Vec3 = sp.0.sub(pa.1)
+            if Vec3.len(d.sub(pa.0.scale(d.dot(pa.0)))) <= tol {
+                return .Some((pa.0, pa.1))
+            }
+        }
+        return .None
+    }
+    if rb is .Some(pb) {
+        let sf: Option<(Vec3, f64)> = sb_sphere_fields(sa)
+        if sf is .Some(sp) {
+            let d: Vec3 = sp.0.sub(pb.1)
+            if Vec3.len(d.sub(pb.0.scale(d.dot(pb.0)))) <= tol {
+                return .Some((pb.0, pb.1))
+            }
+        }
+        return .None
+    }
+    return .None
+}
+
+/// Rust `cone_linear` closure (step_brep.rs:3412-3428).
+priv fn sb_cone_linear(surf: AnalyticSurface, ax: Vec3, ax_orig: Vec3) -> Option<(f64, f64)> {
+    let kf: Option<(Vec3, Vec3, f64, f64)> = sb_cone_fields(surf)
+    if kf is .Some(k) {
+        let dir_sign: f64 = if k.1.dot(ax) >= 0.0 { 1.0 } else { -1.0 }
+        let z0: f64 = k.0.sub(ax_orig).dot(ax)
+        let slope: f64 = dir_sign * k.3.tan()
+        return .Some((k.2 - slope * z0, slope))
+    }
+    return .None
+}
+
+/// Rust `pick_nearest` closure (step_brep.rs:3430-3436): finite candidates with
+/// r > 1e-9, nearest |z - z_hint| (first minimum wins).
+priv fn sb_pick_nearest(cands: Vec<(f64, f64)>, z_hint: f64) -> Option<(f64, f64)> {
+    let best: Option<(f64, f64)> = .None
+    let best_d: f64 = 0.0
+    let i: u64 = 0
+    while i < cands.len() {
+        let c: (f64, f64) = cands[i]
+        if c.0.is_finite() && c.1.is_finite() && c.1 > 1e-9 {
+            let d: f64 = (c.0 - z_hint).abs()
+            let better: bool = true
+            if best != .None {
+                better = d < best_d
+            }
+            if better {
+                best = .Some(c)
+                best_d = d
+            }
+        }
+        i += 1
+    }
+    return best
+}
+
+/// Rust `exact_coaxial_circle` (step_brep.rs:3404-3514), match arms as if-chain.
+priv fn sb_exact_coaxial_circle(sa: AnalyticSurface, sb: AnalyticSurface, ax: Vec3, ax_orig: Vec3, z_hint: f64) -> Option<(f64, f64)> {
+    let sa_cyl: Option<(Vec3, Vec3, f64)> = sb_cyl_fields(sa)
+    let sb_cyl: Option<(Vec3, Vec3, f64)> = sb_cyl_fields(sb)
+    let sa_cone: Option<(Vec3, Vec3, f64, f64)> = sb_cone_fields(sa)
+    let sb_cone: Option<(Vec3, Vec3, f64, f64)> = sb_cone_fields(sb)
+    let sa_sph: Option<(Vec3, f64)> = sb_sphere_fields(sa)
+    let sb_sph: Option<(Vec3, f64)> = sb_sphere_fields(sb)
+    let sa_tor: Option<(Vec3, Vec3, f64, f64)> = sb_torus_fields(sa)
+    let sb_tor: Option<(Vec3, Vec3, f64, f64)> = sb_torus_fields(sb)
+    // (Cylinder, Cone) | (Cone, Cylinder)
+    if (sa_cyl != .None && sb_cone != .None) || (sa_cone != .None && sb_cyl != .None) {
+        let lin: Option<(f64, f64)> = sb_cone_linear(sa, ax, ax_orig)
+        if lin == .None {
+            lin = sb_cone_linear(sb, ax, ax_orig)
+        }
+        let cyl_radius: f64 = 0.0
+        if sa_cyl is .Some(c) {
+            cyl_radius = c.2
+        }
+        if sb_cyl is .Some(c) {
+            cyl_radius = c.2
+        }
+        if lin is .Some(l) {
+            if l.1.abs() < 1e-12 {
+                return .None
+            }
+            return .Some(((cyl_radius - l.0) / l.1, cyl_radius))
+        }
+        return .None
+    }
+    // (Cone, Cone)
+    if sa_cone != .None && sb_cone != .None {
+        let la: Option<(f64, f64)> = sb_cone_linear(sa, ax, ax_orig)
+        let lb: Option<(f64, f64)> = sb_cone_linear(sb, ax, ax_orig)
+        if la is .Some(ra0) && lb is .Some(rb0) {
+            let ds: f64 = ra0.1 - rb0.1
+            if ds.abs() < 1e-12 {
+                return .None
+            }
+            let z: f64 = (rb0.0 - ra0.0) / ds
+            let r: f64 = ra0.0 + ra0.1 * z
+            if r > 1e-9 {
+                return .Some((z, r))
+            }
+        }
+        return .None
+    }
+    // (Cylinder, Sphere) | (Sphere, Cylinder)
+    if (sa_cyl != .None && sb_sph != .None) || (sa_sph != .None && sb_cyl != .None) {
+        let cr: f64 = 0.0
+        let sph: Option<(Vec3, f64)> = .None
+        if sa_cyl != .None && sb_sph != .None {
+            if sa_cyl is .Some(c) {
+                cr = c.2
+            }
+            sph = sb_sph
+        }
+        if sa_sph != .None && sb_cyl != .None {
+            if sb_cyl is .Some(c) {
+                cr = c.2
+            }
+            sph = sa_sph
+        }
+        if sph is .Some(sp) {
+            let dz2: f64 = sp.1 * sp.1 - cr * cr
+            if dz2 < -1e-12 {
+                return .None
+            }
+            let dz: f64 = dz2.max(0.0).sqrt()
+            let zc: f64 = sp.0.sub(ax_orig).dot(ax)
+            return sb_pick_nearest([(zc + dz, cr), (zc - dz, cr)], z_hint)
+        }
+        return .None
+    }
+    // (Cone, Sphere) | (Sphere, Cone)
+    if (sa_cone != .None && sb_sph != .None) || (sa_sph != .None && sb_cone != .None) {
+        let lin: Option<(f64, f64)> = sb_cone_linear(sa, ax, ax_orig)
+        if lin == .None {
+            lin = sb_cone_linear(sb, ax, ax_orig)
+        }
+        let sph: Option<(Vec3, f64)> = .None
+        if sa_cone != .None && sb_sph != .None {
+            sph = sb_sph
+        }
+        if sa_sph != .None && sb_cone != .None {
+            sph = sa_sph
+        }
+        if lin is .Some(l) && sph is .Some(sp) {
+            let zc: f64 = sp.0.sub(ax_orig).dot(ax)
+            let a: f64 = 1.0 + l.1 * l.1
+            let b: f64 = 2.0 * (l.0 * l.1 - zc)
+            let c: f64 = l.0 * l.0 + zc * zc - sp.1 * sp.1
+            let disc: f64 = b * b - 4.0 * a * c
+            if disc < -1e-10 {
+                return .None
+            }
+            let sdisc: f64 = disc.max(0.0).sqrt()
+            let z1: f64 = (-b + sdisc) / (2.0 * a)
+            let z2: f64 = (-b - sdisc) / (2.0 * a)
+            return sb_pick_nearest([(z1, l.0 + l.1 * z1), (z2, l.0 + l.1 * z2)], z_hint)
+        }
+        return .None
+    }
+    // (Cylinder, Torus) | (Torus, Cylinder)
+    if (sa_cyl != .None && sb_tor != .None) || (sa_tor != .None && sb_cyl != .None) {
+        let cr: f64 = 0.0
+        let tor: Option<(Vec3, Vec3, f64, f64)> = .None
+        if sa_cyl != .None && sb_tor != .None {
+            if sa_cyl is .Some(c) {
+                cr = c.2
+            }
+            tor = sb_tor
+        }
+        if sa_tor != .None && sb_cyl != .None {
+            if sb_cyl is .Some(c) {
+                cr = c.2
+            }
+            tor = sa_tor
+        }
+        if tor is .Some(t) {
+            let dr: f64 = cr - t.2
+            let dz2: f64 = t.3 * t.3 - dr * dr
+            if dz2 < -1e-12 {
+                return .None
+            }
+            let dz: f64 = dz2.max(0.0).sqrt()
+            let zc: f64 = t.0.sub(ax_orig).dot(ax)
+            return sb_pick_nearest([(zc + dz, cr), (zc - dz, cr)], z_hint)
+        }
+        return .None
+    }
+    return .None
+}
+
+/// Rust `lift_implicit_hermite_bspline` (step_brep.rs:3519-3649).
+priv fn sb_lift_implicit_hermite_bspline(move w: StepWriterCtx, sa: AnalyticSurface, sb: AnalyticSurface, poly: Vec<Vec3>, is_closed: bool, char_len: f64, curve_tol: f64) -> (Option<u64>, StepWriterCtx) {
+    if poly.len() < 2 {
+        return (.None, w)
+    }
+    let max_proj: f64 = 0.03 * char_len
+    let bisect_tol: f64 = 2e-6 * char_len
+    let min_seg: f64 = 1e-7 * char_len
+    let pts: Vec<Vec3> = Vec.new()
+    let k: u64 = 0
+    while k < poly.len() {
+        let q: Vec3 = poly[k]
+        if !(k == 0 || k + 1 == poly.len()) {
+            q = project_2_surfaces(sa, sb, poly[k], max_proj)
+        }
+        if !q.is_finite() {
+            return (.None, w)
+        }
+        let should_push: bool = pts.len() == 0
+        if pts.len() > 0 {
+            should_push = Vec3.len(q.sub(pts[pts.len() - 1])) > min_seg
+        }
+        if should_push {
+            pts.push(q)
+        }
+        k += 1
+    }
+    if is_closed {
+        if pts.len() > 0 {
+            let first: Vec3 = pts[0]
+            if Vec3.len(pts[pts.len() - 1].sub(first)) > min_seg {
+                pts.push(first)
+            } else {
+                pts[pts.len() - 1] = first
+            }
+        }
+    } else {
+        if pts.len() > 0 {
+            pts[pts.len() - 1] = poly[poly.len() - 1]
+        }
+    }
+    if pts.len() < 2 {
+        return (.None, w)
+    }
+    // Adaptive bisection: at most 4 passes, 256-segment cap.
+    let pass: u64 = 0
+    while pass < 4 {
+        if pts.len() >= 256 {
+            break
+        }
+        let refined: Vec<Vec3> = Vec.new()
+        let inserted: bool = false
+        let seg_i: u64 = 0
+        while seg_i + 1 < pts.len() {
+            refined.push(pts[seg_i])
+            let chord: f64 = Vec3.len(pts[seg_i + 1].sub(pts[seg_i]))
+            if chord > bisect_tol * 4.0 && refined.len() < 256 {
+                let mid: Vec3 = pts[seg_i].add(pts[seg_i + 1]).scale(0.5)
+                let mid_proj: Vec3 = project_2_surfaces(sa, sb, mid, chord * 0.5)
+                if mid_proj.is_finite() && Vec3.len(mid_proj.sub(mid)) > bisect_tol && Vec3.len(mid_proj.sub(pts[seg_i])) > min_seg && Vec3.len(pts[seg_i + 1].sub(mid_proj)) > min_seg {
+                    refined.push(mid_proj)
+                    inserted = true
+                }
+            }
+            seg_i += 1
+        }
+        refined.push(pts[pts.len() - 1])
+        pts = refined
+        if !inserted {
+            break
+        }
+        pass += 1
+    }
+    // Verify all knots.
+    let vi: u64 = 0
+    while vi < pts.len() {
+        if sa.signed_distance(pts[vi]).abs() > curve_tol || sb.signed_distance(pts[vi]).abs() > curve_tol {
+            return (.None, w)
+        }
+        vi += 1
+    }
+    let n_segs: u64 = pts.len() - 1
+    let tangents: Vec<Vec3> = Vec.new()
+    let ti: u64 = 0
+    while ti < pts.len() {
+        let hint: Vec3 = V3_ZERO
+        if is_closed && (ti == 0 || ti == n_segs) {
+            hint = pts[1].sub(pts[n_segs - 1])
+        } else if ti == 0 {
+            hint = pts[1].sub(pts[0])
+        } else if ti == n_segs {
+            hint = pts[n_segs].sub(pts[n_segs - 1])
+        } else {
+            hint = pts[ti + 1].sub(pts[ti - 1])
+        }
+        tangents.push(intersection_tangent(sa, sb, pts[ti], hint))
+        ti += 1
+    }
+    if is_closed {
+        tangents[n_segs] = tangents[0]
+    }
+    let ctrl_pts: Vec<Vec3> = Vec.new()
+    let knots: Vec<f64> = Vec.new()
+    let mults: Vec<u64> = Vec.new()
+    let u_acc: f64 = 0.0
+    knots.push(0.0)
+    mults.push(4)
+    ctrl_pts.push(pts[0])
+    let kk: u64 = 0
+    while kk < n_segs {
+        let h: f64 = Vec3.len(pts[kk + 1].sub(pts[kk])).max(1e-12)
+        let p1: Vec3 = pts[kk].add(tangents[kk].scale(h / 3.0))
+        let p2: Vec3 = pts[kk + 1].sub(tangents[kk + 1].scale(h / 3.0))
+        ctrl_pts.push(p1)
+        ctrl_pts.push(p2)
+        ctrl_pts.push(pts[kk + 1])
+        u_acc = u_acc + h
+        knots.push(u_acc)
+        if kk + 1 == n_segs {
+            mults.push(4)
+        } else {
+            mults.push(3)
+        }
+        kk += 1
+    }
+    let (bs_id, w1): (u64, StepWriterCtx) = sb_bspline_cubic_curve(w, ctrl_pts, knots, mults, is_closed)
+    return (.Some(bs_id), w1)
+}
+
+/// Rust `emit_full_sphere_solid` (step_brep.rs:3653-3714) — two hemisphere faces
+/// + two equatorial CIRCLE edges, CLOSED_SHELL + MANIFOLD_SOLID_BREP.
+priv fn sb_emit_full_sphere_solid(move w: StepWriterCtx, solid_name: str, center: Vec3, axis: Vec3, ref_dir: Vec3, radius: f64, same_sense: bool, mat_id: u64) -> (StepSolidInfo, StepWriterCtx) {
+    let z: Vec3 = axis.normalized()
+    let x: Vec3 = ortho_ref_dir(z, .Some(ref_dir))
+    let vp1: (u64, u64, StepWriterCtx) = sb_vertex_point(w, center.add(x.scale(radius)))
+    let v_pos: u64 = vp1.1
+    w = vp1.2
+    let vp2: (u64, u64, StepWriterCtx) = sb_vertex_point(w, center.sub(x.scale(radius)))
+    let v_neg: u64 = vp2.1
+    w = vp2.2
+    // Front semicircle (+X -> +Y -> -X) and back (-X -> -Y -> +X), CCW around +Z.
+    let c1: (u64, StepWriterCtx) = sb_circle_curve(w, center, z, x, radius)
+    let c_front: u64 = c1.0
+    w = c1.1
+    let c2: (u64, StepWriterCtx) = sb_circle_curve(w, center, z, Vec3.neg(x), radius)
+    let c_back: u64 = c2.0
+    w = c2.1
+    let e1: (u64, StepWriterCtx) = sb_edge_curve(w, v_pos, v_neg, c_front)
+    let ec_front: u64 = e1.0
+    w = e1.1
+    let e2: (u64, StepWriterCtx) = sb_edge_curve(w, v_neg, v_pos, c_back)
+    let ec_back: u64 = e2.0
+    w = e2.1
+    let sf: (u64, StepWriterCtx) = sb_surface(w, AnalyticSurface.Sphere { center: center, axis: z, ref_dir: x, radius: radius })
+    let surf_id: u64 = sf.0
+    w = sf.1
+    // North hemisphere: outer loop CCW around +Z (front .T., back .T.).
+    let oe1: (u64, StepWriterCtx) = sb_oriented_edge(w, ec_front, true)
+    let n_oe0: u64 = oe1.0
+    w = oe1.1
+    let oe2: (u64, StepWriterCtx) = sb_oriented_edge(w, ec_back, true)
+    let n_oe1: u64 = oe2.0
+    w = oe2.1
+    let el1: (u64, StepWriterCtx) = sb_edge_loop(w, [n_oe0, n_oe1])
+    let n_el: u64 = el1.0
+    w = el1.1
+    let fb1: (u64, StepWriterCtx) = sb_face_bound(w, n_el, true)
+    let n_fb: u64 = fb1.0
+    w = fb1.1
+    let f1: (u64, StepWriterCtx) = sb_advanced_face(w, [n_fb], surf_id, same_sense)
+    let f_north: u64 = f1.0
+    w = f1.1
+    // South hemisphere: outer loop CW around +Z (back .F., front .F.).
+    let oe3: (u64, StepWriterCtx) = sb_oriented_edge(w, ec_back, false)
+    let s_oe0: u64 = oe3.0
+    w = oe3.1
+    let oe4: (u64, StepWriterCtx) = sb_oriented_edge(w, ec_front, false)
+    let s_oe1: u64 = oe4.0
+    w = oe4.1
+    let el2: (u64, StepWriterCtx) = sb_edge_loop(w, [s_oe0, s_oe1])
+    let s_el: u64 = el2.0
+    w = el2.1
+    let fb2: (u64, StepWriterCtx) = sb_face_bound(w, s_el, true)
+    let s_fb: u64 = fb2.0
+    w = fb2.1
+    let f2: (u64, StepWriterCtx) = sb_advanced_face(w, [s_fb], surf_id, same_sense)
+    let f_south: u64 = f2.0
+    w = f2.1
+    let face_ids: Vec<u64> = Vec.new()
+    face_ids.push(f_north)
+    face_ids.push(f_south)
+    return (sb_close_shell_msb(w, face_ids, solid_name, mat_id))
+}
+
+/// Rust `emit_full_torus_solid` (step_brep.rs:3722-3841) — 4 clean quadrant
+/// ADVANCED_FACEs bounded by 8 semicircular CIRCLE arcs (4 equatorial + 4
+/// meridional) sharing 4 VERTEX_POINTs.
+priv fn sb_emit_full_torus_solid(move w: StepWriterCtx, solid_name: str, center: Vec3, axis: Vec3, ref_dir: Vec3, major_r: f64, minor_r: f64, same_sense: bool, mat_id: u64) -> (StepSolidInfo, StepWriterCtx) {
+    let z: Vec3 = axis.normalized()
+    let x: Vec3 = ortho_ref_dir(z, .Some(ref_dir))
+    let y: Vec3 = z.cross(x).normalized()
+    // 4 vertices at (u in {0, pi}, v in {0, pi}).
+    let vp1: (u64, u64, StepWriterCtx) = sb_vertex_point(w, center.add(x.scale(major_r + minor_r)))
+    let v_o0: u64 = vp1.1
+    w = vp1.2
+    let vp2: (u64, u64, StepWriterCtx) = sb_vertex_point(w, center.sub(x.scale(major_r + minor_r)))
+    let v_o1: u64 = vp2.1
+    w = vp2.2
+    let vp3: (u64, u64, StepWriterCtx) = sb_vertex_point(w, center.add(x.scale(major_r - minor_r)))
+    let v_i0: u64 = vp3.1
+    w = vp3.2
+    let vp4: (u64, u64, StepWriterCtx) = sb_vertex_point(w, center.sub(x.scale(major_r - minor_r)))
+    let v_i1: u64 = vp4.1
+    w = vp4.2
+    // 4 equatorial semicircular arcs (CCW around +Z).
+    let cc1: (u64, StepWriterCtx) = sb_circle_curve(w, center, z, x, major_r + minor_r)
+    w = cc1.1
+    let ee1: (u64, StepWriterCtx) = sb_edge_curve(w, v_o0, v_o1, cc1.0)
+    let ec_o_pos: u64 = ee1.0
+    w = ee1.1
+    let cc2: (u64, StepWriterCtx) = sb_circle_curve(w, center, z, Vec3.neg(x), major_r + minor_r)
+    w = cc2.1
+    let ee2: (u64, StepWriterCtx) = sb_edge_curve(w, v_o1, v_o0, cc2.0)
+    let ec_o_neg: u64 = ee2.0
+    w = ee2.1
+    let cc3: (u64, StepWriterCtx) = sb_circle_curve(w, center, z, x, major_r - minor_r)
+    w = cc3.1
+    let ee3: (u64, StepWriterCtx) = sb_edge_curve(w, v_i0, v_i1, cc3.0)
+    let ec_i_pos: u64 = ee3.0
+    w = ee3.1
+    let cc4: (u64, StepWriterCtx) = sb_circle_curve(w, center, z, Vec3.neg(x), major_r - minor_r)
+    w = cc4.1
+    let ee4: (u64, StepWriterCtx) = sb_edge_curve(w, v_i1, v_i0, cc4.0)
+    let ec_i_neg: u64 = ee4.0
+    w = ee4.1
+    // 4 meridional semicircular tube cross-section arcs.
+    let tc0: Vec3 = center.add(x.scale(major_r))
+    let tc1: Vec3 = center.sub(x.scale(major_r))
+    let cc5: (u64, StepWriterCtx) = sb_circle_curve(w, tc0, Vec3.neg(y), x, minor_r)
+    w = cc5.1
+    let ee5: (u64, StepWriterCtx) = sb_edge_curve(w, v_o0, v_i0, cc5.0)
+    let ec_m0_top: u64 = ee5.0
+    w = ee5.1
+    let cc6: (u64, StepWriterCtx) = sb_circle_curve(w, tc0, Vec3.neg(y), Vec3.neg(x), minor_r)
+    w = cc6.1
+    let ee6: (u64, StepWriterCtx) = sb_edge_curve(w, v_i0, v_o0, cc6.0)
+    let ec_m0_bot: u64 = ee6.0
+    w = ee6.1
+    let cc7: (u64, StepWriterCtx) = sb_circle_curve(w, tc1, y, Vec3.neg(x), minor_r)
+    w = cc7.1
+    let ee7: (u64, StepWriterCtx) = sb_edge_curve(w, v_o1, v_i1, cc7.0)
+    let ec_m1_top: u64 = ee7.0
+    w = ee7.1
+    let cc8: (u64, StepWriterCtx) = sb_circle_curve(w, tc1, y, x, minor_r)
+    w = cc8.1
+    let ee8: (u64, StepWriterCtx) = sb_edge_curve(w, v_i1, v_o1, cc8.0)
+    let ec_m1_bot: u64 = ee8.0
+    w = ee8.1
+    let sf: (u64, StepWriterCtx) = sb_surface(w, AnalyticSurface.Torus { center: center, axis: z, ref_dir: x, major_radius: major_r, minor_radius: minor_r })
+    let surf_id: u64 = sf.0
+    w = sf.1
+    // 4 patches covering (u in [0,pi]/[pi,2pi]) x (v top/bottom), all face_bound .T.
+    let face_ids: Vec<u64> = Vec.new()
+    for edges in [[(ec_o_pos, true), (ec_m1_top, true), (ec_i_pos, false), (ec_m0_top, false)], [(ec_o_neg, true), (ec_m0_top, true), (ec_i_neg, false), (ec_m1_top, false)], [(ec_i_pos, true), (ec_m1_bot, true), (ec_o_pos, false), (ec_m0_bot, false)], [(ec_i_neg, true), (ec_m0_bot, true), (ec_o_neg, false), (ec_m1_bot, false)]] {
+        let oe_ids: Vec<u64> = Vec.new()
+        for e4 in edges {
+            let oe: (u64, StepWriterCtx) = sb_oriented_edge(w, e4.0, e4.1)
+            oe_ids.push(oe.0)
+            w = oe.1
+        }
+        let el: (u64, StepWriterCtx) = sb_edge_loop(w, oe_ids)
+        w = el.1
+        let fb: (u64, StepWriterCtx) = sb_face_bound(w, el.0, true)
+        w = fb.1
+        let af: (u64, StepWriterCtx) = sb_advanced_face(w, [fb.0], surf_id, same_sense)
+        face_ids.push(af.0)
+        w = af.1
+    }
+    return (sb_close_shell_msb(w, face_ids, solid_name, mat_id))
+}
+
+/// Shared CLOSED_SHELL + MANIFOLD_SOLID_BREP tail + StepSolidInfo (Rust
+/// step_brep.rs:3695-3713 sphere / :3818-3840 torus tails; engine path
+/// :2331-2349 emits inline with its own loop order).
+priv fn sb_close_shell_msb(move w: StepWriterCtx, face_ids: Vec<u64>, solid_name: str, mat_id: u64) -> (StepSolidInfo, StepWriterCtx) {
+    let sh_id: u64 = w.next_id
+    w.next_id = sh_id + 1
+    let msb_id: u64 = w.next_id
+    w.next_id = msb_id + 1
+    let out: str = w.out
+    out.push("#")
+    std.text.push_u64(mut out, sh_id)
+    out.push("=CLOSED_SHELL('',(")
+    let fi: u64 = 0
+    while fi < face_ids.len() {
+        if fi > 0 {
+            out.push(",")
+        }
+        out.push("#")
+        std.text.push_u64(mut out, face_ids[fi])
+        fi += 1
+    }
+    out.push("));\n#")
+    std.text.push_u64(mut out, msb_id)
+    out.push("=MANIFOLD_SOLID_BREP('")
+    out = sb_push_escaped_str(out, solid_name)
+    out.push("',#")
+    std.text.push_u64(mut out, sh_id)
+    out.push(");\n")
+    let face_mats: Vec<(u64, u64)> = Vec.new()
+    let mi: u64 = 0
+    while mi < face_ids.len() {
+        face_mats.push((face_ids[mi], mat_id))
+        mi += 1
+    }
+    let info: StepSolidInfo = StepSolidInfo { msb_id: msb_id, face_mats: face_mats }
+    return (info, StepWriterCtx { out: out, next_id: w.next_id })
 }

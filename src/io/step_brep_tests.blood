@@ -1,0 +1,309 @@
+// step_brep_tests.blood — inline tests for src/io/step_brep.blood (WP-05).
+// Ported from sculta step_brep.rs tests (:3843-4145). TLS-scratch assertions
+// become threaded-bsculpta.StepScratch assertions (D11); byte-identical repeated-call
+// checks preserved verbatim.
+
+test "step_brep: scratch reuse and validation fast paths preserve exact results" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        // insert_sorted keeps unique ascending order across duplicates/out-of-order inserts.
+        let v: Vec<u64> = Vec.new();
+        for x in [7u64, 2, 7, 5, 0, 2, 9, 1, 5] {
+            v = bsculpta.sb_insert_sorted_u64(v, x);
+        }
+        assert(v.len() == 6);
+        assert(v[0] == 0);
+        assert(v[1] == 1);
+        assert(v[2] == 2);
+        assert(v[3] == 5);
+        assert(v[4] == 7);
+        assert(v[5] == 9);
+
+        // in_surface_band / tri_normal_aligned agree with exact signed_distance /
+        // oriented_normal around the 0.65 cosine threshold and band boundaries.
+        let sphere: bsculpta.AnalyticSurface = bsculpta.AnalyticSurface.sphere(bsculpta.Vec3.new(1.0, -2.0, 0.5), 2.5);
+        let cyl: bsculpta.AnalyticSurface = bsculpta.AnalyticSurface.cylinder(bsculpta.V3_ZERO, bsculpta.V3_Z, 1.25);
+        let plane: bsculpta.AnalyticSurface = bsculpta.AnalyticSurface.plane(bsculpta.Vec3.new(0.0, 0.0, 1.0), bsculpta.V3_Z);
+        for surf in [sphere, cyl, plane] {
+            let (in_tol, out_tol): (f64, f64) = bsculpta.sb_surface_validation_tol(surf, 5.0);
+            let ki: u64 = 0;
+            while ki < 11 {
+                let off: f64 = (ki.to_f64() - 5.0) * (in_tol * 0.35);
+                let p: bsculpta.Vec3 = bsculpta.Vec3.new(1.0 + 2.5 + off, -2.0 + off * 0.2, 1.0 + off);
+                let exact_d: f64 = surf.signed_distance(p);
+                let expected: bool = exact_d >= -in_tol && exact_d <= out_tol;
+                assert(bsculpta.sb_in_surface_band(surf, p, in_tol, out_tol) == expected);
+                ki += 1;
+            }
+            for ss in [true, false] {
+                let di: u64 = 0;
+                while di < 36 {
+                    let deg: f64 = (di * 5).to_f64();
+                    let th: f64 = deg * std.f64.PI / 180.0;
+                    let pa: bsculpta.Vec3 = bsculpta.Vec3.new(3.5, -2.0, 0.5);
+                    let pb: bsculpta.Vec3 = pa.add(bsculpta.Vec3.new(0.0, 0.1, 0.0));
+                    let pc: bsculpta.Vec3 = pa.add(bsculpta.Vec3.new(0.1 * th.sin(), 0.0, 0.1 * th.cos()));
+                    let cross: bsculpta.Vec3 = pb.sub(pa).cross(pc.sub(pa));
+                    let cl_sq: f64 = cross.len_sq();
+                    let centroid: bsculpta.Vec3 = pa.add(pb).add(pc).scale(1.0 / 3.0);
+                    let inv: f64 = 1.0 / cl_sq.sqrt();
+                    let exact_ok: bool = cross.scale(inv).dot(surf.oriented_normal(centroid, ss)) > 0.65;
+                    assert(bsculpta.sb_tri_normal_aligned(surf, ss, cross, cl_sq, pa, pb, pc) == exact_ok);
+                    di += 1;
+                }
+            }
+        }
+
+        // Mid-build open-mesh failure leaves writer untouched.
+        let sphere_mesh: bsculpta.PolyMesh = bsculpta.make_sphere(1.0, 16, 10, 1);
+        let open_mesh: bsculpta.PolyMesh = sphere_mesh.clone();
+        open_mesh.faces.pop()?;
+        let w_bad: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let res_bad: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(open_mesh, "open", w_bad);
+        assert(res_bad.0.is_none());
+        assert(res_bad.1.out.len() == 0);
+        assert(res_bad.1.next_id == 20);
+
+        // Valid lifts produce byte-identical STEP output across repeated calls.
+        let w1: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let r1: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(sphere_mesh.clone(), "s", w1);
+        let w2: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let r2: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(sphere_mesh, "s", w2);
+        assert(r1.0.is_some());
+        assert(r2.0.is_some());
+        assert(r1.1.out == r2.1.out);
+        assert(r1.1.next_id == r2.1.next_id);
+
+        // bsculpta.build_half_edges_into: closed tetrahedron, get_he both directions, twins.
+        let tet: Vec<bsculpta.WorkTri> = [
+            bsculpta.WorkTri { v: [0, 2, 1], surf: .None, mat_id: 0, split_id: 0 },
+            bsculpta.WorkTri { v: [0, 1, 3], surf: .None, mat_id: 0, split_id: 0 },
+            bsculpta.WorkTri { v: [1, 2, 3], surf: .None, mat_id: 0, split_id: 0 },
+            bsculpta.WorkTri { v: [2, 0, 3], surf: .None, mat_id: 0, split_id: 0 },
+        ];
+        let s: bsculpta.StepScratch = bsculpta.StepScratch.new();
+        assert(bsculpta.build_half_edges_into(mut s, 4, tet));
+        let g1: Option<u64> = bsculpta.sb_get_he(s.head, s.edges, s.twin_he, 0, 1);
+        let g1v: u64 = 0;
+        if g1 is .Some(gv) {
+            g1v = gv;
+        }
+        assert(g1v == 3);
+        let g2: Option<u64> = bsculpta.sb_get_he(s.head, s.edges, s.twin_he, 1, 0);
+        let g2v: u64 = 0;
+        if g2 is .Some(gv) {
+            g2v = gv;
+        }
+        assert(g2v == 2);
+        assert(bsculpta.sb_twin_he_of(s.twin_he, 3) == 2);
+        assert(bsculpta.sb_twin_he_of(s.twin_he, 2) == 3);
+        assert(bsculpta.sb_twin_of(s.twin_he, 1, 0) == 0);
+        assert(bsculpta.sb_twin_of(s.twin_he, 0, 2) == 1);
+        assert(bsculpta.sb_unpack_he_idx((5 << 2) | 2) == 17);
+        let g0: Option<u64> = bsculpta.sb_get_he(s.head, s.edges, s.twin_he, 0, 0);
+        assert(g0.is_none());
+
+        // Duplicate directed half-edge (0,1) in all orderings must fail.
+        let bad_sets: Vec<Vec<[u64; 3]>> = [
+            [[0, 1, 3], [0, 1, 2], [0, 2, 1]],
+            [[0, 1, 3], [0, 2, 1], [0, 1, 2]],
+            [[0, 2, 1], [0, 1, 3], [0, 1, 2]],
+        ];
+        for bad_v in bad_sets {
+            let bad_tris: Vec<bsculpta.WorkTri> = [
+                bsculpta.WorkTri { v: bad_v[0], surf: .None, mat_id: 0, split_id: 0 },
+                bsculpta.WorkTri { v: bad_v[1], surf: .None, mat_id: 0, split_id: 0 },
+                bsculpta.WorkTri { v: bad_v[2], surf: .None, mat_id: 0, split_id: 0 },
+            ];
+            let s_bad: bsculpta.StepScratch = bsculpta.StepScratch.new();
+            assert(!bsculpta.build_half_edges_into(mut s_bad, 4, bad_tris));
+        }
+    }
+}
+
+test "step_brep: band mask and counting bucket reuse across interleaved solids" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let plate: bsculpta.PolyMesh = bsculpta.make_box(4.0, 2.0, 0.4, 1);
+        let bore: bsculpta.PolyMesh = bsculpta.make_cylinder(0.5, 1.0, 24, 2);
+        let flange: bsculpta.PolyMesh = bsculpta.boolean_op(plate.clone(), bore.clone(), .Difference, .None, 3)?;
+        let small_box: bsculpta.PolyMesh = bsculpta.make_box(1.0, 1.0, 1.0, 4);
+        let sphere_m: bsculpta.PolyMesh = bsculpta.make_sphere(0.6, 20, 14, 5);
+
+        let wa: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let ra: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(flange.clone(), "flange", wa);
+        assert(ra.0.is_some());
+
+        // Interleave smaller/different solids (scratch is threaded per call — D11).
+        let wt: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let rt: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(small_box, "box", wt);
+        assert(rt.0.is_some());
+        let ws: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let rs: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(sphere_m, "sphere", ws);
+        assert(rs.0.is_some());
+
+        let wb: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let rb: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(flange, "flange", wb);
+        assert(rb.0.is_some());
+        assert(ra.1.out == rb.1.out);
+        assert(ra.1.next_id == rb.1.next_id);
+
+        // Disconnected 2-shell analytic mesh is rejected for single-solid lifting.
+        let two_boxes: bsculpta.PolyMesh = bsculpta.make_box(1.0, 1.0, 1.0, 6);
+        let box2: bsculpta.PolyMesh = bsculpta.make_box(1.0, 1.0, 1.0, 7);
+        box2 = bsculpta.PolyMesh.translate(mut box2, bsculpta.Vec3.new(5.0, 0.0, 0.0));
+        two_boxes = bsculpta.PolyMesh.append_mesh(mut two_boxes, box2);
+        let w_two: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let r_two: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(two_boxes, "two", w_two);
+        assert(r_two.0.is_none());
+        assert(r_two.1.out.len() == 0);
+        assert(r_two.1.next_id == 20);
+
+        // insert_sorted_pair: empty, exact hit, reversed hit, 3+ regions.
+        let vr: Vec<u64> = Vec.new();
+        vr = bsculpta.sb_insert_sorted_pair_u64(vr, 7, 2);
+        assert(vr.len() == 2 && vr[0] == 2 && vr[1] == 7);
+        vr = bsculpta.sb_insert_sorted_pair_u64(vr, 2, 7);
+        assert(vr.len() == 2 && vr[0] == 2 && vr[1] == 7);
+        vr = bsculpta.sb_insert_sorted_pair_u64(vr, 7, 2);
+        assert(vr.len() == 2 && vr[0] == 2 && vr[1] == 7);
+        vr = bsculpta.sb_insert_sorted_pair_u64(vr, 5, 2);
+        assert(vr.len() == 3 && vr[0] == 2 && vr[1] == 5 && vr[2] == 7);
+        vr = bsculpta.sb_insert_sorted_pair_u64(vr, 9, 1);
+        assert(vr.len() == 5 && vr[0] == 1 && vr[1] == 2 && vr[2] == 5 && vr[3] == 7 && vr[4] == 9);
+
+        // Odd half-edge count and excess-edge open meshes fail fast.
+        let s1: bsculpta.StepScratch = bsculpta.StepScratch.new();
+        let one_tri: Vec<bsculpta.WorkTri> = [bsculpta.WorkTri { v: [0, 1, 2], surf: .None, mat_id: 0, split_id: 0 }];
+        assert(!bsculpta.build_half_edges_into(mut s1, 3, one_tri));
+        let s2: bsculpta.StepScratch = bsculpta.StepScratch.new();
+        let two_disjoint: Vec<bsculpta.WorkTri> = [
+            bsculpta.WorkTri { v: [0, 1, 2], surf: .None, mat_id: 0, split_id: 0 },
+            bsculpta.WorkTri { v: [3, 4, 5], surf: .None, mat_id: 0, split_id: 0 },
+        ];
+        assert(!bsculpta.build_half_edges_into(mut s2, 6, two_disjoint));
+    }
+}
+
+test "step_brep: paired bit and brep verts preserve closed and open loops" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        // Duplicate opposite twin (3rd copy of edge (0,1)) rejected via HALF_EDGE_PAIRED_BIT,
+        // leaving twin_he empty on failure.
+        let s: bsculpta.StepScratch = bsculpta.StepScratch.new();
+        let dup_twin: Vec<bsculpta.WorkTri> = [
+            bsculpta.WorkTri { v: [0, 1, 2], surf: .None, mat_id: 0, split_id: 0 },
+            bsculpta.WorkTri { v: [1, 0, 3], surf: .None, mat_id: 0, split_id: 0 },
+            bsculpta.WorkTri { v: [1, 0, 4], surf: .None, mat_id: 0, split_id: 0 },
+            bsculpta.WorkTri { v: [2, 3, 4], surf: .None, mat_id: 0, split_id: 0 },
+        ];
+        assert(!bsculpta.build_half_edges_into(mut s, 5, dup_twin));
+        assert(s.twin_he.len() == 0);
+
+        // Cylinder exercises 360-deg closed loops; box exercises corner vertices.
+        let cyl: bsculpta.PolyMesh = bsculpta.make_cylinder(1.0, 2.0, 24, 1);
+        let bx: bsculpta.PolyMesh = bsculpta.make_box(2.0, 2.0, 2.0, 2);
+        let wc1: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let rc1: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(cyl.clone(), "cyl", wc1);
+        assert(rc1.0.is_some());
+        let wbx: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let rbx: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(bx, "box", wbx);
+        assert(rbx.0.is_some());
+        let wc2: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let rc2: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(cyl, "cyl", wc2);
+        assert(rc2.0.is_some());
+        assert(rc1.1.out == rc2.1.out);
+        assert(rc1.1.next_id == rc2.1.next_id);
+
+        // Multi-hole plate: carried projection + warm edge state across repeated exports.
+        let plate: bsculpta.PolyMesh = bsculpta.make_box(4.0, 2.0, 0.4, 10);
+        let h1: bsculpta.PolyMesh = bsculpta.make_cylinder(0.35, 1.0, 16, 11);
+        let h2: bsculpta.PolyMesh = bsculpta.make_cylinder(0.35, 1.0, 16, 12);
+        h2 = bsculpta.PolyMesh.translate(mut h2, bsculpta.Vec3.new(1.1, 0.0, 0.0));
+        let cut1: bsculpta.PolyMesh = bsculpta.boolean_op(plate.clone(), h1.clone(), .Difference, .None, 13)?;
+        let cut2: bsculpta.PolyMesh = bsculpta.boolean_op(cut1.clone(), h2, .Difference, .None, 14)?;
+        let wp1: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let rp1: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(cut2.clone(), "plate2", wp1);
+        assert(rp1.0.is_some());
+        let wp2: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let rp2: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(cut2, "plate2", wp2);
+        assert(rp2.0.is_some());
+        assert(rp1.1.out == rp2.1.out);
+        assert(rp1.1.next_id == rp2.1.next_id);
+    }
+}
+
+test "step_brep: full reuse, untagged snap escape, and bspline match exact" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        // 1. Escape helper: clean ASCII vs apostrophes/control characters.
+        let esc: str = bsculpta.sb_push_escaped_str("", "flange_01");
+        assert(esc == "flange_01");
+        let esc2: str = bsculpta.sb_push_escaped_str("", "a'b\nc\x7fd");
+        assert(esc2 == "a_b_c_d");
+
+        // 2. B-spline emitter matches reference output byte-for-byte.
+        let w_bs: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 10 };
+        let pts: Vec<bsculpta.Vec3> = [
+            bsculpta.Vec3.new(0.0, 0.0, 0.0),
+            bsculpta.Vec3.new(1.0, 0.5, 0.0),
+            bsculpta.Vec3.new(2.0, 0.5, 0.0),
+            bsculpta.Vec3.new(3.0, 0.0, 0.0),
+        ];
+        let knots: Vec<f64> = [0.0, 1.0];
+        let mults: Vec<u64> = [4, 4];
+        let (cid, w_out): (u64, bsculpta.StepWriterCtx) = bsculpta.sb_bspline_cubic_curve(w_bs, pts, knots, mults, false);
+        assert(cid == 14);
+        // Rust asserts ends_with; out = control points + curve line, so the curve
+        // line is the trailing content.
+        assert(w_out.out.contains("#14=B_SPLINE_CURVE_WITH_KNOTS('',3,(#10,#11,#12,#13),.UNSPECIFIED.,.F.,.F.,(4,4),(0.0000000000,1.0000000000),.UNSPECIFIED.);\n"));
+
+        // 3. Full lift across a >16-surface 10-hole plate, a full sphere, and an
+        //    untagged-planar-facet box (touches_untagged -> snapped_verts seed).
+        let plate: bsculpta.PolyMesh = bsculpta.make_box(40.0, 40.0, 4.0, 100);
+        let hi: u64 = 0;
+        while hi < 10 {
+            let a: f64 = std.f64.TAU * hi.to_f64() / 10.0;
+            let ca: f64 = a.cos();
+            let sa: f64 = a.sin();
+            let h: bsculpta.PolyMesh = bsculpta.make_cylinder(1.5, 8.0, 12, (110 + hi).to_u32());
+            h = bsculpta.PolyMesh.translate(mut h, bsculpta.Vec3.new(12.0 * ca, 12.0 * sa, 0.0));
+            plate = bsculpta.boolean_op(plate.clone(), h.clone(), .Difference, .None, (130 + hi).to_u32())?;
+            hi += 1;
+        }
+        let sph: bsculpta.PolyMesh = bsculpta.make_sphere(1.0, 16, 10, 200);
+        let partial_untagged: bsculpta.PolyMesh = bsculpta.make_box(2.0, 2.0, 2.0, 201);
+        let f0: bsculpta.Face = partial_untagged.faces[0];
+        f0.surface = .None;
+        partial_untagged.faces[0] = f0;
+
+        let wpa: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let rpa: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(plate.clone(), "p10", wpa);
+        assert(rpa.0.is_some());
+        let wsp: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let rsp: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(sph, "sp'1", wsp);
+        assert(rsp.0.is_some());
+        assert(rsp.1.out.contains("MANIFOLD_SOLID_BREP('sp_1',"));
+        let wu: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let ru: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(partial_untagged, "u", wu);
+        assert(ru.0.is_some());
+        let wpb: bsculpta.StepWriterCtx = bsculpta.StepWriterCtx { out: "", next_id: 20 };
+        let rpb: (Option<bsculpta.StepSolidInfo>, bsculpta.StepWriterCtx) =
+            bsculpta.sb_append_single_analytic_step_solid(plate, "p10", wpb);
+        assert(rpb.0.is_some());
+        assert(rpa.1.out == rpb.1.out);
+        assert(rpa.1.next_id == rpb.1.next_id);
+    }
+}

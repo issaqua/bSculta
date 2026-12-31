@@ -823,11 +823,12 @@ pub fn split_side(
 // ============================================================================
 // Assembly: sort-based welding + faces (sculta `assemble_triangles`
 // boolean.rs:4762, scoped: weld_remap sweep weld at the arrangement merge
-// distance; DEVIATION: analytic surface tables are dropped on the general-kernel
-// path — TODO(WP-03) surface remap; the boxes fast path keeps them)
+// distance; analytic surface tables thread through with Rust remap_face_refs
+// (boolean.rs:1259) B-side id offset + set_output_metadata (boolean.rs:2576)
+// merged registry (fixed for step_brep WP-05 parity)
 // ============================================================================
 
-pub fn assemble_mesh(out_tris: Vec<OutTri>, op_id: u32, weld_tol: f64, tool_tag: Option<str>) -> PolyMesh {
+pub fn assemble_mesh(out_tris: Vec<OutTri>, op_id: u32, weld_tol: f64, tool_tag: Option<str>, a_surfaces: Vec<AnalyticSurface>, b_surfaces: Vec<AnalyticSurface>) -> PolyMesh {
     let nt: u64 = out_tris.len()
     let all: Vec<Vec3> = Vec.new()
     let zi: u64 = 0
@@ -856,10 +857,17 @@ pub fn assemble_mesh(out_tris: Vec<OutTri>, op_id: u32, weld_tol: f64, tool_tag:
             g.mat_id = ot.meta.mat_id
             let surf: Option<SurfaceRef> = ot.meta.surface
             if surf is .Some(s) {
-                if ot.meta.flip {
-                    g.surface = .Some(SurfaceRef.flipped(s))
+                // Rust remap_face_refs (boolean.rs:1259): B-side surface ids shift by
+                // a.surfaces.len() so the merged registry stays consistent.
+                let rs: SurfaceRef = if ot.meta.side == 1 {
+                    SurfaceRef.new((s.id.to_u64() + a_surfaces.len()).to_u32(), s.same_sense)
                 } else {
-                    g.surface = .Some(s)
+                    s
+                }
+                if ot.meta.flip {
+                    g.surface = .Some(SurfaceRef.flipped(rs))
+                } else {
+                    g.surface = .Some(rs)
                 }
             }
             if tool_tag is .Some(name) {
@@ -872,6 +880,13 @@ pub fn assemble_mesh(out_tris: Vec<OutTri>, op_id: u32, weld_tol: f64, tool_tag:
         fi = fi + 1
     }
     out_mesh.next_lineage = next_l + nt
+    // Rust set_output_metadata (boolean.rs:2576): merged registry = A's surfaces then B's.
+    out_mesh.surfaces = a_surfaces.clone()
+    let bi: u64 = 0
+    while bi < b_surfaces.len() {
+        out_mesh.surfaces.push(b_surfaces[bi])
+        bi = bi + 1
+    }
     return out_mesh
 }
 
@@ -2795,6 +2810,8 @@ pub fn ToolNudge.with_diag(
 /// The global exact kernel: extract -> BVH -> split both sides -> weld/assemble
 /// -> T-junction elimination. sculta `boolean_op_unchecked_core` body (scoped).
 pub fn run_kernel(a: PolyMesh, b: PolyMesh, op: BoolOp, op_id: u32, tool_tag: Option<str>) -> PolyMesh {
+    let a_s: Vec<AnalyticSurface> = a.surfaces.clone()
+    let b_s: Vec<AnalyticSurface> = b.surfaces.clone()
     let (ta, ma): (Vec<Tri>, Vec<TriMeta>) = extract_tris(a.clone(), 0)
     let (tb, mb): (Vec<Tri>, Vec<TriMeta>) = extract_tris(b, 1)
     let bvh_b: Bvh4 = bvh_of(tb.clone())
@@ -2802,7 +2819,7 @@ pub fn run_kernel(a: PolyMesh, b: PolyMesh, op: BoolOp, op_id: u32, tool_tag: Op
     let out: Vec<OutTri> = Vec.new()
     split_side(ta.clone(), ma.clone(), mut tb.clone(), bvh_b, op, true, mut out)
     split_side(tb, mb, mut ta, bvh_a, op, false, mut out)
-    let res: PolyMesh = assemble_mesh(out, op_id, ARR_MERGE, tool_tag)
+    let res: PolyMesh = assemble_mesh(out, op_id, ARR_MERGE, tool_tag, a_s, b_s)
     return eliminate_t_junctions_scoped(res, 1e-7)
 }
 
