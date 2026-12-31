@@ -147,7 +147,7 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
      budget error text. BH-LANG-07/08.
   5. Determinism: repeated runs byte-identical mesh output (golden fingerprint).
 
-## WP-05 — IO: codecs, import, export, convert, formats, STEP B-Rep
+## WP-05 — IO: codecs, import, export, convert, formats, STEP B-Rep — IN PROGRESS (codecs COMPLETE: base64 encode/decode, CRC-32, Adler-32, raw DEFLATE inflate (stored/fixed/dynamic, bomb caps), zlib inflate, ZIP reader (Stored+Deflate, dir-skip, budget, CRC verify), aligned stored ZIP writer (USDZ 0x1986) — commit c205c5d; container gate at c205c5d: blood check green, native 306/306; transcription verified line-by-line against codecs.rs. Remaining: import, export+export_opts, convert, formats/* ×7, step_brep)
 
 - **Ports**: `codecs.rs` → `src/io/codecs.blood` (base64/CRC32/raw-deflate/zlib-inflate/ZIP
   read with bomb caps + stored write), `import.rs` → `import.blood` (OBJ/STL/GLB/GLTF parts+
