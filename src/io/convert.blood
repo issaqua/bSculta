@@ -834,6 +834,20 @@ pub fn cv_load_scene_internal(input: Vec<u8>, format: Format, base_dir: Option<s
         }
         parts = cv_apply_axis_override(usd_items, usd_res.1, opts.from_up);
         intrinsic_unit = .Some(usd_res.0);
+    } else if format == .Vox {
+        // convert.rs:800-808: read_vox_parts + apply_axis_override_if_needed
+        // (file_yup=false, from_up); Rust returns unit None (intrinsic).
+        let vox_res: Vec<(str, bsculpta.PolyMesh)> = try { read_vox_parts(input)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Import { msg: m },
+        };
+        let vox_items: Vec<(str, str, bsculpta.PolyMesh)> = Vec.new();
+        let vi: u64 = 0;
+        while vi < vox_res.len() {
+            let np: (str, bsculpta.PolyMesh) = vox_res[vi].clone();
+            vox_items.push((np.0.clone(), "", np.1.clone()));
+            vi += 1;
+        }
+        parts = cv_apply_axis_override(vox_items, false, opts.from_up);
     } else if format == .Ply || format == .Off {
         // convert.rs:855-874: single part, yup_to_zup when from_up == YUp.
         let mesh: bsculpta.PolyMesh = if format == .Ply {
@@ -848,7 +862,7 @@ pub fn cv_load_scene_internal(input: Vec<u8>, format: Format, base_dir: Option<s
         let mesh2: bsculpta.PolyMesh = if opts.from_up == .YUp { cv_transform_verts(mesh, false) } else { mesh };
         parts.push((default_part_name.clone(), "", mesh2));
     } else {
-        // D1: dae/amf/x3d/wrl/vox readers pending.
+        // D1: dae/amf/x3d/wrl readers pending.
         fail ConvertError.Import { msg: "TODO(WP-05 formats) ${Format.extension(format)} reader not ported (convert.rs load_scene_internal)" };
     }
     if parts.len() == 0 {
@@ -1062,9 +1076,26 @@ pub fn cv_export_loaded_bytes(scene: bsculpta.Scene, format: Format, opts: Conve
             bsculpta.MeshErr { msg: m } => fail ConvertError.Export { msg: m },
         };
     }
-    if format == .Stl || format == .Vox {
+    if format == .Vox {
+        // convert.rs:1140-1150: merged scene mesh + write_vox_bytes
+        // (formats/vox.rs, WP-05 formats/vox slice).
+        let vox_target: bsculpta.Scene = if export_yup {
+            try { bsculpta.Scene.map_world_vertices(scene)? } catch {
+                e => fail ConvertError.Export { msg: bsculpta.SceneError.message(e) },
+            };
+        } else {
+            scene
+        };
+        let vox_merged: bsculpta.PolyMesh = try { bsculpta.Scene.merged_scene_mesh(vox_target)? } catch {
+            e => fail ConvertError.Export { msg: bsculpta.SceneError.message(e) },
+        };
+        return try { write_vox_bytes(vox_merged, opts.voxel_res)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Export { msg: m },
+        };
+    }
+    if format == .Stl {
         // map_world_vertices is a loud TODO(WP-06) stub; the merged-mesh step is
-        // real, the STL/VOX writers are unported (export.rs:3591+).
+        // real, the STL writer is unported (export.rs:3591+).
         if export_yup {
             try { bsculpta.Scene.map_world_vertices(scene)? } catch {
                 e => fail ConvertError.Export { msg: bsculpta.SceneError.message(e) },

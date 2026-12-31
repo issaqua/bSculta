@@ -1,0 +1,144 @@
+// developer@task/t_d5b1e45e — formats/vox slice tests (WP-05): handcrafted
+// XYZI import, cube voxelizer round-trip, and exact error-text parity with
+// vox.rs. Harness mirrors usd_tests.blood (error capture via the
+// glb_tests.blood:76 try/catch pattern).
+
+// Handcrafted minimal .vox: header + MAIN + one XYZI chunk with voxel
+// (0,0,0, palette index 1) — mirrors write_vox_bytes' chunk layout.
+priv fn vox_t_single() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    b.push(86)
+    b.push(79)
+    b.push(88)
+    b.push(32)
+    b.push(150)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(77)
+    b.push(65)
+    b.push(73)
+    b.push(78)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(20)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(88)
+    b.push(89)
+    b.push(90)
+    b.push(73)
+    b.push(8)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(1)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(1)
+    return b
+}
+
+// Unit cube: 8 verts, 6 quad faces, one material.
+priv fn vox_t_cube() -> bsculpta.PolyMesh {
+    let m: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    m.verts.push(bsculpta.Vec3.new(0.0, 0.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(1.0, 0.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(1.0, 1.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(0.0, 1.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(0.0, 0.0, 1.0))
+    m.verts.push(bsculpta.Vec3.new(1.0, 0.0, 1.0))
+    m.verts.push(bsculpta.Vec3.new(1.0, 1.0, 1.0))
+    m.verts.push(bsculpta.Vec3.new(0.0, 1.0, 1.0))
+    m.materials.push(bsculpta.Material.default())
+    let quads: Vec<Vec<u64>> = [
+        [0u64, 3, 2, 1].to_vec(),
+        [4u64, 5, 6, 7].to_vec(),
+        [0u64, 1, 5, 4].to_vec(),
+        [2u64, 3, 7, 6].to_vec(),
+        [1u64, 2, 6, 5].to_vec(),
+        [0u64, 4, 7, 3].to_vec(),
+    ].to_vec()
+    let qi: u64 = 0
+    while qi < quads.len() {
+        m.faces.push(bsculpta.Face.new(quads[qi].clone(), 0, 0))
+        qi += 1
+    }
+    return m
+}
+
+test "formats/vox handcrafted single voxel imports six faces" {
+    let b: Vec<u8> = vox_t_single()
+    let parts: Vec<(str, bsculpta.PolyMesh)> = read_vox_parts(b)?
+    assert parts.len() == 1
+    assert parts[0].0 == "vox_1"
+    let mesh: bsculpta.PolyMesh = parts[0].1
+    assert mesh.faces.len() == 6
+    assert mesh.verts.len() == 8
+    // palette slot 1 = [255,255,255,255] -> per-face colours 1.0.
+    let c0: f32 = mesh.faces[0].colors[0][0]
+    assert c0 > 0.99
+    assert mesh.faces[0].colors.len() == 4
+}
+
+test "formats/vox cube round-trip through voxelizer" {
+    let mesh: bsculpta.PolyMesh = vox_t_cube()
+    let bytes: Vec<u8> = write_vox_bytes(mesh, 8)?
+    assert bytes.len() > 20
+    assert bytes[0] == 86
+    assert bytes[1] == 79
+    assert bytes[2] == 88
+    assert bytes[3] == 32
+    let parts: Vec<(str, bsculpta.PolyMesh)> = read_vox_parts(bytes)?
+    assert parts.len() == 1
+    assert parts[0].0 == "vox_1"
+    assert parts[0].1.faces.len() > 0
+    assert parts[0].1.verts.len() > 0
+}
+
+test "formats/vox error parity: texts match Rust vox.rs" {
+    let empty: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    let m1: str = try { let _b: Vec<u8> = write_vox_bytes(empty, 8)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m1 == "cannot export empty mesh to VOX"
+    let m2: str = try { let _p: Vec<(str, bsculpta.PolyMesh)> = read_vox_parts([1u8, 2u8, 3u8].to_vec())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m2 == "invalid VOX header (expected 'VOX ')"
+    // header + MAIN with zero children + 4 junk bytes: parses clean, no voxels.
+    let nov: Vec<u8> = Vec.new()
+    nov.push(86)
+    nov.push(79)
+    nov.push(88)
+    nov.push(32)
+    nov.push(150)
+    nov.push(0)
+    nov.push(0)
+    nov.push(0)
+    nov.push(77)
+    nov.push(65)
+    nov.push(73)
+    nov.push(78)
+    nov.push(0)
+    nov.push(0)
+    nov.push(0)
+    nov.push(0)
+    nov.push(0)
+    nov.push(0)
+    nov.push(0)
+    nov.push(0)
+    nov.push(0)
+    nov.push(0)
+    nov.push(0)
+    nov.push(0)
+    let m3: str = try { let _p: Vec<(str, bsculpta.PolyMesh)> = read_vox_parts(nov)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m3 == "VOX file contained no voxels"
+}

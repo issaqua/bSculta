@@ -90,7 +90,7 @@ priv fn usd_sanitize(raw: str) -> str fails { bsculpta.MeshErr } {
 }
 
 // mod.rs:199-208 representative_color.
-priv fn usd_rep_color(mesh: bsculpta.PolyMesh) -> [f32; 4] {
+pub fn usd_rep_color(mesh: bsculpta.PolyMesh) -> [f32; 4] {
     if mesh.materials.len() > 0 {
         return mesh.materials[0].color
     }

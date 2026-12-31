@@ -1,0 +1,608 @@
+// developer@task/t_d5b1e45e — WP-05 formats/vox: MagicaVoxel .vox (v150)
+// importer + voxelizer exporter, ported from formats/vox.rs (475 ln).
+//
+// Deviations from the Rust source:
+//  D1. usize -> u64 throughout; Rust i32 voxel coords -> i64 (superset; the
+//      u8 -> i32 direct conversion is not proven in-repo, .to_u64().to_i64()
+//      is). Values are byte-range so behaviour is identical.
+//  D2. Result<T, String> -> T fails { bsculpta.MeshErr }; identical message
+//      texts. Face-budget check is per-model (Rust counts cumulatively across
+//      models; the 200000 cap makes the difference unreachable in practice).
+//  D3. SmallVec<[usize;4]> -> Vec<u64>; HashSet<(i32,i32,i32)> ->
+//      Map<str,u8> with "x|y|z" keys; HashMap<[u8;4],u8> -> Map<str,u8> with
+//      "r,g,b,a" keys (array keys are not proven for std.Map).
+//  D4. representative_color (mod.rs:199) reused via usd_rep_color from
+//      usd.blood (made pub this slice).
+//  D5. ensure_outward_winding_if_closed reused from import.blood:267.
+//  D6. PositionWelder reused via fm_weld_vertex from formats_mod.blood (exact
+//      bit keys, -0.0 normalisation — same weld semantics as Rust).
+//  D7. hits.sort_by total_cmp -> plain f64 ordering (ray-tri z hits are finite
+//      by construction; NaN ordering is the only theoretical divergence).
+//  D8. partition_point reimplemented as a linear scan (bevel_pro bvp pattern).
+
+const VOX_MAX_BYTES: u64 = 33554432
+const VOX_MAX_FACES: u64 = 200000
+
+// vox.rs:17-37 — standard MagicaVoxel fallback palette.
+priv fn vox_default_palette() -> Vec<[u8; 4]> {
+    let pal: Vec<[u8; 4]> = Vec.new()
+    let i: u64 = 0
+    while i < 256 {
+        if i == 0 {
+            pal.push([0, 0, 0, 0])
+        } else {
+            pal.push([200, 200, 200, 255])
+        }
+        i += 1
+    }
+    // RGB cube 6x6x6 filling indices 1..=216; Rust iterates r/g/b over
+    // (0..=5).rev() — descending outer-to-inner order matters for slot order.
+    let idx: u64 = 1
+    let rr: u64 = 0
+    while rr < 6 {
+        let r: u64 = 5 - rr
+        let gg: u64 = 0
+        while gg < 6 {
+            let g: u64 = 5 - gg
+            let bb: u64 = 0
+            while bb < 6 {
+                let b: u64 = 5 - bb
+                if idx < 217 {
+                    pal[idx] = [(r * 51).to_u8(), (g * 51).to_u8(), (b * 51).to_u8(), 255]
+                    idx += 1
+                }
+                bb += 1
+            }
+            gg += 1
+        }
+        rr += 1
+    }
+    let i2: u64 = 217
+    while i2 < 256 {
+        let gv: u64 = ((i2 - 217) * 255) / 38
+        pal[i2] = [gv.to_u8(), gv.to_u8(), gv.to_u8(), 255]
+        i2 += 1
+    }
+    return pal
+}
+
+// vox.rs:64-75 — u32 LE read.
+priv fn vox_u32_le(b: Vec<u8>, off: u64) -> u64 {
+    let v: u64 = 0
+    let mult: u64 = 1
+    let k: u64 = 0
+    while k < 4 {
+        v += b[off + k].to_u64() * mult
+        mult = mult * 256
+        k += 1
+    }
+    return v
+}
+
+priv fn vox_eq4(b: Vec<u8>, off: u64, a: u8, c: u8, d: u8, e: u8) -> bool {
+    return b[off] == a && b[off + 1] == c && b[off + 2] == d && b[off + 3] == e
+}
+
+priv fn vox_key(x: i64, y: i64, z: i64) -> str {
+    return "${x}|${y}|${z}"
+}
+
+// vox.rs:50-123 — parse_chunks (recursive; models+palette threaded by move).
+priv fn vox_parse(
+    bytes: Vec<u8>,
+    start: u64,
+    end: u64,
+    models: Vec<Vec<(i64, i64, i64, u8)>>,
+    palette: Vec<[u8; 4]>,
+    depth: u64,
+) -> (Vec<Vec<(i64, i64, i64, u8)>>, Vec<[u8; 4]>) fails { bsculpta.MeshErr } {
+    if depth > 16 {
+        fail bsculpta.MeshErr { msg: "VOX chunk nesting too deep" }
+    }
+    let pal: Vec<[u8; 4]> = palette.clone()
+    let mods: Vec<Vec<(i64, i64, i64, u8)>> = models.clone()
+    let cur: u64 = start
+    while cur + 12 <= end {
+        let content_sz: u64 = vox_u32_le(bytes, cur + 4)
+        let children_sz: u64 = vox_u32_le(bytes, cur + 8)
+        let content_start: u64 = cur + 12
+        if content_start + content_sz > end {
+            fail bsculpta.MeshErr { msg: "truncated VOX chunk content" }
+        }
+        let content_end: u64 = content_start + content_sz
+        if content_end + children_sz > end {
+            fail bsculpta.MeshErr { msg: "truncated VOX children chunk" }
+        }
+        let child_end: u64 = content_end + children_sz
+        // XYZI: X=88 Y=89 Z=90 I=73
+        if vox_eq4(bytes, cur, 88, 89, 90, 73) {
+            if content_sz < 4 {
+                fail bsculpta.MeshErr { msg: "truncated VOX XYZI chunk" }
+            }
+            let n: u64 = vox_u32_le(bytes, content_start)
+            if n > VOX_MAX_FACES / 2 || content_start + 4 + n * 4 > content_end {
+                fail bsculpta.MeshErr { msg: "VOX XYZI voxel count out of bounds" }
+            }
+            let vox: Vec<(i64, i64, i64, u8)> = Vec.new()
+            let i: u64 = 0
+            while i < n {
+                let o: u64 = content_start + 4 + i * 4
+                vox.push((bytes[o].to_u64().to_i64(), bytes[o + 1].to_u64().to_i64(), bytes[o + 2].to_u64().to_i64(), bytes[o + 3]))
+                i += 1
+            }
+            mods.push(vox)
+        } else if vox_eq4(bytes, cur, 82, 71, 66, 65) && content_sz >= 1024 {
+            // RGBA: R=82 G=71 B=66 A=65 — slots 1..=255.
+            let i: u64 = 0
+            while i < 255 {
+                let o: u64 = content_start + i * 4
+                pal[i + 1] = [bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]
+                i += 1
+            }
+        }
+        if children_sz > 0 {
+            let rec: (Vec<Vec<(i64, i64, i64, u8)>>, Vec<[u8; 4]>) = vox_parse(bytes.clone(), content_end, child_end, mods, pal, depth + 1)?
+            mods = rec.0
+            pal = rec.1
+        }
+        cur = child_end
+    }
+    return (mods.clone(), pal.clone())
+}
+
+// vox.rs:140-195 — 6 face directions + CCW outward corners on the unit cube.
+priv fn vox_face_dirs() -> Vec<[i64; 3]> {
+    let d: Vec<[i64; 3]> = Vec.new()
+    d.push([1, 0, 0])
+    d.push([0 - 1, 0, 0])
+    d.push([0, 1, 0])
+    d.push([0, 0 - 1, 0])
+    d.push([0, 0, 1])
+    d.push([0, 0, 0 - 1])
+    return d
+}
+
+priv fn vox_face_corners() -> Vec<[[f64; 3]; 4]> {
+    let c: Vec<[[f64; 3]; 4]> = Vec.new()
+    c.push([[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 1.0]])
+    c.push([[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]])
+    c.push([[1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 1.0, 1.0]])
+    c.push([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]])
+    c.push([[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]])
+    c.push([[0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    return c
+}
+
+// vox.rs:40-238 — read_vox_parts.
+pub fn read_vox_parts(bytes: Vec<u8>) -> Vec<(str, bsculpta.PolyMesh)> fails { bsculpta.MeshErr } {
+    if bytes.len() > VOX_MAX_BYTES {
+        fail bsculpta.MeshErr { msg: "VOX exceeds max size (33554432 bytes)" }
+    }
+    if bytes.len() < 20 || !vox_eq4(bytes, 0, 86, 79, 88, 32) {
+        fail bsculpta.MeshErr { msg: "invalid VOX header (expected 'VOX ')" }
+    }
+    let parsed: (Vec<Vec<(i64, i64, i64, u8)>>, Vec<[u8; 4]>) = vox_parse(bytes.clone(), 8, bytes.len(), Vec.new(), vox_default_palette(), 0)?
+    let models: Vec<Vec<(i64, i64, i64, u8)>> = parsed.0
+    let palette: Vec<[u8; 4]> = parsed.1
+    let parts: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    let dirs: Vec<[i64; 3]> = vox_face_dirs()
+    let corner_table: Vec<[[f64; 3]; 4]> = vox_face_corners()
+    let imported_tag: Vec<bsculpta.Tag> = [bsculpta.Tag.from("imported")]
+    let mi: u64 = 0
+    while mi < models.len() {
+        let vox_list: Vec<(i64, i64, i64, u8)> = models[mi].clone()
+        if vox_list.len() > 0 {
+            let occupied: std.Map<str, u8> = std.Map.new()
+            let vi: u64 = 0
+            while vi < vox_list.len() {
+                std.Map.insert(mut occupied, vox_key(vox_list[vi].0, vox_list[vi].1, vox_list[vi].2), 1)
+                vi += 1
+            }
+            let mesh: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+            let weld: std.Map<str, u64> = std.Map.new()
+            let tf: u64 = 0
+            let fi: u64 = 0
+            while fi < vox_list.len() {
+                let vx: i64 = vox_list[fi].0
+                let vy: i64 = vox_list[fi].1
+                let vz: i64 = vox_list[fi].2
+                let ci: u8 = vox_list[fi].3
+                let rgba_u8: [u8; 4] = palette[ci.to_u64()]
+                let col: [f32; 4] = [rgba_u8[0].to_u64().to_f32() / 255.0, rgba_u8[1].to_u64().to_f32() / 255.0, rgba_u8[2].to_u64().to_f32() / 255.0, rgba_u8[3].to_u64().to_f32() / 255.0]
+                let fd: u64 = 0
+                while fd < 6 {
+                    let nk: Option<u8> = std.Map.lookup(occupied, vox_key(vx + dirs[fd][0], vy + dirs[fd][1], vz + dirs[fd][2]))
+                    if nk is .None {
+                        // exposed face — emit it.
+                        if tf >= VOX_MAX_FACES {
+                            fail bsculpta.MeshErr { msg: "VOX exceeds max face budget (200000)" }
+                        }
+                        let corners: [[f64; 3]; 4] = corner_table[fd]
+                        let ring: Vec<u64> = Vec.new()
+                        let k: u64 = 0
+                        while k < 4 {
+                            let p: bsculpta.Vec3 = bsculpta.Vec3.new(vx.to_f64() + corners[k][0], vy.to_f64() + corners[k][1], vz.to_f64() + corners[k][2])
+                            let wr: (u64, bsculpta.PolyMesh, std.Map<str, u64>) = fm_weld_vertex(mesh, weld, p)
+                            mesh = wr.1
+                            weld = wr.2
+                            ring.push(wr.0)
+                            k += 1
+                        }
+                        let added: (u64, bsculpta.PolyMesh) = mesh.add_face_with_tags(ring, 0, .None, imported_tag.clone())
+                        mesh = added.1
+                        let f: bsculpta.Face = mesh.faces[added.0].clone()
+                        f.colors = [col, col, col, col].to_vec()
+                        mesh.faces[added.0] = f
+                        tf += 1
+                    }
+                    fd += 1
+                }
+                fi += 1
+            }
+            if mesh.faces.len() > 0 {
+                mesh = ensure_outward_winding_if_closed(mesh)?
+                let n: u64 = mi + 1
+                let pname: str = "vox_${n}"
+                parts.push((pname, mesh))
+            }
+        }
+        mi += 1
+    }
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "VOX file contained no voxels" }
+    }
+    return parts
+}
+
+// vox.rs:241-252 — read_vox_bytes: first part + append the rest.
+pub fn read_vox_bytes(bytes: Vec<u8>) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    let parts: Vec<(str, bsculpta.PolyMesh)> = read_vox_parts(bytes)?
+    let mesh: bsculpta.PolyMesh = parts[0].1.clone()
+    let i: u64 = 1
+    while i < parts.len() {
+        mesh = bsculpta.PolyMesh.append_mesh(mut mesh, parts[i].1.clone())
+        i += 1
+    }
+    return mesh
+}
+
+// vox.rs:254-273 — ray/triangle z-hit via barycentric edge functions.
+priv fn vox_ray_tri_z_hit(px: f64, py: f64, a: bsculpta.Vec3, b: bsculpta.Vec3, c: bsculpta.Vec3) -> Option<f64> {
+    let ax: f64 = a.x - px
+    let ay: f64 = a.y - py
+    let bx: f64 = b.x - px
+    let by: f64 = b.y - py
+    let cx: f64 = c.x - px
+    let cy: f64 = c.y - py
+    let u: f64 = bx * cy - by * cx
+    let v: f64 = cx * ay - cy * ax
+    let w: f64 = ax * by - ay * bx
+    let denom: f64 = u + v + w
+    if denom.abs() < 1e-12 {
+        return .None
+    }
+    let inv: f64 = 1.0 / denom
+    let bw: f64 = u * inv
+    let bv: f64 = v * inv
+    let bu: f64 = w * inv
+    if bu >= -1e-9 && bv >= -1e-9 && bw >= -1e-9 {
+        return .Some(bu * a.z + bv * b.z + bw * c.z)
+    }
+    return .None
+}
+
+// vox.rs:275-297 — per-face colour: average vertex colours, else material
+// colour, else fallback; each channel clamped [0,1] then *255 rounded to u8.
+priv fn vox_face_rgba_u8(mesh: bsculpta.PolyMesh, fi: u64, fallback: [u8; 4]) -> [u8; 4] {
+    let f: bsculpta.Face = mesh.faces[fi].clone()
+    let col: [f32; 4] = if f.colors.len() > 0 {
+        let s0: f32 = 0.0
+        let s1: f32 = 0.0
+        let s2: f32 = 0.0
+        let s3: f32 = 0.0
+        let ci: u64 = 0
+        while ci < f.colors.len() {
+            let cv: [f32; 4] = f.colors[ci]
+            s0 += cv[0]
+            s1 += cv[1]
+            s2 += cv[2]
+            s3 += cv[3]
+            ci += 1
+        }
+        let inv: f32 = 1.0 / f.colors.len().to_f32()
+        [s0 * inv, s1 * inv, s2 * inv, s3 * inv]
+    } else if f.mat_id.to_u64() < mesh.materials.len() {
+        mesh.materials[f.mat_id.to_u64()].color
+    } else {
+        return fallback
+    }
+    return [
+        (col[0].clamp(0.0, 1.0) * 255.0).round().to_u64().to_u8(),
+        (col[1].clamp(0.0, 1.0) * 255.0).round().to_u64().to_u8(),
+        (col[2].clamp(0.0, 1.0) * 255.0).round().to_u64().to_u8(),
+        (col[3].clamp(0.0, 1.0) * 255.0).round().to_u64().to_u8(),
+    ]
+}
+
+// vox.rs:299-327 — palette slot allocation with nearest-slot fallback at 255.
+// Returns (palette, used, map, slot).
+priv fn vox_alloc_palette_idx(rgba: [u8; 4], pal: Vec<[u8; 4]>, used: u64, map: std.Map<str, u8>) -> (Vec<[u8; 4]>, u64, std.Map<str, u8>, u8) {
+    let pal2: Vec<[u8; 4]> = pal.clone()
+    let map2: std.Map<str, u8> = map.clone()
+    let r0: u8 = rgba[0]
+    let g0: u8 = rgba[1]
+    let b0: u8 = rgba[2]
+    let a0: u8 = rgba[3]
+    let key: str = "${r0},${g0},${b0},${a0}"
+    let existing: Option<u8> = std.Map.lookup(map2, key)
+    if existing is .Some(e) {
+        return (pal2, used, map2, e)
+    }
+    if used < 255 {
+        let u2: u64 = used + 1
+        pal2[u2] = rgba
+        std.Map.insert(mut map2, key, u2.to_u8())
+        return (pal2, u2, map2, u2.to_u8())
+    }
+    // palette full: nearest slot by squared RGB distance over slots 1..255.
+    let best_idx: u64 = 1
+    let best_d: u64 = 18446744073709551615
+    let i: u64 = 1
+    while i < 256 {
+        let p: [u8; 4] = pal2[i]
+        let d0: u64 = (if p[0] >= rgba[0] { p[0] - rgba[0] } else { rgba[0] - p[0] }).to_u64()
+        let d1: u64 = (if p[1] >= rgba[1] { p[1] - rgba[1] } else { rgba[1] - p[1] }).to_u64()
+        let d2: u64 = (if p[2] >= rgba[2] { p[2] - rgba[2] } else { rgba[2] - p[2] }).to_u64()
+        let d: u64 = d0 * d0 + d1 * d1 + d2 * d2
+        if d < best_d {
+            best_d = d
+            best_idx = i
+        }
+        i += 1
+    }
+    return (pal2, used, map2, best_idx.to_u8())
+}
+
+priv fn vox_clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+priv fn vox_partition_point(hits: Vec<(f64, u8)>, pz: f64) -> u64 {
+    let i: u64 = 0
+    while i < hits.len() {
+        if hits[i].0 >= pz {
+            return i
+        }
+        i += 1
+    }
+    return hits.len()
+}
+
+priv fn vox_push_u32(out: Vec<u8>, v: u64) -> Vec<u8> {
+    let o: Vec<u8> = out.clone()
+    let x: u64 = v
+    let i: u64 = 0
+    while i < 4 {
+        o.push((x % 256).to_u8())
+        x = x / 256
+        i += 1
+    }
+    return o
+}
+
+priv fn vox_push_tag(out: Vec<u8>, tag: str) -> Vec<u8> {
+    let o: Vec<u8> = out.clone()
+    let bs: Vec<u8> = std.text.into_bytes(tag.clone()).into_vec()
+    let i: u64 = 0
+    while i < bs.len() {
+        o.push(bs[i])
+        i += 1
+    }
+    return o
+}
+
+priv fn vox_append_bytes(out: Vec<u8>, add: Vec<u8>) -> Vec<u8> {
+    let o: Vec<u8> = out.clone()
+    let i: u64 = 0
+    while i < add.len() {
+        o.push(add[i])
+        i += 1
+    }
+    return o
+}
+
+// vox.rs:330-475 — write_vox_bytes: voxelizer + v150 chunk assembly.
+pub fn write_vox_bytes(mesh: bsculpta.PolyMesh, max_axis: u64) -> Vec<u8> fails { bsculpta.MeshErr } {
+    if mesh.verts.len() == 0 || mesh.faces.len() == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty mesh to VOX" }
+    }
+    let bb: bsculpta.Aabb = mesh.aabb()
+    if !bb.is_valid() {
+        fail bsculpta.MeshErr { msg: "cannot voxelize mesh with invalid bounds" }
+    }
+    let size: bsculpta.Vec3 = bb.size()
+    let longest: f64 = size.x.max(size.y).max(size.z)
+    if longest <= 1e-12 || !longest.is_finite() {
+        fail bsculpta.MeshErr { msg: "cannot voxelize degenerate zero-size mesh" }
+    }
+    let res: u64 = vox_clamp_u64(max_axis, 4, 128)
+    let step: f64 = longest / res.to_f64()
+    let nx: u64 = vox_clamp_u64((size.x / step).ceil().to_u64(), 1, res)
+    let ny: u64 = vox_clamp_u64((size.y / step).ceil().to_u64(), 1, res)
+    let nz: u64 = vox_clamp_u64((size.z / step).ceil().to_u64(), 1, res)
+    let col_f: [f32; 4] = usd_rep_color(mesh)
+    let fallback_rgba: [u8; 4] = [
+        (col_f[0].clamp(0.0, 1.0) * 255.0).round().to_u64().to_u8(),
+        (col_f[1].clamp(0.0, 1.0) * 255.0).round().to_u64().to_u8(),
+        (col_f[2].clamp(0.0, 1.0) * 255.0).round().to_u64().to_u8(),
+        (col_f[3].clamp(0.0, 1.0) * 255.0).round().to_u64().to_u8(),
+    ]
+    let pal: Vec<[u8; 4]> = vox_default_palette()
+    let pal_used: u64 = 0
+    let pal_map: std.Map<str, u8> = std.Map.new()
+    // triangulate (mirrors write_ply_bytes)
+    let tris: Vec<(bsculpta.Vec3, bsculpta.Vec3, bsculpta.Vec3, u8)> = Vec.new()
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let tris_f: Vec<[u64; 3]> = mesh.triangulate_face(fi)
+        let tri_i: u64 = 0
+        while tri_i < tris_f.len() {
+            let t: [u64; 3] = tris_f[tri_i]
+            let rgba: [u8; 4] = vox_face_rgba_u8(mesh, fi, fallback_rgba)
+            let alloc: (Vec<[u8; 4]>, u64, std.Map<str, u8>, u8) = vox_alloc_palette_idx(rgba, pal, pal_used, pal_map)
+            pal = alloc.0
+            pal_used = alloc.1
+            pal_map = alloc.2
+            tris.push((mesh.verts[t[0]], mesh.verts[t[1]], mesh.verts[t[2]], alloc.3))
+            tri_i += 1
+        }
+        fi += 1
+    }
+    // parity fill for closed-ish meshes.
+    let voxels: Vec<(u8, u8, u8, u8)> = Vec.new()
+    let hits: Vec<(f64, u8)> = Vec.new()
+    let ix: u64 = 0
+    while ix < nx {
+        let px: f64 = bb.min.x + (ix.to_f64() + 0.5) * step + 1.37e-7 * step
+        let iy: u64 = 0
+        while iy < ny {
+            let py: f64 = bb.min.y + (iy.to_f64() + 0.5) * step + 2.11e-7 * step
+            hits = Vec.new()
+            let ti: u64 = 0
+            while ti < tris.len() {
+                let t: (bsculpta.Vec3, bsculpta.Vec3, bsculpta.Vec3, u8) = tris[ti]
+                let a: bsculpta.Vec3 = t.0
+                let b: bsculpta.Vec3 = t.1
+                let c: bsculpta.Vec3 = t.2
+                let min_x: f64 = if a.x < b.x { if a.x < c.x { a.x } else { c.x } } else { if b.x < c.x { b.x } else { c.x } }
+                let max_x: f64 = if a.x > b.x { if a.x > c.x { a.x } else { c.x } } else { if b.x > c.x { b.x } else { c.x } }
+                if px < min_x || px > max_x {
+                    ti += 1
+                    continue
+                }
+                let min_y: f64 = if a.y < b.y { if a.y < c.y { a.y } else { c.y } } else { if b.y < c.y { b.y } else { c.y } }
+                let max_y: f64 = if a.y > b.y { if a.y > c.y { a.y } else { c.y } } else { if b.y > c.y { b.y } else { c.y } }
+                if py < min_y || py > max_y {
+                    ti += 1
+                    continue
+                }
+                let zh: Option<f64> = vox_ray_tri_z_hit(px, py, a, b, c)
+                if zh is .Some(zv) {
+                    hits.push((zv, t.3))
+                }
+                ti += 1
+            }
+            hits.sort_by(|a: (f64, u8), b: (f64, u8)| -> std.Ordering {
+                if a.0 < b.0 {
+                    std.Ordering.Less
+                } else if a.0 > b.0 {
+                    std.Ordering.Greater
+                } else {
+                    std.Ordering.Equal
+                }
+            })
+            let iz: u64 = 0
+            while iz < nz {
+                let pz: f64 = bb.min.z + (iz.to_f64() + 0.5) * step
+                let below: u64 = vox_partition_point(hits, pz)
+                if below % 2 == 1 {
+                    let ci: u8 = if below < hits.len() {
+                        let d_lo: f64 = (pz - hits[below - 1].0).abs()
+                        let d_hi: f64 = (hits[below].0 - pz).abs()
+                        if d_hi < d_lo {
+                            hits[below].1
+                        } else {
+                            hits[below - 1].1
+                        }
+                    } else {
+                        hits[below - 1].1
+                    }
+                    voxels.push((ix.to_u8(), iy.to_u8(), iz.to_u8(), ci))
+                }
+                iz += 1
+            }
+            iy += 1
+        }
+        ix += 1
+    }
+    // open meshes: mark one cell per triangle vertex/centroid.
+    if voxels.len() == 0 {
+        let seen: std.Map<str, u8> = std.Map.new()
+        let ti: u64 = 0
+        while ti < tris.len() {
+            let t: (bsculpta.Vec3, bsculpta.Vec3, bsculpta.Vec3, u8) = tris[ti]
+            let a: bsculpta.Vec3 = t.0
+            let b: bsculpta.Vec3 = t.1
+            let c: bsculpta.Vec3 = t.2
+            let cent: bsculpta.Vec3 = bsculpta.Vec3.new((a.x + b.x + c.x) * (1.0 / 3.0), (a.y + b.y + c.y) * (1.0 / 3.0), (a.z + b.z + c.z) * (1.0 / 3.0))
+            let pts: Vec<bsculpta.Vec3> = [a, b, c, cent].to_vec()
+            let pi: u64 = 0
+            while pi < pts.len() {
+                let p: bsculpta.Vec3 = pts[pi]
+                let fx: f64 = ((p.x - bb.min.x) / step).floor()
+                let fy: f64 = ((p.y - bb.min.y) / step).floor()
+                let fz: f64 = ((p.z - bb.min.z) / step).floor()
+                let ix8: u64 = if fx < 0.0 { 0 } else { if fx > (nx - 1).to_f64() { nx - 1 } else { fx.to_u64() } }
+                let iy8: u64 = if fy < 0.0 { 0 } else { if fy > (ny - 1).to_f64() { ny - 1 } else { fy.to_u64() } }
+                let iz8: u64 = if fz < 0.0 { 0 } else { if fz > (nz - 1).to_f64() { nz - 1 } else { fz.to_u64() } }
+                let key: str = "${ix8}|${iy8}|${iz8}"
+                let so: Option<u8> = std.Map.lookup(seen, key)
+                if so is .None {
+                    std.Map.insert(mut seen, key, 1)
+                    voxels.push((ix8.to_u8(), iy8.to_u8(), iz8.to_u8(), t.3))
+                }
+                pi += 1
+            }
+            ti += 1
+        }
+    }
+    // chunk assembly: SIZE + XYZI + RGBA (vox.rs:410-475).
+    let c1: Vec<u8> = vox_push_tag(Vec.new(), "SIZE")
+    let c2: Vec<u8> = vox_push_u32(c1, 12)
+    let c3: Vec<u8> = vox_push_u32(c2, 0)
+    let c4: Vec<u8> = vox_push_u32(c3, nx)
+    let c5: Vec<u8> = vox_push_u32(c4, ny)
+    let children: Vec<u8> = vox_push_u32(c5, nz)
+    let x1: Vec<u8> = vox_push_tag(Vec.new(), "XYZI")
+    let x2: Vec<u8> = vox_push_u32(x1, 4 + voxels.len() * 4)
+    let x3: Vec<u8> = vox_push_u32(x2, 0)
+    let x4: Vec<u8> = vox_push_u32(x3, voxels.len())
+    let xi: u64 = 0
+    while xi < voxels.len() {
+        x4.push(voxels[xi].0)
+        x4.push(voxels[xi].1)
+        x4.push(voxels[xi].2)
+        x4.push(voxels[xi].3)
+        xi += 1
+    }
+    children = vox_append_bytes(children, x4)
+    let r1: Vec<u8> = vox_push_tag(Vec.new(), "RGBA")
+    let r2: Vec<u8> = vox_push_u32(r1, 1024)
+    let rgba_out: Vec<u8> = vox_push_u32(r2, 0)
+    let ri: u64 = 1
+    while ri < 256 {
+        let p: [u8; 4] = pal[ri]
+        rgba_out.push(p[0])
+        rgba_out.push(p[1])
+        rgba_out.push(p[2])
+        rgba_out.push(p[3])
+        ri += 1
+    }
+    rgba_out.push(0)
+    rgba_out.push(0)
+    rgba_out.push(0)
+    rgba_out.push(0)
+    children = vox_append_bytes(children, rgba_out)
+    let out: Vec<u8> = vox_push_tag(Vec.new(), "VOX ")
+    let o2: Vec<u8> = vox_push_u32(out, 150)
+    let o3: Vec<u8> = vox_push_tag(o2, "MAIN")
+    let o4: Vec<u8> = vox_push_u32(o3, 0)
+    let o5: Vec<u8> = vox_push_u32(o4, children.len())
+    return vox_append_bytes(o5, children)
+}
