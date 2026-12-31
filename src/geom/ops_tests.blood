@@ -70,3 +70,25 @@ test "ops subsurf smooth sphere volume and creased box tags" {
     let sz: Vec3 = Aabb.size(bb)
     assert (sz.x - 2.0).abs() < 1e-9 && (sz.z - 1.0).abs() < 1e-9
 }
+
+/// sculta p22_shell_inset_sweep (shell part): open-top cylinder shell exercises the
+/// Z-prism single-cap fast path; closed box shell exercises the cavity subtract.
+test "ops shell cylinder open top and closed box watertight" {
+    let cyl: PolyMesh = make_cylinder(1.0, 2.0, 24, 1)
+    let open_shell: PolyMesh = shell_solid(cyl, 0.15, true, 2)?
+    let inv_open: MeshInvariants = MeshInvariants.compute(open_shell)
+    assert inv_open.watertight && inv_open.non_manifold_edges == 0 && inv_open.signed_volume > 0.0
+    let bx: PolyMesh = make_box(2.0, 2.0, 1.0, 3)
+    let closed_shell: PolyMesh = shell_solid(bx, 0.1, false, 4)?
+    let inv_closed: MeshInvariants = MeshInvariants.compute(closed_shell)
+    assert inv_closed.watertight && inv_closed.non_manifold_edges == 0 && inv_closed.signed_volume > 0.0
+}
+
+/// sculta shell validation: exact error texts for zero and oversized thickness.
+test "ops shell thickness validation error texts" {
+    let cyl: PolyMesh = make_cylinder(1.0, 2.0, 24, 1)
+    let m1: str = try { shell_solid(cyl, 0.0, true, 2)?; "" } catch { MeshErr { msg: m } => m, _ => "" }
+    assert m1 == "shell thickness must be positive"
+    let m2: str = try { shell_solid(cyl, 1.1, true, 2)?; "" } catch { MeshErr { msg: m } => m, _ => "" }
+    assert m2 == "shell thickness exceeds part dimensions"
+}

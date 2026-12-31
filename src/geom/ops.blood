@@ -681,7 +681,7 @@ priv fn inset_single_face(
             "inset: amount $amount does not fit face $fi (a uniform border on it must be narrower than "
         std.text.push_f64_ties_even(mut msg, max_amount, 6)
         msg.push(")")
-        fail MeshErr { msg: msg }
+        fail MeshErr { msg: msg.clone() }
     }
 
     let out2: PolyMesh = out
@@ -1019,7 +1019,7 @@ priv fn inset_coplanar_region(
                 "inset: amount $amount does not fit region at face $rep_fi (a uniform border on it must be narrower than "
             std.text.push_f64_ties_even(mut msg, max_amount, 6)
             msg.push(")")
-            fail MeshErr { msg: msg }
+            fail MeshErr { msg: msg.clone() }
         }
 
         let inner_pts3: Vec<Vec3> = Vec.new()
@@ -2046,4 +2046,858 @@ priv fn tags_eq_2d(a: Vec<Tag>, b: Vec<Tag>) -> bool {
         }
     }
     return true
+}
+
+// ============================================================================
+// Shell / hollow (sculta ops.rs 4207-4367 + helpers 1195-1757)
+// ============================================================================
+
+priv const NONE_V: u64 = 18446744073709551615
+
+/// Crossings allowed per outline vertex before resolve_crossed_offset gives up.
+priv const MAX_CROSSINGS_PER_VERTEX: u64 = 16
+
+/// sculta ops.rs:1244 — Ray-casting point-in-polygon test.
+priv fn point_in_poly_2d(p: (f64, f64), poly: Vec<(f64, f64)>) -> bool {
+    let n: u64 = poly.len()
+    let inside: bool = false
+    let j: u64 = if n >= 1 { n - 1 } else { 0 }
+    for i in 0..n {
+        let xi: f64 = poly[i].0
+        let yi: f64 = poly[i].1
+        let xj: f64 = poly[j].0
+        let yj: f64 = poly[j].1
+        if ((yi > p.1) != (yj > p.1)) && (p.0 < (xj - xi) * (p.1 - yi) / (yj - yi) + xi) {
+            inside = !inside
+        }
+        j = i
+    }
+    return inside
+}
+
+/// sculta ops.rs:1259 — Any two non-adjacent outline edges properly cross.
+priv fn poly_has_self_intersection_2d(poly: Vec<(f64, f64)>) -> bool {
+    let n: u64 = poly.len()
+    for i in 0..n {
+        let a: (f64, f64) = poly[i]
+        let b: (f64, f64) = poly[(i + 1) % n]
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue
+            }
+            if segs_properly_intersect(a, b, poly[j], poly[(j + 1) % n]) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// sculta ops.rs:1195 — Drop duplicates and straight collinear runs.
+priv fn simplify_collinear_2d(pts: Vec<(f64, f64)>, rel_eps: f64) -> Vec<(f64, f64)> {
+    let cur: Vec<(f64, f64)> = Vec.new()
+    for p in pts {
+        if cur.len() == 0 {
+            cur.push(p)
+        } else {
+            let q: (f64, f64) = cur[cur.len() - 1]
+            if (p.0 - q.0).hypot(p.1 - q.1) > 1e-12 {
+                cur.push(p)
+            }
+        }
+    }
+    if cur.len() > 1 {
+        let last: (f64, f64) = cur[cur.len() - 1]
+        if (cur[0].0 - last.0).hypot(cur[0].1 - last.1) <= 1e-12 {
+            let _drop: (f64, f64) = cur.pop() ?? (0.0, 0.0)
+        }
+    }
+    let changed: bool = true
+    while changed && cur.len() >= 3 {
+        changed = false
+        let n: u64 = cur.len()
+        let next_pts: Vec<(f64, f64)> = Vec.new()
+        for i in 0..n {
+            let a: (f64, f64) = cur[(i + n - 1) % n]
+            let b: (f64, f64) = cur[i]
+            let c: (f64, f64) = cur[(i + 1) % n]
+            let dx1: f64 = b.0 - a.0
+            let dy1: f64 = b.1 - a.1
+            let dx2: f64 = c.0 - b.0
+            let dy2: f64 = c.1 - b.1
+            let l1: f64 = dx1.hypot(dy1)
+            let l2: f64 = dx2.hypot(dy2)
+            if l1 < 1e-12 || l2 < 1e-12 {
+                changed = true
+                continue
+            }
+            let cross: f64 = (dx1 * dy2 - dy1 * dx2).abs()
+            let dot: f64 = dx1 * dx2 + dy1 * dy2
+            if cross <= rel_eps * l1 * l2 && dot > 0.0 {
+                changed = true
+                continue
+            }
+            next_pts.push(b)
+        }
+        cur = next_pts
+    }
+    return cur
+}
+
+/// sculta ops.rs:1321 — Divide a closed polygon at its self-crossings into loops.
+priv fn loops_between_crossings(poly: Vec<(f64, f64)>) -> Option<Vec<Vec<(f64, f64)>>> {
+    let n: u64 = poly.len()
+    let crossings: Vec<(f64, f64)> = Vec.new()
+    let on_edge: Vec<Vec<(f64, u64)>> = Vec.new()
+    for i in 0..n {
+        on_edge.push(Vec.new())
+    }
+    for i in 0..n {
+        let a: (f64, f64) = poly[i]
+        let b: (f64, f64) = poly[(i + 1) % n]
+        for j in (i + 2)..n {
+            let c: (f64, f64) = poly[j]
+            let d: (f64, f64) = poly[(j + 1) % n]
+            if (i == 0 && j == n - 1) || !segs_properly_intersect(a, b, c, d) {
+                continue
+            }
+            if crossings.len() >= MAX_CROSSINGS_PER_VERTEX * n {
+                return .None
+            }
+            let ab0: f64 = b.0 - a.0
+            let ab1: f64 = b.1 - a.1
+            let cd0: f64 = d.0 - c.0
+            let cd1: f64 = d.1 - c.1
+            let ac0: f64 = c.0 - a.0
+            let ac1: f64 = c.1 - a.1
+            let det: f64 = ab0 * cd1 - ab1 * cd0
+            let t: f64 = (ac0 * cd1 - ac1 * cd0) / det
+            let s: f64 = (ac0 * ab1 - ac1 * ab0) / det
+            on_edge[i].push((t, crossings.len()))
+            on_edge[j].push((s, crossings.len()))
+            crossings.push((a.0 + ab0 * t, a.1 + ab1 * t))
+        }
+    }
+    let loops: Vec<Vec<(f64, f64)>> = Vec.new()
+    let walked: Vec<(f64, f64)> = Vec.new()
+    let open_at: Vec<Option<u64>> = Vec.new()
+    for i in 0..crossings.len() {
+        open_at.push(.None)
+    }
+    let open_order: Vec<(u64, u64)> = Vec.new()
+    for i in 0..on_edge.len() {
+        walked.push(poly[i])
+        // Insertion sort by (t, crossing) — blood std has no sort.
+        let sorted: Vec<(f64, u64)> = Vec.new()
+        for item in on_edge[i] {
+            let pos: u64 = sorted.len()
+            for j in 0..sorted.len() {
+                let cur: (f64, u64) = sorted[j]
+                if item.0 < cur.0 || (item.0 == cur.0 && item.1 < cur.1) {
+                    pos = j
+                    break
+                }
+            }
+            let ns: Vec<(f64, u64)> = Vec.new()
+            for j in 0..pos {
+                ns.push(sorted[j])
+            }
+            ns.push(item)
+            for j in pos..sorted.len() {
+                ns.push(sorted[j])
+            }
+            sorted = ns
+        }
+        on_edge[i] = sorted
+        for item in on_edge[i] {
+            let crossing: u64 = item.1
+            if open_at[crossing] is .Some(at) {
+                let closed: Vec<(f64, f64)> = Vec.new()
+                for j in at..walked.len() {
+                    closed.push(walked[j])
+                }
+                loops.push(closed)
+                let nw: Vec<(f64, f64)> = Vec.new()
+                for j in 0..at {
+                    nw.push(walked[j])
+                }
+                walked = nw
+                while open_order.len() > 0 {
+                    let po: (u64, u64) = open_order.pop() ?? (0, 0)
+                    open_at[po.1] = .None
+                    if po.0 == at {
+                        break
+                    }
+                }
+            }
+            open_at[crossing] = .Some(walked.len())
+            open_order.push((walked.len(), crossing))
+            walked.push(crossings[crossing])
+        }
+    }
+    loops.push(walked)
+    return .Some(loops)
+}
+
+/// Every outline point keeps `wall` clearance from the other outline.
+priv fn sh_clears(p: (f64, f64), outline: Vec<(f64, f64)>, wall: f64) -> bool {
+    for i in 0..outline.len() {
+        if dist_to_segment_2d(p, outline[i], outline[(i + 1) % outline.len()]) < wall {
+            return false
+        }
+    }
+    return true
+}
+
+/// sculta ops.rs:1286 — Repair a crossed offset outline, keeping wall thickness.
+priv fn resolve_crossed_offset(offset: Vec<(f64, f64)>, source: Vec<(f64, f64)>, dist: f64) -> Option<Vec<(f64, f64)>> {
+    let source_area: f64 = poly_area_2d(source)
+    let cand: Option<Vec<Vec<(f64, f64)>>> = loops_between_crossings(offset)
+    if cand is .None {
+        return .None
+    }
+    let have: bool = false
+    let best_area: f64 = 0.0
+    let best_pts: Vec<(f64, f64)> = Vec.new()
+    if cand is .Some(loops) {
+        for points in loops {
+            let area: f64 = poly_area_2d(points) * source_area.signum()
+            if area > 1e-12 && (!have || area > best_area) {
+                have = true
+                best_area = area
+                best_pts = points.clone()
+            }
+        }
+    }
+    if !have {
+        return .None
+    }
+    let kept: Vec<(f64, f64)> = simplify_collinear_2d(best_pts, 1e-7)
+    if kept.len() < 3 || poly_has_self_intersection_2d(kept) {
+        return .None
+    }
+    let belongs_inside: bool = (source_area > 0.0) == (dist > 0.0)
+    let wall: f64 = dist.abs() * (1.0 - 1e-7)
+    let thick: bool = true
+    for p in kept {
+        if point_in_poly_2d(p, source) != belongs_inside || !sh_clears(p, source, wall) {
+            thick = false
+        }
+    }
+    if thick {
+        for p in source {
+            if !sh_clears(p, kept, wall) {
+                thick = false
+            }
+        }
+    }
+    if thick {
+        return .Some(kept)
+    }
+    return .None
+}
+
+/// sculta ops.rs:1376 — Hole loop strictly inside outer loop, no edge crossings.
+priv fn loops_disjoint_and_contained(outer: Vec<(f64, f64)>, hole: Vec<(f64, f64)>) -> bool {
+    if hole.len() == 0 || outer.len() < 3 {
+        return false
+    }
+    for p in hole {
+        if !point_in_poly_2d(p, outer) {
+            return false
+        }
+    }
+    let no: u64 = outer.len()
+    let nh: u64 = hole.len()
+    for i in 0..no {
+        let a: (f64, f64) = outer[i]
+        let b: (f64, f64) = outer[(i + 1) % no]
+        for j in 0..nh {
+            if segs_properly_intersect(a, b, hole[j], hole[(j + 1) % nh]) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/// sculta ops.rs:1397 — 2D footprint of a watertight axis-aligned Z-prism.
+pub struct ZPrismFootprint {
+    pub z0: f64,
+    pub z1: f64,
+    pub outer: Vec<(f64, f64)>,
+    pub holes: Vec<Vec<(f64, f64)>>,
+}
+
+/// sculta ops.rs:1406 — Extract the footprint if the mesh is a Z-prism (<= 32 holes).
+priv fn extract_z_prism_footprint(mesh: PolyMesh) -> Option<ZPrismFootprint> {
+    let bb: Aabb = PolyMesh.aabb(mesh)
+    if !Aabb.is_valid(bb) {
+        return .None
+    }
+    let z0: f64 = bb.min.z
+    let z1: f64 = bb.max.z
+    let h: f64 = z1 - z0
+    if h < 1e-9 {
+        return .None
+    }
+    let z_tol: f64 = (1e-4 * h).max(1e-9)
+    let top_faces: Vec<u64> = Vec.new()
+    let bot_count: u64 = 0
+    for fi in 0..mesh.faces.len() {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        if fv.len() < 3 {
+            return .None
+        }
+        let all_top: bool = true
+        let all_bot: bool = true
+        for vi in fv {
+            if (mesh.verts[vi].z - z1).abs() >= z_tol {
+                all_top = false
+            }
+            if (mesh.verts[vi].z - z0).abs() >= z_tol {
+                all_bot = false
+            }
+        }
+        let fnrm: Vec3 = PolyMesh.face_normal(mesh, fi)
+        if all_top && (fnrm.z > 0.99 || fnrm.len_sq() < 1e-12) {
+            top_faces.push(fi)
+        } else {
+            if all_bot && (fnrm.z < -0.99 || fnrm.len_sq() < 1e-12) {
+                bot_count = bot_count + 1
+            } else {
+                let vertical_face: bool = fnrm.z.abs() < 0.02 || fnrm.len_sq() < 1e-12
+                let verts_on_caps: bool = true
+                for vi in fv {
+                    if (mesh.verts[vi].z - z0).abs() >= z_tol && (mesh.verts[vi].z - z1).abs() >= z_tol {
+                        verts_on_caps = false
+                    }
+                }
+                if !vertical_face || !verts_on_caps {
+                    return .None
+                }
+            }
+        }
+    }
+    if top_faces.len() == 0 || bot_count == 0 {
+        return .None
+    }
+    let outer_ccw: Option<Vec<(f64, f64)>> = .None
+    let has_outer: bool = false
+    let holes_cw: Vec<Vec<(f64, f64)>> = Vec.new()
+    let rel_eps: f64 = 1e-7
+    let handled_single: bool = false
+    if top_faces.len() == 1 {
+        let fv: Vec<u64> = mesh.faces[top_faces[0]].verts
+        let k: u64 = fv.len()
+        let seen: Vec<bool> = Vec.filled(mesh.verts.len(), false)
+        let distinct: bool = k >= 3
+        let min_pos: u64 = 0
+        let min_vi: u64 = NONE_V
+        for i in 0..k {
+            let vi: u64 = fv[i]
+            if seen[vi] {
+                distinct = false
+                break
+            }
+            seen[vi] = true
+            if vi < min_vi {
+                min_vi = vi
+                min_pos = i
+            }
+        }
+        if distinct {
+            let loop_v: Vec<(f64, f64)> = Vec.new()
+            for i in 0..k {
+                let vi: u64 = fv[(min_pos + i) % k]
+                loop_v.push((mesh.verts[vi].x, mesh.verts[vi].y))
+            }
+            let simp: Vec<(f64, f64)> = simplify_collinear_2d(loop_v, rel_eps)
+            if simp.len() < 3 {
+                return .None
+            }
+            let area: f64 = poly_area_2d(simp)
+            if area > 1e-12 {
+                outer_ccw = .Some(simp)
+                has_outer = true
+            } else {
+                if area < -1e-12 {
+                    holes_cw.push(simp)
+                } else {
+                    return .None
+                }
+            }
+            handled_single = true
+        }
+    }
+    if !handled_single {
+        let top_dir: Vec<(u64, u64)> = Vec.new()
+        for fi in top_faces {
+            let fv: Vec<u64> = mesh.faces[fi].verts
+            let k: u64 = fv.len()
+            for i in 0..k {
+                let u: u64 = fv[i]
+                let v: u64 = if i + 1 < k { fv[i + 1] } else { fv[0] }
+                if u != v {
+                    let dup: bool = false
+                    for e in top_dir {
+                        if e.0 == u && e.1 == v {
+                            dup = true
+                        }
+                    }
+                    if !dup {
+                        top_dir.push((u, v))
+                    }
+                }
+            }
+        }
+        let nv: u64 = mesh.verts.len()
+        let next_v: Vec<u64> = Vec.filled(nv, NONE_V)
+        let has_any: bool = false
+        for e in top_dir {
+            let u: u64 = e.0
+            let v: u64 = e.1
+            let has_rev: bool = false
+            for e2 in top_dir {
+                if e2.0 == v && e2.1 == u {
+                    has_rev = true
+                }
+            }
+            if !has_rev {
+                if next_v[u] != NONE_V {
+                    return .None
+                }
+                next_v[u] = v
+                has_any = true
+            }
+        }
+        if !has_any {
+            return .None
+        }
+        let visited: Vec<bool> = Vec.filled(nv, false)
+        for s in 0..nv {
+            if next_v[s] == NONE_V || visited[s] {
+                continue
+            }
+            let loop_v: Vec<(f64, f64)> = Vec.new()
+            let cur: u64 = s
+            while !visited[cur] {
+                visited[cur] = true
+                loop_v.push((mesh.verts[cur].x, mesh.verts[cur].y))
+                let nxt: u64 = next_v[cur]
+                if nxt == NONE_V {
+                    return .None
+                }
+                cur = nxt
+            }
+            if cur != s {
+                return .None
+            }
+            let simp: Vec<(f64, f64)> = simplify_collinear_2d(loop_v, rel_eps)
+            if simp.len() < 3 {
+                return .None
+            }
+            let area: f64 = poly_area_2d(simp)
+            if area > 1e-12 {
+                if has_outer {
+                    return .None
+                }
+                outer_ccw = .Some(simp)
+                has_outer = true
+            } else {
+                if area < -1e-12 {
+                    holes_cw.push(simp)
+                } else {
+                    return .None
+                }
+            }
+        }
+    }
+    if holes_cw.len() > 32 {
+        return .None
+    }
+    if has_outer {
+        if outer_ccw is .Some(o) {
+            let zpf: ZPrismFootprint = ZPrismFootprint { z0: z0, z1: z1, outer: o, holes: holes_cw }
+            return .Some(zpf)
+        }
+    }
+    return .None
+}
+
+/// sculta ops.rs:1579 — Left-hand 2D polygon offset (inward for CCW outer).
+priv fn offset_polygon_2d(pts: Vec<(f64, f64)>, dist: f64) -> Option<Vec<(f64, f64)>> {
+    let n: u64 = pts.len()
+    if n < 3 {
+        return .None
+    }
+    let lines: Vec<((f64, f64), (f64, f64))> = Vec.new()
+    for i in 0..n {
+        let a: (f64, f64) = pts[i]
+        let b: (f64, f64) = pts[(i + 1) % n]
+        let dx: f64 = b.0 - a.0
+        let dy: f64 = b.1 - a.1
+        let len: f64 = dx.hypot(dy)
+        if len < 1e-12 {
+            continue
+        }
+        let dir: (f64, f64) = (dx / len, dy / len)
+        let left_n: (f64, f64) = (-dir.1, dir.0)
+        lines.push(((a.0 + left_n.0 * dist, a.1 + left_n.1 * dist), dir))
+    }
+    let orig_area: f64 = poly_area_2d(pts)
+    for _iter in 0..(n + 1) {
+        let m: u64 = lines.len()
+        if m < 3 {
+            return .None
+        }
+        let merged_parallel: bool = false
+        let q: Vec<(f64, f64)> = Vec.new()
+        for i in 0..m {
+            let j: u64 = (i + 1) % m
+            let o1: (f64, f64) = lines[i].0
+            let d1: (f64, f64) = lines[i].1
+            let o2: (f64, f64) = lines[j].0
+            let d2: (f64, f64) = lines[j].1
+            let det: f64 = d1.0 * d2.1 - d1.1 * d2.0
+            if det.abs() < 1e-9 {
+                if d1.0 * d2.0 + d1.1 * d2.1 > 0.0 {
+                    let nl: Vec<((f64, f64), (f64, f64))> = Vec.new()
+                    for i2 in 0..lines.len() {
+                        if i2 != j {
+                            nl.push(lines[i2])
+                        }
+                    }
+                    lines = nl
+                    merged_parallel = true
+                    break
+                } else {
+                    return .None
+                }
+            }
+            let diff0: f64 = o2.0 - o1.0
+            let diff1: f64 = o2.1 - o1.1
+            let t: f64 = (diff0 * d2.1 - diff1 * d2.0) / det
+            q.push((o1.0 + t * d1.0, o1.1 + t * d1.1))
+        }
+        if merged_parallel {
+            continue
+        }
+        let drop_idx: Option<u64> = .None
+        for i in 0..m {
+            let p_start: (f64, f64) = q[(i + m - 1) % m]
+            let p_end: (f64, f64) = q[i]
+            let dir: (f64, f64) = lines[i].1
+            let proj: f64 = (p_end.0 - p_start.0) * dir.0 + (p_end.1 - p_start.1) * dir.1
+            if proj <= 1e-9 {
+                drop_idx = .Some(i)
+                break
+            }
+        }
+        if drop_idx is .Some(idx) {
+            let nl: Vec<((f64, f64), (f64, f64))> = Vec.new()
+            for i2 in 0..lines.len() {
+                if i2 != idx {
+                    nl.push(lines[i2])
+                }
+            }
+            lines = nl
+            continue
+        }
+        let ordered: Vec<(f64, f64)> = Vec.new()
+        for i in 0..m {
+            ordered.push(q[(i + m - 1) % m])
+        }
+        let simp: Vec<(f64, f64)> = simplify_collinear_2d(ordered, 1e-7)
+        if simp.len() < 3 {
+            return .None
+        }
+        let new_area: f64 = poly_area_2d(simp)
+        let area_flipped: bool = (orig_area > 0.0 && new_area <= 1e-12) || (orig_area < 0.0 && new_area >= -1e-12)
+        let self_crossing: bool = poly_has_self_intersection_2d(simp)
+        if area_flipped && !self_crossing {
+            return .None
+        }
+        if self_crossing {
+            return resolve_crossed_offset(simp, pts, dist)
+        }
+        return .Some(simp)
+    }
+    return .None
+}
+
+/// offset_polygon_2d with the sculta shell error text on failure.
+priv fn sh_offset_or_fail(pts: Vec<(f64, f64)>, dist: f64, msg: str) -> Vec<(f64, f64)> fails { MeshErr } {
+    let r: Option<Vec<(f64, f64)>> = offset_polygon_2d(pts, dist)
+    if r is .Some(v) {
+        return v
+    }
+    fail MeshErr { msg: msg.clone() }
+}
+
+/// sculta ops.rs:1670 — Match dst faces to candidate curved surfaces, assign deduped SurfaceRefs.
+priv fn tag_matching_curved_surfaces(dst_in: PolyMesh, candidates: Vec<(AnalyticSurface, bool)>) -> PolyMesh {
+    if candidates.len() == 0 || dst_in.faces.len() == 0 {
+        return dst_in.clone()
+    }
+    let bb: Aabb = PolyMesh.aabb(dst_in)
+    if !Aabb.is_valid(bb) {
+        return dst_in.clone()
+    }
+    let tol: f64 = 1e-4 * Aabb.size(bb).len().max(1.0)
+    let dst: PolyMesh = dst_in.clone()
+    let assigned_ids: Vec<Option<u32>> = Vec.new()
+    for i in 0..candidates.len() {
+        assigned_ids.push(.None)
+    }
+    for fi in 0..dst.faces.len() {
+        let fnrm: Vec3 = PolyMesh.face_normal(dst, fi)
+        if fnrm.len_sq() < 0.5 {
+            continue
+        }
+        let c: Vec3 = PolyMesh.face_centroid(dst, fi)
+        for ci in 0..candidates.len() {
+            let surf: AnalyticSurface = candidates[ci].0
+            let same_sense: bool = candidates[ci].1
+            if !AnalyticSurface.is_valid(surf) {
+                continue
+            }
+            let n_surf: Vec3 = AnalyticSurface.oriented_normal(surf, c, same_sense)
+            if fnrm.dot(n_surf) < 0.85 {
+                continue
+            }
+            let all_on: bool = true
+            for vi in dst.faces[fi].verts {
+                if AnalyticSurface.signed_distance(surf, dst.verts[vi]).abs() > tol {
+                    all_on = false
+                }
+            }
+            if all_on {
+                let sid: u32 = 0
+                if assigned_ids[ci] is .Some(id) {
+                    sid = id
+                } else {
+                    let (nid, w): (u32, PolyMesh) = PolyMesh.add_surface(dst, surf)
+                    dst = w
+                    assigned_ids[ci] = .Some(nid)
+                    sid = nid
+                }
+                let fcur: Face = dst.faces[fi].clone()
+                fcur.surface = .Some(SurfaceRef.new(sid, same_sense))
+                dst.faces[fi] = fcur
+                break
+            }
+        }
+    }
+    return dst
+}
+
+/// Cylinder axis of a Z-cylinder candidate (match-bound; blood has no variant field narrowing).
+priv fn sh_cyl_axis(surf: AnalyticSurface) -> Option<Vec3> {
+    match surf {
+        .Cylinder { axis, .. } => .Some(axis),
+        _ => .None,
+    }
+}
+
+/// (origin, radius) of a cylinder candidate.
+priv fn sh_cyl_parts(surf: AnalyticSurface) -> Option<(Vec3, f64)> {
+    match surf {
+        .Cylinder { origin, radius, .. } => .Some((origin, radius)),
+        _ => .None,
+    }
+}
+
+/// sculta ops.rs:1738 — Unique (Cylinder, same_sense) pairs on Z-aligned cylinder faces.
+priv fn collect_z_cylinder_surfaces(mesh: PolyMesh) -> Vec<(AnalyticSurface, bool)> {
+    let out: Vec<(AnalyticSurface, bool)> = Vec.new()
+    let seen: Vec<(u32, bool)> = Vec.new()
+    for f in mesh.faces {
+        if f.surface is .Some(sr) {
+            let dup: bool = false
+            for e in seen {
+                if e.0 == sr.id && e.1 == sr.same_sense {
+                    dup = true
+                }
+            }
+            if dup {
+                continue
+            }
+            if sr.id.to_u64() < mesh.surfaces.len() {
+                let surf: AnalyticSurface = mesh.surfaces[sr.id.to_u64()]
+                if sh_cyl_axis(surf) is .Some(ax) {
+                    if ax.z.abs() > 1.0 - 1e-7 {
+                        seen.push((sr.id, sr.same_sense))
+                        out.push((surf, sr.same_sense))
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// sculta ops.rs:4207 — Hollow a solid: Z-prism fast path offsets the footprint inward and
+/// subtracts the cavity; snaps cavity verts onto exact analytic cylinder radii.
+/// Deviation: the non-prism fallback (`deform::solidify_mesh`) is not ported yet — loud
+/// TODO(WP-04 deform) error instead (sculta behavior preserved only on the Z-prism path).
+pub fn shell_solid(mesh: PolyMesh, thickness: f64, open_top: bool, op_id: u32) -> PolyMesh fails { MeshErr, BoolErr } {
+    if !thickness.is_finite() || thickness <= 1e-9 {
+        fail MeshErr { msg: "shell thickness must be positive" }
+    }
+    let bb: Aabb = PolyMesh.aabb(mesh)
+    let sz: Vec3 = Aabb.size(bb)
+    let sx: f64 = (sz.x - 2.0 * thickness) / sz.x.max(1e-9)
+    let sy: f64 = (sz.y - 2.0 * thickness) / sz.y.max(1e-9)
+    if sx <= 0.01 || sy <= 0.01 {
+        fail MeshErr { msg: "shell thickness exceeds part dimensions" }
+    }
+    if open_top {
+        if thickness >= sz.z * 0.99 {
+            fail MeshErr { msg: "shell thickness exceeds part height" }
+        }
+    } else {
+        let sz_s: f64 = (sz.z - 2.0 * thickness) / sz.z.max(1e-9)
+        if sz_s <= 0.01 {
+            fail MeshErr { msg: "shell thickness exceeds part height" }
+        }
+    }
+    let fp: Option<ZPrismFootprint> = extract_z_prism_footprint(mesh)
+    if fp is .Some(zpf) {
+        let z0: f64 = zpf.z0
+        let z1: f64 = zpf.z1
+        let inner_outer: Vec<(f64, f64)> = sh_offset_or_fail(zpf.outer, thickness, "shell thickness exceeds wall or notch width")?
+        let inner_holes: Vec<Vec<(f64, f64)>> = Vec.new()
+        for hole in zpf.holes {
+            let ih: Vec<(f64, f64)> = sh_offset_or_fail(hole, thickness, "shell thickness exceeds hole offset clearance")?
+            if !loops_disjoint_and_contained(inner_outer, ih) {
+                fail MeshErr { msg: "shell thickness exceeds wall clearance around hole" }
+            }
+            for prev in inner_holes {
+                let overlap: bool = false
+                for p in prev {
+                    if point_in_poly_2d(p, ih) {
+                        overlap = true
+                    }
+                }
+                for p in ih {
+                    if point_in_poly_2d(p, prev) {
+                        overlap = true
+                    }
+                }
+                for i in 0..prev.len() {
+                    let a: (f64, f64) = prev[i]
+                    let b: (f64, f64) = prev[(i + 1) % prev.len()]
+                    for j in 0..ih.len() {
+                        if segs_properly_intersect(a, b, ih[j], ih[(j + 1) % ih.len()]) {
+                            overlap = true
+                        }
+                    }
+                }
+                if overlap {
+                    fail MeshErr { msg: "shell thickness exceeds clearance between adjacent holes" }
+                }
+            }
+            inner_holes.push(ih)
+        }
+        let z_floor: f64 = z0 + thickness
+        let z_top_ext: f64 = if open_top { z1 + thickness.max(0.05 * sz.z.max(1e-6)) } else { z1 - thickness }
+        let cavity: PolyMesh = if inner_holes.len() == 0 {
+            make_extrude_2d(inner_outer, z_floor, z_top_ext, op_id)?
+        } else {
+            make_extrude_2d_with_holes(inner_outer, inner_holes, z_floor, z_top_ext, op_id)?
+        }
+        let zcyls: Vec<(AnalyticSurface, bool)> = collect_z_cylinder_surfaces(mesh)
+        let offset_cyls: Vec<(AnalyticSurface, bool, f64)> = Vec.new()
+        for entry in zcyls {
+            let surf: AnalyticSurface = entry.0
+            let ss: bool = entry.1
+            if sh_cyl_parts(surf) is .Some(pr) {
+                let r_orig: f64 = pr.1
+                let d: f64 = if ss { -thickness } else { thickness }
+                if AnalyticSurface.offset(surf, d) is .Some(off) {
+                    offset_cyls.push((off, ss, r_orig))
+                }
+            }
+        }
+        if offset_cyls.len() > 0 {
+            let nv: u64 = cavity.verts.len()
+            let v_side_normals: Vec<Vec<Vec3>> = Vec.new()
+            for i in 0..nv {
+                v_side_normals.push(Vec.new())
+            }
+            for fi in 0..cavity.faces.len() {
+                let n: Vec3 = PolyMesh.face_normal(cavity, fi)
+                if n.len_sq() > 0.5 && n.z.abs() < 0.25 {
+                    for vi in cavity.faces[fi].verts {
+                        v_side_normals[vi].push(n)
+                    }
+                }
+            }
+            for vi in 0..nv {
+                let side_normals: Vec<Vec3> = v_side_normals[vi]
+                if side_normals.len() == 0 {
+                    continue
+                }
+                let p: Vec3 = cavity.verts[vi]
+                for cyl_entry in offset_cyls {
+                    let surf: AnalyticSurface = cyl_entry.0
+                    let ss: bool = cyl_entry.1
+                    let r_orig: f64 = cyl_entry.2
+                    if sh_cyl_parts(surf) is .Some(pr) {
+                        let origin: Vec3 = pr.0
+                        let r_off: f64 = pr.1
+                        let dx: f64 = p.x - origin.x
+                        let dy: f64 = p.y - origin.y
+                        let r: f64 = dx.hypot(dy)
+                        if r < 1e-9 {
+                            continue
+                        }
+                        let max_miter: f64 = (0.12 * thickness).min(0.25 * r_orig).max(1e-4)
+                        if (r - r_off).abs() > max_miter || (r - r_off).abs() < 1e-12 {
+                            continue
+                        }
+                        let radial: Vec3 = Vec3.new(dx / r, dy / r, 0.0)
+                        let expected_n: Vec3 = if ss { radial } else { Vec3.scale(radial, -1.0) }
+                        let inward_sag: bool = if ss { r < r_off } else { r > r_off }
+                        let all_match: bool = true
+                        for fnrm in side_normals {
+                            if fnrm.dot(expected_n) <= 0.85 {
+                                all_match = false
+                            }
+                        }
+                        if inward_sag && all_match {
+                            let pv: Vec3 = cavity.verts[vi]
+                            cavity.verts[vi] = Vec3.new(origin.x + radial.x * r_off, origin.y + radial.y * r_off, pv.z)
+                            break
+                        } else {
+                            if !inward_sag && side_normals.len() == 2 {
+                                let snapped: bool = false
+                                for n_flat in side_normals {
+                                    let d_flat: f64 = Vec3.dot(Vec3.sub(p, origin), n_flat)
+                                    if (d_flat.abs() - r_off).abs() < 1e-6 {
+                                        let sign: f64 = if d_flat >= 0.0 { 1.0 } else { -1.0 }
+                                        let pv2: Vec3 = cavity.verts[vi]
+                                        cavity.verts[vi] = Vec3.new(origin.x + n_flat.x * (sign * r_off), origin.y + n_flat.y * (sign * r_off), pv2.z)
+                                        snapped = true
+                                        break
+                                    }
+                                }
+                                if snapped {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let cands: Vec<(AnalyticSurface, bool)> = Vec.new()
+            for cyl_entry in offset_cyls {
+                cands.push((cyl_entry.0, cyl_entry.1))
+            }
+            cavity = tag_matching_curved_surfaces(cavity, cands)
+        }
+        return boolean_op(mesh, cavity, BoolOp.Difference, .Some("cavity"), op_id)?
+    }
+    fail MeshErr { msg: "shell_solid: non-prism solidify path not ported yet — TODO(WP-04 deform: sculta deform.rs solidify_mesh)" }
 }
