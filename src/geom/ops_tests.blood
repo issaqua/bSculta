@@ -1,0 +1,25 @@
+/// WP-04 slice-1 tests: ports of sculta ops.rs `#[cfg(test)] mod pass21_tests`
+/// fixtures covering the extrude + inset group (extrude sphere watertight/winding;
+/// inset dense sphere). The subsurf/shell/decimate/bevel portions of the same
+/// fixtures land with their slices (ops_bevel/ops_subsurf/ops_mesh).
+/// Stamp: developer@task/t_d5b1e45e
+namespace bsculpta
+
+/// sculta pass21_tests: extrude outward on sphere preserves watertightness and
+/// outward winding (FaceSelector::Normal on make_sphere).
+test "ops extrude sphere outward preserves watertightness and winding" {
+    let sph: PolyMesh = make_sphere(1.0, 24, 16, 1)
+    let sel: FaceSelector = FaceSelector.Normal { dir: V3_Z, tol_deg: 45.0 }
+    let ext: PolyMesh = extrude_faces(sph, sel, 0.3, .None, 4)?
+    let inv: MeshInvariants = MeshInvariants.compute(ext)
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.signed_volume > 0.0
+}
+
+/// sculta p22_shell_inset_sweep: inset on dense sphere exercises the sel_mask
+/// and shared-tag paths; result stays watertight with zero non-manifold edges.
+test "ops inset dense sphere preserves watertightness" {
+    let sph: PolyMesh = make_sphere(1.0, 24, 16, 1)
+    let inset: PolyMesh = inset_faces(sph, FaceSelector.All, 0.004, 0.0, 4)?
+    let inv: MeshInvariants = MeshInvariants.compute(inset)
+    assert inv.watertight && inv.non_manifold_edges == 0
+}

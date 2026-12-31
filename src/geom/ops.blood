@@ -1,0 +1,1172 @@
+/// Stamp: developer@task/t_d5b1e45e
+///
+/// ops.blood — port of sculta-core `ops.rs` (WP-04), slice 1: extrude + inset.
+///
+/// Sculta reference: crates/sculta-core/src/ops.rs @ 36d0cfe (lines 30-954).
+/// Depends on core/mesh.blood (PolyMesh/Face/Tag/MeshErr), core/math.blood
+/// (Vec3/Aabb), core/analytic.blood (AnalyticSurface/SurfaceRef),
+/// core/selector.blood (FaceSelector), geom/boolean.blood (boolean_op/BoolErr),
+/// geom/primitives.blood (priv 2D helpers: poly_area_2d, pt_in_poly_2d).
+///
+/// Deviations recorded (port rules):
+///  - usize -> u64 indices; sculta's `v as u32` truncation in the boundary
+///    bucket is preserved via .to_u32().to_u64() (unobservable below 2^32 verts).
+///  - Result<T, String> -> fails { MeshErr }; BoolErr from boolean_op converted
+///    via try/Result + match into the prefixed MeshErr text.
+///  - BTreeMap/BTreeSet iteration order is observable (rim face order, loop
+///    extraction): reproduced with explicitly sorted Vecs + binary search
+///    (port rule 20). HashMap/HashSet here are point-lookup only -> str-keyed
+///    std.Map or Vec<bool> masks (order irrelevant).
+///  - SmallVec -> Vec; Vec::reserve calls are no-ops (dropped).
+///  - Error-message f64 Display uses blood interpolation (same documented
+///    deviation class as primitives.blood: may differ from Rust's
+///    shortest-repr in the last digits); Rust `{:.6}` precision uses
+///    std.text.push_f64_ties_even for exact parity.
+///  - emit_rims closure (mutates out) -> priv fn threading the mesh by value.
+namespace bsculpta
+
+// ============================================================================
+// Shared 2D helpers (ops.rs priv fns)
+// ============================================================================
+
+/// Lexicographic order on (u64, u64) pairs (Rust tuple Ord; BTreeMap parity).
+priv fn pair_cmp(x: (u64, u64), y: (u64, u64)) -> std.Ordering {
+    if x.0 < y.0 {
+        return std.Ordering.Less
+    }
+    if x.0 > y.0 {
+        return std.Ordering.Greater
+    }
+    if x.1 < y.1 {
+        return std.Ordering.Less
+    }
+    if x.1 > y.1 {
+        return std.Ordering.Greater
+    }
+    return std.Ordering.Equal
+}
+
+priv fn pair_eq(x: (u64, u64), y: (u64, u64)) -> bool {
+    return x.0 == y.0 && x.1 == y.1
+}
+
+/// Binary search in a pair_cmp-sorted Vec; None when absent.
+priv fn pair_bsearch(sorted: Vec<(u64, u64)>, tu: u64, tv: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let m: (u64, u64) = sorted[mid]
+        if m.0 == tu && m.1 == tv {
+            return .Some(mid)
+        }
+        if m.0 < tu || (m.0 == tu && m.1 < tv) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return .None
+}
+
+/// Orient2d of (a, b, c) (sculta `segs_cross_2d` inner closure `orient`).
+priv fn orient2d(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    return (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+/// True when open segments ab and cd properly cross (sculta `segs_cross_2d`).
+priv fn segs_cross_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let o1: f64 = orient2d(a, b, c)
+    let o2: f64 = orient2d(a, b, d)
+    let o3: f64 = orient2d(c, d, a)
+    let o4: f64 = orient2d(c, d, b)
+    return (o1 * o2 < 0.0) && (o3 * o4 < 0.0)
+}
+
+/// Any two non-adjacent edges of a closed loop cross (sculta `loop_self_crosses_2d`).
+priv fn loop_self_crosses_2d(pts: Vec<(f64, f64)>) -> bool {
+    let n: u64 = pts.len()
+    if n < 4 {
+        return false
+    }
+    for i in 0..n {
+        let a: (f64, f64) = pts[i]
+        let b: (f64, f64) = pts[(i + 1) % n]
+        let j: u64 = i + 2
+        while j < n {
+            if i == 0 && j == n - 1 {
+                j = j + 1
+                continue
+            }
+            if segs_cross_2d(a, b, pts[j], pts[(j + 1) % n]) {
+                return true
+            }
+            j = j + 1
+        }
+    }
+    return false
+}
+
+/// Any edge of loop a crosses any edge of loop b (sculta `loops_cross_2d`).
+priv fn loops_cross_2d(a: Vec<(f64, f64)>, b: Vec<(f64, f64)>) -> bool {
+    for i in 0..a.len() {
+        let a0: (f64, f64) = a[i]
+        let a1: (f64, f64) = a[(i + 1) % a.len()]
+        for j in 0..b.len() {
+            if segs_cross_2d(a0, a1, b[j], b[(j + 1) % b.len()]) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Strictly convex + CCW: every turn cross > 0 (sculta `is_strictly_convex_ccw_2d`).
+priv fn is_strictly_convex_ccw_2d(pts: Vec<(f64, f64)>) -> bool {
+    let n: u64 = pts.len()
+    if n < 3 {
+        return false
+    }
+    for i in 0..n {
+        let a: (f64, f64) = pts[i]
+        let b: (f64, f64) = pts[(i + 1) % n]
+        let c: (f64, f64) = pts[(i + 2) % n]
+        let cross: f64 = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0)
+        if cross <= 1e-12 {
+            return false
+        }
+    }
+    return true
+}
+
+/// Project onto the region plane basis (sculta `inset_coplanar_region` closure `proj2d`).
+priv fn proj2d_on(p: Vec3, origin: Vec3, bu: Vec3, bv: Vec3) -> (f64, f64) {
+    let d: Vec3 = Vec3.sub(p, origin)
+    return (d.dot(bu), d.dot(bv))
+}
+
+// ============================================================================
+// Extrude (sculta ops.rs 30-266)
+// ============================================================================
+
+/// Extrude selected faces along their average normal (or explicit offset vector),
+/// replacing the selected patch with clean side walls and an extruded cap.
+pub fn extrude_faces(
+    mesh: PolyMesh,
+    sel: FaceSelector,
+    dist: f64,
+    dir: Option<Vec3>,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr } {
+    let sorted_selected: Vec<u64> = FaceSelector.select(sel, mesh.clone())
+    sorted_selected.sort()
+    let ded: Vec<u64> = Vec.new()
+    for x in sorted_selected {
+        let n: u64 = ded.len()
+        if n == 0 || ded[n - 1] != x {
+            ded.push(x)
+        }
+    }
+    sorted_selected = ded
+    if sorted_selected.len() == 0 {
+        fail MeshErr { msg: "extrude: face selector matched 0 faces" }
+    }
+    // Single pass computing both `avg_normal` (when `dir` is None) and area-weighted `own_normal`.
+    let s: Vec3 = V3_ZERO
+    let own_normal: Vec3 = V3_ZERO
+    for fi in sorted_selected {
+        let n: Vec3 = PolyMesh.face_normal(mesh.clone(), fi)
+        if dir is .None {
+            s = Vec3.add(s, n)
+        }
+        own_normal = Vec3.add(own_normal, Vec3.scale(n, PolyMesh.face_area(mesh.clone(), fi)))
+    }
+    let avg_normal: Vec3 = if dir is .Some(d) { d.normalized() } else { s.normalized() }
+    if avg_normal.len_sq() < 1e-12 {
+        fail MeshErr { msg: "extrude: selected faces have zero average normal" }
+    }
+    let offset: Vec3 = Vec3.scale(avg_normal, dist)
+    if !offset.is_finite() {
+        fail MeshErr { msg: "extrude: distance must be finite (got $dist)" }
+    }
+    if dist == 0.0 {
+        fail MeshErr { msg: "extrude: distance must be non-zero (got $dist)" }
+    }
+    if offset.dot(own_normal) < 0.0 {
+        return extrude_inward_pocket(mesh, sorted_selected, offset, dist, op_id)?
+    }
+
+    let out: PolyMesh = mesh.clone()
+    let nv_orig: u64 = mesh.verts.len()
+    // Flat vertex duplication table + O(V + E) bucketed boundary edge detection.
+    let dup_map: Vec<u64> = Vec.filled(nv_orig, std.u64.MAX)
+    let edge_counts: Vec<u32> = Vec.filled(nv_orig, 0)
+    let total_sel_edges: u64 = 0
+    for fi in sorted_selected {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let n: u64 = fv.len()
+        for i in 0..n {
+            let a: u64 = fv[i]
+            let b: u64 = if i + 1 < n { fv[i + 1] } else { fv[0] }
+            dup_map[a] = 0
+            let mn: u64 = if a < b { a } else { b }
+            edge_counts[mn] = edge_counts[mn] + 1
+            total_sel_edges = total_sel_edges + 1
+        }
+    }
+
+    // Duplicate vertices belonging to the selected patch in ascending vertex-index order.
+    for v in 0..nv_orig {
+        if dup_map[v] == 0 {
+            let (nid, w): (u64, PolyMesh) = PolyMesh.add_vert(out, Vec3.add(mesh.verts[v], offset))
+            out = w
+            dup_map[v] = nid
+        }
+    }
+
+    // Move selected faces onto duplicated vertices (preserving tags + adding "cap").
+    // Iterated in sorted face-index order so newly allocated analytic surface IDs are deterministic.
+    let shifted_surfs: Map<u32, u32> = Map.new()
+    let cap_tag: Tag = Tag.from("cap")
+    for fi in sorted_selected {
+        let fcur: Face = out.faces[fi].clone()
+        let fv: Vec<u64> = fcur.verts
+        for vi in 0..fv.len() {
+            fv[vi] = dup_map[fv[vi]]
+        }
+        fcur.verts = fv
+        if fcur.surface is .Some(sr) {
+            let base_id: u32 = sr.id
+            if base_id.to_u64() < out.surfaces.len() {
+                let base: AnalyticSurface = out.surfaces[base_id.to_u64()]
+                let existing: Option<u32> = std.Map.lookup(shifted_surfs, base_id)
+                let new_id: u32 = 0
+                if existing is .Some(e) {
+                    new_id = e
+                } else {
+                    let (nid, w): (u32, PolyMesh) =
+                        PolyMesh.add_surface(out, AnalyticSurface.translated(base, offset))
+                    out = w
+                    std.Map.insert(mut shifted_surfs, base_id, nid)
+                    new_id = nid
+                }
+                fcur.surface = .Some(SurfaceRef.new(new_id, sr.same_sense))
+            } else {
+                fcur.surface = .None
+            }
+        }
+        fcur = Face.add_tag(fcur, cap_tag.clone())
+        fcur.op_id = op_id
+        out.faces[fi] = fcur
+    }
+
+    // Group directed edges by undirected (min, max) via counting sort to find boundary edges.
+    // Packed key (v << 1 | dir_bit) sorts by v then dir; the dir-OR merge below makes
+    // the tie order unobservable (Rust sorts the bucket by v only).
+    let fill: Vec<u32> = Vec.filled(nv_orig, 0)
+    let acc: u32 = 0
+    for u in 0..nv_orig {
+        fill[u] = acc
+        acc = acc + edge_counts[u]
+    }
+    let grouped: Vec<u64> = Vec.filled(total_sel_edges, 0)
+    for fi in sorted_selected {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let n: u64 = fv.len()
+        for i in 0..n {
+            let a: u64 = fv[i]
+            let b: u64 = if i + 1 < n { fv[i + 1] } else { fv[0] }
+            let (u, vv, dir_bit): (u64, u64, u64) = if a <= b { (a, b, 1) } else { (b, a, 2) }
+            let pos: u32 = fill[u]
+            fill[u] = pos + 1
+            grouped[pos] = (vv.to_u32().to_u64() << 2) | dir_bit
+        }
+    }
+    let wall_edges: Vec<(u64, u64)> = Vec.new()
+    let start: u64 = 0
+    for u in 0..nv_orig {
+        let end: u64 = fill[u].to_u64()
+        let bucket: Vec<u64> = Vec.new()
+        for k in start..end {
+            bucket.push(grouped[k])
+        }
+        start = end
+        if bucket.len() == 0 {
+            continue
+        }
+        bucket.sort()
+        let i: u64 = 0
+        let len: u64 = bucket.len()
+        while i < len {
+            let packed: u64 = bucket[i]
+            let v: u64 = packed >> 2
+            let dirs: u64 = packed & 3
+            let j: u64 = i + 1
+            while j < len && (bucket[j] >> 2) == v {
+                dirs = dirs | (bucket[j] & 3)
+                j = j + 1
+            }
+            if u != v {
+                if dirs == 1 {
+                    wall_edges.push((u, v))
+                } else if dirs == 2 {
+                    wall_edges.push((v, u))
+                }
+            }
+            i = j
+        }
+    }
+    wall_edges.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { pair_cmp(a, b) })
+    let wall_tag: Tag = Tag.from("wall")
+    for wi in 0..wall_edges.len() {
+        let u: u64 = wall_edges[wi].0
+        let v: u64 = wall_edges[wi].1
+        let nu: u64 = dup_map[u]
+        let nv: u64 = dup_map[v]
+        let (_, w): (u64, PolyMesh) = PolyMesh.add_face_with_tag(out, [u, v, nv, nu], op_id, .Some(wall_tag.clone()))
+        out = w
+    }
+
+    out = PolyMesh.compact_unused_verts(out)
+    let (_, w2): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut out)
+    return w2
+}
+
+/// Extrusion against the surface: carve out the volume the selected faces pass through when they
+/// move by `offset`, instead of stitching walls through the solid.
+priv fn extrude_inward_pocket(
+    mesh: PolyMesh,
+    selected: Vec<u64>,
+    offset: Vec3,
+    dist: f64,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr } {
+    let cutter: PolyMesh = pocket_cutter(mesh.clone(), selected, offset, op_id)
+    let swept: f64 = PolyMesh.signed_volume(cutter.clone())
+    if swept < 0.0 {
+        cutter = PolyMesh.flip_winding(cutter)
+    }
+    if !swept.is_finite() || swept.abs() < 1e-300 {
+        fail MeshErr {
+            msg: "extrude: distance $dist sweeps no volume (the selected faces are parallel to the extrusion direction)"
+        }
+    }
+
+    let r: Result<PolyMesh, BoolErr> =
+        try boolean_op(mesh, cutter, BoolOp.Difference, .Some("extrude"), op_id)
+    let out: PolyMesh = match r {
+        .Ok(v) => v,
+        .Err(be) => fail MeshErr { msg: "extrude: cutting inward by $dist failed: ${be.msg}" },
+    }
+    if out.faces.len() == 0 {
+        fail MeshErr {
+            msg: "extrude: distance $dist cuts through the whole part; nothing would remain"
+        }
+    }
+    // The pocket's floor faces against the direction of travel.
+    let inward: Vec3 = offset.normalized()
+    for fi in 0..out.faces.len() {
+        if Face.has_tag(out.faces[fi], "bool:extrude") {
+            let role: str =
+                if PolyMesh.face_normal(out.clone(), fi).dot(inward) < -0.5 { "cap" } else { "wall" }
+            out.faces[fi] = Face.add_tag(out.faces[fi], Tag.from(role))
+        }
+    }
+    return out
+}
+
+/// The closed prism that the `selected` faces sweep when they move by `offset`: the faces as its
+/// lid, their moved and reversed copy as its floor, and a wall quad below every edge on the rim of
+/// the selection. It is inside out when the faces move against their winding.
+priv fn pocket_cutter(mesh: PolyMesh, selected: Vec<u64>, offset: Vec3, op_id: u32) -> PolyMesh {
+    let cutter: PolyMesh = PolyMesh.new()
+    // Every lid vertex is directly followed by its floor counterpart.
+    let lid_vert: Vec<u64> = Vec.filled(mesh.verts.len(), std.u64.MAX)
+    let half_edges: Vec<(u64, u64)> = Vec.new()
+    for fi in selected {
+        let lid: Vec<u64> = Vec.new()
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        for v in fv {
+            let next: u64 = cutter.verts.len()
+            let id: u64 = lid_vert[v]
+            if id == std.u64.MAX {
+                let (a, w1): (u64, PolyMesh) = PolyMesh.add_vert(cutter, mesh.verts[v])
+                let (b, w2): (u64, PolyMesh) = PolyMesh.add_vert(w1, Vec3.add(mesh.verts[v], offset))
+                cutter = w2
+                id = a
+                lid_vert[v] = a
+            }
+            lid.push(id)
+        }
+        // Cyclic half-edges (lid[i], lid[i+1]).
+        for i in 0..lid.len() {
+            half_edges.push((lid[i], lid[(i + 1) % lid.len()]))
+        }
+        // Floor: reversed lid, each vertex + 1.
+        let floor: Vec<u64> = Vec.new()
+        for k in 0..lid.len() {
+            floor.push(lid[lid.len() - 1 - k] + 1)
+        }
+        let (_, w1): (u64, PolyMesh) = PolyMesh.add_face(cutter, lid, op_id, .None)
+        let (_, w2): (u64, PolyMesh) = PolyMesh.add_face(w1, floor, op_id, .None)
+        cutter = w2
+    }
+    // Rim walls over sorted-unique half-edges with no reverse twin (BTreeSet parity).
+    half_edges.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { pair_cmp(a, b) })
+    let uniq: Vec<(u64, u64)> = Vec.new()
+    for i in 0..half_edges.len() {
+        if i == 0 || !pair_eq(half_edges[i], half_edges[i - 1]) {
+            uniq.push(half_edges[i])
+        }
+    }
+    for he in uniq {
+        let a: u64 = he.0
+        let b: u64 = he.1
+        if a != b && pair_bsearch(uniq, b, a) is .None {
+            let (_, w): (u64, PolyMesh) = PolyMesh.add_face(cutter, [b, a, a + 1, b + 1], op_id, .None)
+            cutter = w
+        }
+    }
+    return cutter
+}
+
+// ============================================================================
+// Inset (sculta ops.rs 268-954)
+// ============================================================================
+
+/// Replace the selected faces by an inner face with a border of uniform width `amount` around it,
+/// moved along the face normal by `depth`. Fails when the border does not fit on a face.
+pub fn inset_faces(
+    mesh: PolyMesh,
+    sel: FaceSelector,
+    amount: f64,
+    depth: f64,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr } {
+    let selected: Vec<u64> = FaceSelector.select(sel, mesh.clone())
+    if selected.len() == 0 {
+        fail MeshErr { msg: "inset: face selector matched 0 faces" }
+    }
+    if !amount.is_finite() || amount <= 0.0 {
+        fail MeshErr { msg: "inset: amount must be a finite distance > 0 (got $amount)" }
+    }
+    if !depth.is_finite() {
+        fail MeshErr { msg: "inset: depth must be finite (got $depth)" }
+    }
+    let sel_mask: Vec<bool> = Vec.filled(mesh.faces.len(), false)
+    for fi in selected {
+        if !sel_mask[fi] {
+            sel_mask[fi] = true
+        }
+    }
+    let out: PolyMesh = PolyMesh.new()
+    out.verts = mesh.verts.clone()
+    out.materials = mesh.materials.clone()
+    out.smooth_angle_deg = mesh.smooth_angle_deg
+    out.weighted_normals = mesh.weighted_normals
+    out.surfaces = mesh.surfaces.clone()
+    let rim_tag: Tag = Tag.from("rim")
+    let inner_tag: Tag = Tag.from("inner")
+
+    for fi in 0..mesh.faces.len() {
+        if !sel_mask[fi] {
+            out.faces.push(mesh.faces[fi].clone())
+        }
+    }
+
+    // Group connected coplanar selected faces (same material) into merged regions so boolean-
+    // triangulated and bisected caps inset as one uniform surface instead of per-triangle pockets (#799).
+    let bb: Aabb = PolyMesh.aabb(mesh.clone())
+    let diag_len: f64 = Vec3.len(Aabb.size(bb))
+    let diag_floor: f64 = 1e-6
+    let plane_eps: f64 = 1e-5 * diag_len.max(diag_floor)
+    // Directed half-edge -> faces (point lookups only; str keys, order unobservable).
+    let he_to_faces: Map<str, Vec<u64>> = Map.new()
+    for fi in selected {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let k: u64 = fv.len()
+        for i in 0..k {
+            let key: str = "${fv[i]}:${fv[(i + 1) % k]}"
+            let cur: Option<Vec<u64>> = std.Map.lookup(he_to_faces, key)
+            let lst: Vec<u64> = if cur is .Some(c) { c } else { Vec.new() }
+            lst.push(fi)
+            std.Map.insert(mut he_to_faces, key, lst)
+        }
+    }
+
+    let visited: Vec<bool> = Vec.filled(mesh.faces.len(), false)
+    let regions: Vec<Vec<u64>> = Vec.new()
+    for start in selected {
+        if visited[start] {
+            continue
+        }
+        visited[start] = true
+        let n0: Vec3 = PolyMesh.face_normal(mesh.clone(), start)
+        let c0: Vec3 = PolyMesh.face_centroid(mesh.clone(), start)
+        let mat0: u16 = mesh.faces[start].mat_id
+        let reg: Vec<u64> = Vec.new()
+        reg.push(start)
+        let head: u64 = 0
+        while head < reg.len() {
+            let fi: u64 = reg[head]
+            head = head + 1
+            let fv: Vec<u64> = mesh.faces[fi].verts
+            let k: u64 = fv.len()
+            for i in 0..k {
+                let u: u64 = fv[i]
+                let v: u64 = fv[if i + 1 < k { i + 1 } else { 0 }]
+                let opposites: Option<Vec<u64>> = std.Map.lookup(he_to_faces, "$v:$u")
+                if opposites is .Some(lst) {
+                    for fj in lst {
+                        if visited[fj] || mesh.faces[fj].mat_id != mat0 {
+                            continue
+                        }
+                        let nj: Vec3 = PolyMesh.face_normal(mesh.clone(), fj)
+                        let cj: Vec3 = PolyMesh.face_centroid(mesh.clone(), fj)
+                        if n0.dot(nj) > 0.9999 && Vec3.sub(cj, c0).dot(n0).abs() < plane_eps {
+                            visited[fj] = true
+                            reg.push(fj)
+                        }
+                    }
+                }
+            }
+        }
+        regions.push(reg)
+    }
+
+    for ri in 0..regions.len() {
+        let reg: Vec<u64> = regions[ri]
+        if reg.len() == 1 {
+            out = inset_single_face(
+                mesh.clone(), out, reg[0], amount, depth, op_id, rim_tag.clone(), inner_tag.clone())?
+        } else {
+            out = inset_coplanar_region(mesh.clone(), out, reg, amount, depth, op_id)?
+        }
+    }
+    out = PolyMesh.compact_unused_verts(out)
+    let (_, w2): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut out)
+    return w2
+}
+
+/// Inset each selected face independently in source face order (#865).
+///
+/// Unlike `inset_faces`, adjacent coplanar selected faces are NOT merged into a shared region;
+/// each selected face is replaced in-place by its rim quads followed by its inner face (retaining
+/// the source face's `lineage`). Unselected faces stay in their original relative order.
+pub fn inset_individual_faces(
+    mesh: PolyMesh,
+    sel: FaceSelector,
+    amount: f64,
+    depth: f64,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr } {
+    let selected: Vec<u64> = FaceSelector.select(sel, mesh.clone())
+    if selected.len() == 0 {
+        fail MeshErr { msg: "inset_individual_faces: face selector matched 0 faces" }
+    }
+    if !amount.is_finite() || amount <= 0.0 {
+        fail MeshErr {
+            msg: "inset_individual_faces: amount must be a finite distance > 0 (got $amount)"
+        }
+    }
+    if !depth.is_finite() {
+        fail MeshErr { msg: "inset_individual_faces: depth must be finite (got $depth)" }
+    }
+    let sel_mask: Vec<bool> = Vec.filled(mesh.faces.len(), false)
+    for fi in selected {
+        if !sel_mask[fi] {
+            sel_mask[fi] = true
+        }
+    }
+    let out: PolyMesh = PolyMesh.new()
+    out.verts = mesh.verts.clone()
+    out.materials = mesh.materials.clone()
+    out.smooth_angle_deg = mesh.smooth_angle_deg
+    out.weighted_normals = mesh.weighted_normals
+    out.surfaces = mesh.surfaces.clone()
+    let rim_tag: Tag = Tag.from("rim")
+    let inner_tag: Tag = Tag.from("inner")
+
+    for fi in 0..mesh.faces.len() {
+        if sel_mask[fi] {
+            out = inset_single_face(
+                mesh.clone(), out, fi, amount, depth, op_id, rim_tag.clone(), inner_tag.clone())?
+        } else {
+            out.faces.push(mesh.faces[fi].clone())
+        }
+    }
+    out = PolyMesh.compact_unused_verts(out)
+    let (_, w2): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut out)
+    return w2
+}
+
+/// How far each corner of a closed loop moves for a border one unit wide. `edge_dir[i]` is the unit
+/// direction of the edge that leaves corner `i`. None when a corner folds back on itself.
+priv fn corner_miters(nrm: Vec3, edge_dir: Vec<Vec3>) -> Option<Vec<Vec3>> {
+    let n: u64 = edge_dir.len()
+    let arriving: Vec3 = if n > 0 { Vec3.cross(nrm, edge_dir[n - 1]) } else { V3_ZERO }
+    let out: Vec<Vec3> = Vec.new()
+    for i in 0..n {
+        let dir: Vec3 = edge_dir[i]
+        let leaving: Vec3 = Vec3.cross(nrm, dir)
+        let from: Vec3 = arriving
+        arriving = leaving
+        let turn: f64 = 1.0 + from.dot(leaving)
+        if turn < 1e-6 {
+            return .None
+        }
+        out.push(Vec3.div(Vec3.add(from, leaving), turn))
+    }
+    return .Some(out)
+}
+
+/// Border width at which the first edge of the loop shrinks to nothing, infinite when none does.
+priv fn widest_border(miters: Vec<Vec3>, edge_dir: Vec<Vec3>, edge_len: Vec<f64>) -> f64 {
+    let n: u64 = miters.len()
+    let best: f64 = std.f64.INFINITY
+    for i in 0..n {
+        let start: Vec3 = miters[i]
+        let end: Vec3 = miters[(i + 1) % n]
+        let dir: Vec3 = edge_dir[i]
+        let len: f64 = edge_len[i]
+        let growth: f64 = Vec3.sub(end, start).dot(dir)
+        if growth < 0.0 - 1e-12 {
+            best = best.min(len / (0.0 - growth))
+        }
+    }
+    return best
+}
+
+/// Inset one face: rim quads + inner face, retaining the source lineage/tags/material.
+priv fn inset_single_face(
+    mesh: PolyMesh,
+    out_in: PolyMesh,
+    fi: u64,
+    amount: f64,
+    depth: f64,
+    op_id: u32,
+    rim_tag: Tag,
+    inner_tag: Tag,
+) -> PolyMesh fails { MeshErr } {
+    let out: PolyMesh = out_in.clone()
+    let f: Face = mesh.faces[fi].clone()
+    let nrm: Vec3 = PolyMesh.face_normal(mesh.clone(), fi)
+    let n: u64 = f.verts.len()
+    // In-plane direction and length of every edge (faces may be slightly non-planar).
+    let edge_dir: Vec<Vec3> = Vec.new()
+    let edge_len: Vec<f64> = Vec.new()
+    for i in 0..n {
+        let next: u64 = if i + 1 < n { i + 1 } else { 0 }
+        let e: Vec3 = Vec3.sub(mesh.verts[f.verts[next]], mesh.verts[f.verts[i]])
+        e = Vec3.sub(e, Vec3.scale(nrm, e.dot(nrm)))
+        let l: f64 = Vec3.len(e)
+        if n < 3 || nrm.len_sq() < 0.5 || !l.is_finite() || l < 1e-12 {
+            fail MeshErr {
+                msg: "inset: face $fi is degenerate (zero-length edge or zero area)"
+            }
+        }
+        edge_dir.push(Vec3.div(e, l))
+        edge_len.push(l)
+    }
+    let cm: Option<Vec<Vec3>> = corner_miters(nrm, edge_dir.clone())
+    let corner: Vec<Vec3> = match cm {
+        .Some(c) => c,
+        .None => fail MeshErr {
+            msg: "inset: face $fi has a corner that folds back on itself; it cannot be offset"
+        },
+    }
+    let max_amount: f64 = widest_border(corner.clone(), edge_dir, edge_len.clone())
+    if amount >= max_amount * (1.0 - 1e-9) {
+        let msg: str =
+            "inset: amount $amount does not fit face $fi (a uniform border on it must be narrower than "
+        std.text.push_f64_ties_even(mut msg, max_amount, 6)
+        msg.push(")")
+        fail MeshErr { msg: msg }
+    }
+
+    let out2: PolyMesh = out
+    let depth_off: Vec3 = Vec3.scale(nrm, depth)
+    let inner_verts: Vec<u64> = Vec.new()
+    for i in 0..n {
+        let vi: u64 = f.verts[i]
+        let p: Vec3 = mesh.verts[vi]
+        let np: Vec3 = Vec3.add(Vec3.add(p, Vec3.scale(corner[i], amount)), depth_off)
+        let (vid, w): (u64, PolyMesh) = PolyMesh.add_vert(out2, np)
+        out2 = w
+        inner_verts.push(vid)
+    }
+    // Rim quads
+    for i in 0..n {
+        let j: u64 = if i + 1 < n { i + 1 } else { 0 }
+        let (rim_fi, w): (u64, PolyMesh) = PolyMesh.add_face_with_tag(
+            out2, [f.verts[i], f.verts[j], inner_verts[j], inner_verts[i]], op_id, .Some(rim_tag.clone()))
+        out2 = w
+        let rf: Face = out2.faces[rim_fi].clone()
+        rf.mat_id = f.mat_id
+        out2.faces[rim_fi] = rf
+    }
+    // Inner face
+    let nf: Face = Face.new(inner_verts, f.lineage, op_id)
+    nf.tags = f.tags.clone()
+    let has_inner: bool = false
+    for t in nf.tags {
+        if Tag.as_str(t) == "inner" {
+            has_inner = true
+        }
+    }
+    if !has_inner {
+        nf.tags.push(inner_tag.clone())
+    }
+    nf.mat_id = f.mat_id
+    out2.faces.push(nf)
+    return out2
+}
+
+/// A processed boundary loop: corner chains over original vertices, the offset inner loop
+/// (3D vertex ids + 2D coordinates) and its signed area (sculta `OffsetLoop`).
+priv struct OffsetLoop {
+    /// Chains of original outer vertices between consecutive true corners (including endpoints).
+    pub chains: Vec<Vec<u64>>,
+    /// Newly created inner vertices corresponding to each true corner.
+    pub inner_verts: Vec<u64>,
+    /// 2D projected coordinates of the offset inner loop.
+    pub inner_2d: Vec<(f64, f64)>,
+    /// Signed 2D area of the offset inner loop (>0 outer CCW, <0 hole CW).
+    pub area: f64,
+}
+
+/// Emit planar rim faces around every outer and hole boundary chain (sculta `emit_rims`).
+priv fn emit_rims_for(out_in: PolyMesh, ol: OffsetLoop, op_id: u32, mat_id: u16) -> PolyMesh {
+    let out: PolyMesh = out_in.clone()
+    // Start each rim polygon at `inner_i` so fan triangulation fans from an inner corner instead
+    // of a collinear vertex along a split outer chain.
+    let out2: PolyMesh = out
+    let nc: u64 = ol.chains.len()
+    for ci in 0..nc {
+        let next_ci: u64 = (ci + 1) % nc
+        let poly: Vec<u64> = Vec.new()
+        poly.push(ol.inner_verts[ci])
+        for v in ol.chains[ci] {
+            poly.push(v)
+        }
+        poly.push(ol.inner_verts[next_ci])
+        let (rim_fi, w): (u64, PolyMesh) = PolyMesh.add_face(out2, poly, op_id, .Some("rim"))
+        out2 = w
+        let rf: Face = out2.faces[rim_fi].clone()
+        rf.mat_id = mat_id
+        out2.faces[rim_fi] = rf
+    }
+    return out2
+}
+
+/// Inset a connected coplanar region of selected faces as one merged surface (outer loop + holes).
+priv fn inset_coplanar_region(
+    mesh: PolyMesh,
+    out_in: PolyMesh,
+    reg_faces: Vec<u64>,
+    amount: f64,
+    depth: f64,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr } {
+    let out: PolyMesh = out_in.clone()
+    let rep_fi: u64 = reg_faces[0]
+    let rep: Face = mesh.faces[rep_fi].clone()
+    let mat_id: u16 = rep.mat_id
+    let lineage: u64 = rep.lineage
+
+    // Area-weighted region normal.
+    let nrm_sum: Vec3 = V3_ZERO
+    for fi in reg_faces {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        if fv.len() >= 3 {
+            let p0: Vec3 = mesh.verts[fv[0]]
+            for i in 1..fv.len() - 1 {
+                nrm_sum = Vec3.add(
+                    nrm_sum,
+                    Vec3.cross(Vec3.sub(mesh.verts[fv[i]], p0), Vec3.sub(mesh.verts[fv[i + 1]], p0)),
+                )
+            }
+        }
+    }
+    let nrm: Vec3 = nrm_sum.normalized()
+    if nrm.len_sq() < 0.5 {
+        fail MeshErr { msg: "inset: region starting at face $rep_fi is degenerate" }
+    }
+
+    // Orthonormal 2D basis (bu, bv) on the region plane with bu x bv = +nrm.
+    let up: Vec3 = if nrm.z.abs() < 0.9 { V3_Z } else { V3_X }
+    let bu: Vec3 = Vec3.cross(up, nrm).normalized()
+    let bv: Vec3 = Vec3.cross(nrm, bu).normalized()
+    let origin: Vec3 = PolyMesh.face_centroid(mesh.clone(), rep_fi)
+
+    // Cancel shared interior half-edges to obtain surviving boundary loops.
+    // BTreeMap<(u,v), count> parity: collect all half-edges, sort, run-length count.
+    let all_he: Vec<(u64, u64)> = Vec.new()
+    for fi in reg_faces {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let k: u64 = fv.len()
+        for i in 0..k {
+            all_he.push((fv[i], fv[(i + 1) % k]))
+        }
+    }
+    all_he.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { pair_cmp(a, b) })
+    let uniq: Vec<(u64, u64)> = Vec.new()
+    let counts: Vec<u64> = Vec.new()
+    for he in all_he {
+        let n: u64 = uniq.len()
+        if n > 0 && pair_eq(uniq[n - 1], he) {
+            counts[n - 1] = counts[n - 1] + 1
+        } else {
+            uniq.push(he)
+            counts.push(1)
+        }
+    }
+
+    // next_map: BTreeMap<u, Vec<v>> parity via vertex-indexed buckets + sorted key list.
+    let nv: u64 = mesh.verts.len()
+    let nexts: Vec<Vec<u64>> = Vec.new()
+    let ni: u64 = 0
+    while ni < nv {
+        nexts.push(Vec.new())
+        ni = ni + 1
+    }
+    let ordered_keys: Vec<u64> = Vec.new()
+    let boundary_count: u64 = 0
+    for i in 0..uniq.len() {
+        let u: u64 = uniq[i].0
+        let v: u64 = uniq[i].1
+        let cnt: u64 = counts[i]
+        let rev_idx: Option<u64> = pair_bsearch(uniq, v, u)
+        let rev: u64 = if rev_idx is .Some(ri) { counts[ri] } else { 0 }
+        if cnt > rev {
+            let extra: u64 = 0
+            while extra < cnt - rev {
+                let key_n: u64 = ordered_keys.len()
+                if key_n == 0 || ordered_keys[key_n - 1] != u {
+                    ordered_keys.push(u)
+                }
+                let ul: Vec<u64> = nexts[u].clone()
+                ul.push(v)
+                nexts[u] = ul
+                boundary_count = boundary_count + 1
+                extra = extra + 1
+            }
+        }
+    }
+
+    // Stitch boundary half-edges into closed loops (smallest CCW turn at degree > 1 vertices).
+    let raw_loops: Vec<Vec<u64>> = Vec.new()
+    let tau: f64 = 2.0 * std.f64.PI
+    let extracting: bool = true
+    while extracting {
+        // First sorted key with a non-empty bucket (BTreeMap iter().find parity).
+        let start: u64 = std.u64.MAX
+        let found: bool = false
+        for k in ordered_keys {
+            if nexts[k].len() > 0 {
+                start = k
+                found = true
+                break
+            }
+        }
+        if !found {
+            extracting = false
+            continue
+        }
+        let first_next: u64 = nexts[start][0]
+        let tail: Vec<u64> = Vec.new()
+        for i in 1..nexts[start].len() {
+            tail.push(nexts[start][i])
+        }
+        nexts[start] = tail
+        let loop_v: Vec<u64> = Vec.new()
+        loop_v.push(start)
+        let prev: u64 = start
+        let cur: u64 = first_next
+        let guard: u64 = boundary_count + 2
+        let broken: bool = false
+        while cur != start && guard > 0 {
+            guard = guard - 1
+            loop_v.push(cur)
+            let cands: Vec<u64> = nexts[cur].clone()
+            if cands.len() == 0 {
+                broken = true
+                break
+            }
+            let pick: u64 = 0
+            if cands.len() > 1 {
+                let p_prev: (f64, f64) = proj2d_on(mesh.verts[prev], origin, bu, bv)
+                let p_cur: (f64, f64) = proj2d_on(mesh.verts[cur], origin, bu, bv)
+                let in_ang: f64 = (p_prev.1 - p_cur.1).atan2(p_prev.0 - p_cur.0)
+                let best_i: u64 = 0
+                let best_diff: f64 = std.f64.INFINITY
+                for ci in 0..cands.len() {
+                    let pn: (f64, f64) = proj2d_on(mesh.verts[cands[ci]], origin, bu, bv)
+                    let ang: f64 = (pn.1 - p_cur.1).atan2(pn.0 - p_cur.0)
+                    let diff: f64 = ang - in_ang
+                    while diff <= 0.0 {
+                        diff = diff + tau
+                    }
+                    if diff < best_diff {
+                        best_diff = diff
+                        best_i = ci
+                    }
+                }
+                pick = best_i
+            }
+            let nxt: u64 = cands[pick]
+            let tail2: Vec<u64> = Vec.new()
+            for i in 0..cands.len() {
+                if i != pick {
+                    tail2.push(cands[i])
+                }
+            }
+            nexts[cur] = tail2
+            prev = cur
+            cur = nxt
+        }
+        if broken || cur != start || loop_v.len() < 3 {
+            if broken {
+                fail MeshErr {
+                    msg: "inset: open boundary in coplanar region at face $rep_fi"
+                }
+            }
+            fail MeshErr {
+                msg: "inset: failed to extract closed boundary loop for region at face $rep_fi"
+            }
+        }
+        raw_loops.push(loop_v)
+    }
+
+    // Simplify straight collinear runs into true-corner chains so boolean-split straight edges
+    // don't artificially clamp `max_amount`, while retaining every outer vertex on the rim faces
+    // to preserve 1-to-1 watertight stitching with adjacent walls.
+    let outers: Vec<OffsetLoop> = Vec.new()
+    let holes: Vec<OffsetLoop> = Vec.new()
+    let depth_off: Vec3 = Vec3.scale(nrm, depth)
+
+    for li in 0..raw_loops.len() {
+        let lv: Vec<u64> = raw_loops[li]
+        let m: u64 = lv.len()
+        let orig_2d: Vec<(f64, f64)> = Vec.new()
+        for vi in lv {
+            orig_2d.push(proj2d_on(mesh.verts[vi], origin, bu, bv))
+        }
+        let orig_area: f64 = poly_area_2d(orig_2d.clone())
+        if orig_area.abs() <= 1e-12 {
+            continue
+        }
+
+        // Identify true corners (where incoming and outgoing in-plane directions turn).
+        let corner_indices: Vec<u64> = Vec.new()
+        for i in 0..m {
+            let p_prev: Vec3 = mesh.verts[lv[if i == 0 { m - 1 } else { i - 1 }]]
+            let p_cur: Vec3 = mesh.verts[lv[i]]
+            let p_next: Vec3 = mesh.verts[lv[if i + 1 < m { i + 1 } else { 0 }]]
+            let e_in: Vec3 = Vec3.sub(p_cur, p_prev)
+            e_in = Vec3.sub(e_in, Vec3.scale(nrm, e_in.dot(nrm))).normalized()
+            let e_out: Vec3 = Vec3.sub(p_next, p_cur)
+            e_out = Vec3.sub(e_out, Vec3.scale(nrm, e_out.dot(nrm))).normalized()
+            if e_in.len_sq() < 0.5 || e_out.len_sq() < 0.5 || e_in.dot(e_out) < 1.0 - 1e-7 {
+                corner_indices.push(i)
+            }
+        }
+        if corner_indices.len() < 3 {
+            fail MeshErr {
+                msg: "inset: boundary loop for region at face $rep_fi has fewer than 3 corners"
+            }
+        }
+
+        let nc: u64 = corner_indices.len()
+        let chains: Vec<Vec<u64>> = Vec.new()
+        let edge_dir: Vec<Vec3> = Vec.new()
+        let edge_len: Vec<f64> = Vec.new()
+        for ci in 0..nc {
+            let i0: u64 = corner_indices[ci]
+            let i1: u64 = corner_indices[if ci + 1 < nc { ci + 1 } else { 0 }]
+            let chain: Vec<u64> = Vec.new()
+            let idx: u64 = i0
+            loop {
+                chain.push(lv[idx])
+                if idx == i1 {
+                    break
+                }
+                idx = if idx + 1 < m { idx + 1 } else { 0 }
+            }
+            let e: Vec3 = Vec3.sub(mesh.verts[lv[i1]], mesh.verts[lv[i0]])
+            e = Vec3.sub(e, Vec3.scale(nrm, e.dot(nrm)))
+            let l: f64 = Vec3.len(e)
+            if !l.is_finite() || l < 1e-12 {
+                fail MeshErr {
+                    msg: "inset: degenerate boundary edge in region at face $rep_fi"
+                }
+            }
+            edge_dir.push(Vec3.div(e, l))
+            edge_len.push(l)
+            chains.push(chain)
+        }
+
+        let cm: Option<Vec<Vec3>> = corner_miters(nrm, edge_dir.clone())
+        let miter: Vec<Vec3> = match cm {
+            .Some(c) => c,
+            .None => fail MeshErr {
+                msg: "inset: region at face $rep_fi has a corner that folds back on itself; it cannot be offset"
+            },
+        }
+        let max_amount: f64 = widest_border(miter.clone(), edge_dir, edge_len.clone())
+        if amount >= max_amount * (1.0 - 1e-9) {
+            let msg: str =
+                "inset: amount $amount does not fit region at face $rep_fi (a uniform border on it must be narrower than "
+            std.text.push_f64_ties_even(mut msg, max_amount, 6)
+            msg.push(")")
+            fail MeshErr { msg: msg }
+        }
+
+        let inner_pts3: Vec<Vec3> = Vec.new()
+        let inner_2d: Vec<(f64, f64)> = Vec.new()
+        for ci in 0..nc {
+            let p: Vec3 = mesh.verts[lv[corner_indices[ci]]]
+            let np: Vec3 = Vec3.add(Vec3.add(p, Vec3.scale(miter[ci], amount)), depth_off)
+            inner_pts3.push(np)
+            inner_2d.push(proj2d_on(np, origin, bu, bv))
+        }
+        let new_area: f64 = poly_area_2d(inner_2d.clone())
+        if new_area * orig_area <= 0.0 || new_area.abs() <= 1e-12 || loop_self_crosses_2d(inner_2d.clone()) {
+            fail MeshErr {
+                msg: "inset: amount $amount does not fit region at face $rep_fi (offset boundary collapses or self-intersects)"
+            }
+        }
+
+        let out2: PolyMesh = out
+        let inner_verts: Vec<u64> = Vec.new()
+        for p in inner_pts3 {
+            let (vid, w): (u64, PolyMesh) = PolyMesh.add_vert(out2, p)
+            out2 = w
+            inner_verts.push(vid)
+        }
+        out = out2
+        let ol: OffsetLoop = OffsetLoop {
+            chains: chains,
+            inner_verts: inner_verts,
+            inner_2d: inner_2d,
+            area: new_area,
+        }
+        if orig_area > 0.0 {
+            outers.push(ol)
+        } else {
+            holes.push(ol)
+        }
+    }
+
+    if outers.len() == 0 {
+        fail MeshErr { msg: "inset: region at face $rep_fi has no valid outer boundary" }
+    }
+
+    // Assign each offset hole to its smallest enclosing offset outer loop and validate clearance.
+    let assigned_holes: Vec<Vec<u64>> = Vec.new()
+    for i in 0..outers.len() {
+        assigned_holes.push(Vec.new())
+    }
+    for hi in 0..holes.len() {
+        let best_oi: u64 = std.u64.MAX
+        let best_area: f64 = 0.0
+        let found: bool = false
+        for oi in 0..outers.len() {
+            let all_in: bool = true
+            for pt in holes[hi].inner_2d {
+                if !pt_in_poly_2d(pt, outers[oi].inner_2d.clone()) {
+                    all_in = false
+                }
+            }
+            if all_in && !loops_cross_2d(holes[hi].inner_2d.clone(), outers[oi].inner_2d.clone()) {
+                if !found || outers[oi].area < best_area {
+                    best_oi = oi
+                    best_area = outers[oi].area
+                    found = true
+                }
+            }
+        }
+        if !found {
+            fail MeshErr {
+                msg: "inset: amount $amount does not fit region at face $rep_fi (offset hole reaches outer border)"
+            }
+        }
+        assigned_holes[best_oi].push(hi)
+    }
+    for gi in 0..assigned_holes.len() {
+        let hg: Vec<u64> = assigned_holes[gi]
+        for a in 0..hg.len() {
+            let b: u64 = a + 1
+            while b < hg.len() {
+                let ha: Vec<(f64, f64)> = holes[hg[a]].inner_2d.clone()
+                let hb: Vec<(f64, f64)> = holes[hg[b]].inner_2d.clone()
+                let ha0: (f64, f64) = ha[0]
+                let hb0: (f64, f64) = hb[0]
+                if loops_cross_2d(ha.clone(), hb.clone())
+                    || pt_in_poly_2d(ha0, hb)
+                    || pt_in_poly_2d(hb0, ha)
+                {
+                    fail MeshErr {
+                        msg: "inset: amount $amount does not fit region at face $rep_fi (offset holes overlap)"
+                    }
+                }
+                b = b + 1
+            }
+        }
+    }
+
+    // Emit planar rim faces around every outer and hole boundary chain.
+    for oi in 0..outers.len() {
+        out = emit_rims_for(out, outers[oi].clone(), op_id, mat_id)
+    }
+    for hi in 0..holes.len() {
+        out = emit_rims_for(out, holes[hi].clone(), op_id, mat_id)
+    }
+
+    // Merge tags from the representative face + "inner".
+    let inner_tags: Vec<Tag> = rep.tags.clone()
+    let has_inner: bool = false
+    for t in inner_tags {
+        if Tag.as_str(t) == "inner" {
+            has_inner = true
+        }
+    }
+    if !has_inner {
+        inner_tags.push(Tag.from("inner"))
+    }
+
+    // Emit triangulated (or single-polygon when hole-free & convex) inner face(s).
+    for oi in 0..outers.len() {
+        let h_indices: Vec<u64> = assigned_holes[oi]
+        if h_indices.len() == 0 && is_strictly_convex_ccw_2d(outers[oi].inner_2d.clone()) {
+            let (inner_fi, w): (u64, PolyMesh) =
+                PolyMesh.add_face_with_tags(out, outers[oi].inner_verts.clone(), op_id, .Some(lineage), inner_tags.clone())
+            out = w
+            let nf: Face = out.faces[inner_fi].clone()
+            nf.mat_id = mat_id
+            out.faces[inner_fi] = nf
+            continue
+        }
+        let hole_pts: Vec<Vec<(f64, f64)>> = Vec.new()
+        let hole_idx: Vec<Vec<u64>> = Vec.new()
+        for hi in h_indices {
+            hole_pts.push(holes[hi].inner_2d.clone())
+            hole_idx.push(holes[hi].inner_verts.clone())
+        }
+        let tris: Vec<[u64; 3]> = triangulate_polygon_with_holes_2d(
+            outers[oi].inner_2d.clone(), outers[oi].inner_verts.clone(), hole_pts, hole_idx)
+        if tris.len() == 0 {
+            fail MeshErr { msg: "inset: failed to triangulate offset region at face $rep_fi" }
+        }
+        for t in tris {
+            let (inner_fi, w): (u64, PolyMesh) =
+                PolyMesh.add_face_with_tags(out, [t[0], t[1], t[2]], op_id, .Some(lineage), inner_tags.clone())
+            out = w
+            let nf: Face = out.faces[inner_fi].clone()
+            nf.mat_id = mat_id
+            out.faces[inner_fi] = nf
+        }
+    }
+
+    return out
+}
