@@ -1,0 +1,573 @@
+// developer@task/t_d5b1e45e — bSculta WP-05: export_opts port.
+// Port of sculta crates/sculta-core/src/export_opts.rs (399 ln): per-part and
+// scene-default pivots, scene-default smoothing angle, provenance extras over
+// the glTF writers.
+// Deviations recorded here (API-shape/performance only; observable bytes unchanged):
+// - env!("CARGO_PKG_VERSION") -> fixed const PROVENANCE_VERSION "0.6.0" (the
+//   sculta-core workspace version at port time).
+// - patch_glb_json's `impl FnOnce(&mut Value)` param: blood has no capturing
+//   closures (G-03 class). The generic entry takes the edited root value
+//   directly; add_glb_provenance* does parse/edit/serialize inline.
+// - prepare_part: Rust returns the same Arc when nothing changes; blood has no
+//   Arc — returns a clone (byte-identical output).
+// - IoError is opaque in blood: "create {path}: {e}" becomes
+//   "create {path}: io error".
+// - serde JSON parse error text: blood's std.json.Bad carries no Display
+//   payload — "glTF JSON: {e}" becomes "glTF JSON: invalid".
+// - Missing writer deps (write_obj_bytes_with_yup, glb_to_gltf_bytes,
+//   export_mesh_with_unit, write_blend_from_glb_bytes) are loud TODO stubs in
+//   export.blood until their slices land (obj export.rs:3495 / gltf :5435 /
+//   dispatch :5935 / blend G-13 :5533).
+
+/// Fixed stand-in for env!("CARGO_PKG_VERSION") (sculta-core workspace version).
+pub const PROVENANCE_VERSION: str = "0.6.0"
+
+/// Scene-wide glTF export defaults, set from scripts (`pivot("base")`,
+/// `smooth(50)`) or the CLI (`--pivot base`, `--smooth 50`). The defaults leave
+/// the writers' output as it is.
+@derive(Copy)
+pub struct ExportSettings {
+    /// Pivot for parts that did not set their own with `| pivot(...)`.
+    pub pivot: bsculpta.Pivot,
+    /// Auto-smooth angle in degrees for parts still on the built-in default;
+    /// `Some(0.0)` makes them flat. `.None` keeps the built-in default.
+    pub smooth_deg: Option<f64>,
+}
+
+pub fn ExportSettings.default() -> ExportSettings {
+    return .{ pivot: bsculpta.Pivot.default(), smooth_deg: .None }
+}
+
+/// Options for the glTF 2.0 writers.
+@derive(Copy)
+pub struct GlbOptions {
+    /// Emit spec-compliant Y-up coordinates (`(x,y,z) -> (x,z,-y)`).
+    pub yup: bool,
+    /// Model unit; glTF positions are written in metres.
+    pub unit: bsculpta.Unit,
+    pub settings: ExportSettings,
+}
+
+pub fn GlbOptions.new(yup: bool, unit: bsculpta.Unit) -> GlbOptions {
+    return .{ yup: yup, unit: unit, settings: ExportSettings.default() }
+}
+
+/// One node of a multi-node glTF export.
+pub struct GlbNode {
+    pub name: str,
+    pub mesh: bsculpta.PolyMesh,
+    /// Extra node translation in model units, added on top of the part's pivot.
+    pub translation: [f64; 3],
+    /// Optional JSON written to the node's `extras`.
+    pub extras: Option<std.json.Value>,
+}
+
+priv fn s_filter_pos(a: Option<f64>) -> Option<f64> {
+    return match a {
+        .Some(v) => if v > 0.0 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Smoothing used at export. A part that still carries the built-in default
+/// takes the scene default when one is set; a part that called `smooth()` with
+/// another angle, or `flat()`, keeps its own. (A part that called `smooth()`
+/// with exactly the built-in default cannot be told apart from an untouched
+/// one, so it follows the scene default too.)
+pub fn effective_smoothing(mesh: bsculpta.PolyMesh, settings: ExportSettings) -> (Option<f64>, bool) {
+    let on_default: bool = bsculpta.PolyMesh.smooth_spans(mesh).len() == 0
+        && mesh.smooth_angle_deg == .Some(bsculpta.DEFAULT_SMOOTH_ANGLE_DEG)
+        && mesh.weighted_normals
+    if settings.smooth_deg is .Some(a) && on_default {
+        return (s_filter_pos(.Some(a)), true)
+    }
+    return (s_filter_pos(mesh.smooth_angle_deg), mesh.weighted_normals)
+}
+
+priv fn s_pivot_resolve(p: bsculpta.Pivot, mesh: bsculpta.PolyMesh) -> bsculpta.Vec3 {
+    return match p {
+        .Origin => bsculpta.Vec3.new(0.0, 0.0, 0.0),
+        .Point(pt) => bsculpta.Vec3.new(pt[0], pt[1], pt[2]),
+        _ => {
+            let bb: bsculpta.Aabb = bsculpta.PolyMesh.aabb(mesh)
+            let valid: bool = bb.min.x <= bb.max.x && bb.min.y <= bb.max.y && bb.min.z <= bb.max.z
+            if !valid {
+                return bsculpta.Vec3.new(0.0, 0.0, 0.0)
+            }
+            let cx: f64 = (bb.min.x + bb.max.x) * 0.5
+            let cy: f64 = (bb.min.y + bb.max.y) * 0.5
+            let cz: f64 = (bb.min.z + bb.max.z) * 0.5
+            return match p {
+                .Base => bsculpta.Vec3.new(cx, cy, bb.min.z),
+                _ => bsculpta.Vec3.new(cx, cy, cz),
+            }
+        }
+    }
+}
+
+/// Pivot used at export (the part's own `| pivot(...)`, else the scene default),
+/// in model units.
+pub fn effective_pivot(mesh: bsculpta.PolyMesh, settings: ExportSettings) -> bsculpta.Vec3 {
+    return s_pivot_resolve(mesh.pivot.clone().unwrap_or(settings.pivot.clone()), mesh.clone())
+}
+
+/// The mesh to write for a part and where its node goes: geometry moved so the
+/// pivot sits at the origin, with the effective smoothing set. `.None` when the
+/// part can be written as it is.
+priv fn prepare_mesh(mesh: bsculpta.PolyMesh, settings: ExportSettings) -> Option<(bsculpta.PolyMesh, bsculpta.Vec3)> {
+    let pivot: bsculpta.Vec3 = effective_pivot(mesh, settings)
+    let (angle, weighted): (Option<f64>, bool) = effective_smoothing(mesh, settings)
+    let moved: bool = pivot.x.abs() > 1e-12 || pivot.y.abs() > 1e-12 || pivot.z.abs() > 1e-12
+    let own: (Option<f64>, bool) = (s_filter_pos(mesh.smooth_angle_deg), mesh.weighted_normals)
+    if !moved && own.0 == angle && own.1 == weighted {
+        return .None
+    }
+    let mm: bsculpta.PolyMesh = if moved {
+        bsculpta.PolyMesh.translate(mut mesh.clone(), bsculpta.Vec3.new(-pivot.x, -pivot.y, -pivot.z))
+    } else {
+        mesh
+    }
+    mm.smooth_angle_deg = angle
+    mm.weighted_normals = weighted
+    return .Some((mm, if moved { pivot } else { bsculpta.Vec3.new(0.0, 0.0, 0.0) }))
+}
+
+/// [`prepare_mesh`] for a shared part. Deviation: no Arc in blood — always a
+/// clone (Rust returns the same Arc when nothing changes).
+pub fn prepare_part(mesh: bsculpta.PolyMesh, settings: ExportSettings) -> (bsculpta.PolyMesh, bsculpta.Vec3) {
+    return match prepare_mesh(mesh, settings) {
+        .Some(t) => t,
+        .None => (mesh.clone(), bsculpta.Vec3.new(0.0, 0.0, 0.0)),
+    }
+}
+
+// ---- GLB JSON patch helpers (patch_glb_json + provenance) ----
+
+priv fn s_eo_u32(glb: Vec<u8>, off: u64) -> u64 {
+    return glb[off].to_u64() | (glb[off + 1].to_u64() << 8) | (glb[off + 2].to_u64() << 16) | (glb[off + 3].to_u64() << 24)
+}
+
+/// Container validation shared by every JSON-patching entry: magic + chunk type.
+priv fn s_glb_check(glb: Vec<u8>) fails { bsculpta.MeshErr } {
+    let bad: bool = glb.len() < 20
+        || glb[0] != 103 || glb[1] != 108 || glb[2] != 84 || glb[3] != 70
+        || glb[16] != 74 || glb[17] != 83 || glb[18] != 79 || glb[19] != 78
+    if bad {
+        fail bsculpta.MeshErr { msg: "not a binary glTF file" }
+    }
+}
+
+/// Parse the JSON chunk (validating it), returning the root and the bytes after
+/// the chunk. Blood deviation: serde's error text is opaque — fixed message.
+priv fn s_parse_root(glb: Vec<u8>) -> (std.json.Value, Vec<u8>) fails { bsculpta.MeshErr } {
+    let json_len: u64 = s_eo_u32(glb, 12)
+    let json_end: u64 = 20 + json_len
+    if json_end > glb.len() {
+        fail bsculpta.MeshErr { msg: "truncated glTF JSON chunk" }
+    }
+    let js: Vec<u8> = Vec.new()
+    let i: u64 = 20
+    while i < json_end {
+        js.push(glb[i])
+        i += 1
+    }
+    let root: std.json.Value = try { std.json.Value.parse_bytes(js)? } catch {
+        _ => fail bsculpta.MeshErr { msg: "glTF JSON: invalid" }
+    }
+    let rest: Vec<u8> = Vec.new()
+    let j: u64 = json_end
+    while j < glb.len() {
+        rest.push(glb[j])
+        j += 1
+    }
+    return (root, rest)
+}
+
+/// Re-serialize `root` into the GLB: header (first 8 bytes) + total + new JSON
+/// chunk (space-padded to 4) + `rest` (the untouched binary chunk).
+priv fn s_assemble(glb: Vec<u8>, root: std.json.Value, rest: Vec<u8>) -> Vec<u8> {
+    let json: str = std.json.Value.encode(root)
+    let mut_pad: str = json
+    while mut_pad.len() % 4 != 0 {
+        mut_pad.push(" ")
+    }
+    let total: u64 = 20 + mut_pad.len() + rest.len()
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < 8 {
+        out.push(glb[i])
+        i += 1
+    }
+    out = ex_push_u32_le(out, total)
+    out = ex_push_u32_le(out, mut_pad.len())
+    out = ex_push_u32_le(out, 0x4E4F534A)
+    let jb: Vec<u8> = std.text.into_bytes(mut_pad).into_vec()
+    for b in jb {
+        out.push(b)
+    }
+    for b in rest {
+        out.push(b)
+    }
+    return out
+}
+
+/// Rewrite the JSON chunk of a `.glb`, leaving the binary chunk as it is.
+/// Deviation (G-03 class): Rust's `edit: impl FnOnce(&mut Value)` becomes the
+/// edited `root` value — callers parse with [`parse_glb_json`], edit, and hand
+/// the root back.
+pub fn patch_glb_json(glb: Vec<u8>, root: std.json.Value) -> Vec<u8> fails { bsculpta.MeshErr } {
+    s_glb_check(glb)?
+    let (_orig, rest): (std.json.Value, Vec<u8>) = s_parse_root(glb)?
+    return s_assemble(glb, root, rest)
+}
+
+/// Parse a GLB's JSON chunk for editing (pair with [`patch_glb_json`]).
+pub fn parse_glb_json(glb: Vec<u8>) -> std.json.Value fails { bsculpta.MeshErr } {
+    s_glb_check(glb)?
+    let (root, _rest): (std.json.Value, Vec<u8>) = s_parse_root(glb)?
+    return root
+}
+
+priv fn s_empty_obj() -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    return std.json.ObjectBuilder.finish(o)
+}
+
+priv fn s_items(v: std.json.Value) -> Vec<std.json.Value> {
+    return match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.new()
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1
+            }
+            out
+        }
+        _ => Vec.new()
+    }
+}
+
+priv fn s_to_buf(vs: Vec<std.json.Value>) -> buf<std.json.Value> {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for v in vs {
+        b.push(v.clone())
+    }
+    return b
+}
+
+/// Add provenance to a `.glb` plus an optional world-space `sculta_decals`
+/// array on `asset.extras`, and the given `extras` on each named part node.
+pub fn add_glb_provenance_with_decals(
+    glb: Vec<u8>,
+    unit: bsculpta.Unit,
+    node_extras: Vec<(str, std.json.Value)>,
+    asset_decals: Vec<std.json.Value>,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let (root0, rest): (std.json.Value, Vec<u8>) = {
+        s_glb_check(glb.clone())?
+        s_parse_root(glb)?
+    }
+    let asset: std.json.Value = match ex_obj_get(root0, "asset") {
+        .Some(a) => a,
+        .None => s_empty_obj(),
+    }
+    let asset2: std.json.Value = ex_obj_set(asset, "generator", .Str { value: "sculta-core ${PROVENANCE_VERSION}" })
+    let extras: std.json.Value = match ex_obj_get(asset2, "extras") {
+        .Some(e) => if e is .Object { e } else { s_empty_obj() },
+        .None => s_empty_obj(),
+    }
+    let extras2: std.json.Value = ex_obj_set(extras, "sculta_unit", .Str { value: bsculpta.Unit.symbol(unit) })
+    let extras3: std.json.Value = ex_obj_set(extras2, "sculta_version", .Str { value: PROVENANCE_VERSION })
+    let extras4: std.json.Value = if asset_decals.len() > 0 {
+        ex_obj_set(extras3, "sculta_decals", ex_jlist(asset_decals))
+    } else {
+        extras3
+    }
+    let asset3: std.json.Value = ex_obj_set(asset2, "extras", extras4)
+    let root1: std.json.Value = ex_obj_set(root0, "asset", asset3)
+    if node_extras.len() > 0 {
+        let nodes_v: Option<std.json.Value> = ex_obj_get(root1, "nodes")
+        let mut_nodes: Vec<std.json.Value> = match nodes_v {
+            .Some(n) => s_items(n),
+            .None => Vec.new(),
+        }
+        if mut_nodes.len() > 0 {
+            for ne in node_extras {
+                let name: str = ne.0.clone()
+                let idx: u64 = 0
+                let found: bool = false
+                let i: u64 = 0
+                while i < mut_nodes.len() && !found {
+                    let nm: Option<std.json.Value> = ex_obj_get(mut_nodes[i], "name")
+                    if nm == .Some(.Str { value: name.clone() }) {
+                        if ex_obj_get(mut_nodes[i], "mesh") is .Some(_) {
+                            idx = i
+                            found = true
+                        } else {
+                            idx = i
+                        }
+                    }
+                    i += 1
+                }
+                if found {
+                    mut_nodes[idx] = ex_obj_set(mut_nodes[idx], "extras", ne.1.clone())
+                }
+            }
+            let root2: std.json.Value = ex_obj_set(root1, "nodes", .List { items: s_to_buf(mut_nodes) })
+            return s_assemble(glb, root2, rest)
+        }
+    }
+    return s_assemble(glb, root1, rest)
+}
+
+/// Add provenance to a `.glb`: the model unit and engine version on
+/// `asset.extras`, optional world-space decal anchors on `asset.extras.sculta_decals`,
+/// and the given `extras` on each named part node.
+pub fn add_glb_provenance(
+    glb: Vec<u8>,
+    unit: bsculpta.Unit,
+    node_extras: Vec<(str, std.json.Value)>,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    return add_glb_provenance_with_decals(glb, unit, node_extras, Vec.new())?
+}
+
+priv fn write_glb_nodes_with_mode(move nodes: Vec<GlbNode>, move opts: GlbOptions, by_corner: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let prepared: Vec<(bsculpta.PolyMesh, bsculpta.Vec3)> = Vec.new()
+    for n in nodes {
+        let t: (bsculpta.PolyMesh, bsculpta.Vec3) = match prepare_mesh(n.mesh.clone(), opts.settings) {
+            .Some(t) => t,
+            .None => (n.mesh.clone(), bsculpta.Vec3.new(0.0, 0.0, 0.0)),
+        }
+        prepared.push(t)
+    }
+    let wrapped: Vec<SceneExportNode> = Vec.new()
+    let i: u64 = 0
+    while i < nodes.len() {
+        let n: GlbNode = nodes[i].clone()
+        let mesh: bsculpta.PolyMesh = prepared[i].0.clone()
+        let pivot: bsculpta.Vec3 = prepared[i].1
+        wrapped.push(SceneExportNode {
+            name: n.name.clone(),
+            group: .None,
+            mesh: mesh,
+            trs: Trs.from_translation(bsculpta.Vec3.new(
+                n.translation[0] + pivot.x,
+                n.translation[1] + pivot.y,
+                n.translation[2] + pivot.z,
+            )),
+        })
+        i += 1
+    }
+    let scene_opts: GlbSceneOptions = GlbSceneOptions {
+        yup: opts.yup,
+        deduplicate: false,
+        gpu_instancing: false,
+        preserve_node_names: true,
+        by_corner: by_corner,
+    }
+    let glb: Vec<u8> = write_scene_glb_bytes_with_options(wrapped, opts.unit, scene_opts)?
+    let extras: Vec<(str, std.json.Value)> = Vec.new()
+    for n in nodes {
+        if n.extras is .Some(e) {
+            extras.push((n.name.clone(), e.clone()))
+        }
+    }
+    return add_glb_provenance(glb, opts.unit, extras)?
+}
+
+/// Write glTF 2.0 binary bytes for `nodes`. Each node's geometry is written
+/// relative to its pivot and the node is translated to `pivot + translation`,
+/// so world placement is unchanged. Every node keeps its own mesh.
+pub fn write_glb_nodes(nodes: Vec<GlbNode>, opts: GlbOptions) -> Vec<u8> fails { bsculpta.MeshErr } {
+    return write_glb_nodes_with_mode(nodes.clone(), opts.clone(), false)?
+}
+
+/// Like [`write_glb_nodes`], but keeps separate polygon corners when packing
+/// primitives so distinct faces never share vertex indices.
+pub fn write_glb_nodes_by_corner(nodes: Vec<GlbNode>, opts: GlbOptions) -> Vec<u8> fails { bsculpta.MeshErr } {
+    return write_glb_nodes_with_mode(nodes.clone(), opts.clone(), true)?
+}
+
+/// Serialize one PolyMesh to `.glb` bytes as a single `sculta_mesh` node,
+/// honouring export settings (pivot, smoothing default).
+pub fn write_glb_bytes_opts(mesh: bsculpta.PolyMesh, opts: GlbOptions) -> Vec<u8> fails { bsculpta.MeshErr } {
+    return write_glb_bytes_opts_named(mesh, opts, "sculta_mesh")?
+}
+
+/// [`write_glb_bytes_opts`] with the node (and mesh) named `name`, so a single
+/// exported part keeps its scene name.
+pub fn write_glb_bytes_opts_named(
+    mesh: bsculpta.PolyMesh,
+    opts: GlbOptions,
+    name: str,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let prepared: Option<(bsculpta.PolyMesh, bsculpta.Vec3)> = prepare_mesh(mesh.clone(), opts.settings)
+    let glb: Vec<u8> = Vec.new()
+    match prepared {
+        .None => {
+            glb = write_named_glb_bytes(mesh, opts.yup, opts.unit, name)?
+        }
+        .Some(t) => {
+            let (m, pivot): (bsculpta.PolyMesh, bsculpta.Vec3) = t
+            if pivot == bsculpta.Vec3.new(0.0, 0.0, 0.0) {
+                glb = write_named_glb_bytes(m, opts.yup, opts.unit, name)?
+            } else {
+                let mpu: f64 = bsculpta.Unit.meters_per_unit(opts.unit)
+                let node_ext: Option<std.json.Value> = .None
+                if bsculpta.PolyMesh.decal_anchors(m).len() > 0 {
+                    let local: Vec<std.json.Value> = Vec.new()
+                    for a in bsculpta.PolyMesh.decal_anchors(m) {
+                        local.push(ex_decal_to_gltf_json(a, opts.yup, mpu, .None))
+                    }
+                    let pairs: Vec<(str, std.json.Value)> = Vec.new()
+                    pairs.push(("decal_anchors", ex_jlist(local)))
+                    node_ext = .Some(ex_jobj_sorted(pairs))
+                }
+                let asset_decals: Vec<std.json.Value> = Vec.new()
+                for a in bsculpta.PolyMesh.decal_anchors(mesh) {
+                    asset_decals.push(ex_decal_to_gltf_json(a, opts.yup, mpu, .Some(name.clone())))
+                }
+                let node: GlbNode = GlbNode {
+                    name: name.clone(),
+                    mesh: mesh.clone(),
+                    translation: [0.0, 0.0, 0.0],
+                    extras: node_ext,
+                }
+                let one: Vec<GlbNode> = Vec.new()
+                one.push(node)
+                let raw: Vec<u8> = try { write_glb_nodes(one, opts.clone())? } catch {
+                    bsculpta.MeshErr { msg: e } => {
+                        if e.starts_with("scene had no") {
+                            fail bsculpta.MeshErr { msg: "cannot export empty mesh to GLB" }
+                        } else {
+                            fail bsculpta.MeshErr { msg: e }
+                        }
+                    }
+                }
+                if asset_decals.len() == 0 {
+                    return raw
+                }
+                return add_glb_provenance_with_decals(raw, opts.unit, Vec.new(), asset_decals)?
+            }
+        }
+    }
+    return add_glb_provenance(glb, opts.unit, Vec.new())?
+}
+
+/// Export a mesh to Wavefront `.obj` bytes while applying `settings`'s default
+/// smoothing policy (preserving any per-part override on `mesh`).
+pub fn write_obj_bytes_with_settings(
+    mesh: bsculpta.PolyMesh,
+    yup: bool,
+    settings: ExportSettings,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let (angle, weighted): (Option<f64>, bool) = effective_smoothing(mesh, settings)
+    let own: (Option<f64>, bool) = (s_filter_pos(mesh.smooth_angle_deg), mesh.weighted_normals)
+    if own.0 == angle && own.1 == weighted {
+        return write_obj_bytes_with_yup(mesh, yup)?
+    }
+    let mm: bsculpta.PolyMesh = mesh
+    mm.smooth_angle_deg = angle
+    mm.weighted_normals = weighted
+    return write_obj_bytes_with_yup(mm, yup)?
+}
+
+/// Export by extension string into memory bytes; `.glb`, `.gltf`, and `.obj`
+/// honour `opts.settings`.
+pub fn export_mesh_bytes_opts(
+    mesh: bsculpta.PolyMesh,
+    ext: str,
+    opts: GlbOptions,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let trimmed: str = ext.trim()
+    let e: str = std.text.lower(if trimmed.starts_with(".") { trimmed[1..].clone() } else { trimmed.clone() })
+    if e == "glb" {
+        return write_glb_bytes_opts(mesh, opts)?
+    }
+    if e == "gltf" {
+        return glb_to_gltf_bytes(write_glb_bytes_opts(mesh, opts)?)?
+    }
+    if e == "obj" {
+        return write_obj_bytes_with_settings(mesh, false, opts.settings.clone())?
+    }
+    return export_mesh_bytes_with_unit(mesh, ext, opts.unit)?
+}
+
+/// Export by extension to `path`; `.glb` and `.blend` honour `opts.settings`.
+pub fn export_mesh_with_options(
+    mesh: bsculpta.PolyMesh,
+    path: str,
+    opts: GlbOptions,
+) -> () needs { std.sys.Fs } fails { bsculpta.MeshErr } {
+    export_mesh_with_options_named(mesh, path, opts, "sculta_mesh")?
+}
+
+priv fn s_path_ext(path: str) -> str fails { std.Malformed } {
+    // Rust Path::extension: after the last '.', only if no '/' follows it.
+    let b: Vec<u8> = std.text.into_bytes(path.clone()).into_vec()
+    let n: u64 = b.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let c: u8 = b[i]
+        if c == 46 {
+            let sub: Vec<u8> = Vec.new()
+            let j: u64 = i + 1
+            while j < n {
+                sub.push(b[j])
+                j += 1
+            }
+            return std.text.from_utf8(sub)?
+        }
+        if c == 47 {
+            return ""
+        }
+    }
+    return ""
+}
+
+/// [`export_mesh_with_options`] with the `.glb` node or `.blend` object named `name`.
+pub fn export_mesh_with_options_named(
+    mesh: bsculpta.PolyMesh,
+    path: str,
+    opts: GlbOptions,
+    name: str,
+) -> () needs { std.sys.Fs } fails { bsculpta.MeshErr } {
+    let ext: str = std.text.lower(try { s_path_ext(path)? } catch { _ => "" })
+    if ext == "glb" {
+        let bytes: Vec<u8> = write_glb_bytes_opts_named(mesh, opts, name)?
+        try {
+            std.sys.Fs.write(path, bytes)?
+        } catch {
+            _ => fail bsculpta.MeshErr { msg: "create ${path}: io error" }
+        }
+        return
+    }
+    if ext == "gltf" {
+        let glb: Vec<u8> = write_glb_bytes_opts_named(mesh, opts, name)?
+        let gltf: Vec<u8> = glb_to_gltf_bytes(glb)?
+        try {
+            std.sys.Fs.write(path, gltf)?
+        } catch {
+            _ => fail bsculpta.MeshErr { msg: "create ${path}: io error" }
+        }
+        return
+    }
+    if ext == "obj" {
+        let obj: Vec<u8> = write_obj_bytes_with_settings(mesh, false, opts.settings)?
+        try {
+            std.sys.Fs.write(path, obj)?
+        } catch {
+            _ => fail bsculpta.MeshErr { msg: "create ${path}: io error" }
+        }
+        return
+    }
+    if ext == "blend" {
+        let glb: Vec<u8> = write_glb_bytes_opts_named(mesh, opts, name)?
+        write_blend_from_glb_bytes(glb, path)?
+        return
+    }
+    export_mesh_with_unit(mesh, path, opts.unit)?
+    return
+}

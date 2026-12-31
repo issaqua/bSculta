@@ -1,0 +1,76 @@
+// developer@task/t_d5b1e45e — bSculta WP-05 export_opts tests (port of export_opts.rs
+// issue_394 regression test + an ex_obj_set replacement regression found while
+// porting the provenance path).
+
+priv fn eo_t_u32(glb: Vec<u8>, off: u64) -> u64 {
+    return glb[off].to_u64() | (glb[off + 1].to_u64() << 8) | (glb[off + 2].to_u64() << 16) | (glb[off + 3].to_u64() << 24)
+}
+
+priv fn eo_first(v: std.json.Value) -> std.json.Value {
+    return match v {
+        .List { items } => {
+            if items.len() == 0 {
+                std.json.Value.Null
+            } else {
+                items[0].clone()
+            }
+        }
+        _ => std.json.Value.Null,
+    }
+}
+
+priv fn eo_str_of(v: std.json.Value) -> str {
+    return match v {
+        .Str { value } => "${value}",
+        _ => "".clone(),
+    }
+}
+
+test "export_opts: issue_394 named GLB keeps the part name" {
+    let mesh: bsculpta.PolyMesh = bsculpta.make_box(1.0, 1.0, 1.0, 1)
+    let opts: GlbOptions = GlbOptions.new(true, bsculpta.Unit.Meter)
+    let glb: Vec<u8> = write_glb_bytes_opts_named(mesh, opts, "bolt".clone())?
+    assert eo_t_u32(glb, 0) == 0x46546C67
+    let json_len: u64 = eo_t_u32(glb, 12)
+    let json_bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < json_len {
+        json_bytes.push(glb[20 + i])
+        i += 1
+    }
+    let doc: std.json.Value = try { std.json.Value.parse_bytes(json_bytes)? } catch { _ => ? }
+    assert doc is .Object
+    let nodes: std.json.Value = match ex_obj_get(doc, "nodes".clone()) {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let n0: std.json.Value = eo_first(nodes)
+    assert eo_str_of(match ex_obj_get(n0, "name".clone()) {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }) == "bolt"
+    let meshes: std.json.Value = match ex_obj_get(doc, "meshes".clone()) {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let m0: std.json.Value = eo_first(meshes)
+    assert eo_str_of(match ex_obj_get(m0, "name".clone()) {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }) == "bolt"
+}
+
+// ex_obj_set must keep the replaced key (regression: the match branch used to
+// push the value without the key, desyncing keys/values and dropping the key).
+test "export_opts: ex_obj_set replaces an existing key in place" {
+    let jb: Vec<u8> = std.text.into_bytes("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[]}".clone()).into_vec()
+    let doc: std.json.Value = try { std.json.Value.parse_bytes(jb)? } catch { _ => ? }
+    let r2: std.json.Value = ex_obj_set(doc, "asset", ex_jstr("x"))
+    let enc: str = std.json.Value.encode(r2)
+    assert enc.contains("\"asset\":\"x\"")
+    assert enc.contains("\"nodes\":[]")
+    let r3: std.json.Value = ex_obj_set(doc, "aaa", ex_jstr("y"))
+    let enc3: str = std.json.Value.encode(r3)
+    assert enc3.contains("\"aaa\":\"y\"")
+    assert enc3.contains("\"asset\"")
+}

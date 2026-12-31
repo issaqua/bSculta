@@ -104,7 +104,7 @@ priv fn ex_jf32(x: f32) -> std.json.Value {
     return std.json.Value.from_f64(x.to_f64())
 }
 
-priv fn ex_jlist(items: Vec<std.json.Value>) -> std.json.Value {
+pub fn ex_jlist(items: Vec<std.json.Value>) -> std.json.Value {
     let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for i in 0..items.len() {
         b.push(items[i].clone())
@@ -114,7 +114,7 @@ priv fn ex_jlist(items: Vec<std.json.Value>) -> std.json.Value {
 
 // serde_json Map = BTreeMap: keys serialize sorted, duplicates collapse to the
 // last value. Selection sort (n <= 8 at every call site) + last-wins dedupe.
-priv fn ex_jobj_sorted(pairs0: Vec<(str, std.json.Value)>) -> std.json.Value {
+pub fn ex_jobj_sorted(pairs0: Vec<(str, std.json.Value)>) -> std.json.Value {
     let pairs: Vec<(str, std.json.Value)> = pairs0.clone()
     let n: u64 = pairs.len()
     let i: u64 = 0
@@ -1655,7 +1655,7 @@ priv fn ex_pack_glb_primitives_with_mode(
 // serde_json Map is a BTreeMap: Value.encode keeps buffer order, so patched
 // objects must re-insert keys in sorted position to serialize identically.
 
-priv fn ex_obj_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+pub fn ex_obj_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
     return match obj {
         .Object { keys, values } => {
             let i: u64 = 0
@@ -1683,7 +1683,7 @@ priv fn ex_obj_get_str(obj: std.json.Value, key: str) -> Option<str> {
     }
 }
 
-priv fn ex_obj_set(obj: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+pub fn ex_obj_set(obj: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
     return match obj {
         .Object { keys, values } => {
             let ks: Vec<str> = Vec.new()
@@ -1693,6 +1693,7 @@ priv fn ex_obj_set(obj: std.json.Value, key: str, value: std.json.Value) -> std.
             while i < keys.len() {
                 if keys[i] == key {
                     if !done {
+                        ks.push(key.clone())
                         vs.push(value.clone())
                         done = true
                     }
@@ -1700,6 +1701,7 @@ priv fn ex_obj_set(obj: std.json.Value, key: str, value: std.json.Value) -> std.
                     continue
                 }
                 if !done && keys[i] > key {
+                    ks.push(key.clone())
                     vs.push(value.clone())
                     done = true
                 }
@@ -1782,7 +1784,7 @@ priv fn ex_decal_conv(v: bsculpta.Vec3, yup: bool) -> [f64; 3] {
     if yup { [v.x, v.z, -v.y] } else { [v.x, v.y, v.z] }
 }
 
-priv fn ex_decal_to_gltf_json(a: bsculpta.DecalAnchor, yup: bool, mpu: f64, part: Option<str>) -> std.json.Value {
+pub fn ex_decal_to_gltf_json(a: bsculpta.DecalAnchor, yup: bool, mpu: f64, part: Option<str>) -> std.json.Value {
     let r: bsculpta.Vec3 = bsculpta.DecalAnchor.right(a)
     let pairs: Vec<(str, std.json.Value)> = Vec.new()
     pairs.push(("name", ex_jstr(a.name)))
@@ -2344,4 +2346,27 @@ pub fn export_mesh_bytes_with_unit(
     m.push(e)
     m.push("' writer not ported (formats slice)")
     fail bsculpta.MeshErr { msg: m }
+}
+
+// ---- loud stubs for export.rs writers export_opts.rs depends on ----
+// Each lands with its own slice; the fail texts name the WP and the Rust anchor.
+
+/// TODO(WP-05): OBJ writer (export.rs:3495 write_obj_bytes_with_yup) not ported yet.
+pub fn write_obj_bytes_with_yup(_mesh: bsculpta.PolyMesh, _yup: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
+    fail bsculpta.MeshErr { msg: "write_obj_bytes_with_yup: TODO(WP-05) obj writer not ported (export.rs:3495)" }
+}
+
+/// TODO(WP-05): glTF JSON unpacker (export.rs:5435 glb_to_gltf_bytes) not ported yet.
+pub fn glb_to_gltf_bytes(_glb: Vec<u8>) -> Vec<u8> fails { bsculpta.MeshErr } {
+    fail bsculpta.MeshErr { msg: "glb_to_gltf_bytes: TODO(WP-05) gltf slice not ported (export.rs:5435)" }
+}
+
+/// TODO(WP-05): path-dispatch export (export.rs:5935 export_mesh_with_unit) not ported yet.
+pub fn export_mesh_with_unit(_mesh: bsculpta.PolyMesh, _path: str, _unit: bsculpta.Unit) -> u64 fails { bsculpta.MeshErr } {
+    fail bsculpta.MeshErr { msg: "export_mesh_with_unit: TODO(WP-05) dispatch slice not ported (export.rs:5935)" }
+}
+
+/// TODO(G-13): blend export is out of scope per the gap register (export.rs:5533).
+pub fn write_blend_from_glb_bytes(_glb: Vec<u8>, _path: str) -> u64 fails { bsculpta.MeshErr } {
+    fail bsculpta.MeshErr { msg: "write_blend_from_glb_bytes: TODO(G-13) blend export out of scope" }
 }

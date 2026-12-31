@@ -278,7 +278,7 @@ impl std.Show for Tag {
 // ============================================================================
 
 /// Where a part's exported glTF node origin (pivot) sits.
-@derive(Eq)
+@derive(Copy, Eq)
 pub enum Pivot {
     Origin,
     Center,
