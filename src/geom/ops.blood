@@ -5971,9 +5971,17 @@ priv fn bv_bevel_unchecked(mesh: PolyMesh, sel: EdgeSelector, width: f64, segmen
     if custom_shape {
         fail MeshErr { msg: "bevel: profiled superellipse engine not yet ported (WP-04 remainder: bevel_pro::bevel_edge_pairs_profiled)" }
     }
-    // General path (bevel_general_polyhedron_multi, ops.rs:2834): NOT PORTED
-    // (WP-04 remainder). Loud stub, no silent fallback.
-    fail MeshErr { msg: "bevel: general edge bevel not yet ported (WP-04 remainder: bevel_general_polyhedron_multi)" }
+    // General path: chamfer/fillet arbitrary selected edges via vertex-split, rational
+    // conic rails & corner patches (ops.rs:1176-1191 dispatch tail).
+    let (out_g, clamped_w_g, fell_back): (PolyMesh, Option<f64>, bool) =
+        bvg_bevel_general_multi(mesh.clone(), edges.clone(), width, segments2, op_id)?
+    if fell_back {
+        warnings.push("bevel: multi-segment fillet pinched on tight junction; fell back to 1-segment chamfer")
+    }
+    if clamped_w_g is .Some(w_used) {
+        warnings.push("bevel: width=$width clamped to $w_used to fit edge geometry")
+    }
+    return (out_g, bv_join_warnings(warnings))
 }
 
 /// sculta ops.rs:993 — bevel selected edges with a configurable superellipse
@@ -6035,4 +6043,1110 @@ pub fn bevel_edges_with_warning(mesh: PolyMesh, sel: EdgeSelector, width: f64, s
 pub fn bevel_edges(mesh: PolyMesh, sel: EdgeSelector, width: f64, segments: u64, op_id: u32) -> PolyMesh fails { MeshErr } {
     let (m2, _w): (PolyMesh, Option<str>) = bevel_edges_with_shape(mesh, sel, width, segments, 0.5, op_id)?
     return m2
+}// ---- bevel general polyhedron path (ops.rs:2651-3604) ----
+// Vertex-split + rational-conic rails + corner patches for arbitrary selected edges.
+// Deviations from Rust (documented): CSR tables + `unsafe set_len` + SmallVec replaced by
+// plain Vecs; rail cache stores only the vertex chain (ctrl/w are pure functions of the
+// endpoint state and are recomputed on hit — identical values); one fan-walk scan path
+// (Rust's <=16/HashMap split is semantically identical); thread-through ownership instead
+// of &mut.
+
+/// Accumulator for displaced output vertices (orig position / displacement / section normal).
+priv struct BvgAcc {
+    orig: Vec<Vec3>,
+    disp: Vec<Vec3>,
+    sec: Vec<Vec3>,
+}
+
+/// ops.rs:2876 — sort_unstable + dedup on (u, v) pairs.
+priv fn bvg_sort_dedup(edges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let sorted: Vec<(u64, u64)> = Vec.new()
+    for e in edges.clone() {
+        let (eu, ev): (u64, u64) = e
+        let pos: u64 = sorted.len()
+        for i in 0..sorted.len() {
+            let (su, sv): (u64, u64) = sorted[i].clone()
+            if eu < su || (eu == su && ev < sv) {
+                pos = i
+                break
+            }
+        }
+        let next: Vec<(u64, u64)> = Vec.new()
+        for i in 0..pos {
+            next.push(sorted[i].clone())
+        }
+        next.push((eu, ev))
+        for i in pos..sorted.len() {
+            next.push(sorted[i].clone())
+        }
+        sorted = next
+    }
+    let dedup: Vec<(u64, u64)> = Vec.new()
+    for e in sorted.clone() {
+        if dedup.len() == 0 {
+            dedup.push(e)
+            continue
+        }
+        let (pu, pv): (u64, u64) = dedup[dedup.len() - 1].clone()
+        let (eu, ev): (u64, u64) = e
+        if eu != pu || ev != pv {
+            dedup.push(e)
+        }
+    }
+    return dedup
+}
+
+/// ops.rs:2887 — O(1) CSR membership in Rust; linear scan over the sorted selection here.
+priv fn bvg_is_selected_edge(a: u64, b: u64, sorted_sel: Vec<(u64, u64)>) -> bool {
+    let (lo, hi): (u64, u64) = edge_key(a, b)
+    for e in sorted_sel.clone() {
+        let (su, sv): (u64, u64) = e
+        let (el, eh): (u64, u64) = edge_key(su, sv)
+        if el == lo && eh == hi {
+            return true
+        }
+    }
+    return false
+}
+
+/// ops.rs:2651 — rational-conic rail control point + weight for a fillet arc.
+priv fn bvg_conic_rail_control(p0: Vec3, n0: Vec3, p1: Vec3, n1: Vec3, linear: bool) -> (Vec3, f64) {
+    let mid: Vec3 = Vec3.scale(Vec3.add(p0, p1), 0.5)
+    if linear || n0.len_sq() < 0.5 || n1.len_sq() < 0.5 {
+        return (mid, 1.0)
+    }
+    let c: f64 = Vec3.dot(n0, n1).clamp(-1.0, 1.0)
+    let denom: f64 = 1.0 - c * c
+    if denom <= 1e-4 {
+        return (mid, 1.0)
+    }
+    let diff: Vec3 = Vec3.sub(p0, p1)
+    let r0: f64 = 0.5 * Vec3.dot(diff, n0)
+    let r1: f64 = -0.5 * Vec3.dot(diff, n1)
+    let a: f64 = (r0 - c * r1) / denom
+    let b: f64 = (r1 - c * r0) / denom
+    let offset0: Vec3 = Vec3.add(Vec3.scale(n0, a), Vec3.scale(n1, b))
+    let max_off: f64 = (diff.len() * 1.5).max(1e-12)
+    let off_len: f64 = offset0.len()
+    let offset: Vec3 = if off_len > max_off {
+        Vec3.scale(offset0, max_off / off_len)
+    } else {
+        offset0
+    }
+    let w: f64 = (0.5 * (1.0 + c)).clamp(0.04, 1.0).sqrt()
+    return (Vec3.add(mid, offset), w)
+}
+
+/// ops.rs:2677 — rational quadratic Bezier point on the conic arc.
+priv fn bvg_eval_conic_arc(p0: Vec3, p1: Vec3, ctrl: Vec3, weight: f64, t: f64) -> Vec3 {
+    let u: f64 = 1.0 - t
+    let b0: f64 = u * u
+    let b1: f64 = 2.0 * weight * u * t
+    let b2: f64 = t * t
+    let denom: f64 = (b0 + b1 + b2).max(1e-12)
+    let acc: Vec3 = Vec3.add(
+        Vec3.add(Vec3.scale(p0, b0), Vec3.scale(ctrl, b1)),
+        Vec3.scale(p1, b2),
+    )
+    return Vec3.scale(acc, 1.0 / denom)
+}
+
+/// ops.rs:2694 — linear-rail membership (HashSet in Rust; small linear scan here).
+priv fn bvg_has_linear(lin: Vec<(u64, u64)>, key: (u64, u64)) -> bool {
+    let (ku, kv): (u64, u64) = key
+    for e in lin.clone() {
+        let (eu, ev): (u64, u64) = e
+        if eu == ku && ev == kv {
+            return true
+        }
+    }
+    return false
+}
+
+/// ops.rs:2698 — shared cross-rail cache: canonical edge -> segment+1 vertex indices from
+/// lo to hi along the G1 rational conic fillet arc (straight line on flat-cap terminations).
+/// Returns (chain, ctrl, w) plus the updated mesh verts / section normals / cache.
+priv fn bvg_rail(
+    u0: u64,
+    u1: u64,
+    mut out: PolyMesh,
+    mut sec: Vec<Vec3>,
+    mut cache: Map<(u64, u64), Vec<u64>>,
+    lin: Vec<(u64, u64)>,
+    segments: u64,
+    op_id: u32,
+) -> (Vec<u64>, Vec3, f64, PolyMesh, Vec<Vec3>, Map<(u64, u64), Vec<u64>>) {
+    if u0 == u1 || segments <= 1 {
+        let mid: Vec3 = if u0 < out.verts.len() && u1 < out.verts.len() {
+            Vec3.scale(Vec3.add(out.verts[u0], out.verts[u1]), 0.5)
+        } else {
+            V3_ZERO
+        }
+        return ([u0, u1], mid, 1.0, out.clone(), sec.clone(), cache.clone())
+    }
+    let key: (u64, u64) = edge_key(u0, u1)
+    let (lo, hi): (u64, u64) = key
+    let is_linear: bool = bvg_has_linear(lin.clone(), key)
+    let p_lo: Vec3 = out.verts[lo]
+    let p_hi: Vec3 = out.verts[hi]
+    let n_lo: Vec3 = sec[lo]
+    let n_hi: Vec3 = sec[hi]
+    let (ctrl, w): (Vec3, f64) = bvg_conic_rail_control(p_lo, n_lo, p_hi, n_hi, is_linear)
+    let hit: Option<Vec<u64>> = std.Map.lookup(cache, key)
+    let chain0: Vec<u64> = if hit is .Some(h) {
+        h
+    } else {
+        let chain2: Vec<u64> = Vec.new()
+        chain2.push(lo)
+        let n_sum: Vec3 = Vec3.add(n_lo, n_hi)
+        let n_mid: Vec3 = if n_sum.len_sq() > 1e-12 { n_sum.normalized() } else { V3_ZERO }
+        for s in 1..segments {
+            let t: f64 = s.to_f64() / segments.to_f64()
+            let pt: Vec3 = if is_linear {
+                Vec3.lerp(p_lo, p_hi, t)
+            } else {
+                bvg_eval_conic_arc(p_lo, p_hi, ctrl, w, t)
+            }
+            let idx: u64 = out.verts.len()
+            out.verts.push(pt)
+            sec.push(n_mid)
+            chain2.push(idx)
+        }
+        chain2.push(hi)
+        std.Map.insert(mut cache, key, chain2.clone())
+        chain2
+    }
+    let chain: Vec<u64> = if u0 != lo {
+        let rev: Vec<u64> = Vec.new()
+        for i in 0..chain0.len() {
+            rev.push(chain0[chain0.len() - 1 - i])
+        }
+        rev
+    } else {
+        chain0
+    }
+    return (chain, ctrl, w, out.clone(), sec.clone(), cache.clone())
+}
+
+/// ops.rs:2745 — Bezier conic corner patch over a triangle (c0, c1, c2); emits the
+/// (segments+1)^2 barycentric grid of "bevel_corner" faces, or one flat triangle when a
+/// rail degenerates.
+priv fn bvg_emit_tri_patch(
+    c0: u64,
+    c1: u64,
+    c2: u64,
+    mat_id: u16,
+    mut out: PolyMesh,
+    mut sec: Vec<Vec3>,
+    mut cache: Map<(u64, u64), Vec<u64>>,
+    lin: Vec<(u64, u64)>,
+    segments: u64,
+    op_id: u32,
+) -> (PolyMesh, Vec<Vec3>, Map<(u64, u64), Vec<u64>>) {
+    let (r01, p01, w01, out, sec, cache): (Vec<u64>, Vec3, f64, PolyMesh, Vec<Vec3>, Map<(u64, u64), Vec<u64>>) =
+        bvg_rail(c0, c1, mut out, mut sec, mut cache, lin, segments, op_id)
+    let (r12, p12, w12, out_r, sec_r, cache_r): (Vec<u64>, Vec3, f64, PolyMesh, Vec<Vec3>, Map<(u64, u64), Vec<u64>>) =
+        bvg_rail(c1, c2, mut out, mut sec, mut cache, lin, segments, op_id)
+    out = out_r
+    sec = sec_r
+    cache = cache_r
+    let (r20, p20, w20, out_r2, sec_r2, cache_r2): (Vec<u64>, Vec3, f64, PolyMesh, Vec<Vec3>, Map<(u64, u64), Vec<u64>>) =
+        bvg_rail(c2, c0, mut out, mut sec, mut cache, lin, segments, op_id)
+    out = out_r2
+    sec = sec_r2
+    cache = cache_r2
+    if r01.len() != segments + 1 || r12.len() != segments + 1 || r20.len() != segments + 1 {
+        let tri: Vec<u64> = Vec.new()
+        let src: [u64; 3] = [c0, c1, c2]
+        for i in 0..3 {
+            if tri.len() == 0 || tri[tri.len() - 1] != src[i] {
+                tri.push(src[i])
+            }
+        }
+        if tri.len() >= 3 && tri[0] != tri[tri.len() - 1] {
+            let (cfi, out_f): (u64, PolyMesh) = PolyMesh.add_face(out, tri, op_id, .Some("bevel_corner"))
+            out = out_f
+            let cf: Face = out.faces[cfi].clone()
+            cf.mat_id = mat_id
+            out.faces[cfi] = cf
+        }
+        return (out.clone(), sec.clone(), cache.clone())
+    }
+    let sp: u64 = segments + 1
+    let grid: Vec<Vec<u64>> = Vec.new()
+    for i in 0..sp {
+        let row: Vec<u64> = Vec.new()
+        for j in 0..sp {
+            row.push(0)
+        }
+        grid.push(row)
+    }
+    for t in 0..sp {
+        let row1: Vec<u64> = grid[segments - t].clone()
+        row1[t] = r01[t]
+        grid[segments - t] = row1
+        let row0: Vec<u64> = grid[0].clone()
+        row0[segments - t] = r12[t]
+        grid[0] = row0
+        let rowt: Vec<u64> = grid[t].clone()
+        rowt[0] = r20[t]
+        grid[t] = rowt
+    }
+    let pos0: Vec3 = out.verts[c0]
+    let pos1: Vec3 = out.verts[c1]
+    let pos2: Vec3 = out.verts[c2]
+    let n_sum3: Vec3 = Vec3.add(Vec3.add(sec[c0], sec[c1]), sec[c2])
+    let n_avg: Vec3 = if n_sum3.len_sq() > 1e-12 { n_sum3.normalized() } else { V3_ZERO }
+    let inv_s: f64 = 1.0 / segments.to_f64()
+    for i in 1..segments {
+        for j in 1..(segments - i) {
+            let k: u64 = segments - i - j
+            let u: f64 = i.to_f64() * inv_s
+            let v: f64 = j.to_f64() * inv_s
+            let w: f64 = k.to_f64() * inv_s
+            let b00: f64 = u * u
+            let b11: f64 = v * v
+            let b22: f64 = w * w
+            let b01: f64 = 2.0 * w01 * u * v
+            let b12: f64 = 2.0 * w12 * v * w
+            let b20: f64 = 2.0 * w20 * w * u
+            let denom: f64 = (b00 + b11 + b22 + b01 + b12 + b20).max(1e-12)
+            let acc: Vec3 = Vec3.add(
+                Vec3.add(
+                    Vec3.add(Vec3.scale(pos0, b00), Vec3.scale(pos1, b11)),
+                    Vec3.scale(pos2, b22),
+                ),
+                Vec3.add(
+                    Vec3.add(Vec3.scale(p01, b01), Vec3.scale(p12, b12)),
+                    Vec3.scale(p20, b20),
+                ),
+            )
+            let pt: Vec3 = Vec3.scale(acc, 1.0 / denom)
+            let idx: u64 = out.verts.len()
+            out.verts.push(pt)
+            sec.push(n_avg)
+            let rowi: Vec<u64> = grid[i].clone()
+            rowi[j] = idx
+            grid[i] = rowi
+        }
+    }
+    for i in 0..segments {
+        for j in 0..(segments - i) {
+            let a: u64 = grid[i + 1][j]
+            let b: u64 = grid[i][j + 1]
+            let c: u64 = grid[i][j]
+            if a != b && b != c && c != a {
+                let tri: Vec<u64> = Vec.new()
+                tri.push(a)
+                tri.push(b)
+                tri.push(c)
+                let (cfi, out_f): (u64, PolyMesh) = PolyMesh.add_face(out, tri, op_id, .Some("bevel_corner"))
+                out = out_f
+                let cf: Face = out.faces[cfi].clone()
+                cf.mat_id = mat_id
+                out.faces[cfi] = cf
+            }
+            if i + j + 1 < segments {
+                let d2: u64 = grid[i + 1][j + 1]
+                if a != d2 && d2 != b && b != a {
+                    let tri: Vec<u64> = Vec.new()
+                    tri.push(a)
+                    tri.push(d2)
+                    tri.push(b)
+                    let (cfi, out_f): (u64, PolyMesh) = PolyMesh.add_face(out, tri, op_id, .Some("bevel_corner"))
+                    out = out_f
+                    let cf: Face = out.faces[cfi].clone()
+                    cf.mat_id = mat_id
+                    out.faces[cfi] = cf
+                }
+            }
+        }
+    }
+    return (out.clone(), sec.clone(), cache.clone())
+}
+
+/// ops.rs:2930 — append a displaced output vertex; returns its index plus updated state.
+priv fn bvg_add_out_vert(out: PolyMesh, mut acc: BvgAcc, orig: Vec3, d: Vec3, s: Vec3) -> (u64, PolyMesh, BvgAcc) {
+    let (idx, out2): (u64, PolyMesh) = PolyMesh.add_vert(out, Vec3.add(orig, d))
+    acc.orig.push(orig)
+    acc.disp.push(d)
+    acc.sec.push(s)
+    return (idx, out2, acc.clone())
+}
+
+/// ops.rs:3146 — corner slot lookup for (face, vertex); None when unmapped.
+priv fn bvg_lookup_corner(
+    fi: u64,
+    vi: u64,
+    mesh: PolyMesh,
+    face_offsets: Vec<u64>,
+    face_corners: Vec<[u64; 2]>,
+) -> Option<[u64; 2]> {
+    let base: u64 = face_offsets[fi]
+    let fv: Vec<u64> = mesh.faces[fi].verts.clone()
+    let found: Option<u64> = .None
+    for i in 0..fv.len() {
+        if fv[i] == vi {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(ci) {
+        let slot: [u64; 2] = face_corners[base + ci]
+        if slot[0] != std.u64.MAX {
+            return .Some(slot)
+        }
+    }
+    return .None
+}
+
+/// ops.rs:3163 — last mapped vertex of a corner slot (slot[1] when present, else slot[0]).
+priv fn bvg_last_v(c: [u64; 2]) -> u64 {
+    if c[1] != std.u64.MAX {
+        c[1]
+    } else {
+        c[0]
+    }
+}
+
+/// ops.rs:3373 — signed doubled area probe for the global orientation guard.
+priv fn bvg_eval_2a(ma: u64, mb: u64, mc: u64, orig_pos: Vec<Vec3>, disp: Vec<Vec3>, n_orig: Vec3, t: f64) -> f64 {
+    let pa: Vec3 = Vec3.add(orig_pos[ma], Vec3.scale(disp[ma], t))
+    let pb: Vec3 = Vec3.add(orig_pos[mb], Vec3.scale(disp[mb], t))
+    let pc: Vec3 = Vec3.add(orig_pos[mc], Vec3.scale(disp[mc], t))
+    return Vec3.dot(Vec3.cross(pb.sub(pa), pc.sub(pa)), n_orig)
+}
+
+/// ops.rs:2872 — general polyhedral bevel: vertex-split corner mapping, per-selected-edge
+/// bevel strips, and rational-conic corner patches at >=3-selected-edge junctions.
+priv fn bvg_bevel_general_polyhedron(
+    mesh: PolyMesh,
+    selected_edges: Vec<(u64, u64)>,
+    width: f64,
+    segments_in: u64,
+    op_id: u32,
+) -> (PolyMesh, Option<f64>) fails { MeshErr } {
+    let segments: u64 = if segments_in < 1 { 1 } else { if segments_in > 8 { 8 } else { segments_in } }
+    let sorted_sel: Vec<(u64, u64)> = bvg_sort_dedup(selected_edges)
+    let n_verts: u64 = mesh.verts.len()
+
+    let out0: PolyMesh = PolyMesh.new()
+    out0.materials = mesh.materials.clone()
+    out0.surfaces = mesh.surfaces.clone()
+    out0.smooth_angle_deg = mesh.smooth_angle_deg
+    out0.weighted_normals = mesh.weighted_normals.clone()
+    out0.pivot = mesh.pivot.clone()
+    out0.render_meta = mesh.render_meta.clone()
+    let out: PolyMesh = out0
+
+    let affected_verts: Vec<bool> = Vec.new()
+    for _i in 0..n_verts {
+        affected_verts.push(false)
+    }
+    for e in sorted_sel.clone() {
+        let (u, v): (u64, u64) = e
+        affected_verts[u] = true
+        affected_verts[v] = true
+    }
+
+    let face_normals: Vec<Vec3> = Vec.new()
+    for fi in 0..mesh.faces.len() {
+        face_normals.push(mesh.face_normal(fi))
+    }
+
+    let face_offsets: Vec<u64> = Vec.new()
+    face_offsets.push(0)
+    let total_corners: u64 = 0
+    for f in mesh.faces.clone() {
+        total_corners = total_corners + f.verts.len()
+        face_offsets.push(total_corners)
+    }
+
+    let v_inc: Vec<Vec<(u64, u64, u64, u64)>> = Vec.new()
+    for _vi in 0..n_verts {
+        v_inc.push(Vec.new())
+    }
+    for fi in 0..mesh.faces.len() {
+        let base: u64 = face_offsets[fi]
+        let fv: Vec<u64> = mesh.faces[fi].verts.clone()
+        let n: u64 = fv.len()
+        for i in 0..n {
+            let v: u64 = fv[i]
+            let prev: u64 = if i == 0 { fv[n - 1] } else { fv[i - 1] }
+            let next: u64 = if i + 1 < n { fv[i + 1] } else { fv[0] }
+            let row: Vec<(u64, u64, u64, u64)> = v_inc[v].clone()
+            row.push((fi, prev, next, base + i))
+            v_inc[v] = row
+        }
+    }
+
+    let no_corner_v: u64 = std.u64.MAX
+    let face_corners: Vec<[u64; 2]> = Vec.new()
+    for _i in 0..total_corners {
+        face_corners.push([no_corner_v, no_corner_v])
+    }
+    let acc: BvgAcc = .{ orig: Vec.new(), disp: Vec.new(), sec: Vec.new() }
+    let lin: Vec<(u64, u64)> = Vec.new()
+    let corner_polys: Vec<(Vec<u64>, u16)> = Vec.new()
+    let min_clamped_w: Option<f64> = .None
+    let cache: Map<(u64, u64), Vec<u64>> = Map.new()
+
+    for vi in 0..n_verts {
+        let p: Vec3 = mesh.verts[vi]
+        let inc: Vec<(u64, u64, u64, u64)> = v_inc[vi].clone()
+        if !affected_verts[vi] {
+            let (nvi, out_v, acc_v): (u64, PolyMesh, BvgAcc) = bvg_add_out_vert(out, mut acc, p, V3_ZERO, V3_ZERO)
+            out = out_v
+            acc = acc_v
+            for rec in inc.clone() {
+                let (_, _, _, slot): (u64, u64, u64, u64) = rec
+                face_corners[slot] = [nvi, no_corner_v]
+            }
+            continue
+        }
+        if inc.len() == 0 {
+            continue
+        }
+        // Cyclic face fan around vi via half-edge pairing (next_v of F_k == prev_v of F_{k+1}).
+        let fan: Vec<(u64, u64, u64, u64)> = Vec.new()
+        let fan_valid: bool = true
+        let (start_fi, start_prev, start_next, start_slot): (u64, u64, u64, u64) = inc[0].clone()
+        let (cur_fi, cur_prev, cur_next, cur_slot): (u64, u64, u64, u64) = (start_fi, start_prev, start_next, start_slot)
+        for _step in 0..inc.len() {
+            fan.push((cur_fi, cur_prev, cur_next, cur_slot))
+            let n_found: u64 = 0
+            let (found_fi, found_next, found_slot): (u64, u64, u64) = (0, 0, 0)
+            for rec2 in inc.clone() {
+                let (nfi, nprev, nnext, nslot): (u64, u64, u64, u64) = rec2
+                if nprev == cur_next {
+                    n_found = n_found + 1
+                    found_fi = nfi
+                    found_next = nnext
+                    found_slot = nslot
+                }
+            }
+            if n_found != 1 {
+                fan_valid = false
+                break
+            }
+            cur_prev = cur_next
+            cur_fi = found_fi
+            cur_next = found_next
+            cur_slot = found_slot
+        }
+        if cur_fi != start_fi || fan.len() != inc.len() {
+            fan_valid = false
+        }
+        if !fan_valid {
+            let (nvi, out_v, acc_v): (u64, PolyMesh, BvgAcc) = bvg_add_out_vert(out, mut acc, p, V3_ZERO, V3_ZERO)
+            out = out_v
+            acc = acc_v
+            for rec in inc.clone() {
+                let (_, _, _, slot): (u64, u64, u64, u64) = rec
+                face_corners[slot] = [nvi, no_corner_v]
+            }
+            continue
+        }
+        let d: u64 = fan.len()
+        let sel_pos: Vec<u64> = Vec.new()
+        for k in 0..d {
+            let fck: (u64, u64, u64, u64) = fan[k].clone()
+            if bvg_is_selected_edge(vi, fck.2, sorted_sel.clone()) {
+                sel_pos.push(k)
+            }
+        }
+        if sel_pos.len() == 0 {
+            let (nvi, out_v, acc_v): (u64, PolyMesh, BvgAcc) = bvg_add_out_vert(out, mut acc, p, V3_ZERO, V3_ZERO)
+            out = out_v
+            acc = acc_v
+            for fk in 0..d {
+                let frec: (u64, u64, u64, u64) = fan[fk].clone()
+                face_corners[frec.3] = [nvi, no_corner_v]
+            }
+            continue
+        }
+        if sel_pos.len() == 1 {
+            // Isolated selected-edge endpoint: split the corner along the two flanking
+            // non-selected edges so the bevel strip ends cleanly in-plane on the cap face(s).
+            let s: u64 = sel_pos[0]
+            let rec_left: (u64, u64, u64, u64) = fan[s].clone()
+            let rec_right: (u64, u64, u64, u64) = fan[(s + 1) % d].clone()
+            let w_sel: u64 = rec_left.2
+            let w_left: u64 = rec_left.1
+            let w_right: u64 = rec_right.2
+            let v_sel: Vec3 = mesh.verts[w_sel].sub(p)
+            let v_left: Vec3 = mesh.verts[w_left].sub(p)
+            let v_right: Vec3 = mesh.verts[w_right].sub(p)
+            let l_sel: f64 = v_sel.len()
+            let l_left: f64 = v_left.len()
+            let l_right: f64 = v_right.len()
+            let u_sel: Vec3 = if l_sel > 1e-12 { v_sel.div(l_sel) } else { V3_ZERO }
+            let u_left: Vec3 = if l_left > 1e-12 { v_left.div(l_left) } else { V3_ZERO }
+            let u_right: Vec3 = if l_right > 1e-12 { v_right.div(l_right) } else { V3_ZERO }
+            let sin_left: f64 = Vec3.cross(u_left, u_sel).len()
+            let sin_right: f64 = Vec3.cross(u_right, u_sel).len()
+            let collinear_cap: bool = d >= 4 && Vec3.cross(u_left, u_right).len() <= 1e-3
+            if l_left <= 1e-12 || l_right <= 1e-12 || sin_left <= 1e-3 || sin_right <= 1e-3 || collinear_cap {
+                let (nvi, out_v, acc_v): (u64, PolyMesh, BvgAcc) = bvg_add_out_vert(out, mut acc, p, V3_ZERO, V3_ZERO)
+                out = out_v
+                acc = acc_v
+                for fk in 0..d {
+                    let frec: (u64, u64, u64, u64) = fan[fk].clone()
+                    face_corners[frec.3] = [nvi, no_corner_v]
+                }
+                continue
+            }
+            let frac_left: f64 = if affected_verts[w_left] { 0.45 } else { 0.85 }
+            let frac_right: f64 = if affected_verts[w_right] { 0.45 } else { 0.85 }
+            let t_left: f64 = (width / sin_left.max(0.35)).min(frac_left * l_left)
+            let t_right: f64 = (width / sin_right.max(0.35)).min(frac_right * l_right)
+            if t_left * sin_left < width - 1e-9 {
+                let eff: f64 = t_left * sin_left
+                min_clamped_w = if min_clamped_w is .Some(cur) {
+                    if eff < cur { .Some(eff) } else { min_clamped_w }
+                } else {
+                    .Some(eff)
+                }
+            }
+            if t_right * sin_right < width - 1e-9 {
+                let eff: f64 = t_right * sin_right
+                min_clamped_w = if min_clamped_w is .Some(cur) {
+                    if eff < cur { .Some(eff) } else { min_clamped_w }
+                } else {
+                    .Some(eff)
+                }
+            }
+            let (vl, out_v, acc_v): (u64, PolyMesh, BvgAcc) = bvg_add_out_vert(out, mut acc, p, Vec3.scale(u_left, t_left), face_normals[rec_left.0])
+            out = out_v
+            acc = acc_v
+            let (vr, out_v2, acc_v2): (u64, PolyMesh, BvgAcc) = bvg_add_out_vert(out, mut acc, p, Vec3.scale(u_right, t_right), face_normals[rec_right.0])
+            out = out_v2
+            acc = acc_v2
+            face_corners[rec_left.3] = [vl, no_corner_v]
+            face_corners[rec_right.3] = [vr, no_corner_v]
+            if d == 3 {
+                let cap_frec: (u64, u64, u64, u64) = fan[(s + 2) % 3].clone()
+                lin.push(edge_key(vr, vl))
+                face_corners[cap_frec.3] = [vr, vl]
+            } else {
+                let (vm, out_v3, acc_v3): (u64, PolyMesh, BvgAcc) = bvg_add_out_vert(out, mut acc, p, V3_ZERO, V3_ZERO)
+                out = out_v3
+                acc = acc_v3
+                let start_cap: u64 = (s + 2) % d
+                let end_cap: u64 = (s + d - 1) % d
+                lin.push(edge_key(vr, vm))
+                lin.push(edge_key(vm, vl))
+                let sc_frec: (u64, u64, u64, u64) = fan[start_cap].clone()
+                face_corners[sc_frec.3] = [vr, vm]
+                let ec_frec: (u64, u64, u64, u64) = fan[end_cap].clone()
+                face_corners[ec_frec.3] = [vm, vl]
+                let k2: u64 = (start_cap + 1) % d
+                while k2 != end_cap {
+                    let mid_frec: (u64, u64, u64, u64) = fan[k2].clone()
+                    face_corners[mid_frec.3] = [vm, no_corner_v]
+                    k2 = (k2 + 1) % d
+                }
+                corner_polys.push(([vl, vm, vr], mesh.faces[rec_left.0].mat_id))
+            }
+            continue
+        }
+        // m >= 2 selected spokes: one displaced vertex per sector between consecutive spokes.
+        let m: u64 = sel_pos.len()
+        let sector_verts: Vec<u64> = Vec.new()
+        for s2 in 0..m {
+            let start_k: u64 = (sel_pos[s2] + 1) % d
+            let end_k: u64 = sel_pos[(s2 + 1) % m]
+            let sec_indices: Vec<u64> = Vec.new()
+            let k3: u64 = start_k
+            while true {
+                sec_indices.push(k3)
+                if k3 == end_k {
+                    break
+                }
+                k3 = (k3 + 1) % d
+            }
+            let first_rec: (u64, u64, u64, u64) = fan[start_k].clone()
+            let last_rec: (u64, u64, u64, u64) = fan[end_k].clone()
+            let w_in: u64 = first_rec.1
+            let w_out: u64 = last_rec.2
+            let v_in: Vec3 = mesh.verts[w_in].sub(p)
+            let v_out: Vec3 = mesh.verts[w_out].sub(p)
+            let l_in: f64 = v_in.len().max(1e-12)
+            let l_out: f64 = v_out.len().max(1e-12)
+            let u_in: Vec3 = v_in.div(l_in)
+            let u_out: Vec3 = v_out.div(l_out)
+            let n_first: Vec3 = face_normals[first_rec.0]
+            let n_last: Vec3 = face_normals[last_rec.0]
+            let n_sec_sum: Vec3 = V3_ZERO
+            for idx in sec_indices.clone() {
+                let idx_frec: (u64, u64, u64, u64) = fan[idx].clone()
+                n_sec_sum = Vec3.add(n_sec_sum, face_normals[idx_frec.0])
+            }
+            let sec_nrm: Vec3 = if n_sec_sum.len_sq() > 1e-12 { n_sec_sum.normalized() } else { n_first }
+            let all_coplanar: bool = true
+            for idx in sec_indices.clone() {
+                let idx_frec: (u64, u64, u64, u64) = fan[idx].clone()
+                if Vec3.dot(face_normals[idx_frec.0], n_first) <= 0.995 {
+                    all_coplanar = false
+                }
+            }
+            let dir_scale: Vec3 = if all_coplanar {
+                let m_in: Vec3 = Vec3.cross(u_in, sec_nrm).normalized()
+                let m_out: Vec3 = Vec3.cross(sec_nrm, u_out).normalized()
+                let denom: f64 = 1.0 + Vec3.dot(m_in, m_out)
+                if denom > 0.15 {
+                    let miter: Vec3 = Vec3.add(m_in, m_out).div(denom)
+                    let ml: f64 = miter.len()
+                    if ml > 2.5 { Vec3.scale(miter, 2.5 / ml) } else { miter }
+                } else {
+                    let avg: Vec3 = Vec3.add(m_in, m_out)
+                    if avg.len_sq() > 1e-12 { avg.normalized() } else { Vec3.add(u_in, u_out).normalized() }
+                }
+            } else {
+                let m_in: Vec3 = Vec3.cross(u_in, n_first).normalized()
+                let m_out: Vec3 = Vec3.cross(n_last, u_out).normalized()
+                let m_avg: Vec3 = Vec3.add(m_in, m_out)
+                let crease0: Vec3 = Vec3.cross(n_first, n_last)
+                if crease0.len_sq() > 1e-10 {
+                    let crease: Vec3 = crease0.normalized()
+                    let crease2: Vec3 = if crease.dot(m_avg) < 0.0 { Vec3.neg(crease) } else { crease }
+                    let sin_in: f64 = Vec3.cross(crease2, u_in).len()
+                    let sin_out: f64 = Vec3.cross(crease2, u_out).len()
+                    let avg_sin: f64 = (0.5 * (sin_in + sin_out)).max(0.4)
+                    let scale: f64 = (1.0 / avg_sin).min(2.5)
+                    Vec3.scale(crease2, scale)
+                } else if m_avg.len_sq() > 1e-12 {
+                    m_avg.normalized()
+                } else {
+                    V3_ZERO
+                }
+            }
+            // Clamp effective width so displacement never crosses adjacent edges in this sector.
+            let max_w: f64 = width
+            let p_in: f64 = Vec3.dot(dir_scale, u_in)
+            if p_in > 1e-6 {
+                max_w = max_w.min(0.45 * l_in / p_in)
+            }
+            let p_out: f64 = Vec3.dot(dir_scale, u_out)
+            if p_out > 1e-6 {
+                max_w = max_w.min(0.45 * l_out / p_out)
+            }
+            let n_int: u64 = if sec_indices.len() == 0 { 0 } else { sec_indices.len() - 1 }
+            for ii in 0..n_int {
+                let idx: u64 = sec_indices[ii]
+                let idx_frec: (u64, u64, u64, u64) = fan[idx].clone()
+                let wk: u64 = idx_frec.2
+                let vk: Vec3 = mesh.verts[wk].sub(p)
+                let lk: f64 = vk.len()
+                if lk > 1e-12 {
+                    let uk: Vec3 = vk.div(lk)
+                    let pk: f64 = Vec3.dot(dir_scale, uk)
+                    if pk > 1e-6 {
+                        let frac: f64 = if affected_verts[wk] { 0.45 } else { 0.85 }
+                        max_w = max_w.min(frac * lk / pk)
+                    }
+                }
+            }
+            if max_w < width - 1e-9 {
+                min_clamped_w = if min_clamped_w is .Some(cur) {
+                    if max_w < cur { .Some(max_w) } else { min_clamped_w }
+                } else {
+                    .Some(max_w)
+                }
+            }
+            let (nvi2, out_v4, acc_v4): (u64, PolyMesh, BvgAcc) = bvg_add_out_vert(out, mut acc, p, Vec3.scale(dir_scale, max_w), sec_nrm)
+            out = out_v4
+            acc = acc_v4
+            sector_verts.push(nvi2)
+            for idx in sec_indices.clone() {
+                let idx_frec: (u64, u64, u64, u64) = fan[idx].clone()
+                face_corners[idx_frec.3] = [nvi2, no_corner_v]
+            }
+        }
+        if m >= 3 {
+            // Reverse fan sector order so every corner polygon edge opposes its incident bevel quad.
+            let poly: Vec<u64> = Vec.new()
+            for ii in 0..sector_verts.len() {
+                poly.push(sector_verts[sector_verts.len() - 1 - ii])
+            }
+            let fan0: (u64, u64, u64, u64) = fan[0].clone()
+            corner_polys.push((poly, mesh.faces[fan0.0].mat_id))
+        }
+    }
+
+    // Global face-orientation safety guard: no original triangle flips or collapses.
+    let global_scale: f64 = 1.0
+    for fi in 0..mesh.faces.len() {
+        let n_orig: Vec3 = face_normals[fi]
+        if n_orig.len_sq() < 1e-12 {
+            continue
+        }
+        let base: u64 = face_offsets[fi]
+        let fv: Vec<u64> = mesh.faces[fi].verts.clone()
+        let tris: Vec<[u64; 3]> = if fv.len() == 3 {
+            let t: Vec<[u64; 3]> = Vec.new()
+            t.push([0, 1, 2])
+            t
+        } else {
+            PolyMesh.triangulate_face_corners(mesh.clone(), fi)
+        }
+        for tri in tris.clone() {
+            let ca: u64 = tri[0]
+            let cb: u64 = tri[1]
+            let cc: u64 = tri[2]
+            let mas: [u64; 2] = face_corners[base + ca]
+            let mbs: [u64; 2] = face_corners[base + cb]
+            let mcs: [u64; 2] = face_corners[base + cc]
+            if mas[0] == no_corner_v || mbs[0] == no_corner_v || mcs[0] == no_corner_v {
+                continue
+            }
+            let ia: u64 = fv[ca]
+            let ib: u64 = fv[cb]
+            let ic: u64 = fv[cc]
+            let orig_2a: f64 = Vec3.dot(
+                Vec3.cross(mesh.verts[ib].sub(mesh.verts[ia]), mesh.verts[ic].sub(mesh.verts[ia])),
+                n_orig,
+            )
+            if orig_2a <= 1e-12 {
+                continue
+            }
+            let min_2a: f64 = 0.05 * orig_2a
+            let ma_slice: Vec<u64> = if mas[1] == no_corner_v {
+                let v: Vec<u64> = Vec.new()
+                v.push(mas[0])
+                v
+            } else {
+                let v: Vec<u64> = Vec.new()
+                v.push(mas[0])
+                v.push(mas[1])
+                v
+            }
+            let mb_slice: Vec<u64> = if mbs[1] == no_corner_v {
+                let v: Vec<u64> = Vec.new()
+                v.push(mbs[0])
+                v
+            } else {
+                let v: Vec<u64> = Vec.new()
+                v.push(mbs[0])
+                v.push(mbs[1])
+                v
+            }
+            let mc_slice: Vec<u64> = if mcs[1] == no_corner_v {
+                let v: Vec<u64> = Vec.new()
+                v.push(mcs[0])
+                v
+            } else {
+                let v: Vec<u64> = Vec.new()
+                v.push(mcs[0])
+                v.push(mcs[1])
+                v
+            }
+            for ma_u in ma_slice.clone() {
+                for mb_u in mb_slice.clone() {
+                    for mc_u in mc_slice.clone() {
+                        if acc.disp[ma_u].len_sq() < 1e-24 && acc.disp[mb_u].len_sq() < 1e-24 && acc.disp[mc_u].len_sq() < 1e-24 {
+                            continue
+                        }
+                        let eval_gs: f64 = bvg_eval_2a(ma_u, mb_u, mc_u, acc.orig, acc.disp, n_orig, global_scale)
+                        if eval_gs < min_2a {
+                            let lo: f64 = 0.0
+                            let hi: f64 = global_scale
+                            for _iter in 0..16 {
+                                let mid: f64 = 0.5 * (lo + hi)
+                                let ev: f64 = bvg_eval_2a(ma_u, mb_u, mc_u, acc.orig, acc.disp, n_orig, mid)
+                                if ev >= min_2a {
+                                    lo = mid
+                                } else {
+                                    hi = mid
+                                }
+                            }
+                            global_scale = lo
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if global_scale < 1.0 - 1e-6 {
+        let clamped: f64 = width * global_scale
+        min_clamped_w = if min_clamped_w is .Some(cur) {
+            if clamped < cur { .Some(clamped) } else { min_clamped_w }
+        } else {
+            .Some(clamped)
+        }
+        for vi2 in 0..out.verts.len() {
+            out.verts[vi2] = Vec3.add(acc.orig[vi2], Vec3.scale(acc.disp[vi2], global_scale))
+        }
+    }
+
+    // 1. Emit original faces with sector-mapped vertices (expanding 2-vert isolated cap pairs
+    //    along rails when segments > 1 so flat caps stay T-junction-free).
+    for fi in 0..mesh.faces.len() {
+        let f: Face = mesh.faces[fi].clone()
+        let base: u64 = face_offsets[fi]
+        let new_fv: Vec<u64> = Vec.new()
+        for ci in 0..f.verts.len() {
+            let nvs: [u64; 2] = face_corners[base + ci]
+            if nvs[0] != no_corner_v {
+                let v0: u64 = nvs[0]
+                let v1: u64 = nvs[1]
+                if segments > 1 && v1 != no_corner_v && v0 != v1 {
+                    let (chain, _ctrl, _w, out_r, sec_r, cache_r): (Vec<u64>, Vec3, f64, PolyMesh, Vec<Vec3>, Map<(u64, u64), Vec<u64>>) =
+                        bvg_rail(v0, v1, mut out, mut acc.sec, mut cache, lin, segments, op_id)
+                    out = out_r
+                    acc.sec = sec_r
+                    cache = cache_r
+                    for nvi in chain.clone() {
+                        if new_fv.len() == 0 || new_fv[new_fv.len() - 1] != nvi {
+                            new_fv.push(nvi)
+                        }
+                    }
+                } else {
+                    if new_fv.len() == 0 || new_fv[new_fv.len() - 1] != v0 {
+                        new_fv.push(v0)
+                    }
+                    if v1 != no_corner_v {
+                        if new_fv.len() == 0 || new_fv[new_fv.len() - 1] != v1 {
+                            new_fv.push(v1)
+                        }
+                    }
+                }
+            }
+        }
+        if new_fv.len() > 1 && new_fv[0] == new_fv[new_fv.len() - 1] {
+            let nf2: Vec<u64> = Vec.new()
+            for i in 0..new_fv.len() - 1 {
+                nf2.push(new_fv[i])
+            }
+            new_fv = nf2
+        }
+        if new_fv.len() >= 3 {
+            let (out_fi, out_f): (u64, PolyMesh) = PolyMesh.add_face_with_tags(out, new_fv, f.op_id, .Some(f.lineage), f.tags.clone())
+            out = out_f
+            let fo: Face = out.faces[out_fi].clone()
+            fo.mat_id = f.mat_id
+            fo.surface = f.surface
+            out.faces[out_fi] = fo
+        }
+    }
+
+    // 2. Emit bevel/fillet strips ONLY across selected edges.
+    let bevel_tag: Tag = Tag.from("bevel")
+    let strips_emitted: u64 = 0
+    for e in sorted_sel.clone() {
+        let (u, v): (u64, u64) = e
+        let inc_faces: Vec<(u64, bool)> = Vec.new()
+        for rec in v_inc[u].clone() {
+            let (fi, prev_v, next_v, _slot): (u64, u64, u64, u64) = rec
+            if next_v == v {
+                inc_faces.push((fi, true))
+            }
+            if prev_v == v {
+                inc_faces.push((fi, false))
+            }
+        }
+        if inc_faces.len() != 2 {
+            continue
+        }
+        let (f0, forward): (u64, bool) = inc_faces[0].clone()
+        let (f1, _fw1): (u64, bool) = inc_faces[1].clone()
+        let strip_mat: u16 = mesh.faces[f0].mat_id
+        let (a, b): (u64, u64) = if forward { (u, v) } else { (v, u) }
+        let c_a0: Option<[u64; 2]> = bvg_lookup_corner(f0, a, mesh.clone(), face_offsets.clone(), face_corners.clone())
+        let c_b0: Option<[u64; 2]> = bvg_lookup_corner(f0, b, mesh.clone(), face_offsets.clone(), face_corners.clone())
+        let c_b1: Option<[u64; 2]> = bvg_lookup_corner(f1, b, mesh.clone(), face_offsets.clone(), face_corners.clone())
+        let c_a1: Option<[u64; 2]> = bvg_lookup_corner(f1, a, mesh.clone(), face_offsets.clone(), face_corners.clone())
+        if c_a0 is .Some(s0) {
+            if c_b0 is .Some(s1) {
+                if c_b1 is .Some(s2) {
+                    if c_a1 is .Some(s3) {
+                        let a0: u64 = bvg_last_v(s0)
+                        let b0: u64 = s1[0]
+                        let b1: u64 = bvg_last_v(s2)
+                        let a1: u64 = s3[0]
+                        if segments == 1 {
+                            let src: [u64; 4] = [a0, a1, b1, b0]
+                            let quad: Vec<u64> = Vec.new()
+                            for xi in 0..4 {
+                                if quad.len() == 0 || quad[quad.len() - 1] != src[xi] {
+                                    quad.push(src[xi])
+                                }
+                            }
+                            if quad.len() > 1 && quad[0] == quad[quad.len() - 1] {
+                                let qf: Vec<u64> = Vec.new()
+                                for i in 0..quad.len() - 1 {
+                                    qf.push(quad[i])
+                                }
+                                quad = qf
+                            }
+                            if quad.len() >= 3 {
+                                let (bfi, out_f): (u64, PolyMesh) = PolyMesh.add_face_with_tag(out, quad, op_id, .Some(bevel_tag.clone()))
+                                out = out_f
+                                let bf: Face = out.faces[bfi].clone()
+                                bf.mat_id = strip_mat
+                                out.faces[bfi] = bf
+                                strips_emitted = strips_emitted + 1
+                            }
+                        } else {
+                            let (ra, _ca, _wa, out_r, sec_r, cache_r): (Vec<u64>, Vec3, f64, PolyMesh, Vec<Vec3>, Map<(u64, u64), Vec<u64>>) =
+                                bvg_rail(a0, a1, mut out, mut acc.sec, mut cache, lin, segments, op_id)
+                            out = out_r
+                            acc.sec = sec_r
+                            cache = cache_r
+                            let (rb, _cb, _wb, out_r2, sec_r2, cache_r2): (Vec<u64>, Vec3, f64, PolyMesh, Vec<Vec3>, Map<(u64, u64), Vec<u64>>) =
+                                bvg_rail(b0, b1, mut out, mut acc.sec, mut cache, lin, segments, op_id)
+                            out = out_r2
+                            acc.sec = sec_r2
+                            cache = cache_r2
+                            let short_len: u64 = if ra.len() < rb.len() { ra.len() } else { rb.len() }
+                            let s_cnt: u64 = if short_len == 0 { 0 } else { short_len - 1 }
+                            for s3 in 0..s_cnt {
+                                let src: [u64; 4] = [ra[s3], ra[s3 + 1], rb[s3 + 1], rb[s3]]
+                                let quad: Vec<u64> = Vec.new()
+                                for xi in 0..4 {
+                                    if quad.len() == 0 || quad[quad.len() - 1] != src[xi] {
+                                        quad.push(src[xi])
+                                    }
+                                }
+                                if quad.len() > 1 && quad[0] == quad[quad.len() - 1] {
+                                    let qf: Vec<u64> = Vec.new()
+                                    for i in 0..quad.len() - 1 {
+                                        qf.push(quad[i])
+                                    }
+                                    quad = qf
+                                }
+                                if quad.len() >= 3 {
+                                    let (bfi, out_f): (u64, PolyMesh) = PolyMesh.add_face_with_tag(out, quad, op_id, .Some(bevel_tag.clone()))
+                                    out = out_f
+                                    let bf: Face = out.faces[bfi].clone()
+                                    bf.mat_id = strip_mat
+                                    out.faces[bfi] = bf
+                                    strips_emitted = strips_emitted + 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if strips_emitted == 0 {
+        fail MeshErr { msg: "bevel: selected edges could not be beveled at this width (0 bevel strips emitted)" }
+    }
+
+    // 3. Emit vertex corner polygons / smooth rational-conic patches at >=3-selected-edge junctions.
+    for cp in corner_polys.clone() {
+        let (poly, cmat): (Vec<u64>, u16) = cp
+        if poly.len() < 3 {
+            continue
+        }
+        if segments == 1 {
+            let (cfi, out_f): (u64, PolyMesh) = PolyMesh.add_face(out, poly, op_id, .Some("bevel_corner"))
+            out = out_f
+            let cf: Face = out.faces[cfi].clone()
+            cf.mat_id = cmat
+            out.faces[cfi] = cf
+        } else if poly.len() == 3 {
+            let (out_r, sec_r, cache_r): (PolyMesh, Vec<Vec3>, Map<(u64, u64), Vec<u64>>) =
+                bvg_emit_tri_patch(poly[0], poly[1], poly[2], cmat, mut out, mut acc.sec, mut cache, lin, segments, op_id)
+            out = out_r
+            acc.sec = sec_r
+            cache = cache_r
+        } else {
+            let m2: u64 = poly.len()
+            let num: Vec3 = V3_ZERO
+            let den: f64 = 0.0
+            let n_sum: Vec3 = V3_ZERO
+            for r in 0..m2 {
+                let u0: u64 = poly[r]
+                let u1: u64 = poly[(r + 1) % m2]
+                let (_chain, ctrl, w, out_r, sec_r, cache_r): (Vec<u64>, Vec3, f64, PolyMesh, Vec<Vec3>, Map<(u64, u64), Vec<u64>>) =
+                    bvg_rail(u0, u1, mut out, mut acc.sec, mut cache, lin, segments, op_id)
+                out = out_r
+                acc.sec = sec_r
+                cache = cache_r
+                num = Vec3.add(num, Vec3.add(out.verts[u0], Vec3.scale(ctrl, 2.0 * w)))
+                den = den + 1.0 + 2.0 * w
+                n_sum = Vec3.add(n_sum, acc.sec[u0])
+            }
+            let center_pt: Vec3 = Vec3.scale(num, 1.0 / den.max(1e-12))
+            let center_nrm: Vec3 = if n_sum.len_sq() > 1e-12 { n_sum.normalized() } else { V3_ZERO }
+            let c_mid: u64 = out.verts.len()
+            out.verts.push(center_pt)
+            acc.sec.push(center_nrm)
+            for r in 0..m2 {
+                let (out_r, sec_r, cache_r): (PolyMesh, Vec<Vec3>, Map<(u64, u64), Vec<u64>>) =
+                    bvg_emit_tri_patch(c_mid, poly[r], poly[(r + 1) % m2], cmat, mut out, mut acc.sec, mut cache, lin, segments, op_id)
+                out = out_r
+                acc.sec = sec_r
+                cache = cache_r
+            }
+        }
+    }
+
+    let bb: Aabb = PolyMesh.aabb(out.clone())
+    let weld_eps: f64 = (bb.size().len() * 1e-8).clamp(1e-12, 1e-7)
+    let (out2, _welded): (PolyMesh, bool) = PolyMesh.weld_and_clean(out, weld_eps)
+    let (_ok, out3): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut out2)
+
+    // Tag newly created planar chamfer & corner faces with an exact Plane so general
+    // polyhedron chamfers lift cleanly to analytic STEP.
+    let bb2: Aabb = PolyMesh.aabb(out3.clone())
+    let planarity_tol: f64 = (bb2.size().len() * 1e-5).max(1e-7)
+    let out4: PolyMesh = out3
+    for fi in 0..out4.faces.len() {
+        let fs_opt: Option<SurfaceRef> = out4.faces[fi].surface
+        let n_verts_f: u64 = out4.faces[fi].verts.len()
+        if fs_opt is .None && n_verts_f >= 3 {
+            let fnrm: Vec3 = out4.face_normal(fi)
+            if fnrm.len_sq() >= 0.5 {
+                let p0: Vec3 = out4.verts[out4.faces[fi].verts[0]]
+                let is_planar: bool = true
+                for vi in out4.faces[fi].verts.clone() {
+                    if Vec3.dot(out4.verts[vi].sub(p0), fnrm).abs() > planarity_tol {
+                        is_planar = false
+                    }
+                }
+                if is_planar {
+                    let (sid, out5): (u32, PolyMesh) = PolyMesh.add_surface(out4, AnalyticSurface.plane(p0, fnrm))
+                    out4 = out5
+                    let f2: Face = out4.faces[fi].clone()
+                    f2.surface = .Some(SurfaceRef.new(sid, true))
+                    out4.faces[fi] = f2
+                }
+            }
+        }
+    }
+    return (out4, min_clamped_w)
+}
+
+/// ops.rs:2834 — multi-segment wrapper: run at `segments`, fall back to 1 on pinch.
+priv fn bvg_bevel_general_multi(
+    mesh: PolyMesh,
+    selected_edges: Vec<(u64, u64)>,
+    width: f64,
+    segments: u64,
+    op_id: u32,
+) -> (PolyMesh, Option<f64>, bool) fails { MeshErr } {
+    if segments <= 1 {
+        let (o, c): (PolyMesh, Option<f64>) = bvg_bevel_general_polyhedron(mesh, selected_edges, width, 1, op_id)?
+        return (o, c, false)
+    }
+    let cr: Result<(PolyMesh, Option<f64>), MeshErr> = try bvg_bevel_general_polyhedron(mesh.clone(), selected_edges.clone(), width, segments, op_id)
+    if cr is .Ok(pair) {
+        let (cand0, clamped): (PolyMesh, Option<f64>) = pair
+        let (wt, _bnd, nm): (bool, u64, u64) = MeshInvariants.check_manifold_closure(cand0.clone())
+        if wt && nm == 0 {
+            let cand_si_clear: bool = check_self_intersections(cand0.clone(), SELF_INTERSECTION_BUDGET) is .Clear
+            let orig_overlap: bool = check_self_intersections(mesh.clone(), SELF_INTERSECTION_BUDGET) is .Overlap
+            let clean_self: bool = cand_si_clear || orig_overlap
+            if clean_self {
+                let mf_cert: bool = PolyMesh.faces_have_distinct_verts(cand0.clone(), 0)
+                let cand: PolyMesh = PolyMesh.add_certificates(cand0.clone(), cand_si_clear, mf_cert)
+                return (cand, clamped, false)
+            }
+        }
+    }
+    let (fb, cfb): (PolyMesh, Option<f64>) = bvg_bevel_general_polyhedron(mesh, selected_edges, width, 1, op_id)?
+    return (fb, cfb, true)
 }

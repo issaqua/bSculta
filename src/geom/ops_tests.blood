@@ -307,3 +307,13 @@ test "bevel: holed extrusion top-rim bevel stays valid solid" {
         assert false
     }
 }
+
+test "bevel: sphere all-edge bevel runs the general path, stays valid" {
+    let sp: PolyMesh = make_sphere(1.0, 12, 8, 1)
+    let beveled: PolyMesh = bevel_edges(sp.clone(), EdgeSelector.All, 0.02, 1, 2)?
+    assert beveled.faces.len() > sp.faces.len()
+    let inv: MeshInvariants = MeshInvariants.compute(beveled.clone())
+    assert inv.watertight
+    assert inv.signed_volume > 0.0
+    assert inv.signed_volume < 4.2
+}
