@@ -48,3 +48,2300 @@ pub fn linear_rgba_to_srgb(rgba: [f32; 4]) -> [f32; 4] {
         rgba[3].clamp(0.0f32, 1.0f32),
     ]
 }
+// ============================================================================
+// E1: GLB/glTF writer (WP-05) — port of sculta export.rs lines 64-1849
+// (single-mesh path) plus the IndexedTriangles family (1367-1487).
+//
+// Deviations (documented):
+// - Rust Result<_, String> -> `fails { bsculpta.MeshErr }` with identical message
+//   text (I3 precedent).
+// - serde_json BTreeMap key order is reproduced by ex_jobj_sorted (selection
+//   sort on keys, last duplicate wins) — every json!() literal in the Rust
+//   source serializes keys lexicographically (sculta has no preserve_order).
+// - json!(f32) widens through serde_json's Number::from_f64: ex_jf32 goes via
+//   to_f64 so baseColorFactor etc. print the same widened shortest text.
+// - BTreeSet<&'static str> used_extensions -> Vec<str> with contains-guarded
+//   push; sorted+deduped at the extensionsUsed site (ex_sorted_final).
+// - impl Fn closures (conv, fallback_n, corner_angle, map_pos) -> inline priv
+//   helpers; export_indexed_triangles_mapped's map_pos becomes explicit affine
+//   parameters (center, inv) per G-03(c) "callback-driven algorithms
+//   restructured to explicit dispatch" — the two in-tree callers (wasm
+//   center/inv, issue_regressions center-only) are covered exactly.
+// - Rust's lazy `fallback()` in normalize_f32_unit is evaluated eagerly (pure
+//   geometry; same output).
+// - per-face tri_corners borrow trick -> small Vec (allocation-only difference).
+// - HashMap<u32,i32> surface remap -> parallel Vecs with linear scan (surface
+//   tables are small; order is irrelevant — lookups only).
+// - GroupBuilder capacity reservations (Vec::with_capacity / vec![u32::MAX; cap])
+//   kept for the weld table (mask arithmetic depends on cap) but position/normal
+//   reservations dropped (growth-only difference).
+// - Scene GLB writer (write_scene_glb_bytes*, write_grouped_scene_glb,
+//   SceneGlbCache, gltf_material_dedup_key, PackedGlbPrim::buffer_bytes) depends
+//   on instancing.rs (WP-07: deduplicate_scene_nodes, partition_spatial_cells,
+//   choose_scene_pack_strategy, Trs, SceneExportNode, GlbSceneOptions) and lands
+//   with the WP-07 instancing slice; scene.blood's TODO(WP-05) stubs stay until
+//   then. File writers (write_glb etc.) land with the E2 slice.
+// - f32 powf -> std.f32.pow (E0 note); f32/f64 text via Show (shortest
+//   round-trip, matches Rust Display).
+// ============================================================================
+
+// ---- JSON value helpers (export-local; mesh.blood's j* helpers are priv there) ----
+
+priv fn ex_jstr(s: str) -> std.json.Value {
+    return .Str { value: s.clone() }
+}
+
+priv fn ex_jnum(n: u64) -> std.json.Value {
+    return std.json.Value.from_u64(n)
+}
+
+priv fn ex_jf64(x: f64) -> std.json.Value {
+    return std.json.Value.from_f64(x)
+}
+
+// serde_json serializes f32 through Number::from_f64(x as f64): same widening.
+priv fn ex_jf32(x: f32) -> std.json.Value {
+    return std.json.Value.from_f64(x.to_f64())
+}
+
+priv fn ex_jlist(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        b.push(items[i].clone())
+    }
+    return .List { items: b }
+}
+
+// serde_json Map = BTreeMap: keys serialize sorted, duplicates collapse to the
+// last value. Selection sort (n <= 8 at every call site) + last-wins dedupe.
+priv fn ex_jobj_sorted(pairs0: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = pairs0.clone()
+    let n: u64 = pairs.len()
+    let i: u64 = 0
+    while i < n {
+        let j: u64 = i + 1
+        while j < n {
+            if pairs[j].0 < pairs[i].0 {
+                let t: (str, std.json.Value) = pairs[i].clone()
+                pairs[i] = pairs[j].clone()
+                pairs[j] = t
+            }
+            j += 1
+        }
+        i += 1
+    }
+    let o: std.json.ObjectBuilder = std.json.object()
+    let k: u64 = 0
+    while k < n {
+        if k + 1 < n && pairs[k + 1].0 == pairs[k].0 {
+            k += 1
+            continue
+        }
+        o.push(pairs[k].0, pairs[k].1)
+        k += 1
+    }
+    return std.json.ObjectBuilder.finish(o)
+}
+
+priv fn ex_jtext(v: std.json.Value) -> str {
+    return std.json.Value.encode(v)
+}
+
+priv fn ex_jlist_items(v: std.json.Value) -> Vec<std.json.Value> {
+    return match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1
+            }
+            out
+        }
+        _ => Vec.new()
+    }
+}
+
+// BTreeSet parity: contains-guarded push (duplicates dropped), sorted+deduped
+// at the single consumer (extensionsUsed) via ex_sorted_final.
+priv fn ex_sorted_insert(mut v: Vec<str>, s: str) {
+    let has: bool = false
+    for i in 0..v.len() {
+        if v[i] == s {
+            has = true
+        }
+    }
+    if !has {
+        v.push(s.clone())
+    }
+}
+
+priv fn ex_sorted_final(mut v: Vec<str>) -> Vec<str> {
+    v.sort()
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < v.len() {
+        if i + 1 < v.len() && v[i + 1] == v[i] {
+            i += 1
+            continue
+        }
+        out.push(v[i].clone())
+        i += 1
+    }
+    return out
+}
+
+// ---- little-endian byte push helpers (codecs cdc_push_* idiom) ----
+
+priv fn ex_push_u16_le(v: Vec<u8>, x: u64) -> Vec<u8> {
+    let out: Vec<u8> = v.clone()
+    out.push((x & 0xFF).to_u8())
+    out.push(((x >> 8) & 0xFF).to_u8())
+    return out
+}
+
+priv fn ex_push_u32_le(v: Vec<u8>, x: u64) -> Vec<u8> {
+    let out: Vec<u8> = v.clone()
+    out.push((x & 0xFF).to_u8())
+    out.push(((x >> 8) & 0xFF).to_u8())
+    out.push(((x >> 16) & 0xFF).to_u8())
+    out.push(((x >> 24) & 0xFF).to_u8())
+    return out
+}
+
+priv fn ex_push_f32_le(v: Vec<u8>, x: f32) -> Vec<u8> {
+    return ex_push_u32_le(v, x.to_bits().to_u64())
+}
+
+priv fn ex_pad4(bin: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = bin.clone()
+    while out.len() % 4 != 0 {
+        out.push(0)
+    }
+    return out
+}
+
+priv fn ex_extend_f32x2(bin: Vec<u8>, items: Vec<[f32; 2]>) -> Vec<u8> {
+    let out: Vec<u8> = bin.clone()
+    for i in 0..items.len() {
+        out = ex_push_f32_le(out, items[i][0])
+        out = ex_push_f32_le(out, items[i][1])
+    }
+    return out
+}
+
+priv fn ex_extend_f32x3(bin: Vec<u8>, items: Vec<[f32; 3]>) -> Vec<u8> {
+    let out: Vec<u8> = bin.clone()
+    for i in 0..items.len() {
+        out = ex_push_f32_le(out, items[i][0])
+        out = ex_push_f32_le(out, items[i][1])
+        out = ex_push_f32_le(out, items[i][2])
+    }
+    return out
+}
+
+priv fn ex_extend_f32x4(bin: Vec<u8>, items: Vec<[f32; 4]>) -> Vec<u8> {
+    let out: Vec<u8> = bin.clone()
+    for i in 0..items.len() {
+        out = ex_push_f32_le(out, items[i][0])
+        out = ex_push_f32_le(out, items[i][1])
+        out = ex_push_f32_le(out, items[i][2])
+        out = ex_push_f32_le(out, items[i][3])
+    }
+    return out
+}
+
+priv fn ex_extend_u16x4(bin: Vec<u8>, items: Vec<[u16; 4]>) -> Vec<u8> {
+    let out: Vec<u8> = bin.clone()
+    for i in 0..items.len() {
+        out = ex_push_u16_le(out, items[i][0].to_u64())
+        out = ex_push_u16_le(out, items[i][1].to_u64())
+        out = ex_push_u16_le(out, items[i][2].to_u64())
+        out = ex_push_u16_le(out, items[i][3].to_u64())
+    }
+    return out
+}
+
+priv fn ex_extend_u16_from_u32(bin: Vec<u8>, indices: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = bin.clone()
+    for i in 0..indices.len() {
+        out = ex_push_u16_le(out, indices[i].to_u64())
+    }
+    return out
+}
+
+priv fn ex_extend_u32_slice(bin: Vec<u8>, indices: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = bin.clone()
+    for i in 0..indices.len() {
+        out = ex_push_u32_le(out, indices[i].to_u64())
+    }
+    return out
+}
+
+// ---- weld-key helpers ----
+
+priv fn ex_rotl64(x: u64, n: u64) -> u64 {
+    return (x << n) | (x >> (64 - n))
+}
+
+priv fn ex_hash_plain_key(k: ([i64; 3], u64)) -> u64 {
+    let h: u64 = std.u64.wrapping_mul(k.0[0].to_u64(), 0x9E3779B97F4A7C15u64)
+        ^ std.u64.wrapping_mul(ex_rotl64(k.0[1].to_u64(), 17), 0xBF58476D1CE4E5B9u64)
+        ^ std.u64.wrapping_mul(ex_rotl64(k.0[2].to_u64(), 34), 0x94D049BB133111EBu64)
+    h = h ^ std.u64.wrapping_mul(k.1, 0xD6E8FEB86659FD93u64)
+    return h ^ (h >> 32)
+}
+
+priv fn ex_hash_weld_key(k: ([i64; 3], u64, [u32; 2], [u16; 4])) -> u64 {
+    let h: u64 = std.u64.wrapping_mul(k.0[0].to_u64(), 0x9E3779B97F4A7C15u64)
+        ^ std.u64.wrapping_mul(ex_rotl64(k.0[1].to_u64(), 17), 0xBF58476D1CE4E5B9u64)
+        ^ std.u64.wrapping_mul(ex_rotl64(k.0[2].to_u64(), 34), 0x94D049BB133111EBu64)
+    h = h ^ std.u64.wrapping_mul(k.1, 0xD6E8FEB86659FD93u64)
+    h = h ^ std.u64.wrapping_mul((k.2[0].to_u64()) | (k.2[1].to_u64() << 32), 0x8EBC6AF09C88C6E3u64)
+    let col64: u64 = (k.3[0].to_u64())
+        | (k.3[1].to_u64() << 16)
+        | (k.3[2].to_u64() << 32)
+        | (k.3[3].to_u64() << 48)
+    h = h ^ std.u64.wrapping_mul(col64, 0x589965CC75374CC3u64)
+    return h ^ (h >> 32)
+}
+
+// Quantize to [-10000, 10000] then pack the signed 16-bit representations.
+priv fn ex_q16(x: f32) -> u64 {
+    let r: f64 = std.f64.round(x.to_f64() * 1e4)
+    return r.to_i16().to_u16().to_u64()
+}
+
+priv fn ex_pack_weld_normal(n: [f32; 3]) -> u64 {
+    let q0: u64 = ex_q16(n[0])
+    let q1: u64 = ex_q16(n[1])
+    let q2: u64 = ex_q16(n[2])
+    return q0 | (q1 << 16) | (q2 << 32)
+}
+
+// Weld on the exact f32 position; -0.0 welds with 0.0 (Rust i64::from(to_bits)).
+priv fn ex_weld_pos_bits(x: f32) -> i64 {
+    if x == 0.0 {
+        return 0
+    }
+    return x.to_bits().to_i64()
+}
+
+priv fn ex_next_pow2(n: u64) -> u64 {
+    let p: u64 = 1
+    while p < n {
+        p = p << 1
+    }
+    return p
+}
+
+// ---- geometry helpers ----
+
+priv fn ex_triplanar_uv(p: bsculpta.Vec3, n: bsculpta.Vec3) -> [f32; 2] {
+    let ax: f64 = n.x.abs()
+    let ay: f64 = n.y.abs()
+    let az: f64 = n.z.abs()
+    if az >= ax && az >= ay {
+        return [p.x.to_f32(), p.y.to_f32()]
+    } else if ax >= ay {
+        return [p.y.to_f32(), p.z.to_f32()]
+    }
+    return [p.x.to_f32(), p.z.to_f32()]
+}
+
+priv fn ex_unit3(n: [f32; 3]) -> Option<[f32; 3]> {
+    let x: f64 = n[0].to_f64()
+    let y: f64 = n[1].to_f64()
+    let z: f64 = n[2].to_f64()
+    let len: f64 = (x * x + y * y + z * z).sqrt()
+    if len.is_finite() && len > 1e-6 {
+        return .Some([
+            (x / len).to_f32(),
+            (y / len).to_f32(),
+            (z / len).to_f32(),
+        ])
+    }
+    return .None
+}
+
+// Unit-length n, or unit(fallback) when n is too short/not finite (eager: pure),
+// or the export up axis when neither normalizes.
+priv fn ex_normalize_f32_unit(n: [f32; 3], fallback: [f32; 3], yup: bool) -> [f32; 3] {
+    let up: [f32; 3] = if yup { [0.0f32, 1.0, 0.0] } else { [0.0f32, 0.0, 1.0] }
+    if ex_unit3(n) is .Some(u) {
+        return u
+    }
+    if ex_unit3(fallback) is .Some(u) {
+        return u
+    }
+    return up
+}
+
+priv fn ex_ortho_unit_f32(n: [f32; 3]) -> [f32; 3] {
+    let nx: f64 = n[0].to_f64()
+    let ny: f64 = n[1].to_f64()
+    let nz: f64 = n[2].to_f64()
+    let (ax, ay, az): (f64, f64, f64) = if nx.abs() < 0.9 {
+        (1.0, 0.0, 0.0)
+    } else {
+        (0.0, 1.0, 0.0)
+    }
+    let tx: f64 = ay * nz - az * ny
+    let ty: f64 = az * nx - ax * nz
+    let tz: f64 = ax * ny - ay * nx
+    let len: f64 = (tx * tx + ty * ty + tz * tz).sqrt()
+    if len < 1e-12 {
+        len = 1e-12
+    }
+    return [(tx / len).to_f32(), (ty / len).to_f32(), (tz / len).to_f32()]
+}
+
+// ---- PackedGlbPrim ----
+
+priv struct ex_PackedGlbPrim {
+    gid: u64,
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    tangents: Vec<[f32; 4]>,
+    colors: Vec<[u16; 4]>,
+    indices: Vec<u32>,
+    tri_surfaces: Vec<Option<bsculpta.SurfaceRef>>,
+    quad_tri_starts: Vec<u32>,
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+}
+
+// 16-bit indices suffice: glTF reserves index 65535, so the last usable is 65534.
+priv fn ex_prim_fits_u16(p: ex_PackedGlbPrim) -> bool {
+    return p.positions.len() <= 65535
+}
+
+priv fn ex_prim_has_translucent_vcolor(p: ex_PackedGlbPrim) -> bool {
+    for i in 0..p.colors.len() {
+        if p.colors[i][3] < 65535 {
+            return true
+        }
+    }
+    return false
+}
+
+// ---- materials ----
+
+priv fn ex_build_vcolor_blend_material() -> std.json.Value {
+    let pbr: Vec<(str, std.json.Value)> = Vec.new()
+    pbr.push(("baseColorFactor", ex_arr4f([1.0f32, 1.0, 1.0, 1.0])))
+    pbr.push(("metallicFactor", ex_jf32(0.0)))
+    pbr.push(("roughnessFactor", ex_jf32(0.55)))
+    let pairs: Vec<(str, std.json.Value)> = Vec.new()
+    pairs.push(("name", ex_jstr("vcolor_blend")))
+    pairs.push(("pbrMetallicRoughness", ex_jobj_sorted(pbr)))
+    pairs.push(("alphaMode", ex_jstr("BLEND")))
+    return ex_jobj_sorted(pairs)
+}
+
+priv fn ex_arr4f(a: [f32; 4]) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    b.push(ex_jf32(a[0]))
+    b.push(ex_jf32(a[1]))
+    b.push(ex_jf32(a[2]))
+    b.push(ex_jf32(a[3]))
+    return .List { items: b }
+}
+
+priv fn ex_arr3f(a: [f32; 3]) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    b.push(ex_jf32(a[0]))
+    b.push(ex_jf32(a[1]))
+    b.push(ex_jf32(a[2]))
+    return .List { items: b }
+}
+
+priv fn ex_arr3d(a: [f64; 3]) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    b.push(ex_jf64(a[0]))
+    b.push(ex_jf64(a[1]))
+    b.push(ex_jf64(a[2]))
+    return .List { items: b }
+}
+
+// Spec-compliant glTF 2.0 material from a sculta Material: sRGB->linear colors,
+// BLEND when alpha-blended, KHR extensions recorded into `used`. Texture refs are
+// attached separately by ex_tex_attach (Rust TextureTable::attach parity).
+priv fn ex_build_gltf_material(
+    mat: bsculpta.Material,
+    mut used: Vec<str>,
+) -> std.json.Value {
+    let base_color: [f32; 4] = srgb_rgba_to_linear(mat.color)
+    let pbr: Vec<(str, std.json.Value)> = Vec.new()
+    pbr.push(("baseColorFactor", ex_arr4f(base_color)))
+    pbr.push(("metallicFactor", ex_jf32(mat.metallic.clamp(0.0f32, 1.0f32))))
+    pbr.push(("roughnessFactor", ex_jf32(mat.roughness.clamp(0.0f32, 1.0f32))))
+    let pairs: Vec<(str, std.json.Value)> = Vec.new()
+    pairs.push(("name", ex_jstr(mat.name)))
+    pairs.push(("pbrMetallicRoughness", ex_jobj_sorted(pbr)))
+    if bsculpta.Material.is_alpha_blended(mat) {
+        pairs.push(("alphaMode", ex_jstr("BLEND")))
+    }
+    if mat.double_sided {
+        pairs.push(("doubleSided", .Bool { value: true }))
+    }
+    let mat_exts: Vec<(str, std.json.Value)> = Vec.new()
+    if bsculpta.Material.has_emissive(mat) {
+        let em: [f32; 3] = [
+            srgb_to_linear(mat.emissive[0]),
+            srgb_to_linear(mat.emissive[1]),
+            srgb_to_linear(mat.emissive[2]),
+        ]
+        pairs.push(("emissiveFactor", ex_arr3f(em)))
+        if (mat.emissive_strength - 1.0).abs() > 1e-4 {
+            ex_sorted_insert(mut used, "KHR_materials_emissive_strength")
+            let ep: Vec<(str, std.json.Value)> = Vec.new()
+            ep.push(("emissiveStrength", ex_jf32(mat.emissive_strength.max(0.0f32))))
+            mat_exts.push(("KHR_materials_emissive_strength", ex_jobj_sorted(ep)))
+        }
+    }
+    let trans: f32 = mat.transmission.clamp(0.0f32, 1.0f32)
+    if trans > 1e-4 {
+        ex_sorted_insert(mut used, "KHR_materials_transmission")
+        let tp: Vec<(str, std.json.Value)> = Vec.new()
+        tp.push(("transmissionFactor", ex_jf32(trans)))
+        mat_exts.push(("KHR_materials_transmission", ex_jobj_sorted(tp)))
+    }
+    let ior: f32 = mat.ior.clamp(1.0f32, 3.0f32)
+    if (ior - 1.5).abs() > 1e-4 {
+        ex_sorted_insert(mut used, "KHR_materials_ior")
+        let ip: Vec<(str, std.json.Value)> = Vec.new()
+        ip.push(("ior", ex_jf32(ior)))
+        mat_exts.push(("KHR_materials_ior", ex_jobj_sorted(ip)))
+    }
+    if mat_exts.len() > 0 {
+        pairs.push(("extensions", ex_jobj_sorted(mat_exts)))
+    }
+    return ex_jobj_sorted(pairs)
+}
+
+// glTF object of `mat` for primitives with (`has_uvs`) or without texture coords:
+// BLEND forced on when vertex colours are see-through; image refs attached.
+priv fn ex_material_for_primitives(
+    mat: bsculpta.Material,
+    translucent_colors: bool,
+    has_uvs: bool,
+    mut used: Vec<str>,
+    mut tex: ex_TextureTable,
+) -> std.json.Value {
+    let obj: std.json.Value = ex_build_gltf_material(mat, mut used)
+    if translucent_colors && ex_obj_get_str(obj, "alphaMode") is .None {
+        obj = ex_obj_set(obj, "alphaMode", ex_jstr("BLEND"))
+    }
+    if has_uvs {
+        if mat.base_color_tex is .Some(t) {
+            let ix: u64 = ex_tex_index(mut tex, t)
+            obj = ex_obj_set_path(obj, ["pbrMetallicRoughness", "baseColorTexture"],
+                ex_jobj_sorted(vec_pair("index", ex_jnum(ix))))
+        }
+        if mat.emissive_tex is .Some(t) {
+            let ix: u64 = ex_tex_index(mut tex, t)
+            obj = ex_obj_set(obj, "emissiveTexture",
+                ex_jobj_sorted(vec_pair("index", ex_jnum(ix))))
+        }
+    }
+    return obj
+}
+
+priv fn vec_pair(move k: str, move v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let p: Vec<(str, std.json.Value)> = Vec.new()
+    p.push((k, v))
+    return p
+}
+
+// ---- TextureTable: embedded images of one GLB file, collected while materials
+// are written. Images, samplers and textures are each stored once, in the order
+// they are first needed. Rust's find_or_push closures become explicit scans.
+
+priv struct ex_TextureTable {
+    images: Vec<bsculpta.Texture>,
+    samplers: Vec<[u16; 4]>,
+    // (image, sampler) pairs; None when the texture sets no sampler field.
+    textures: Vec<(u64, Option<u64>)>,
+}
+
+priv fn ex_texture_table_new() -> ex_TextureTable {
+    return ex_TextureTable {
+        images: Vec.new(),
+        samplers: Vec.new(),
+        textures: Vec.new(),
+    }
+}
+
+// glTF texture index of `tex` (name does not distinguish two equal images).
+priv fn ex_tex_index(mut t: ex_TextureTable, tex: bsculpta.Texture) -> u64 {
+    let image: u64 = 0
+    let found_img: bool = false
+    let i: u64 = 0
+    while i < t.images.len() {
+        if t.images[i].mime == tex.mime && t.images[i].data == tex.data {
+            image = i
+            found_img = true
+            break
+        }
+        i += 1
+    }
+    if !found_img {
+        t.images.push(tex.clone())
+        image = t.images.len() - 1
+    }
+    let sampler: Option<u64> = .None
+    if tex.sampler != [0u16, 0, 0, 0] {
+        let found_s: bool = false
+        let j: u64 = 0
+        while j < t.samplers.len() {
+            if t.samplers[j] == tex.sampler {
+                sampler = .Some(j)
+                found_s = true
+                break
+            }
+            j += 1
+        }
+        if !found_s {
+            t.samplers.push(tex.sampler)
+            sampler = .Some(t.samplers.len() - 1)
+        }
+    }
+    let pair: (u64, Option<u64>) = (image, sampler)
+    let ti: u64 = 0
+    let found_p: bool = false
+    let k: u64 = 0
+    while k < t.textures.len() {
+        if t.textures[k] == pair {
+            ti = k
+            found_p = true
+            break
+        }
+        k += 1
+    }
+    if !found_p {
+        t.textures.push(pair)
+        ti = t.textures.len() - 1
+    }
+    return ti
+}
+
+// Append the image files to `bin`; return bin plus the bufferViews (numbered
+// from first_bv), images, samplers and textures arrays.
+priv fn ex_tex_write(
+    t: ex_TextureTable,
+    bin0: Vec<u8>,
+    first_bv: u64,
+) -> (Vec<u8>, std.json.Value, std.json.Value, std.json.Value, std.json.Value) {
+    let bin: Vec<u8> = bin0.clone()
+    let views: Vec<std.json.Value> = Vec.new()
+    let images: Vec<std.json.Value> = Vec.new()
+    let i: u64 = 0
+    while i < t.images.len() {
+        bin = ex_pad4(bin)
+        let texture: bsculpta.Texture = t.images[i].clone()
+        let view_index: u64 = first_bv + i
+        let vp: Vec<(str, std.json.Value)> = Vec.new()
+        vp.push(("buffer", ex_jnum(0)))
+        vp.push(("byteOffset", ex_jnum(bin.len())))
+        vp.push(("byteLength", ex_jnum(texture.data.len())))
+        views.push(ex_jobj_sorted(vp))
+        for b in texture.data {
+            bin.push(b)
+        }
+        let ip: Vec<(str, std.json.Value)> = Vec.new()
+        ip.push(("bufferView", ex_jnum(view_index)))
+        ip.push(("mimeType", ex_jstr(texture.mime)))
+        if texture.name.len() > 0 {
+            ip.push(("name", ex_jstr(texture.name)))
+        }
+        images.push(ex_jobj_sorted(ip))
+        i += 1
+    }
+    bin = ex_pad4(bin)
+    let samplers: Vec<std.json.Value> = Vec.new()
+    let fields: [str; 4] = ["magFilter", "minFilter", "wrapS", "wrapT"]
+    for s in 0..t.samplers.len() {
+        let sp: Vec<(str, std.json.Value)> = Vec.new()
+        for f in 0..4 {
+            let v: u16 = t.samplers[s][f]
+            if v != 0 {
+                sp.push((fields[f].clone(), ex_jnum(v.to_u64())))
+            }
+        }
+        samplers.push(ex_jobj_sorted(sp))
+    }
+    let texs: Vec<std.json.Value> = Vec.new()
+    for k in 0..t.textures.len() {
+        let (source, sampler): (u64, Option<u64>) = t.textures[k]
+        if sampler is .Some(sv) {
+            let tp: Vec<(str, std.json.Value)> = Vec.new()
+            tp.push(("sampler", ex_jnum(sv)))
+            tp.push(("source", ex_jnum(source)))
+            texs.push(ex_jobj_sorted(tp))
+        } else {
+            let tp: Vec<(str, std.json.Value)> = Vec.new()
+            tp.push(("source", ex_jnum(source)))
+            texs.push(ex_jobj_sorted(tp))
+        }
+    }
+    return (bin, ex_jlist(views), ex_jlist(images), ex_jlist(samplers), ex_jlist(texs))
+}
+
+// ---- topology extras (sculta_surfaces / sculta_tri_surfaces / quad_tris) ----
+
+priv fn ex_conv_pt(p: bsculpta.Vec3, yup: bool, scale: f64) -> [f64; 3] {
+    let sp: bsculpta.Vec3 = bsculpta.Vec3.scale(p, scale)
+    if yup {
+        return [sp.x, sp.z, -sp.y]
+    }
+    return [sp.x, sp.y, sp.z]
+}
+
+priv fn ex_conv_dir(d: bsculpta.Vec3, yup: bool) -> [f64; 3] {
+    let u: bsculpta.Vec3 = bsculpta.Vec3.normalized(d)
+    if yup {
+        return [u.x, u.z, -u.y]
+    }
+    return [u.x, u.y, u.z]
+}
+
+priv fn ex_surface_json(surf: bsculpta.AnalyticSurface, yup: bool, scale: f64) -> std.json.Value {
+    return match surf {
+        .Plane { origin, normal, ref_dir } => {
+            let p: Vec<(str, std.json.Value)> = Vec.new()
+            p.push(("k", ex_jstr("plane")))
+            p.push(("o", ex_arr3d(ex_conv_pt(origin, yup, scale))))
+            p.push(("n", ex_arr3d(ex_conv_dir(normal, yup))))
+            p.push(("x", ex_arr3d(ex_conv_dir(ref_dir, yup))))
+            ex_jobj_sorted(p)
+        }
+        .Cylinder { origin, axis, ref_dir, radius } => {
+            let p: Vec<(str, std.json.Value)> = Vec.new()
+            p.push(("k", ex_jstr("cyl")))
+            p.push(("o", ex_arr3d(ex_conv_pt(origin, yup, scale))))
+            p.push(("a", ex_arr3d(ex_conv_dir(axis, yup))))
+            p.push(("x", ex_arr3d(ex_conv_dir(ref_dir, yup))))
+            p.push(("r", ex_jf64(radius * scale)))
+            ex_jobj_sorted(p)
+        }
+        .Cone { origin, axis, ref_dir, base_radius, semi_angle } => {
+            let p: Vec<(str, std.json.Value)> = Vec.new()
+            p.push(("k", ex_jstr("cone")))
+            p.push(("o", ex_arr3d(ex_conv_pt(origin, yup, scale))))
+            p.push(("a", ex_arr3d(ex_conv_dir(axis, yup))))
+            p.push(("x", ex_arr3d(ex_conv_dir(ref_dir, yup))))
+            p.push(("r", ex_jf64(base_radius * scale)))
+            p.push(("sa", ex_jf64(semi_angle)))
+            ex_jobj_sorted(p)
+        }
+        .Sphere { center, axis, ref_dir, radius } => {
+            let p: Vec<(str, std.json.Value)> = Vec.new()
+            p.push(("k", ex_jstr("sphere")))
+            p.push(("c", ex_arr3d(ex_conv_pt(center, yup, scale))))
+            p.push(("a", ex_arr3d(ex_conv_dir(axis, yup))))
+            p.push(("x", ex_arr3d(ex_conv_dir(ref_dir, yup))))
+            p.push(("r", ex_jf64(radius * scale)))
+            ex_jobj_sorted(p)
+        }
+        .Torus { center, axis, ref_dir, major_radius, minor_radius } => {
+            let p: Vec<(str, std.json.Value)> = Vec.new()
+            p.push(("k", ex_jstr("torus")))
+            p.push(("c", ex_arr3d(ex_conv_pt(center, yup, scale))))
+            p.push(("a", ex_arr3d(ex_conv_dir(axis, yup))))
+            p.push(("x", ex_arr3d(ex_conv_dir(ref_dir, yup))))
+            p.push(("r", ex_jf64(major_radius * scale)))
+            p.push(("r2", ex_jf64(minor_radius * scale)))
+            ex_jobj_sorted(p)
+        }
+    }
+}
+
+// Surface remap as parallel Vecs (linear scan; Rust HashMap order is irrelevant).
+priv fn ex_build_glb_topology_extras(
+    mesh: bsculpta.PolyMesh,
+    prims: Vec<ex_PackedGlbPrim>,
+    yup: bool,
+    scale: f64,
+) -> (Option<std.json.Value>, Vec<Option<std.json.Value>>) {
+    let surf_ids: Vec<u64> = Vec.new()
+    let surf_codes: Vec<i64> = Vec.new()
+    let surf_json: Vec<std.json.Value> = Vec.new()
+    for k in 0..prims.len() {
+        for j in 0..prims[k].tri_surfaces.len() {
+            if prims[k].tri_surfaces[j] is .Some(sr) {
+                let known: bool = false
+                for m in 0..surf_ids.len() {
+                    if surf_ids[m] == sr.id.to_u64() {
+                        known = true
+                    }
+                }
+                if known {
+                    continue
+                }
+                if sr.id.to_u64() >= mesh.surfaces.len() {
+                    continue
+                }
+                let surf: bsculpta.AnalyticSurface = mesh.surfaces[sr.id.to_u64()].clone()
+                if !bsculpta.AnalyticSurface.is_valid(surf) {
+                    continue
+                }
+                let val: std.json.Value = ex_surface_json(surf, yup, scale)
+                let next_code: i64 = surf_json.len().to_i64() + 1
+                surf_json.push(val)
+                surf_ids.push(sr.id.to_u64())
+                surf_codes.push(next_code)
+            }
+        }
+    }
+    let mesh_extras: Option<std.json.Value> = if surf_json.len() == 0 {
+        .None
+    } else {
+        let p: Vec<(str, std.json.Value)> = Vec.new()
+        p.push(("sculta_surfaces", ex_jlist(surf_json)))
+        .Some(ex_jobj_sorted(p))
+    }
+    let prim_extras: Vec<Option<std.json.Value>> = Vec.new()
+    for k in 0..prims.len() {
+        let obj_pairs: Vec<(str, std.json.Value)> = Vec.new()
+        if surf_ids.len() > 0 && prims[k].tri_surfaces.len() > 0 {
+            let rle: Vec<[i64; 2]> = Vec.new()
+            let any_nonzero: bool = false
+            for j in 0..prims[k].tri_surfaces.len() {
+                let code: i64 = 0
+                if prims[k].tri_surfaces[j] is .Some(sr) {
+                    let m: u64 = 0
+                    let c: i64 = 0
+                    let found: bool = false
+                    while m < surf_ids.len() {
+                        if surf_ids[m] == sr.id.to_u64() {
+                            c = surf_codes[m]
+                            found = true
+                            break
+                        }
+                        m += 1
+                    }
+                    if found {
+                        code = if sr.same_sense { c } else { -c }
+                    }
+                }
+                if code != 0 {
+                    any_nonzero = true
+                }
+                if rle.len() > 0 && rle[rle.len() - 1][1] == code {
+                    rle[rle.len() - 1][0] += 1
+                } else {
+                    rle.push([1, code])
+                }
+            }
+            if any_nonzero {
+                let runs: Vec<std.json.Value> = Vec.new()
+                for r in 0..rle.len() {
+                    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    b.push(ex_jnum(rle[r][0].to_u64()))
+                    b.push(ex_jnum(rle[r][1].to_u64()))
+                    runs.push(.List { items: b })
+                }
+                obj_pairs.push(("sculta_tri_surfaces", ex_jlist(runs)))
+            }
+        }
+        if prims[k].quad_tri_starts.len() > 0 {
+            let quad_runs: Vec<[u64; 2]> = Vec.new()
+            for q in 0..prims[k].quad_tri_starts.len() {
+                let start: u64 = prims[k].quad_tri_starts[q].to_u64()
+                if quad_runs.len() > 0 && quad_runs[quad_runs.len() - 1][0] + quad_runs[quad_runs.len() - 1][1] * 2 == start {
+                    quad_runs[quad_runs.len() - 1][1] += 1
+                } else {
+                    quad_runs.push([start, 1])
+                }
+            }
+            let runs: Vec<std.json.Value> = Vec.new()
+            for r in 0..quad_runs.len() {
+                let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                b.push(ex_jnum(quad_runs[r][0]))
+                b.push(ex_jnum(quad_runs[r][1]))
+                runs.push(.List { items: b })
+            }
+            obj_pairs.push(("quad_tris", ex_jlist(runs)))
+        }
+        if obj_pairs.len() == 0 {
+            prim_extras.push(.None)
+        } else {
+            prim_extras.push(.Some(ex_jobj_sorted(obj_pairs)))
+        }
+    }
+    return (mesh_extras, prim_extras)
+}
+
+// ---- tangents (glTF 2.0 TANGENT: unit xyz orthogonal to normals + ±1 handedness) ----
+
+priv fn ex_corner_angle(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let e1: [f64; 3] = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    let e2: [f64; 3] = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+    let l1: f64 = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt()
+    let l2: f64 = (e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]).sqrt()
+    if l1 <= 1e-15 || l2 <= 1e-15 {
+        return 0.0
+    }
+    let cos_a: f64 = ((e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2]) / (l1 * l2)).clamp(-1.0, 1.0)
+    return cos_a.acos()
+}
+
+priv fn ex_compute_group_tangents(
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+    tangent_mode: Option<bsculpta.TangentMode>,
+    yup: bool,
+    scale: f64,
+) -> Vec<[f32; 4]> {
+    let v_cnt: u64 = positions.len()
+    if v_cnt == 0 || uvs.len() != v_cnt || normals.len() != v_cnt {
+        return Vec.new()
+    }
+    if tangent_mode is .Some(bsculpta.TangentMode.Radial { origin, axis }) {
+        // conv inlined (no closures — G-03): yup maps (x, y, z) -> (x, z, -y).
+        let o: bsculpta.Vec3 = bsculpta.Vec3.scale(origin, scale)
+        let g_orig: [f64; 3] = if yup { [o.x, o.z, -o.y] } else { [o.x, o.y, o.z] }
+        let ax_raw: [f64; 3] = if yup { [axis.x, axis.z, -axis.y] } else { [axis.x, axis.y, axis.z] }
+        let ax_len: f64 = (ax_raw[0] * ax_raw[0] + ax_raw[1] * ax_raw[1] + ax_raw[2] * ax_raw[2]).sqrt()
+        let g_ax: [f64; 3] = if ax_len > 1e-12 {
+            [ax_raw[0] / ax_len, ax_raw[1] / ax_len, ax_raw[2] / ax_len]
+        } else if yup {
+            [0.0, 1.0, 0.0]
+        } else {
+            [0.0, 0.0, 1.0]
+        }
+        let out: Vec<[f32; 4]> = Vec.new()
+        for k in 0..v_cnt {
+            let p: [f64; 3] = [positions[k][0].to_f64(), positions[k][1].to_f64(), positions[k][2].to_f64()]
+            let n: [f64; 3] = [normals[k][0].to_f64(), normals[k][1].to_f64(), normals[k][2].to_f64()]
+            let rel: [f64; 3] = [p[0] - g_orig[0], p[1] - g_orig[1], p[2] - g_orig[2]]
+            let circ: [f64; 3] = [
+                g_ax[1] * rel[2] - g_ax[2] * rel[1],
+                g_ax[2] * rel[0] - g_ax[0] * rel[2],
+                g_ax[0] * rel[1] - g_ax[1] * rel[0],
+            ]
+            let ndotc: f64 = n[0] * circ[0] + n[1] * circ[1] + n[2] * circ[2]
+            let tp: [f64; 3] = [
+                circ[0] - n[0] * ndotc,
+                circ[1] - n[1] * ndotc,
+                circ[2] - n[2] * ndotc,
+            ]
+            let l2: f64 = tp[0] * tp[0] + tp[1] * tp[1] + tp[2] * tp[2]
+            if l2 > 1e-14 {
+                let inv: f64 = 1.0 / l2.sqrt()
+                out.push([(tp[0] * inv).to_f32(), (tp[1] * inv).to_f32(), (tp[2] * inv).to_f32(), 1.0])
+            } else {
+                let fb: [f32; 3] = ex_ortho_unit_f32(normals[k])
+                out.push([fb[0], fb[1], fb[2], 1.0])
+            }
+        }
+        return out
+    }
+    let tan1: Vec<[f64; 3]> = Vec.new()
+    let tan2: Vec<[f64; 3]> = Vec.new()
+    for _ in 0..v_cnt {
+        tan1.push([0.0, 0.0, 0.0])
+        tan2.push([0.0, 0.0, 0.0])
+    }
+    let n_tris: u64 = indices.len() / 3
+    for t in 0..n_tris {
+        let i0: u64 = indices[t * 3].to_u64()
+        let i1: u64 = indices[t * 3 + 1].to_u64()
+        let i2: u64 = indices[t * 3 + 2].to_u64()
+        let p0: [f64; 3] = [positions[i0][0].to_f64(), positions[i0][1].to_f64(), positions[i0][2].to_f64()]
+        let p1: [f64; 3] = [positions[i1][0].to_f64(), positions[i1][1].to_f64(), positions[i1][2].to_f64()]
+        let p2: [f64; 3] = [positions[i2][0].to_f64(), positions[i2][1].to_f64(), positions[i2][2].to_f64()]
+        let uv0: [f64; 2] = [uvs[i0][0].to_f64(), uvs[i0][1].to_f64()]
+        let uv1: [f64; 2] = [uvs[i1][0].to_f64(), uvs[i1][1].to_f64()]
+        let uv2: [f64; 2] = [uvs[i2][0].to_f64(), uvs[i2][1].to_f64()]
+        let dp1: [f64; 3] = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]
+        let dp2: [f64; 3] = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]]
+        let du1: f64 = uv1[0] - uv0[0]
+        let dv1: f64 = uv1[1] - uv0[1]
+        let du2: f64 = uv2[0] - uv0[0]
+        let dv2: f64 = uv2[1] - uv0[1]
+        let det: f64 = du1 * dv2 - du2 * dv1
+        if det.abs() <= 1e-14 {
+            continue
+        }
+        let inv_det: f64 = 1.0 / det
+        let sdir: [f64; 3] = [
+            (dp1[0] * dv2 - dp2[0] * dv1) * inv_det,
+            (dp1[1] * dv2 - dp2[1] * dv1) * inv_det,
+            (dp1[2] * dv2 - dp2[2] * dv1) * inv_det,
+        ]
+        let tdir: [f64; 3] = [
+            (dp2[0] * du1 - dp1[0] * du2) * inv_det,
+            (dp2[1] * du1 - dp1[1] * du2) * inv_det,
+            (dp2[2] * du1 - dp1[2] * du2) * inv_det,
+        ]
+        let sl: f64 = (sdir[0] * sdir[0] + sdir[1] * sdir[1] + sdir[2] * sdir[2]).sqrt()
+        let tl: f64 = (tdir[0] * tdir[0] + tdir[1] * tdir[1] + tdir[2] * tdir[2]).sqrt()
+        if sl > 1e-15 {
+            sdir = [sdir[0] / sl, sdir[1] / sl, sdir[2] / sl]
+        }
+        if tl > 1e-15 {
+            tdir = [tdir[0] / tl, tdir[1] / tl, tdir[2] / tl]
+        }
+        let w0: f64 = ex_corner_angle(p0, p1, p2)
+        let w1: f64 = ex_corner_angle(p1, p2, p0)
+        let w2: f64 = ex_corner_angle(p2, p0, p1)
+        let vis: [u64; 3] = [i0, i1, i2]
+        let ws: [f64; 3] = [w0, w1, w2]
+        for s in 0..3 {
+            let vi: u64 = vis[s]
+            let w: f64 = ws[s]
+            tan1[vi][0] += sdir[0] * w
+            tan1[vi][1] += sdir[1] * w
+            tan1[vi][2] += sdir[2] * w
+            tan2[vi][0] += tdir[0] * w
+            tan2[vi][1] += tdir[1] * w
+            tan2[vi][2] += tdir[2] * w
+        }
+    }
+    let out: Vec<[f32; 4]> = Vec.new()
+    for k in 0..v_cnt {
+        let n: [f64; 3] = [normals[k][0].to_f64(), normals[k][1].to_f64(), normals[k][2].to_f64()]
+        let t: [f64; 3] = tan1[k]
+        let ndott: f64 = n[0] * t[0] + n[1] * t[1] + n[2] * t[2]
+        let tp: [f64; 3] = [
+            t[0] - n[0] * ndott,
+            t[1] - n[1] * ndott,
+            t[2] - n[2] * ndott,
+        ]
+        let l2: f64 = tp[0] * tp[0] + tp[1] * tp[1] + tp[2] * tp[2]
+        if l2 > 1e-16 {
+            let inv: f64 = 1.0 / l2.sqrt()
+            let tu: [f64; 3] = [tp[0] * inv, tp[1] * inv, tp[2] * inv]
+            let n_cross_t: [f64; 3] = [
+                n[1] * tu[2] - n[2] * tu[1],
+                n[2] * tu[0] - n[0] * tu[2],
+                n[0] * tu[1] - n[1] * tu[0],
+            ]
+            let b: [f64; 3] = tan2[k]
+            let handed: f64 = n_cross_t[0] * b[0] + n_cross_t[1] * b[1] + n_cross_t[2] * b[2]
+            let w: f32 = if handed < 0.0 { -1.0 } else { 1.0 }
+            out.push([tu[0].to_f32(), tu[1].to_f32(), tu[2].to_f32(), w])
+        } else {
+            let fb: [f32; 3] = ex_ortho_unit_f32(normals[k])
+            out.push([fb[0], fb[1], fb[2], 1.0])
+        }
+    }
+    return out
+}
+
+// ---- primitive packing (export.rs 794-1365) ----
+
+// Quantize one linear sRGB channel to 16-bit UNORM.
+priv fn ex_q8(x: f32) -> u16 {
+    return (x.clamp(0.0f32, 1.0f32) * 65535.0).round().to_u16()
+}
+
+// Weld-safe UV bits: -0.0 welds with 0.0.
+priv fn ex_uv_bits(x: f32) -> u32 {
+    if x == 0.0 {
+        return 0
+    }
+    return x.to_bits()
+}
+
+priv fn ex_glb_conv(p: bsculpta.Vec3, yup: bool) -> [f32; 3] {
+    if yup {
+        return [p.x.to_f32(), p.z.to_f32(), (-p.y).to_f32()]
+    }
+    return bsculpta.Vec3.to_f32_array(p)
+}
+
+// Buffers and weld table of one material's primitive while faces are visited.
+priv struct ex_GroupBuilder {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    colors: Vec<[u16; 4]>,
+    indices: Vec<u32>,
+    tri_surfaces: Vec<Option<bsculpta.SurfaceRef>>,
+    quad_tri_starts: Vec<u32>,
+    keys: Vec<([i64; 3], u64, [u32; 2], [u16; 4])>,
+    slots: Vec<u32>,
+    mask: u64,
+}
+
+priv fn ex_gb_with_counts(
+    n_tris: u64,
+    n_quads: u64,
+    mesh_verts: u64,
+    has_uvs: bool,
+    has_cols: bool,
+    has_surfaces: bool,
+) -> ex_GroupBuilder {
+    // Right-size the weld table from actual counts (mask arithmetic depends on cap);
+    // position/normal reservations dropped (growth-only difference, #820 note kept).
+    let v_est: u64 = n_tris / 2 + 2
+    let m1: u64 = if mesh_verts < 1 { 1 } else { mesh_verts }
+    if v_est > m1 {
+        v_est = m1
+    }
+    if v_est < 4 {
+        v_est = 4
+    }
+    let cap: u64 = ex_next_pow2(v_est * 2)
+    if cap < 64 {
+        cap = 64
+    }
+    let slots: Vec<u32> = Vec.filled(cap, 4294967295u32)
+    return ex_GroupBuilder {
+        positions: Vec.new(),
+        normals: Vec.new(),
+        uvs: Vec.new(),
+        colors: Vec.new(),
+        indices: Vec.new(),
+        tri_surfaces: if has_surfaces { Vec.new() } else { Vec.new() },
+        quad_tri_starts: Vec.new(),
+        keys: Vec.new(),
+        slots: slots,
+        mask: cap - 1,
+    }
+}
+
+priv fn ex_gb_grow_table(move gb0: ex_GroupBuilder) -> ex_GroupBuilder {
+    let gb: ex_GroupBuilder = gb0
+    let new_cap: u64 = gb.slots.len() * 2
+    if new_cap < 64 {
+        new_cap = 64
+    }
+    let new_mask: u64 = new_cap - 1
+    let new_slots: Vec<u32> = Vec.filled(new_cap, 4294967295u32)
+    for id in 0..gb.keys.len() {
+        let pos: u64 = ex_hash_weld_key(gb.keys[id]) & new_mask
+        while new_slots[pos] != 4294967295 {
+            pos = (pos + 1) & new_mask
+        }
+        new_slots[pos] = id.to_u32()
+    }
+    gb.slots = new_slots
+    gb.mask = new_mask
+    return gb
+}
+
+// The vertex that has `key`, or else the table slot where it belongs.
+priv fn ex_gb_find(gb: ex_GroupBuilder, key: ([i64; 3], u64, [u32; 2], [u16; 4])) -> (Option<u64>, u64) {
+    let slot: u64 = ex_hash_weld_key(key) & gb.mask
+    loop {
+        let entry: u32 = gb.slots[slot]
+        if entry == 4294967295 {
+            return (.None, slot)
+        }
+        if gb.keys[entry.to_u64()] == key {
+            return (.Some(entry.to_u64()), slot)
+        }
+        slot = (slot + 1) & gb.mask
+    }
+}
+
+// Index of the output vertex for `key`; the first corner with a key supplies its data.
+priv fn ex_gb_weld(
+    move gb0: ex_GroupBuilder,
+    key: ([i64; 3], u64, [u32; 2], [u16; 4]),
+    position: [f32; 3],
+    normal: [f32; 3],
+    uv: Option<[f32; 2]>,
+    color: Option<[u16; 4]>,
+) -> (u64, ex_GroupBuilder) {
+    let gb: ex_GroupBuilder = gb0
+    if (gb.keys.len() + 1) * 2 > gb.slots.len() {
+        gb = ex_gb_grow_table(gb)
+    }
+    let (known, free_slot): (Option<u64>, u64) = ex_gb_find(gb, key)
+    if known is .Some(k) {
+        return (k, gb)
+    }
+    let added: u64 = gb.keys.len()
+    gb.slots[free_slot] = added.to_u32()
+    if uv is .Some(u) {
+        gb.uvs.push(u)
+    }
+    if color is .Some(c) {
+        gb.colors.push(c)
+    }
+    gb.normals.push(normal)
+    gb.positions.push(position)
+    gb.keys.push(key)
+    return (added, gb)
+}
+
+// Lowest and highest coordinates of the positions.
+priv fn ex_gb_bounds(gb: ex_GroupBuilder) -> ([f32; 3], [f32; 3]) {
+    let lowest: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let highest: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+    for i in 0..gb.positions.len() {
+        let pos: [f32; 3] = gb.positions[i]
+        for a in 0..3 {
+            if pos[a] < lowest[a] {
+                lowest[a] = pos[a]
+            }
+            if pos[a] > highest[a] {
+                highest[a] = pos[a]
+            }
+        }
+    }
+    return (lowest, highest)
+}
+
+// Add a triangle unless welding collapsed it; returns whether it was kept.
+priv fn ex_gb_add_triangle(move gb0: ex_GroupBuilder, tri: [u64; 3]) -> (ex_GroupBuilder, bool) {
+    let gb: ex_GroupBuilder = gb0
+    let a: u64 = tri[0]
+    let b: u64 = tri[1]
+    let c: u64 = tri[2]
+    let kept: bool = a != b && b != c && c != a
+    if kept {
+        gb.indices.push(a.to_u32())
+        gb.indices.push(b.to_u32())
+        gb.indices.push(c.to_u32())
+    }
+    return (gb, kept)
+}
+
+priv fn ex_pack_glb_primitives(mesh: bsculpta.PolyMesh, yup: bool, scale: f64) -> Vec<ex_PackedGlbPrim> {
+    return ex_pack_glb_primitives_with_mode(mesh, yup, scale, false)
+}
+
+priv fn ex_pack_glb_primitives_with_mode(
+    mesh: bsculpta.PolyMesh,
+    yup: bool,
+    scale: f64,
+    by_corner: bool,
+) -> Vec<ex_PackedGlbPrim> {
+    let has_mats: bool = mesh.materials.len() > 0
+    let num_groups: u64 = if has_mats { mesh.materials.len() } else { 1 }
+    let tm: Option<bsculpta.TangentMode> = bsculpta.PolyMesh.tangent_mode(mesh)
+    let force_tangents: bool = tm is .Some(_)
+    let radial_origin: bsculpta.Vec3 = bsculpta.Vec3.new(0.0, 0.0, 0.0)
+    let radial_axis: bsculpta.Vec3 = bsculpta.Vec3.new(0.0, 0.0, 0.0)
+    let radial_e1: bsculpta.Vec3 = bsculpta.Vec3.new(0.0, 0.0, 0.0)
+    let radial_e2: bsculpta.Vec3 = bsculpta.Vec3.new(0.0, 0.0, 0.0)
+    let has_radial: bool = false
+    if tm is .Some(bsculpta.TangentMode.Radial { origin, axis }) {
+        let ax: bsculpta.Vec3 = if axis.len_sq() > 1e-18 {
+            bsculpta.Vec3.normalized(axis)
+        } else {
+            bsculpta.Vec3.new(0.0, 0.0, 1.0)
+        }
+        let e1: bsculpta.Vec3 = bsculpta.ortho_ref_dir(ax, .None)
+        let e2: bsculpta.Vec3 = bsculpta.Vec3.normalized(bsculpta.Vec3.cross(ax, e1))
+        radial_origin = bsculpta.Vec3.scale(origin, scale)
+        radial_axis = ax
+        radial_e1 = e1
+        radial_e2 = e2
+        has_radial = true
+    }
+    let group_has_uvs: Vec<bool> = Vec.new()
+    let group_has_colors: Vec<bool> = Vec.new()
+    let group_tri_counts: Vec<u64> = Vec.new()
+    let group_quad_counts: Vec<u64> = Vec.new()
+    for g in 0..num_groups {
+        group_has_uvs.push(force_tangents)
+        group_has_colors.push(false)
+        group_tri_counts.push(0)
+        group_quad_counts.push(0)
+    }
+    let has_surfaces: bool = mesh.surfaces.len() > 0
+    for fi in 0..mesh.faces.len() {
+        let f: bsculpta.Face = mesh.faces[fi].clone()
+        let gid: u64 = if has_mats {
+            if f.mat_id.to_u64() < num_groups - 1 { f.mat_id.to_u64() } else { num_groups - 1 }
+        } else {
+            0
+        }
+        let nv: u64 = f.verts.len()
+        let n_tri: u64 = if nv > 2 { nv - 2 } else { 0 }
+        group_tri_counts[gid] += n_tri
+        if nv == 4 {
+            group_quad_counts[gid] += 1
+        }
+        if f.uvs.len() > 0 && f.uvs.len() == nv {
+            group_has_uvs[gid] = true
+        }
+        if f.colors.len() > 0 && f.colors.len() == nv {
+            group_has_colors[gid] = true
+        }
+    }
+    let (corner_normals_flat, corner_offsets): (Vec<bsculpta.Vec3>, Vec<u64>) = bsculpta.PolyMesh.compute_corner_normals_flat(mesh)
+
+    // Dedicated single-material plain-geometry fast path (no UVs, no vertex colors,
+    // no tangents, welded vertices): compact 32-byte weld key, 4-word hash, no
+    // per-corner UV/color/material branches; byte-exact output preserved.
+    if !by_corner && num_groups == 1 && !group_has_uvs[0] && !group_has_colors[0] {
+        let n_tris: u64 = group_tri_counts[0]
+        let n_quads: u64 = group_quad_counts[0]
+        let v_est: u64 = n_tris / 2 + 2
+        let m1: u64 = if mesh.verts.len() < 1 { 1 } else { mesh.verts.len() }
+        if v_est > m1 {
+            v_est = m1
+        }
+        if v_est < 4 {
+            v_est = 4
+        }
+        let cap: u64 = ex_next_pow2(v_est * 2)
+        if cap < 64 {
+            cap = 64
+        }
+        let positions: Vec<[f32; 3]> = Vec.new()
+        let normals: Vec<[f32; 3]> = Vec.new()
+        let indices: Vec<u32> = Vec.new()
+        let tri_surfaces: Vec<Option<bsculpta.SurfaceRef>> = Vec.new()
+        let quad_tri_starts: Vec<u32> = Vec.new()
+        let bmin: [f32; 3] = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+        let bmax: [f32; 3] = [std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY]
+        let keys: Vec<([i64; 3], u64)> = Vec.new()
+        let slots: Vec<u32> = Vec.filled(cap, 4294967295u32)
+        let mask: u64 = cap - 1
+        let use_last_weld: bool = mesh.verts.len() <= corner_normals_flat.len()
+        // last_weld as parallel arrays (Rust [(Vec3, u32); 2] per vertex).
+        let lw_pos: Vec<bsculpta.Vec3> = Vec.new()
+        let lw_idx: Vec<u32> = Vec.new()
+        if use_last_weld {
+            for _ in 0..mesh.verts.len() {
+                lw_pos.push(bsculpta.Vec3.new(0.0, 0.0, 0.0))
+                lw_idx.push(4294967295u32)
+                lw_pos.push(bsculpta.Vec3.new(0.0, 0.0, 0.0))
+                lw_idx.push(4294967295u32)
+            }
+        }
+        for fi in 0..mesh.faces.len() {
+            let f: bsculpta.Face = mesh.faces[fi].clone()
+            let off: u64 = corner_offsets[fi]
+            let off2: u64 = corner_offsets[fi + 1]
+            let cn: Vec<bsculpta.Vec3> = corner_normals_flat.slice(off, off2)
+            let face_surf: Option<bsculpta.SurfaceRef> = .None
+            if has_surfaces && f.surface is .Some(sr) {
+                if sr.id.to_u64() < mesh.surfaces.len()
+                    && bsculpta.AnalyticSurface.is_valid(mesh.surfaces[sr.id.to_u64()])
+                {
+                    face_surf = .Some(sr)
+                }
+            }
+            let tri_corners: Vec<[u64; 3]> = if f.verts.len() == 3 {
+                let v: Vec<[u64; 3]> = Vec.new()
+                v.push([0, 1, 2])
+                v
+            } else {
+                bsculpta.PolyMesh.triangulate_face_corners(mesh, fi)
+            }
+            let is_quad_face: bool = f.verts.len() == 4 && tri_corners.len() == 2
+            let prim_tri_before: u32 = (indices.len() / 3).to_u32()
+            let emitted_for_face: u32 = 0
+            for ti in 0..tri_corners.len() {
+                let ca: u64 = tri_corners[ti][0]
+                let cb: u64 = tri_corners[ti][1]
+                let cc: u64 = tri_corners[ti][2]
+                let tri_idx: [u64; 3] = [0, 0, 0]
+                let corners: [u64; 3] = [ca, cb, cc]
+                for slot in 0..3 {
+                    let ci: u64 = corners[slot]
+                    let vi: u64 = f.verts[ci]
+                    let n_c: bsculpta.Vec3 = cn[ci]
+                    if use_last_weld {
+                        let b0: u64 = vi * 2
+                        if lw_idx[b0] != 4294967295 && lw_pos[b0] == n_c {
+                            tri_idx[slot] = lw_idx[b0].to_u64()
+                            continue
+                        }
+                        if lw_idx[b0 + 1] != 4294967295 && lw_pos[b0 + 1] == n_c {
+                            tri_idx[slot] = lw_idx[b0 + 1].to_u64()
+                            continue
+                        }
+                    }
+                    // fallback_n inlined: cross of the triangle edges, face normal
+                    // when degenerate, then yup-converted.
+                    let va: bsculpta.Vec3 = mesh.verts[f.verts[ca]]
+                    let vb: bsculpta.Vec3 = mesh.verts[f.verts[cb]]
+                    let vc: bsculpta.Vec3 = mesh.verts[f.verts[cc]]
+                    let tri_n: bsculpta.Vec3 = bsculpta.Vec3.normalized(
+                        bsculpta.Vec3.cross(bsculpta.Vec3.sub(vb, va), bsculpta.Vec3.sub(vc, va)),
+                    )
+                    let fallback_src: bsculpta.Vec3 = if tri_n.len_sq() > 1e-18 {
+                        tri_n
+                    } else {
+                        bsculpta.PolyMesh.face_normal(mesh, fi)
+                    }
+                    let fallback_n: [f32; 3] = ex_glb_conv(fallback_src, yup)
+                    let v: bsculpta.Vec3 = bsculpta.Vec3.scale(mesh.verts[vi], scale)
+                    let p: [f32; 3] = ex_glb_conv(v, yup)
+                    let n: [f32; 3] = ex_normalize_f32_unit(ex_glb_conv(n_c, yup), fallback_n, yup)
+                    let key: ([i64; 3], u64) = (
+                        [ex_weld_pos_bits(p[0]), ex_weld_pos_bits(p[1]), ex_weld_pos_bits(p[2])],
+                        ex_pack_weld_normal(n),
+                    )
+                    if (keys.len() + 1) * 2 > slots.len() {
+                        let new_cap: u64 = slots.len() * 2
+                        if new_cap < 64 {
+                            new_cap = 64
+                        }
+                        let new_mask: u64 = new_cap - 1
+                        let new_slots: Vec<u32> = Vec.filled(new_cap, 4294967295u32)
+                        for id in 0..keys.len() {
+                            let pos: u64 = ex_hash_plain_key(keys[id]) & new_mask
+                            while new_slots[pos] != 4294967295 {
+                                pos = (pos + 1) & new_mask
+                            }
+                            new_slots[pos] = id.to_u32()
+                        }
+                        slots = new_slots
+                        mask = new_mask
+                    }
+                    let pos: u64 = ex_hash_plain_key(key) & mask
+                    let idx: u64 = 0
+                    loop {
+                        let entry: u32 = slots[pos]
+                        if entry == 4294967295 {
+                            idx = positions.len()
+                            slots[pos] = idx.to_u32()
+                            keys.push(key)
+                            for a in 0..3 {
+                                if p[a] < bmin[a] {
+                                    bmin[a] = p[a]
+                                }
+                                if p[a] > bmax[a] {
+                                    bmax[a] = p[a]
+                                }
+                            }
+                            positions.push(p)
+                            normals.push(n)
+                            break
+                        }
+                        if keys[entry.to_u64()] == key {
+                            idx = entry.to_u64()
+                            break
+                        }
+                        pos = (pos + 1) & mask
+                    }
+                    if use_last_weld {
+                        let len: f64 = n_c.len_sq()
+                        if len >= 0.5 && len <= 1.5 {
+                            let b0: u64 = vi * 2
+                            lw_pos[b0 + 1] = lw_pos[b0]
+                            lw_idx[b0 + 1] = lw_idx[b0]
+                            lw_pos[b0] = n_c
+                            lw_idx[b0] = idx.to_u32()
+                        }
+                    }
+                    tri_idx[slot] = idx
+                }
+                if tri_idx[0] != tri_idx[1] && tri_idx[1] != tri_idx[2] && tri_idx[2] != tri_idx[0] {
+                    indices.push(tri_idx[0].to_u32())
+                    indices.push(tri_idx[1].to_u32())
+                    indices.push(tri_idx[2].to_u32())
+                    if has_surfaces {
+                        tri_surfaces.push(face_surf)
+                    }
+                    emitted_for_face += 1
+                }
+            }
+            if is_quad_face && emitted_for_face == 2 {
+                quad_tri_starts.push(prim_tri_before)
+            }
+        }
+        if indices.len() > 0 && positions.len() > 0 {
+            let out: Vec<ex_PackedGlbPrim> = Vec.new()
+            out.push(ex_PackedGlbPrim {
+                gid: 0,
+                positions: positions,
+                normals: normals,
+                uvs: Vec.new(),
+                tangents: Vec.new(),
+                colors: Vec.new(),
+                indices: indices,
+                tri_surfaces: tri_surfaces,
+                quad_tri_starts: quad_tri_starts,
+                bmin: bmin,
+                bmax: bmax,
+            })
+            return out
+        }
+        return Vec.new()
+    }
+
+    let groups: Vec<ex_GroupBuilder> = Vec.new()
+    for gid in 0..num_groups {
+        groups.push(ex_gb_with_counts(
+            group_tri_counts[gid],
+            group_quad_counts[gid],
+            mesh.verts.len(),
+            group_has_uvs[gid],
+            group_has_colors[gid],
+            has_surfaces,
+        ))
+    }
+    for fi in 0..mesh.faces.len() {
+        let f: bsculpta.Face = mesh.faces[fi].clone()
+        let gid: u64 = if has_mats {
+            if f.mat_id.to_u64() < num_groups - 1 { f.mat_id.to_u64() } else { num_groups - 1 }
+        } else {
+            0
+        }
+        let emit_group_uvs: bool = group_has_uvs[gid]
+        let emit_group_colors: bool = group_has_colors[gid]
+        let has_face_uvs: bool = f.uvs.len() == f.verts.len()
+        let has_face_colors: bool = f.colors.len() == f.verts.len()
+        let off: u64 = corner_offsets[fi]
+        let off2: u64 = corner_offsets[fi + 1]
+        let cn: Vec<bsculpta.Vec3> = corner_normals_flat.slice(off, off2)
+        let face_surf: Option<bsculpta.SurfaceRef> = .None
+        if f.surface is .Some(sr) {
+            if sr.id.to_u64() < mesh.surfaces.len()
+                && bsculpta.AnalyticSurface.is_valid(mesh.surfaces[sr.id.to_u64()])
+            {
+                face_surf = .Some(sr)
+            }
+        }
+        let project_uvs: bool = emit_group_uvs && !has_face_uvs && !has_radial
+        let face_n: Option<bsculpta.Vec3> = .None
+        if project_uvs {
+            face_n = .Some(bsculpta.PolyMesh.face_normal(mesh, fi))
+        }
+        let tri_corners: Vec<[u64; 3]> = if f.verts.len() == 3 {
+            let v: Vec<[u64; 3]> = Vec.new()
+            v.push([0, 1, 2])
+            v
+        } else {
+            bsculpta.PolyMesh.triangulate_face_corners(mesh, fi)
+        }
+        let is_quad_face: bool = f.verts.len() == 4 && tri_corners.len() == 2
+        let prim_tri_before: u32 = (groups[gid].indices.len() / 3).to_u32()
+        let emitted_for_face: u32 = 0
+        for ti in 0..tri_corners.len() {
+            let ca: u64 = tri_corners[ti][0]
+            let cb: u64 = tri_corners[ti][1]
+            let cc: u64 = tri_corners[ti][2]
+            let corners: [u64; 3] = [ca, cb, cc]
+            let va: bsculpta.Vec3 = mesh.verts[f.verts[ca]]
+            let vb: bsculpta.Vec3 = mesh.verts[f.verts[cb]]
+            let vc: bsculpta.Vec3 = mesh.verts[f.verts[cc]]
+            let triangle_normal: bsculpta.Vec3 = bsculpta.Vec3.normalized(
+                bsculpta.Vec3.cross(bsculpta.Vec3.sub(vb, va), bsculpta.Vec3.sub(vc, va)),
+            )
+            let proj_n: bsculpta.Vec3 = bsculpta.Vec3.new(0.0, 0.0, 0.0)
+            if face_n is .Some(n) {
+                if n.len_sq() > 1e-18 {
+                    proj_n = n
+                } else if triangle_normal.len_sq() > 1e-18 {
+                    proj_n = triangle_normal
+                } else {
+                    proj_n = bsculpta.Vec3.new(0.0, 0.0, 1.0)
+                }
+            }
+            let tri_idx: [u64; 3] = [0, 0, 0]
+            for slot in 0..3 {
+                let ci: u64 = corners[slot]
+                let vi: u64 = f.verts[ci]
+                let v: bsculpta.Vec3 = bsculpta.Vec3.scale(mesh.verts[vi], scale)
+                let p: [f32; 3] = ex_glb_conv(v, yup)
+                // fallback_n inlined (group path): cross of edges, face normal fallback.
+                let fallback_src: bsculpta.Vec3 = if triangle_normal.len_sq() > 1e-18 {
+                    triangle_normal
+                } else {
+                    bsculpta.PolyMesh.face_normal(mesh, fi)
+                }
+                let fallback_n: [f32; 3] = ex_glb_conv(fallback_src, yup)
+                let n: [f32; 3] = ex_normalize_f32_unit(ex_glb_conv(cn[ci], yup), fallback_n, yup)
+                let uv_opt: Option<[f32; 2]> = .None
+                if emit_group_uvs {
+                    let uv: [f32; 2] = if has_face_uvs {
+                        let c: [f32; 2] = f.uvs[ci]
+                        [
+                            if c[0].is_finite() { c[0] } else { 0.0 },
+                            if c[1].is_finite() { c[1] } else { 0.0 },
+                        ]
+                    } else if has_radial {
+                        let rel: bsculpta.Vec3 = bsculpta.Vec3.sub(v, radial_origin)
+                        let x_loc: f64 = bsculpta.Vec3.dot(rel, radial_e1)
+                        let y_loc: f64 = bsculpta.Vec3.dot(rel, radial_e2)
+                        let z_loc: f64 = bsculpta.Vec3.dot(rel, radial_axis)
+                        let r: f64 = x_loc.hypot(y_loc)
+                        let theta: f64 = if r > 1e-9 {
+                            (y_loc.atan2(x_loc) + std.f64.PI) / (2.0 * std.f64.PI)
+                        } else {
+                            0.0
+                        }
+                        [r.to_f32(), (theta + z_loc).to_f32()]
+                    } else {
+                        ex_triplanar_uv(v, proj_n)
+                    }
+                    // glTF's V axis points down; Sculta's unwrap is V-up: flip here.
+                    uv_opt = .Some([uv[0], 1.0 - uv[1]])
+                }
+                let col_opt: Option<[u16; 4]> = .None
+                if emit_group_colors {
+                    let rgba: [f32; 4] = if has_face_colors {
+                        let c: [f32; 4] = f.colors[ci]
+                        srgb_rgba_to_linear([
+                            if c[0].is_finite() { c[0] } else { 1.0 },
+                            if c[1].is_finite() { c[1] } else { 1.0 },
+                            if c[2].is_finite() { c[2] } else { 1.0 },
+                            if c[3].is_finite() { c[3] } else { 1.0 },
+                        ])
+                    } else {
+                        [1.0, 1.0, 1.0, 1.0]
+                    }
+                    col_opt = .Some([ex_q8(rgba[0]), ex_q8(rgba[1]), ex_q8(rgba[2]), ex_q8(rgba[3])])
+                }
+                let uv_key: [u32; 2] = if uv_opt is .Some(uv) {
+                    [ex_uv_bits(uv[0]), ex_uv_bits(uv[1])]
+                } else {
+                    [0, 0]
+                }
+                let col_key: [u16; 4] = if col_opt is .Some(c) { c } else { [0, 0, 0, 0] }
+                let pos_key: [i64; 3] = if by_corner {
+                    [fi.to_i64(), ci.to_i64(), 0]
+                } else {
+                    [ex_weld_pos_bits(p[0]), ex_weld_pos_bits(p[1]), ex_weld_pos_bits(p[2])]
+                }
+                let key: ([i64; 3], u64, [u32; 2], [u16; 4]) = (pos_key, ex_pack_weld_normal(n), uv_key, col_key)
+                let (welded, gb2): (u64, ex_GroupBuilder) = ex_gb_weld(groups[gid].clone(), key, p, n, uv_opt, col_opt)
+                groups[gid] = gb2
+                tri_idx[slot] = welded
+            }
+            let (gb2, kept): (ex_GroupBuilder, bool) = ex_gb_add_triangle(groups[gid].clone(), tri_idx)
+            groups[gid] = gb2
+            if kept {
+                if has_surfaces {
+                    groups[gid].tri_surfaces.push(face_surf)
+                }
+                emitted_for_face += 1
+            }
+        }
+        if is_quad_face && emitted_for_face == 2 {
+            groups[gid].quad_tri_starts.push(prim_tri_before)
+        }
+    }
+    let packed: Vec<ex_PackedGlbPrim> = Vec.new()
+    for gid in 0..groups.len() {
+        let g: ex_GroupBuilder = groups[gid].clone()
+        // A material may own no face, or only faces that collapsed.
+        if g.indices.len() == 0 {
+            continue
+        }
+        let tangents: Vec<[f32; 4]> = if g.uvs.len() == 0 {
+            Vec.new()
+        } else {
+            ex_compute_group_tangents(g.positions, g.normals, g.uvs, g.indices, tm, yup, scale)
+        }
+        let (bmin, bmax): ([f32; 3], [f32; 3]) = ex_gb_bounds(g)
+        packed.push(ex_PackedGlbPrim {
+            gid: gid,
+            positions: g.positions,
+            normals: g.normals,
+            uvs: g.uvs,
+            tangents: tangents,
+            colors: g.colors,
+            indices: g.indices,
+            tri_surfaces: g.tri_surfaces,
+            quad_tri_starts: g.quad_tri_starts,
+            bmin: bmin,
+            bmax: bmax,
+        })
+    }
+    return packed
+}
+
+
+// ---- JSON object patch helpers (BTreeMap-parity sorted insertion) ----
+
+// serde_json Map is a BTreeMap: Value.encode keeps buffer order, so patched
+// objects must re-insert keys in sorted position to serialize identically.
+
+priv fn ex_obj_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    return match obj {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            let out: Option<std.json.Value> = .None
+            while i < keys.len() {
+                if keys[i] == key {
+                    out = .Some(values[i].clone())
+                }
+                i += 1
+            }
+            out
+        }
+        _ => .None
+    }
+}
+
+priv fn ex_obj_get_str(obj: std.json.Value, key: str) -> Option<str> {
+    let v: Option<std.json.Value> = ex_obj_get(obj, key)
+    return match v {
+        .Some(x) => match x {
+            .Str { value } => .Some(value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn ex_obj_set(obj: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    return match obj {
+        .Object { keys, values } => {
+            let ks: Vec<str> = Vec.new()
+            let vs: Vec<std.json.Value> = Vec.new()
+            let done: bool = false
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key {
+                    if !done {
+                        vs.push(value.clone())
+                        done = true
+                    }
+                    i += 1
+                    continue
+                }
+                if !done && keys[i] > key {
+                    vs.push(value.clone())
+                    done = true
+                }
+                ks.push(keys[i].clone())
+                vs.push(values[i].clone())
+                i += 1
+            }
+            if !done {
+                ks.push(key.clone())
+                vs.push(value.clone())
+            }
+            let kb: buf<str> = std.buf.new<str>()
+            for k in ks {
+                kb.push(k.clone())
+            }
+            let vb: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for v in vs {
+                vb.push(v.clone())
+            }
+            return .Object { keys: kb, values: vb }
+        }
+        _ => obj.clone()
+    }
+}
+
+priv fn ex_obj_set_path_at(obj: std.json.Value, path: Vec<str>, i: u64, value: std.json.Value) -> std.json.Value {
+    if i + 1 == path.len() {
+        return ex_obj_set(obj, path[i], value)
+    }
+    let sub: std.json.Value = if ex_obj_get(obj, path[i]) is .Some(s) {
+        ex_obj_set_path_at(ex_obj_get(obj, path[i]).unwrap_or(.Null), path, i + 1, value)
+    } else {
+        std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    }
+    return ex_obj_set(obj, path[i], sub)
+}
+
+priv fn ex_obj_set_path(obj: std.json.Value, path: Vec<str>, value: std.json.Value) -> std.json.Value {
+    return ex_obj_set_path_at(obj, path, 0, value)
+}
+
+priv fn ex_str_list(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    for i in 0..items.len() {
+        out.push(ex_jstr(items[i]))
+    }
+    return ex_jlist(out)
+}
+
+// Rust extras_member: the ,"extras":{...} member when present, empty otherwise.
+priv fn ex_extras_member(v: Option<std.json.Value>) -> str {
+    if v is .None {
+        return ""
+    }
+    let x: std.json.Value = v.clone().unwrap_or(.Null)
+    let s: str = ",\"extras\":"
+    s.push(ex_jtext(x))
+    return s
+}
+
+priv fn ex_dec(n: u64) -> str {
+    let s: str = ""
+    s.push_u64(n)
+    return s
+}
+
+priv fn ex_vec3f(a: [f32; 3]) -> str {
+    let s: str = "["
+    s.push_f32_shortest(a[0])
+    s.push(",")
+    s.push_f32_shortest(a[1])
+    s.push(",")
+    s.push_f32_shortest(a[2])
+    s.push("]")
+    return s
+}
+
+// DecalAnchor glTF object (mesh.rs to_gltf_json): yup-converted, metre-scaled.
+priv fn ex_decal_conv(v: bsculpta.Vec3, yup: bool) -> [f64; 3] {
+    if yup { [v.x, v.z, -v.y] } else { [v.x, v.y, v.z] }
+}
+
+priv fn ex_decal_to_gltf_json(a: bsculpta.DecalAnchor, yup: bool, mpu: f64, part: Option<str>) -> std.json.Value {
+    let r: bsculpta.Vec3 = bsculpta.DecalAnchor.right(a)
+    let pairs: Vec<(str, std.json.Value)> = Vec.new()
+    pairs.push(("name", ex_jstr(a.name)))
+    pairs.push(("origin", ex_arr3d(ex_decal_conv(bsculpta.Vec3.scale(a.origin, mpu), yup))))
+    pairs.push(("right", ex_arr3d(ex_decal_conv(r, yup))))
+    pairs.push(("up", ex_arr3d(ex_decal_conv(a.up, yup))))
+    pairs.push(("normal", ex_arr3d(ex_decal_conv(a.normal, yup))))
+    pairs.push(("size", ex_arr3d([a.size[0] * mpu, a.size[1] * mpu, a.size[2] * mpu])))
+    if part is .Some(p) {
+        pairs.push(("part", ex_jstr(p)))
+    }
+    if a.mode is .Some(m) {
+        pairs.push(("mode", ex_jstr(m)))
+    }
+    return ex_jobj_sorted(pairs)
+}
+
+// ---- glTF binary body assembly (export.rs 1605-1703) ----
+// The binary chunk plus, as JSON text, the bufferViews/accessors describing it.
+// Every view holds exactly one accessor, so one index names both. View and
+// accessor text is built literally (Rust format!), not via serde maps.
+
+priv struct ex_GlbBody {
+    bin: Vec<u8>,
+    views: str,
+    accessors: str,
+    len: u64,
+}
+
+priv fn ex_glb_body_new() -> ex_GlbBody {
+    return ex_GlbBody { bin: Vec.new(), views: "", accessors: "", len: 0 }
+}
+
+priv fn ex_body_pad4(b0: ex_GlbBody) -> ex_GlbBody {
+    let b: ex_GlbBody = b0.clone()
+    while b.bin.len() % 4 != 0 {
+        b.bin.push(0)
+    }
+    return b
+}
+
+// Describe everything in bin from start on; format holds the accessor fields
+// that follow bufferView. Returns the body plus the new accessor index.
+priv fn ex_body_describe(b0: ex_GlbBody, start: u64, target: u64, fmt: str) -> (ex_GlbBody, u64) {
+    let b: ex_GlbBody = b0.clone()
+    let index: u64 = b.len
+    let comma: str = if index == 0 { "" } else { "," }
+    let size: u64 = b.bin.len() - start
+    let v: str = comma.clone()
+    v.push("{\"buffer\":0,\"byteOffset\":")
+    v.push_u64(start)
+    v.push(",\"byteLength\":")
+    v.push_u64(size)
+    v.push(",\"target\":")
+    v.push_u64(target)
+    v.push("}")
+    b.views.push(v)
+    b.accessors.push(comma)
+    b.accessors.push("{\"bufferView\":")
+    b.accessors.push_u64(index)
+    b.accessors.push(",")
+    b.accessors.push(fmt)
+    b.accessors.push("}")
+    b.len += 1
+    return (b, index)
+}
+
+// Append one float vector per vertex; bounds is the JSON of its min/max, if any.
+priv fn ex_body_float3(b0: ex_GlbBody, items: Vec<[f32; 3]>, bounds: str) -> (ex_GlbBody, u64) {
+    let b: ex_GlbBody = b0.clone()
+    let start: u64 = b.bin.len()
+    b.bin = ex_extend_f32x3(b.bin, items)
+    let fmt: str = "\"componentType\":5126,\"count\":"
+    fmt.push_u64(items.len())
+    fmt.push(",\"type\":\"VEC3\"")
+    fmt.push(bounds)
+    return ex_body_describe(b, start, 34962, fmt)
+}
+
+priv fn ex_body_float2(b0: ex_GlbBody, items: Vec<[f32; 2]>, bounds: str) -> (ex_GlbBody, u64) {
+    let b: ex_GlbBody = b0.clone()
+    let start: u64 = b.bin.len()
+    b.bin = ex_extend_f32x2(b.bin, items)
+    let fmt: str = "\"componentType\":5126,\"count\":"
+    fmt.push_u64(items.len())
+    fmt.push(",\"type\":\"VEC2\"")
+    fmt.push(bounds)
+    return ex_body_describe(b, start, 34962, fmt)
+}
+
+priv fn ex_body_float4(b0: ex_GlbBody, items: Vec<[f32; 4]>, bounds: str) -> (ex_GlbBody, u64) {
+    let b: ex_GlbBody = b0.clone()
+    let start: u64 = b.bin.len()
+    b.bin = ex_extend_f32x4(b.bin, items)
+    let fmt: str = "\"componentType\":5126,\"count\":"
+    fmt.push_u64(items.len())
+    fmt.push(",\"type\":\"VEC4\"")
+    fmt.push(bounds)
+    return ex_body_describe(b, start, 34962, fmt)
+}
+
+priv fn ex_body_color(b0: ex_GlbBody, colors: Vec<[u16; 4]>) -> (ex_GlbBody, u64) {
+    let b: ex_GlbBody = b0.clone()
+    let start: u64 = b.bin.len()
+    b.bin = ex_extend_u16x4(b.bin, colors)
+    let fmt: str = "\"componentType\":5123,\"normalized\":true,\"count\":"
+    fmt.push_u64(colors.len())
+    fmt.push(",\"type\":\"VEC4\"")
+    return ex_body_describe(b, start, 34962, fmt)
+}
+
+priv fn ex_body_indices(b0: ex_GlbBody, p: ex_PackedGlbPrim) -> (ex_GlbBody, u64) {
+    let b: ex_GlbBody = b0.clone()
+    let start: u64 = b.bin.len()
+    let component: u64 = if ex_prim_fits_u16(p) {
+        b.bin = ex_extend_u16_from_u32(b.bin, p.indices)
+        5123
+    } else {
+        b.bin = ex_extend_u32_slice(b.bin, p.indices)
+        5125
+    }
+    let fmt: str = "\"componentType\":"
+    fmt.push_u64(component)
+    fmt.push(",\"count\":")
+    fmt.push_u64(p.indices.len())
+    fmt.push(",\"type\":\"SCALAR\"")
+    return ex_body_describe(b, start, 34963, fmt)
+}
+
+// Write the buffers of prim and return its glTF object text. extras is JSON text.
+priv fn ex_body_primitive(move b0: ex_GlbBody, p: ex_PackedGlbPrim, material: Option<u64>, extras: str) -> (ex_GlbBody, str) {
+    let b: ex_GlbBody = b0
+    b = ex_body_pad4(b)
+    let bounds: str = ",\"min\":"
+    bounds.push(ex_vec3f(p.bmin))
+    bounds.push(",\"max\":")
+    bounds.push(ex_vec3f(p.bmax))
+    let (b1, pos_acc): (ex_GlbBody, u64) = ex_body_float3(b, p.positions, bounds)
+    let (b2, nrm_acc): (ex_GlbBody, u64) = ex_body_float3(b1, p.normals, "")
+    let attrs: str = "\"POSITION\":"
+    attrs.push_u64(pos_acc)
+    attrs.push(",\"NORMAL\":")
+    attrs.push_u64(nrm_acc)
+    let has_uvs: bool = p.uvs.len() > 0
+    let (buv, uv_acc): (ex_GlbBody, u64) = if has_uvs { ex_body_float2(b2, p.uvs, "") } else { (b2, 0) }
+    if has_uvs {
+        attrs.push(",\"TEXCOORD_0\":")
+        attrs.push_u64(uv_acc)
+    }
+    let has_tans: bool = p.tangents.len() > 0
+    let (btan, tan_acc): (ex_GlbBody, u64) = if has_tans { ex_body_float4(buv, p.tangents, "") } else { (buv, 0) }
+    if has_tans {
+        attrs.push(",\"TANGENT\":")
+        attrs.push_u64(tan_acc)
+    }
+    let has_cols: bool = p.colors.len() > 0
+    let (bcol, col_acc): (ex_GlbBody, u64) = if has_cols { ex_body_color(btan, p.colors) } else { (btan, 0) }
+    if has_cols {
+        attrs.push(",\"COLOR_0\":")
+        attrs.push_u64(col_acc)
+    }
+    let (b4, idx_acc): (ex_GlbBody, u64) = ex_body_indices(bcol, p)
+    b = ex_body_pad4(b4)
+    let out: str = "{\"attributes\":{"
+    out.push(attrs)
+    out.push("},\"indices\":")
+    out.push_u64(idx_acc)
+    out.push(",")
+    if material is .Some(m) {
+        out.push("\"material\":")
+        out.push_u64(m)
+        out.push(",")
+    }
+    out.push("\"mode\":4")
+    out.push(extras)
+    out.push("}")
+    return (b, out)
+}
+
+// ---- public GLB writers (export.rs 1489-1499, 1705-1849) ----
+
+// The mesh GLB writer: pack primitives, build materials/textures/topology extras,
+// assemble the GLB container. `name` is the mesh/node name.
+pub fn write_named_glb_bytes(
+    mesh: bsculpta.PolyMesh,
+    yup: bool,
+    unit: bsculpta.Unit,
+    name: str,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let has_mats: bool = mesh.materials.len() > 0
+    let scale: f64 = bsculpta.Unit.meters_per_unit(unit)
+    let prims: Vec<ex_PackedGlbPrim> = ex_pack_glb_primitives(mesh, yup, scale)
+    if prims.len() == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty mesh to GLB" }
+    }
+    let (mesh_extras, prim_extras): (Option<std.json.Value>, Vec<Option<std.json.Value>>) =
+        ex_build_glb_topology_extras(mesh, prims, yup, scale)
+    let body: ex_GlbBody = ex_glb_body_new()
+    let prims_json: str = ""
+    let k: u64 = 0
+    while k < prims.len() {
+        let p: ex_PackedGlbPrim = prims[k]
+        let material: Option<u64> = if has_mats {
+            .Some(p.gid)
+        } else if ex_prim_has_translucent_vcolor(p) {
+            .Some(0)
+        } else {
+            .None
+        }
+        let extras: str = ex_extras_member(prim_extras[k])
+        let (b2, txt): (ex_GlbBody, str) = ex_body_primitive(body, p, material, extras)
+        body = b2
+        if k > 0 {
+            prims_json.push(",")
+        }
+        prims_json.push(txt)
+        k += 1
+    }
+    let mesh_ext: str = ex_extras_member(mesh_extras)
+    let used: Vec<str> = Vec.new()
+    let textures: ex_TextureTable = ex_texture_table_new()
+    let look_keys: Vec<str> = Vec.new()
+    let look_vals: Vec<std.json.Value> = Vec.new()
+    if has_mats {
+        let slots: Vec<std.json.Value> = Vec.new()
+        let gid: u64 = 0
+        while gid < mesh.materials.len() {
+            let mat: bsculpta.Material = mesh.materials[gid]
+            // Images are kept only for materials whose primitives can all sample them.
+            let any_user: bool = false
+            let all_uvs: bool = true
+            let translucent: bool = false
+            let j: u64 = 0
+            while j < prims.len() {
+                if prims[j].gid == gid {
+                    any_user = true
+                    if prims[j].uvs.len() == 0 {
+                        all_uvs = false
+                    }
+                    if ex_prim_has_translucent_vcolor(prims[j]) {
+                        translucent = true
+                    }
+                }
+                j += 1
+            }
+            let obj: std.json.Value =
+                ex_material_for_primitives(mat, translucent, any_user && all_uvs, mut used, mut textures)
+            slots.push(obj)
+            gid += 1
+        }
+        look_keys.push("materials")
+        look_vals.push(ex_jlist(slots))
+    } else {
+        let any_tc: bool = false
+        let j: u64 = 0
+        while j < prims.len() {
+            if ex_prim_has_translucent_vcolor(prims[j]) {
+                any_tc = true
+            }
+            j += 1
+        }
+        if any_tc {
+            look_keys.push("materials")
+            let one: Vec<std.json.Value> = vec_one(ex_build_vcolor_blend_material())
+            look_vals.push(ex_jlist(one))
+        }
+    }
+    if textures.images.len() > 0 {
+        let (bin2, views_j, images_j, samplers_j, texs_j): (Vec<u8>, std.json.Value, std.json.Value, std.json.Value, std.json.Value) =
+            ex_tex_write(textures, body.bin, body.len)
+        body.bin = bin2
+        let vitems: Vec<std.json.Value> = ex_jlist_items(views_j)
+        let vi: u64 = 0
+        while vi < vitems.len() {
+            body.views.push(",")
+            body.views.push(ex_jtext(vitems[vi]))
+            vi += 1
+        }
+        look_keys.push("images")
+        look_vals.push(images_j)
+        look_keys.push("textures")
+        look_vals.push(texs_j)
+        if ex_jlist_items(samplers_j).len() > 0 {
+            look_keys.push("samplers")
+            look_vals.push(samplers_j)
+        }
+    }
+    let mats_json: str = ""
+    let li: u64 = 0
+    while li < look_keys.len() {
+        mats_json.push(",")
+        mats_json.push("\"")
+        mats_json.push(look_keys[li])
+        mats_json.push("\":")
+        mats_json.push(ex_jtext(look_vals[li]))
+        li += 1
+    }
+    let exts_json: str = ""
+    if used.len() > 0 {
+            exts_json.push(",\"extensionsUsed\":")
+            exts_json.push(ex_jtext(ex_str_list(ex_sorted_final(mut used))))
+    }
+    let yup_flag: str = if yup { "true" } else { "false" }
+    let name_json: str = ex_jtext(ex_jstr(name))
+    let mpu: f64 = bsculpta.Unit.meters_per_unit(unit)
+    let anchors: Vec<bsculpta.DecalAnchor> = bsculpta.PolyMesh.decal_anchors(mesh)
+    let asset_decals_json: str = ""
+    let node_extras_json: str = ""
+    if anchors.len() > 0 {
+        let local_list: Vec<std.json.Value> = Vec.new()
+        let asset_list: Vec<std.json.Value> = Vec.new()
+        for a in anchors {
+            local_list.push(ex_decal_to_gltf_json(a, yup, mpu, .None))
+            asset_list.push(ex_decal_to_gltf_json(a.clone(), yup, mpu, .Some(name.clone())))
+        }
+    let s: str = ",\"sculta_decals\":"
+    s.push(ex_jtext(ex_jlist(asset_list)))
+    asset_decals_json = s
+    let s2: str = ",\"extras\":{\"sculta\":{\"decal_anchors\":"
+    s2.push(ex_jtext(ex_jlist(local_list)))
+    s2.push("}}")
+    node_extras_json = s2
+    }
+    let json_bytes: str = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"sculta-core 0.4\",\"extras\":{\"sculta_yup\":"
+    json_bytes.push(yup_flag)
+    json_bytes.push(asset_decals_json)
+    json_bytes.push("}},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"name\":")
+    json_bytes.push(name_json)
+    json_bytes.push(node_extras_json)
+    json_bytes.push("}],\"meshes\":[{\"name\":")
+    json_bytes.push(name_json)
+    json_bytes.push(",\"primitives\":[")
+    json_bytes.push(prims_json)
+    json_bytes.push("]")
+    json_bytes.push(mesh_ext)
+    json_bytes.push("}]")
+    json_bytes.push(mats_json)
+    json_bytes.push(exts_json)
+    json_bytes.push(",\"buffers\":[{\"byteLength\":")
+    json_bytes.push_u64(body.bin.len())
+    json_bytes.push("}],\"bufferViews\":[")
+    json_bytes.push(body.views)
+    json_bytes.push("],\"accessors\":[")
+    json_bytes.push(body.accessors)
+    json_bytes.push("]}")
+    let json_vec: Vec<u8> = std.text.into_bytes(json_bytes).into_vec()
+    while json_vec.len() % 4 != 0 {
+        json_vec.push(32)
+    }
+    let total_len: u64 = 12 + 8 + json_vec.len() + 8 + body.bin.len()
+    let out: Vec<u8> = Vec.new()
+    // GLB header
+    out = ex_push_u32_le(out, 0x46546C67)
+    out = ex_push_u32_le(out, 2)
+    out = ex_push_u32_le(out, total_len)
+    // JSON chunk
+    out = ex_push_u32_le(out, json_vec.len())
+    out = ex_push_u32_le(out, 0x4E4F534A)
+    for b in json_vec {
+        out.push(b)
+    }
+    // BIN chunk
+    out = ex_push_u32_le(out, body.bin.len())
+    out = ex_push_u32_le(out, 0x004E4942)
+    for b in body.bin {
+        out.push(b)
+    }
+    return out
+}
+
+priv fn vec_one(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new()
+    out.push(v.clone())
+    return out
+}
+
+/// Export a `PolyMesh` to binary glTF 2.0 (`.glb`) bytes, treating model coordinates as metres.
+pub fn write_glb_bytes(mesh: bsculpta.PolyMesh, yup: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
+    return write_glb_bytes_with_unit(mesh, yup, .Meter)?
+}
+
+/// Export a `PolyMesh` authored in `unit` to binary glTF 2.0 (`.glb`) bytes in metres.
+pub fn write_glb_bytes_with_unit(
+    mesh: bsculpta.PolyMesh,
+    yup: bool,
+    unit: bsculpta.Unit,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    return write_named_glb_bytes(mesh, yup, unit, "sculta_mesh")?
+}
+
+// ---- IndexedTriangles (export.rs 1367-1487, #820) ----
+// G-03(c): the Rust `map_pos: impl FnMut(Vec3) -> Vec3` becomes explicit affine
+// parameters (center, inv) — the two in-tree callers are identity (wasm normalize
+// path passes both; issue_regressions passes center only, inv defaults to 1.0).
+
+pub struct ex_IndexedTriangles {
+    /// Interleaved x, y, z vertex positions (3 * vertex_count elements).
+    pub positions: Vec<f32>,
+    /// Triangle corner vertex indices (3 * triangle_count elements).
+    pub indices: Vec<u32>,
+}
+
+// (p - center) * inv with inv defaulting to 1.0; identity when center is None.
+priv fn ex_map_pos(p: bsculpta.Vec3, center: Option<bsculpta.Vec3>, inv: Option<f32>) -> bsculpta.Vec3 {
+    if center is .Some(c) {
+        let scale: f64 = if inv is .Some(i) { i.to_f64() } else { 1.0 }
+        return bsculpta.Vec3.scale(bsculpta.Vec3.sub(p, c), scale)
+    }
+    return p
+}
+
+// Triangle corners kept: distinct vertices, all within the vertex range.
+priv fn ex_tri_kept(a: u64, b: u64, c: u64, nv: u64) -> bool {
+    return a != b && b != c && c != a && a < nv && b < nv && c < nv
+}
+
+/// Export `mesh` as indexed triangles in its own vertex order with the affine map
+/// applied in f64 before narrowing to f32 (e.g. to center/normalize large world
+/// coordinates for WebGL/WebGPU, #820).
+pub fn export_indexed_triangles_mapped(
+    mesh: bsculpta.PolyMesh,
+    center: Option<bsculpta.Vec3>,
+    inv: Option<f32>,
+) -> ex_IndexedTriangles {
+    let nv: u64 = mesh.verts.len()
+    let positions: Vec<f32> = Vec.new()
+    for v in mesh.verts {
+        let q: bsculpta.Vec3 = ex_map_pos(v, center, inv)
+        positions.push(q.x.to_f32())
+        positions.push(q.y.to_f32())
+        positions.push(q.z.to_f32())
+    }
+    let indices: Vec<u32> = Vec.new()
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        if fv.len() == 3 {
+            let (a, b, c): (u64, u64, u64) = (fv[0], fv[1], fv[2])
+            if ex_tri_kept(a, b, c, nv) {
+                indices.push(a.to_u32())
+                indices.push(b.to_u32())
+                indices.push(c.to_u32())
+            }
+        } else if fv.len() > 3 {
+            for tri in bsculpta.PolyMesh.triangulate_face(mesh, fi) {
+                let (a, b, c): (u64, u64, u64) = (tri[0], tri[1], tri[2])
+                if ex_tri_kept(a, b, c, nv) {
+                    indices.push(a.to_u32())
+                    indices.push(b.to_u32())
+                    indices.push(c.to_u32())
+                }
+            }
+        }
+        fi += 1
+    }
+    return ex_IndexedTriangles { positions: positions, indices: indices }
+}
+
+/// Export `mesh` as indexed triangles in its own vertex order (f32 positions + u32 indices, #820).
+pub fn export_indexed_triangles(mesh: bsculpta.PolyMesh) -> ex_IndexedTriangles {
+    return export_indexed_triangles_mapped(mesh, .None, .None)
+}
+
+/// Pack `mesh` into one exact-size little-endian byte buffer for zero-overhead
+/// WASM/viewer transfer (#820):
+/// `[vertex_count: u32, index_count: u32, positions: [f32; vertex_count * 3], indices: [u32; index_count]]`.
+/// usize overflow checks (Rust checked_mul/checked_add) are unreachable on 64-bit
+/// inputs bounded by the u32 guards below; recorded as a deviation.
+pub fn write_indexed_triangles_bytes(
+    mesh: bsculpta.PolyMesh,
+    center: Option<bsculpta.Vec3>,
+    inv: Option<f32>,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let nv: u64 = mesh.verts.len()
+    if nv > 4294967295 {
+        let m: str = "mesh has "
+        m.push_u64(nv)
+        m.push(" vertices, exceeding u32 index limit")
+        fail bsculpta.MeshErr { msg: m }
+    }
+    let n_tris: u64 = 0
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        if fv.len() == 3 {
+            let (a, b, c): (u64, u64, u64) = (fv[0], fv[1], fv[2])
+            if ex_tri_kept(a, b, c, nv) {
+                n_tris += 1
+            }
+        } else if fv.len() > 3 {
+            for tri in bsculpta.PolyMesh.triangulate_face(mesh, fi) {
+                let (a, b, c): (u64, u64, u64) = (tri[0], tri[1], tri[2])
+                if ex_tri_kept(a, b, c, nv) {
+                    n_tris += 1
+                }
+            }
+        }
+        fi += 1
+    }
+    if n_tris > 1431655765 {
+        fail bsculpta.MeshErr { msg: "mesh triangle index count exceeds u32" }
+    }
+    let index_count: u64 = n_tris * 3
+    let out: Vec<u8> = Vec.new()
+    out = ex_push_u32_le(out, nv)
+    out = ex_push_u32_le(out, index_count)
+    for v in mesh.verts {
+        let q: bsculpta.Vec3 = ex_map_pos(v, center, inv)
+        out = ex_push_f32_le(out, q.x.to_f32())
+        out = ex_push_f32_le(out, q.y.to_f32())
+        out = ex_push_f32_le(out, q.z.to_f32())
+    }
+    fi = 0
+    while fi < mesh.faces.len() {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        if fv.len() == 3 {
+            let (a, b, c): (u64, u64, u64) = (fv[0], fv[1], fv[2])
+            if ex_tri_kept(a, b, c, nv) {
+                out = ex_push_u32_le(out, a)
+                out = ex_push_u32_le(out, b)
+                out = ex_push_u32_le(out, c)
+            }
+        } else if fv.len() > 3 {
+            for tri in bsculpta.PolyMesh.triangulate_face(mesh, fi) {
+                let (a, b, c): (u64, u64, u64) = (tri[0], tri[1], tri[2])
+                if ex_tri_kept(a, b, c, nv) {
+                    out = ex_push_u32_le(out, a)
+                    out = ex_push_u32_le(out, b)
+                    out = ex_push_u32_le(out, c)
+                }
+            }
+        }
+        fi += 1
+    }
+    return out
+}
+
+// ---- export_mesh_bytes dispatch (export.rs 5480-5526) ----
+// Only the GLB writer is ported in this slice; the other extensions land with
+// the formats/* slice and fail loudly until then (standing rule).
+
+/// Export by extension string into memory bytes, treating model coordinates as metres.
+pub fn export_mesh_bytes(mesh: bsculpta.PolyMesh, ext: str) -> Vec<u8> fails { bsculpta.MeshErr } {
+    return export_mesh_bytes_with_unit(mesh, ext, .Meter)?
+}
+
+/// Export by extension string into memory bytes for a model authored in `unit`.
+pub fn export_mesh_bytes_with_unit(
+    mesh: bsculpta.PolyMesh,
+    ext: str,
+    unit: bsculpta.Unit,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let trimmed: str = ext.trim()
+    let e: str = std.text.lower(if trimmed.starts_with(".") { trimmed[1..].clone() } else { trimmed.clone() })
+    if e == "glb" {
+        return write_glb_bytes_with_unit(mesh, true, unit)?
+    }
+    let m: str = "export_mesh_bytes_with_unit: TODO(WP-05) '"
+    m.push(e)
+    m.push("' writer not ported (formats slice)")
+    fail bsculpta.MeshErr { msg: m }
+}

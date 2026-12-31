@@ -1,0 +1,43 @@
+// developer@task/t_d5b1e45e — bSculta export slice E1 tests (WP-05).
+// Round-trip: build a small mesh, write GLB bytes with the E1 writer, re-import
+// with the I3 reader; plus byte-layout and loud-failure checks.
+
+priv fn ex_t_mesh() -> bsculpta.PolyMesh {
+    let m: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    m.verts.push(bsculpta.Vec3.new(0.0, 0.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(1.0, 0.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(0.0, 1.0, 0.0))
+    m.materials.push(bsculpta.Material.default())
+    let fv: Vec<u64> = Vec.new()
+    fv.push(0)
+    fv.push(1)
+    fv.push(2)
+    m.faces.push(bsculpta.Face.new(fv, 1, 0))
+    return m
+}
+
+test "export E1: GLB round-trip preserves topology" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let bytes: Vec<u8> = write_glb_bytes(ex_t_mesh(), true)?
+        let mesh: bsculpta.PolyMesh = read_glb_bytes(bytes, imp_default_limits())?
+        assert mesh.verts.len() == 3
+        assert mesh.faces.len() == 1
+        assert mesh.faces[0].verts.len() == 3
+    }
+}
+
+test "export E1: indexed-triangles byte layout" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let out: Vec<u8> = write_indexed_triangles_bytes(ex_t_mesh(), .None, .None)?
+        assert out.len() == 8 + 36 + 12
+        assert out[0] == 3u8 && out[1] == 0u8 && out[2] == 0u8 && out[3] == 0u8
+        assert out[4] == 3u8 && out[5] == 0u8 && out[6] == 0u8 && out[7] == 0u8
+    }
+}
+
+test "export E1: unported extension fails loudly with TODO(WP-05)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let m: str = try { let _b: Vec<u8> = export_mesh_bytes(ex_t_mesh(), "stl")?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+        assert m.starts_with("export_mesh_bytes_with_unit: TODO(WP-05)")
+    }
+}
