@@ -114,3 +114,290 @@ pub fn sample_superellipse_2d(segments: u64, shape: f64) -> Vec<[f64; 2]> {
     }
     return points
 }
+// ============================================================================
+// bevel_pro slice B1 — shared types + leaf helpers.
+// Ports bevel_pro.rs:22-47 (BevelMeasure/BevelAmounts), 894-992 (fit_affine_2d,
+// solve_3x3, nearest_on_segment, check_patch_sizes), 1072-1115
+// (vertex_face_fan), 1786-1817 (compute_rail_corner), 2167-2183 (finish_bevel),
+// 2507-2566 (tag_planar_bevel_surfaces).
+// Deviations: helpers are `pub` (Rust `fn`) so the sibling _tests file can
+// reach them; [f64;3]/[[f64;3];3] -> Vec<f64>/Vec<Vec<f64>> (blood has no
+// `let mut`); Rust checked_mul/checked_sub -> explicit >= guard; the Rust
+// `overlaps` closure in finish_bevel is inlined.
+// ============================================================================
+
+/// bevel_pro.rs:22 — how the caller's bevel amount is measured.
+pub enum BevelMeasure {
+    /// Distance slid along each adjacent face perpendicular to a beveled edge,
+    /// or arc-length distance slid along each incident edge for a vertex bevel.
+    Offset,
+    /// Euclidean chord width across a bevel strip (or between adjacent vertex legs).
+    Width,
+    /// Perpendicular distance from the original edge or vertex to the chamfer plane.
+    Depth,
+    /// Percentage `(0, 100)` of each sliding leg's edge length.
+    Percent,
+}
+
+/// bevel_pro.rs:37 — requested, pairwise-contact limit, and applied bevel size.
+pub struct BevelAmounts {
+    pub requested: f64,
+    pub contact: Option<f64>,
+    pub applied: f64,
+}
+
+/// bevel_pro.rs:909 — Gaussian elimination with partial pivoting; None on a
+/// singular pivot or non-finite solution.
+pub fn bvp_solve_3x3(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    for col in 0..3 {
+        let piv: u64 = col
+        let max_v: f64 = a[col][col].abs()
+        for row in (col + 1)..3 {
+            let v: f64 = a[row][col].abs()
+            if v > max_v {
+                max_v = v
+                piv = row
+            }
+        }
+        if max_v <= 1e-18 {
+            return .None
+        }
+        if piv != col {
+            let at: Vec<f64> = a[col].clone()
+            a[col] = a[piv].clone()
+            a[piv] = at
+            let bt: f64 = b[col]
+            b[col] = b[piv]
+            b[piv] = bt
+        }
+        let inv: f64 = 1.0 / a[col][col]
+        for row in (col + 1)..3 {
+            let f: f64 = a[row][col] * inv
+            b[row] = b[row] - f * b[col]
+            for k in col..3 {
+                a[row][k] = a[row][k] - f * a[col][k]
+            }
+        }
+    }
+    let x: Vec<f64> = Vec.new()
+    x.push(0.0)
+    x.push(0.0)
+    x.push(0.0)
+    for ci in 0..3 {
+        let col: u64 = 2 - ci
+        let s_acc: f64 = b[col]
+        for k in (col + 1)..3 {
+            s_acc = s_acc - a[col][k] * x[k]
+        }
+        x[col] = s_acc / a[col][col]
+        if !x[col].is_finite() {
+            return .None
+        }
+    }
+    return .Some(x)
+}
+
+/// bevel_pro.rs:894 — least-squares affine plane fit z = c0 + c1*x + c2*y.
+pub fn bvp_fit_affine_2d(xy: Vec<[f64; 2]>, z: Vec<f64>) -> Option<Vec<f64>> {
+    let a: Vec<Vec<f64>> = Vec.new()
+    for _i in 0..3 {
+        let row: Vec<f64> = Vec.new()
+        row.push(0.0)
+        row.push(0.0)
+        row.push(0.0)
+        a.push(row)
+    }
+    let b: Vec<f64> = Vec.new()
+    b.push(0.0)
+    b.push(0.0)
+    b.push(0.0)
+    for i in 0..xy.len() {
+        let x: f64 = xy[i][0]
+        let y: f64 = xy[i][1]
+        let zv: f64 = z[i]
+        let r0: f64 = 1.0
+        let r: Vec<f64> = Vec.new()
+        r.push(r0)
+        r.push(x)
+        r.push(y)
+        for i2 in 0..3 {
+            b[i2] = b[i2] + r[i2] * zv
+            for j in 0..3 {
+                a[i2][j] = a[i2][j] + r[i2] * r[j]
+            }
+        }
+    }
+    return bvp_solve_3x3(mut a, mut b)
+}
+
+/// bevel_pro.rs:951 — the point of segment a-b nearest to p.
+pub fn bvp_nearest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let along: Vec3 = Vec3.sub(b, a)
+    let len2: f64 = along.len_sq()
+    let t: f64 = if len2 > 0.0 {
+        (Vec3.dot(Vec3.sub(p, a), along) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+    return Vec3.add(a, Vec3.scale(along, t))
+}
+
+/// bevel_pro.rs:961 — check that `grid` has the polygons of a corner patch with
+/// `m` sectors and `segments` segments (quads + one m-gon cap when odd).
+pub fn bvp_check_patch_sizes(grid: Vec<Vec<Vec3>>, m: u64, segments: u64) fails { MeshErr } {
+    if segments == 0 {
+        fail MeshErr { msg: "junction_samples: at least one segment is needed" }
+    }
+    let half: u64 = segments / 2
+    let odd: u64 = segments % 2
+    let per_sector: u64 = half * (half + odd)
+    let quads: u64 = per_sector * m
+    let gl: u64 = grid.len()
+    if gl < odd || gl - odd != quads {
+        fail MeshErr { msg: "junction_samples: $gl polygons do not make a patch of $m sectors and $segments segments" }
+    }
+    for i in 0..gl {
+        let corners: u64 = if i < quads { 4 } else { m }
+        let poly: Vec<Vec3> = grid[i].clone()
+        if poly.len() != corners {
+            fail MeshErr { msg: "junction_samples: polygon $i must have $corners corners" }
+        }
+        for pi in 0..poly.len() {
+            let p: Vec3 = poly[pi]
+            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                fail MeshErr { msg: "junction_samples: polygon $i has a non-finite corner" }
+            }
+        }
+    }
+}
+
+/// bevel_pro.rs:1072 — the face fan around vertex `vi` in prev->next order;
+/// errors on <3 incident faces, non-manifold fans, open boundaries, pinches.
+pub fn bvp_vertex_face_fan(mesh: PolyMesh, vi: u64) -> Vec<(u64, u64, u64)> fails { MeshErr } {
+    let inc: Vec<(u64, u64, u64)> = Vec.new()
+    for fi in 0..mesh.faces.len() {
+        let f: Face = mesh.faces[fi].clone()
+        let n: u64 = f.verts.len()
+        for i in 0..n {
+            if f.verts[i] == vi {
+                inc.push((fi, f.verts[(i + n - 1) % n], f.verts[(i + 1) % n]))
+            }
+        }
+    }
+    if inc.len() < 3 {
+        fail MeshErr { msg: "bevel: vertex $vi has fewer than 3 incident faces" }
+    }
+    let by_prev: Map<u64, (u64, u64)> = Map.new()
+    for ti in 0..inc.len() {
+        let (fi, prev_v, next_v): (u64, u64, u64) = inc[ti].clone()
+        if std.Map.contains(by_prev, prev_v) {
+            fail MeshErr { msg: "bevel: non-manifold fan at vertex $vi" }
+        }
+        std.Map.insert(mut by_prev, prev_v, (fi, next_v))
+    }
+    let fan: Vec<(u64, u64, u64)> = Vec.new()
+    let (start_fi, cur_prev, cur_next): (u64, u64, u64) = inc[0].clone()
+    let cur_fi: u64 = start_fi
+    for _i in 0..inc.len() {
+        fan.push((cur_fi, cur_prev, cur_next))
+        let nxt: Option<(u64, u64)> = std.Map.lookup(by_prev, cur_next)
+        if nxt is .None {
+            fail MeshErr { msg: "bevel: open boundary fan at vertex $vi" }
+        }
+        let pair: (u64, u64) = nxt.unwrap_or((cur_fi, cur_next))
+        let (nfi, nnext): (u64, u64) = pair
+        cur_prev = cur_next
+        cur_fi = nfi
+        cur_next = nnext
+    }
+    if cur_fi != start_fi || fan.len() != inc.len() {
+        fail MeshErr { msg: "bevel: pinched multi-fan vertex $vi" }
+    }
+    return fan
+}
+
+/// bevel_pro.rs:1786 — rail tangent corner where the two adjacent face planes
+/// meet along the edge; falls back for degenerate/parallel/short-normal inputs.
+pub fn bvp_compute_rail_corner(p0: Vec3, n0: Vec3, p1: Vec3, n1: Vec3, fallback: Vec3) -> Vec3 {
+    let chord: Vec3 = Vec3.sub(p1, p0)
+    let mid: Vec3 = Vec3.scale(Vec3.add(p0, p1), 0.5)
+    if n0.len_sq() < 0.5 || n1.len_sq() < 0.5 {
+        return fallback
+    }
+    let dir: Vec3 = Vec3.cross(n0, n1)
+    let d2: f64 = dir.len_sq()
+    if d2 <= 1e-10 {
+        return mid
+    }
+    let rhs0: f64 = Vec3.dot(n0, p0)
+    let rhs1: f64 = Vec3.dot(n1, p1)
+    let n0_dot_n1: f64 = Vec3.dot(n0, n1)
+    let det: f64 = 1.0 - n0_dot_n1 * n0_dot_n1
+    if det.abs() <= 1e-10 {
+        return mid
+    }
+    let c0: f64 = (rhs0 - n0_dot_n1 * rhs1) / det
+    let c1: f64 = (rhs1 - n0_dot_n1 * rhs0) / det
+    let pt_on_line: Vec3 = Vec3.add(Vec3.scale(n0, c0), Vec3.scale(n1, c1))
+    let u: Vec3 = Vec3.scale(dir, 1.0 / d2.sqrt())
+    let corner: Vec3 = Vec3.add(pt_on_line, Vec3.scale(u, Vec3.dot(Vec3.sub(mid, pt_on_line), u)))
+    if Vec3.len(Vec3.sub(corner, mid)) > chord.len() * 4.0 {
+        return fallback
+    }
+    return corner
+}
+
+/// bevel_pro.rs:2507 — tag untagged planar faces with an analytic plane surface.
+pub fn bvp_tag_planar_bevel_surfaces(mut out: PolyMesh) {
+    let tol: f64 = (out.aabb().size().len() * 1e-5).max(1e-7)
+    for fi in 0..out.faces.len() {
+        let f: Face = out.faces[fi].clone()
+        if f.verts.len() < 3 {
+            continue
+        }
+        let already_tagged: bool = false
+        if f.surface is .Some(_s) {
+            already_tagged = true
+        }
+        if already_tagged {
+            continue
+        }
+        let fnrm: Vec3 = out.face_normal(fi)
+        if fnrm.len_sq() < 0.5 {
+            continue
+        }
+        let p0: Vec3 = out.verts[f.verts[0]]
+        let ok: bool = true
+        for vii in 0..f.verts.len() {
+            let vi: u64 = f.verts[vii]
+            let d: f64 = Vec3.dot(Vec3.sub(out.verts[vi], p0), fnrm)
+            if d.abs() > tol {
+                ok = false
+            }
+        }
+        if ok {
+            let (sid, out2): (u32, PolyMesh) = PolyMesh.add_surface(out, AnalyticSurface.plane(p0, fnrm))
+            out = out2
+            let f2: Face = out.faces[fi].clone()
+            f2.surface = .Some(SurfaceRef.new(sid, true))
+            out.faces[fi] = f2
+        }
+    }
+}
+
+/// bevel_pro.rs:2167 — post-bevel finish: outward winding, planar surface tags,
+/// solid-invariant gate, and a self-intersection gate that only fires when the
+/// source was clean.
+pub fn bvp_finish_bevel(mut out: PolyMesh, source: PolyMesh, caller: str) fails { MeshErr } {
+    let (_flipped, out2): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut out)
+    out = out2
+    bvp_tag_planar_bevel_surfaces(mut out)
+    let cand_ov: bool = check_self_intersections(out.clone(), SELF_INTERSECTION_BUDGET) is .Overlap
+    let src_ov: bool = check_self_intersections(source, SELF_INTERSECTION_BUDGET) is .Overlap
+    let inv: MeshInvariants = MeshInvariants.compute(out.clone())
+    if !inv.is_valid_solid() {
+        fail MeshErr { msg: "$caller: resulting mesh failed solid invariants" }
+    } else if cand_ov && !src_ov {
+        fail MeshErr { msg: "$caller: self-intersection detected" }
+    }
+}

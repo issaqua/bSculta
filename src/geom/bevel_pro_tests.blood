@@ -53,3 +53,116 @@ test "bevel_pro: single segment gives the two endpoints" {
     assert (pts[0][0] - 1.0).abs() < 1e-12
     assert (pts[1][1] - 1.0).abs() < 1e-12
 }
+test "bevel_pro B1: vertex_face_fan box vertex + non-manifold fan error" {
+    let bx: PolyMesh = make_box(1.0, 1.0, 1.0, 1)
+    let fan: Vec<(u64, u64, u64)> = bvp_vertex_face_fan(bx.clone(), 0)?
+    assert fan.len() == 3
+    let m0: PolyMesh = PolyMesh.new()
+    let (v0, m1): (u64, PolyMesh) = PolyMesh.add_vert(m0, Vec3.new(0.0, 0.0, 0.0))
+    let (v1, m2): (u64, PolyMesh) = PolyMesh.add_vert(m1, Vec3.new(1.0, 0.0, 0.0))
+    let (v2, m3): (u64, PolyMesh) = PolyMesh.add_vert(m2, Vec3.new(0.0, 1.0, 0.0))
+    let (v3, m4): (u64, PolyMesh) = PolyMesh.add_vert(m3, Vec3.new(0.0, 0.0, 1.0))
+    let (v4, m4b): (u64, PolyMesh) = PolyMesh.add_vert(m4, Vec3.new(1.0, 1.0, 0.0))
+    let (_f0, m5): (u64, PolyMesh) = PolyMesh.add_face(m4b, [v0, v1, v2], 1, .None)
+    let (_f1, m5b): (u64, PolyMesh) = PolyMesh.add_face(m5, [v0, v1, v3], 1, .None)
+    let (_f2, m6): (u64, PolyMesh) = PolyMesh.add_face(m5b, [v1, v0, v4], 1, .None)
+    let em: str = try { let _g: Vec<(u64, u64, u64)> = bvp_vertex_face_fan(m6, 1)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert em == "bevel: non-manifold fan at vertex 1"
+}
+
+test "bevel_pro B1: compute_rail_corner intersection, parallel + short-normal fallbacks" {
+    let c1: Vec3 = bvp_compute_rail_corner(Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(-9.0, -9.0, -9.0))
+    assert (c1.x - 1.0).abs() < 1e-9
+    assert c1.y.abs() < 1e-9
+    assert c1.z.abs() < 1e-9
+    let c2: Vec3 = bvp_compute_rail_corner(Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0), Vec3.new(0.0, 1.0, 0.0), Vec3.new(0.0, 0.0, 2.0), Vec3.new(-9.0, -9.0, -9.0))
+    assert c2.x.abs() < 1e-9
+    assert (c2.y - 0.5).abs() < 1e-9
+    assert c2.z.abs() < 1e-9
+    let c3: Vec3 = bvp_compute_rail_corner(Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 0.1), Vec3.new(1.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(7.0, 7.0, 7.0))
+    assert c3.x == 7.0
+    assert c3.y == 7.0
+    assert c3.z == 7.0
+}
+
+test "bevel_pro B1: check_patch_sizes quad grids + count mismatch error" {
+    let g1: Vec<Vec<Vec3>> = Vec.new()
+    for _i in 0..3 {
+        let q: Vec<Vec3> = Vec.new()
+        for ci in 0..4 {
+            q.push(Vec3.new(ci.to_f64(), 0.0, 0.0))
+        }
+        g1.push(q)
+    }
+    bvp_check_patch_sizes(g1, 3, 2)?
+    let g2: Vec<Vec<Vec3>> = Vec.new()
+    for _i in 0..6 {
+        let q: Vec<Vec3> = Vec.new()
+        for ci in 0..4 {
+            q.push(Vec3.new(ci.to_f64(), 0.0, 0.0))
+        }
+        g2.push(q)
+    }
+    let cap: Vec<Vec3> = Vec.new()
+    cap.push(Vec3.new(0.0, 0.0, 0.0))
+    cap.push(Vec3.new(1.0, 0.0, 0.0))
+    cap.push(Vec3.new(0.5, 1.0, 0.0))
+    g2.push(cap)
+    bvp_check_patch_sizes(g2, 3, 3)?
+    let em: str = try { bvp_check_patch_sizes(g1, 4, 2)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert em == "junction_samples: 3 polygons do not make a patch of 4 sectors and 2 segments"
+}
+
+test "bevel_pro B1: fit_affine_2d recovers plane coefficients; singular fit is None" {
+    let xy: Vec<[f64; 2]> = Vec.new()
+    xy.push([0.0, 0.0])
+    xy.push([1.0, 0.0])
+    xy.push([0.0, 1.0])
+    xy.push([1.0, 1.0])
+    let z: Vec<f64> = Vec.new()
+    z.push(2.0)
+    z.push(3.0)
+    z.push(3.0)
+    z.push(4.0)
+    let co: Option<Vec<f64>> = bvp_fit_affine_2d(xy, z)
+    if co is .Some(c) {
+        assert (c[0] - 2.0).abs() < 1e-9
+        assert (c[1] - 1.0).abs() < 1e-9
+        assert (c[2] - 1.0).abs() < 1e-9
+    }
+    let xy1: Vec<[f64; 2]> = Vec.new()
+    xy1.push([0.0, 0.0])
+    let z1: Vec<f64> = Vec.new()
+    z1.push(1.0)
+    let bad: Option<Vec<f64>> = bvp_fit_affine_2d(xy1, z1)
+    let bad_is_none: bool = if bad is .None { true } else { false }
+    assert bad_is_none
+}
+
+test "bevel_pro B1: nearest_on_segment clamps + degenerate segment" {
+    let n1: Vec3 = bvp_nearest_on_segment(Vec3.new(2.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0))
+    assert (n1.x - 1.0).abs() < 1e-9
+    let n2: Vec3 = bvp_nearest_on_segment(Vec3.new(5.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0))
+    assert n2.x == 1.0
+}
+
+test "bevel_pro B1: tag_planar_bevel_surfaces tags both triangles; finish_bevel gates open mesh" {
+    let m0: PolyMesh = PolyMesh.new()
+    let (v0, m1): (u64, PolyMesh) = PolyMesh.add_vert(m0, Vec3.new(0.0, 0.0, 0.0))
+    let (v1, m2): (u64, PolyMesh) = PolyMesh.add_vert(m1, Vec3.new(1.0, 0.0, 0.0))
+    let (v2, m3): (u64, PolyMesh) = PolyMesh.add_vert(m2, Vec3.new(0.0, 1.0, 0.0))
+    let (v3, m4): (u64, PolyMesh) = PolyMesh.add_vert(m3, Vec3.new(0.0, 0.0, 1.0))
+    let (_f0, m5): (u64, PolyMesh) = PolyMesh.add_face(m4, [v0, v1, v2], 1, .None)
+    let (_f1, m6): (u64, PolyMesh) = PolyMesh.add_face(m5, [v0, v2, v3], 1, .None)
+    let mt: PolyMesh = m6.clone()
+    bvp_tag_planar_bevel_surfaces(mut mt)
+    let tagged: u64 = 0
+    for fi in 0..mt.faces.len() {
+        if mt.faces[fi].surface is .Some(_t) {
+            tagged = tagged + 1
+        }
+    }
+    assert tagged == 2
+    let em: str = try { bvp_finish_bevel(mut m6, m6.clone(), "test")?; "" } catch { MeshErr { msg: mm } => mm }
+    assert em == "test: resulting mesh failed solid invariants"
+}
