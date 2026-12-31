@@ -1180,3 +1180,904 @@ priv fn solidify_trimmed_z_caps(
     }
     return .Some(out)
 }
+
+// ============================================================================
+// D1: subdivide group + shell winding + shear/simple/curve/lattice/taper/wave
+// (sculta deform.rs:12-234, 1102-1693)
+//
+// Port deviations (D1):
+// - Rust `axis: char` -> blood `axis: str`. DEVIATION: dfrm_axis_ok accepts only
+//   x/y/z (any case); Rust check_axis accepts any a-z and maps non-x/y to z.
+//   Unobservable through planned lang/CLI consumers (they pass x/y/z only).
+// - `HashMap<(usize,usize), usize>` -> std.Map keyed by "$lo:$hi" edge strings.
+// - `partition_point` -> linear count (planes are sorted by construction).
+// - Closures (coord/between/span/get_mid/build_planes/est_tris/fail) -> priv fns.
+// - `&mut out.verts` loops -> index loops with Vec3 rebuild + index assignment.
+// ============================================================================
+
+priv fn dfrm_clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+/// sculta deform.rs:1102 — axis gate (see D1 deviation note: x/y/z only).
+priv fn dfrm_axis_ok(axis: str) -> bool {
+    let c: str = std.text.ascii_lower_str(axis)
+    return c == "x" || c == "y" || c == "z"
+}
+
+/// Axis char to coordinate slot; non-x/y falls back to z like Rust's `_` arm.
+priv fn dfrm_axi(axis: str) -> u64 {
+    let s: Option<u64> = axis_slot(axis)
+    return match s {
+        .Some(v) => v,
+        .None => 2,
+    }
+}
+
+/// Canonical undirected edge key as a map string ("$lo:$hi").
+priv fn dfrm_edge_str(a: u64, b: u64) -> str {
+    let ek: (u64, u64) = edge_key(a, b)
+    let lo: u64 = ek.0
+    let hi: u64 = ek.1
+    return "$lo:$hi"
+}
+
+/// Axis-coordinate span of a triangle (sculta deform.rs `span` closure).
+priv fn dfrm_span3(v0: Vec3, v1: Vec3, v2: Vec3, axi: u64) -> (f64, f64) {
+    let a: [f64; 3] = Vec3.to_array(v0)
+    let b: [f64; 3] = Vec3.to_array(v1)
+    let c: [f64; 3] = Vec3.to_array(v2)
+    let t0: f64 = a[axi].min(b[axi]).min(c[axi])
+    let t1: f64 = a[axi].max(b[axi]).max(c[axi])
+    return (t0, t1)
+}
+
+/// Plane index range strictly between a triangle's axis span (sculta `between` closure).
+/// Planes must be sorted ascending (all callers build them sorted).
+priv fn dfrm_between(planes: Vec<f64>, ta: f64, tb: f64, eps: f64) -> (u64, u64) {
+    let lo_t: f64 = ta.min(tb) + eps
+    let hi_t: f64 = ta.max(tb) - eps
+    let start: u64 = 0
+    for q in planes {
+        if q <= lo_t {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let end: u64 = 0
+    for q in planes {
+        if q < hi_t {
+            end += 1
+        } else {
+            break
+        }
+    }
+    let e: u64 = if end > start { end } else { start }
+    return (start, e)
+}
+
+/// sculta deform.rs:12 — triangulate keeping mat_id/tags per source face.
+priv fn dfrm_triangulate_for_deform(mesh: PolyMesh, op_id: u32) -> PolyMesh {
+    let cur: PolyMesh = PolyMesh.new()
+    cur.verts = mesh.verts.clone()
+    cur.materials = mesh.materials.clone()
+    cur.smooth_angle_deg = mesh.smooth_angle_deg
+    cur.weighted_normals = mesh.weighted_normals.clone()
+    cur.pivot = mesh.pivot.clone()
+    for fi in 0..mesh.faces.len() {
+        let f: Face = mesh.faces[fi].clone()
+        for tri in PolyMesh.triangulate_face(mesh.clone(), fi) {
+            let (nfi, w): (u64, PolyMesh) = PolyMesh.add_face(cur, [tri[0], tri[1], tri[2]], op_id, .None)
+            cur = w
+            cur.faces[nfi].mat_id = f.mat_id
+            cur.faces[nfi].tags = f.tags.clone()
+        }
+    }
+    return cur
+}
+
+/// Midpoint cache insert-or-get (sculta deform.rs `get_mid` closure; mut write-through).
+priv fn dfrm_get_mid(mut mid_cache: std.Map<str, u64>, a: u64, b: u64, mut verts: Vec<Vec3>) -> u64 {
+    let ek: str = dfrm_edge_str(a, b)
+    let mo: Option<u64> = std.Map.lookup(mid_cache, ek)
+    return match mo {
+        .Some(v) => v,
+        .None => {
+            let p: Vec3 = Vec3.scale(Vec3.add(verts[a], verts[b]), 0.5)
+            let id: u64 = verts.len()
+            verts.push(p)
+            std.Map.insert(mut mid_cache, ek, id)
+            id
+        }
+    }
+}
+
+/// sculta deform.rs:30 — midpoint refinement until longest edge <= target (4 passes, 40k cap).
+pub fn subdivide_for_deform(mesh: PolyMesh, axis: str, steps: u64, op_id: u32) -> PolyMesh {
+    let steps_c: u64 = dfrm_clamp_u64(steps, 1, 24)
+    let bb: Aabb = mesh.aabb()
+    let sz: Vec3 = bb.size()
+    let axi: u64 = dfrm_axi(axis)
+    let axis_len: f64 = if axi == 0 { sz.x } else { if axi == 1 { sz.y } else { sz.z } }
+    let target_len: f64 = (axis_len / steps_c.to_f64()).max(1e-4)
+    let cur: PolyMesh = dfrm_triangulate_for_deform(mesh.clone(), op_id)
+    for _p in 0..4 {
+        let max_e: f64 = 0.0
+        for fi in 0..cur.faces.len() {
+            let fv: Vec<u64> = cur.faces[fi].verts.clone()
+            if fv.len() != 3 {
+                continue
+            }
+            let es: [[u64; 2]; 3] = [[fv[0], fv[1]], [fv[1], fv[2]], [fv[2], fv[0]]]
+            for ei in 0..3 {
+                let e: [u64; 2] = es[ei]
+                let d: f64 = Vec3.len(Vec3.sub(cur.verts[e[0]], cur.verts[e[1]]))
+                if d > max_e {
+                    max_e = d
+                }
+            }
+        }
+        if max_e <= target_len * 1.15 || cur.faces.len() * 4 > 40000 {
+            break
+        }
+        let next: PolyMesh = PolyMesh.new()
+        next.verts = cur.verts.clone()
+        next.materials = cur.materials.clone()
+        next.smooth_angle_deg = cur.smooth_angle_deg
+        next.weighted_normals = cur.weighted_normals.clone()
+        next.pivot = cur.pivot.clone()
+        let mid_cache: std.Map<str, u64> = std.Map.new()
+        for fi in 0..cur.faces.len() {
+            let f: Face = cur.faces[fi].clone()
+            let fv: Vec<u64> = f.verts.clone()
+            if fv.len() != 3 {
+                continue
+            }
+            let a: u64 = fv[0]
+            let b: u64 = fv[1]
+            let c: u64 = fv[2]
+            let ab: u64 = dfrm_get_mid(mut mid_cache, a, b, mut next.verts)
+            let bc: u64 = dfrm_get_mid(mut mid_cache, b, c, mut next.verts)
+            let ca: u64 = dfrm_get_mid(mut mid_cache, c, a, mut next.verts)
+            let tris: [[u64; 3]; 4] = [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]
+            for ti in 0..4 {
+                let t: [u64; 3] = tris[ti]
+                let (nfi, w2): (u64, PolyMesh) = PolyMesh.add_face(next, [t[0], t[1], t[2]], op_id, .None)
+                next = w2
+                next.faces[nfi].mat_id = f.mat_id
+                next.faces[nfi].tags = f.tags.clone()
+            }
+        }
+        cur = next
+    }
+    return cur
+}
+
+/// sculta deform.rs:95 — slice-affine refinement: cut at steps-1 evenly spaced planes.
+priv fn dfrm_subdivide_across_axis(mesh: PolyMesh, axis: str, steps: u64, op_id: u32) -> PolyMesh {
+    let axi: u64 = dfrm_axi(axis)
+    let bb: Aabb = mesh.aabb()
+    let bb_min_a: [f64; 3] = Vec3.to_array(bb.min)
+    let bb_sz_a: [f64; 3] = Vec3.to_array(bb.size())
+    let lo: f64 = bb_min_a[axi]
+    let len: f64 = bb_sz_a[axi]
+    let cur: PolyMesh = dfrm_triangulate_for_deform(mesh.clone(), op_id)
+    let eps: f64 = 1e-9 * len.abs().max(1e-9)
+    let slabs: u64 = dfrm_clamp_u64(steps, 1, 24)
+    let planes: Vec<f64> = Vec.new()
+    loop {
+        planes = Vec.new()
+        for k in 1..slabs {
+            planes.push(lo + len * k.to_f64() / slabs.to_f64())
+        }
+        let tris: u64 = 0
+        for fi in 0..cur.faces.len() {
+            let fv: Vec<u64> = cur.faces[fi].verts.clone()
+            let sp: (f64, f64) = dfrm_span3(cur.verts[fv[0]], cur.verts[fv[1]], cur.verts[fv[2]], axi)
+            let t0: f64 = sp.0
+            let t1: f64 = sp.1
+            let bt: (u64, u64) = dfrm_between(planes.clone(), t0, t1, eps)
+            tris += 2 * (bt.1 - bt.0) + 1
+        }
+        if tris <= 40000 {
+            break
+        }
+        if slabs <= 1 {
+            break
+        }
+        slabs -= 1
+    }
+    return dfrm_subdivide_triangulated_at_planes(cur, axis, planes, eps, op_id)
+}
+
+/// sculta deform.rs:134 — cut a triangulated mesh at strictly-increasing axis planes.
+priv fn dfrm_subdivide_triangulated_at_planes(
+    cur: PolyMesh,
+    axis: str,
+    planes: Vec<f64>,
+    eps: f64,
+    op_id: u32,
+) -> PolyMesh {
+    if planes.len() == 0 {
+        return cur.clone()
+    }
+    let axi: u64 = dfrm_axi(axis)
+    let out: PolyMesh = PolyMesh.new()
+    out.verts = cur.verts.clone()
+    out.materials = cur.materials.clone()
+    out.smooth_angle_deg = cur.smooth_angle_deg
+    out.weighted_normals = cur.weighted_normals.clone()
+    out.pivot = cur.pivot.clone()
+    let first_cut: std.Map<str, u64> = std.Map.new()
+    let ring: Vec<(u64, f64)> = Vec.new()
+    let bounds: Vec<f64> = Vec.new()
+    let piece: Vec<u64> = Vec.new()
+    let tris: Vec<[u64; 3]> = Vec.new()
+    for fi in 0..cur.faces.len() {
+        let f: Face = cur.faces[fi].clone()
+        let fv: Vec<u64> = f.verts.clone()
+        let v: [u64; 3] = [fv[0], fv[1], fv[2]]
+        let sp: (f64, f64) = dfrm_span3(cur.verts[v[0]], cur.verts[v[1]], cur.verts[v[2]], axi)
+        let t0: f64 = sp.0
+        let t1: f64 = sp.1
+        let crossed: (u64, u64) = dfrm_between(planes.clone(), t0, t1, eps)
+        tris = Vec.new()
+        if crossed.1 <= crossed.0 {
+            tris.push(v)
+        } else {
+            ring = Vec.new()
+            for k in 0..3 {
+                let a: u64 = v[k]
+                let b: u64 = v[(k + 1) % 3]
+                let ta: f64 = Vec3.to_array(cur.verts[a])[axi]
+                let tb: f64 = Vec3.to_array(cur.verts[b])[axi]
+                ring.push((a, ta))
+                let cut: (u64, u64) = dfrm_between(planes.clone(), ta, tb, eps)
+                if cut.1 <= cut.0 {
+                    continue
+                }
+                let ek: str = dfrm_edge_str(a, b)
+                let first: u64 = match std.Map.lookup(first_cut, ek) {
+                    .Some(fi2) => fi2,
+                    .None => {
+                        let lp: Vec3 = cur.verts[a]
+                        let hp: Vec3 = cur.verts[b]
+                        let lt: f64 = ta
+                        let ht: f64 = tb
+                        let (lp2, hp2, lt2, ht2): (Vec3, Vec3, f64, f64) =
+                            if ta <= tb { (cur.verts[a], cur.verts[b], ta, tb) } else { (cur.verts[b], cur.verts[a], tb, ta) }
+                        lp = lp2
+                        hp = hp2
+                        lt = lt2
+                        ht = ht2
+                        let first_id: u64 = out.verts.len()
+                        for pi in cut.0..cut.1 {
+                            let q: f64 = planes[pi]
+                            out.verts.push(Vec3.add(lp, Vec3.scale(Vec3.sub(hp, lp), (q - lt) / (ht - lt))))
+                        }
+                        std.Map.insert(mut first_cut, ek, first_id)
+                        first_id
+                    }
+                }
+                let clen: u64 = cut.1 - cut.0
+                if ta <= tb {
+                    for j in 0..clen {
+                        ring.push((first + j, planes[cut.0 + j]))
+                    }
+                } else {
+                    let j: u64 = clen
+                    while j > 0 {
+                        j -= 1
+                        ring.push((first + j, planes[cut.0 + j]))
+                    }
+                }
+            }
+            bounds = Vec.new()
+            bounds.push(t0)
+            for pi in crossed.0..crossed.1 {
+                bounds.push(planes[pi])
+            }
+            bounds.push(t1)
+            for wi in 0..bounds.len() - 1 {
+                let w0: f64 = bounds[wi]
+                let w1: f64 = bounds[wi + 1]
+                piece = Vec.new()
+                for rp in ring {
+                    if rp.1 >= w0 - eps && rp.1 <= w1 + eps {
+                        piece.push(rp.0)
+                    }
+                }
+                let lim: u64 = if piece.len() > 1 { piece.len() - 1 } else { 0 }
+                for i in 1..lim {
+                    tris.push([piece[0], piece[i], piece[i + 1]])
+                }
+            }
+        }
+        for ti in 0..tris.len() {
+            let t: [u64; 3] = tris[ti]
+            let (nfi, w2): (u64, PolyMesh) = PolyMesh.add_face(out, [t[0], t[1], t[2]], op_id, .None)
+            out = w2
+            out.faces[nfi].mat_id = f.mat_id
+            out.faces[nfi].tags = f.tags.clone()
+        }
+    }
+    return out
+}
+
+/// sculta deform.rs:1110 — connected face groups + signed volumes before a deform.
+priv fn dfrm_capture_shell_signs(mesh: PolyMesh) -> Vec<(Vec<u64>, f64)> {
+    let groups: Vec<Vec<u64>> = connected_face_groups(mesh.clone())
+    let out: Vec<(Vec<u64>, f64)> = Vec.new()
+    for gi in 0..groups.len() {
+        let faces: Vec<u64> = groups[gi].clone()
+        let vol: f64 = dfrm_component_signed_volume(mesh.clone(), faces.clone())
+        out.push((faces, vol))
+    }
+    return out
+}
+
+/// sculta deform.rs:1120 — signed volume of a face group about its own AABB min.
+priv fn dfrm_component_signed_volume(mesh: PolyMesh, faces: Vec<u64>) -> f64 {
+    let bb: Aabb = Aabb.empty()
+    for fi in faces {
+        let fv: Vec<u64> = mesh.faces[fi].verts.clone()
+        for vi in fv {
+            Aabb.include(mut bb, mesh.verts[vi])
+        }
+    }
+    if !Aabb.is_valid(bb) {
+        return 0.0
+    }
+    let orig: Vec3 = bb.min
+    let vol6: f64 = 0.0
+    for fi in faces {
+        for tri in PolyMesh.triangulate_face(mesh.clone(), fi) {
+            let va: Vec3 = Vec3.sub(mesh.verts[tri[0]], orig)
+            let vb: Vec3 = Vec3.sub(mesh.verts[tri[1]], orig)
+            let vc: Vec3 = Vec3.sub(mesh.verts[tri[2]], orig)
+            vol6 += Vec3.dot(va, Vec3.cross(vb, vc))
+        }
+    }
+    return vol6 / 6.0
+}
+
+/// sculta deform.rs:1146 — flip deformed components whose signed volume reversed sign.
+priv fn dfrm_restore_winding(mut mesh: PolyMesh, pre_shells: Vec<(Vec<u64>, f64)>) -> PolyMesh {
+    if pre_shells.len() <= 1 {
+        let (_ok, w): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut mesh)
+        return w
+    }
+    for si in 0..pre_shells.len() {
+        let faces: Vec<u64> = pre_shells[si].0
+        let orig_vol: f64 = pre_shells[si].1
+        if orig_vol.abs() <= 1e-18 {
+            continue
+        }
+        let new_vol: f64 = dfrm_component_signed_volume(mesh.clone(), faces.clone())
+        if (orig_vol > 0.0 && new_vol < 0.0) || (orig_vol < 0.0 && new_vol > 0.0) {
+            for fi in faces {
+                mesh.faces[fi].verts.reverse()
+                if mesh.faces[fi].uvs.len() > 0 {
+                    mesh.faces[fi].uvs.reverse()
+                }
+                if mesh.faces[fi].colors.len() > 0 {
+                    mesh.faces[fi].colors.reverse()
+                }
+            }
+        }
+    }
+    return mesh.clone()
+}
+
+/// Linear shear along `axis`, displacing along `dir` (sculta deform.rs:1172).
+pub fn deform_shear(
+    mesh: PolyMesh,
+    axis: str,
+    dir: str,
+    factor: f64,
+    subdivs: u64,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr } {
+    if !dfrm_axis_ok(axis) {
+        fail MeshErr { msg: "invalid deform axis '$axis' (use x, y, z)" }
+    }
+    if !dfrm_axis_ok(dir) {
+        fail MeshErr { msg: "invalid deform axis '$dir' (use x, y, z)" }
+    }
+    let ax: str = std.text.ascii_lower_str(axis)
+    let dr: str = std.text.ascii_lower_str(dir)
+    if ax == dr {
+        fail MeshErr { msg: "deform('shear'): shear direction '$dir' must differ from axis '$axis'" }
+    }
+    if !factor.is_finite() {
+        fail MeshErr { msg: "deform('shear'): factor must be finite (got $factor)" }
+    }
+    if mesh.faces.len() == 0 {
+        fail MeshErr { msg: "deform: empty mesh" }
+    }
+    let out: PolyMesh = if subdivs > 0 {
+        dfrm_subdivide_across_axis(mesh.clone(), axis, dfrm_clamp_u64(subdivs, 2, 24), op_id)
+    } else {
+        let cloned: PolyMesh = mesh.clone()
+        cloned = PolyMesh.clear_surfaces(cloned)
+        cloned
+    }
+    let pre_shells: Vec<(Vec<u64>, f64)> = dfrm_capture_shell_signs(out.clone())
+    let bb: Aabb = out.aabb()
+    let axi: u64 = dfrm_axi(axis)
+    let min_t: f64 = Vec3.to_array(bb.min)[axi]
+    for i in 0..out.verts.len() {
+        let v: Vec3 = out.verts[i]
+        let t: f64 = Vec3.to_array(v)[axi]
+        let shift: f64 = (t - min_t) * factor
+        let nv: Vec3 = if dr == "x" { Vec3.new(v.x + shift, v.y, v.z) } else { if dr == "y" { Vec3.new(v.x, v.y + shift, v.z) } else { Vec3.new(v.x, v.y, v.z + shift) } }
+        out.verts[i] = nv
+    }
+    out = dfrm_restore_winding(mut out, pre_shells)
+    return out
+}
+
+/// Global non-linear deform bend/twist/taper/shear (sculta deform.rs:1229, Barr 1984).
+pub fn deform_simple(
+    mesh: PolyMesh,
+    mode: str,
+    axis: str,
+    angle_deg: f64,
+    factor: f64,
+    subdivs: u64,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr } {
+    let m_low: str = std.text.ascii_lower_str(mode)
+    if m_low == "shear" {
+        let axl: str = std.text.ascii_lower_str(axis)
+        let default_dir: str = if axl == "x" || axl == "y" { "z" } else { "x" }
+        return deform_shear(mesh, axis, default_dir, factor, subdivs, op_id)?
+    }
+    if !dfrm_axis_ok(axis) {
+        fail MeshErr { msg: "invalid deform axis '$axis' (use x, y, z)" }
+    }
+    if mesh.faces.len() == 0 {
+        fail MeshErr { msg: "deform: empty mesh" }
+    }
+    let auto_steps: u64 = if subdivs > 0 {
+        dfrm_clamp_u64(subdivs, 2, 24)
+    } else {
+        if m_low == "taper" {
+            8
+        } else {
+            dfrm_clamp_u64((angle_deg.abs() / 12.0).ceil().to_u64(), 8, 24)
+        }
+    }
+    let out: PolyMesh = dfrm_subdivide_across_axis(mesh.clone(), axis, auto_steps, op_id)
+    let pre_shells: Vec<(Vec<u64>, f64)> = dfrm_capture_shell_signs(out.clone())
+    let bb: Aabb = out.aabb()
+    let c: Vec3 = bb.center()
+    let sz: Vec3 = bb.size()
+    let axi: u64 = dfrm_axi(axis)
+    let min_t: f64 = Vec3.to_array(bb.min)[axi]
+    let span_t: f64 = Vec3.to_array(sz)[axi].max(1e-6)
+    if m_low == "twist" {
+        let total_rad: f64 = angle_deg * (std.f64.PI / 180.0)
+        for i in 0..out.verts.len() {
+            let v: Vec3 = out.verts[i]
+            let rel: Vec3 = Vec3.sub(v, c)
+            let u: f64 = (Vec3.to_array(v)[axi] - min_t) / span_t - 0.5
+            let sc: (f64, f64) = (u * total_rad).sin_cos()
+            let s: f64 = sc.0
+            let cs: f64 = sc.1
+            let nv: Vec3 = if axi == 0 {
+                Vec3.new(v.x, c.y + rel.y * cs - rel.z * s, c.z + rel.y * s + rel.z * cs)
+            } else if axi == 1 {
+                Vec3.new(c.x + rel.x * cs + rel.z * s, v.y, c.z - rel.x * s + rel.z * cs)
+            } else {
+                Vec3.new(c.x + rel.x * cs - rel.y * s, c.y + rel.x * s + rel.y * cs, v.z)
+            }
+            out.verts[i] = nv
+        }
+    } else if m_low == "taper" {
+        let k: f64 = factor.clamp(-0.95, 4.0)
+        for i in 0..out.verts.len() {
+            let v: Vec3 = out.verts[i]
+            let u: f64 = (Vec3.to_array(v)[axi] - min_t) / span_t
+            let sc: f64 = (1.0 + k * u).max(0.05)
+            out.verts[i] = dfrm_taper_point_about(v, c, axi, sc)
+        }
+    } else if m_low == "bend" {
+        let total_rad: f64 = angle_deg * (std.f64.PI / 180.0)
+        if total_rad.abs() > 1e-5 {
+            let radius: f64 = span_t / total_rad
+            for i in 0..out.verts.len() {
+                let v: Vec3 = out.verts[i]
+                let rel: Vec3 = Vec3.sub(v, c)
+                let nv: Vec3 = if axi == 0 {
+                    let theta: f64 = rel.x / radius
+                    let r: f64 = radius - rel.z
+                    let sc: (f64, f64) = theta.sin_cos()
+                    Vec3.new(c.x + r * sc.0, v.y, c.z + radius - r * sc.1)
+                } else if axi == 1 {
+                    let theta: f64 = rel.y / radius
+                    let r: f64 = radius - rel.z
+                    let sc: (f64, f64) = theta.sin_cos()
+                    Vec3.new(v.x, c.y + r * sc.0, c.z + radius - r * sc.1)
+                } else {
+                    let theta: f64 = rel.z / radius
+                    let r: f64 = radius - rel.x
+                    let sc: (f64, f64) = theta.sin_cos()
+                    Vec3.new(c.x + radius - r * sc.1, v.y, c.z + r * sc.0)
+                }
+                out.verts[i] = nv
+            }
+        }
+    } else {
+        fail MeshErr { msg: "deform: unknown mode '$m_low' (expected bend|twist|taper|shear|curve|lattice)" }
+    }
+    out = dfrm_restore_winding(mut out, pre_shells)
+    return out
+}
+
+/// Smooth deform along a 3D polyline with parallel-transport frames (sculta deform.rs:1342).
+pub fn deform_curve(mesh: PolyMesh, path: Vec<Vec3>, axis: str, op_id: u32) -> PolyMesh fails { MeshErr } {
+    return deform_curve_subdivs(mesh, path, axis, 1, op_id)?
+}
+
+/// deform_curve with `subdivs - 1` extra cuts per path segment (#896) (sculta deform.rs:1354).
+pub fn deform_curve_subdivs(
+    mesh: PolyMesh,
+    path: Vec<Vec3>,
+    axis: str,
+    subdivs: u64,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr } {
+    if !dfrm_axis_ok(axis) {
+        fail MeshErr { msg: "invalid deform axis '$axis' (use x, y, z)" }
+    }
+    if path.len() < 2 {
+        fail MeshErr { msg: "deform_curve requires at least 2 path points" }
+    }
+    if path.len() > 256 {
+        fail MeshErr { msg: "deform_curve exceeds 256 path points" }
+    }
+    if subdivs == 0 {
+        fail MeshErr { msg: "deform_curve requires subdivs >= 1" }
+    }
+    let n: u64 = path.len()
+    let cum: Vec<f64> = Vec.new()
+    for i in 0..n {
+        cum.push(0.0)
+    }
+    for i in 1..n {
+        cum[i] = cum[i - 1] + Vec3.len(Vec3.sub(path[i], path[i - 1]))
+    }
+    let total_len: f64 = cum[n - 1]
+    if total_len < 1e-6 {
+        fail MeshErr { msg: "deform_curve path has zero length" }
+    }
+    let bb0: Aabb = mesh.aabb()
+    let axi: u64 = dfrm_axi(axis)
+    let lo0: f64 = Vec3.to_array(bb0.min)[axi]
+    let span0: f64 = Vec3.to_array(bb0.size())[axi].max(1e-6)
+    let eps: f64 = 1e-9 * span0.abs().max(1e-9)
+    let sub: u64 = dfrm_clamp_u64(subdivs, 1, 16)
+    let cur: PolyMesh = dfrm_triangulate_for_deform(mesh.clone(), op_id)
+    let planes: Vec<f64> = dfrm_build_planes(path.clone(), cum.clone(), total_len, lo0, span0, eps, sub)
+    let est: u64 = dfrm_est_tris(cur.clone(), planes.clone(), eps, axi)
+    if est > 40000 {
+        let k_try: u64 = sub
+        while k_try > 1 && est > 40000 {
+            k_try -= 1
+            planes = dfrm_build_planes(path.clone(), cum.clone(), total_len, lo0, span0, eps, k_try)
+            est = dfrm_est_tris(cur.clone(), planes.clone(), eps, axi)
+        }
+        while planes.len() > 2 && est > 40000 {
+            let thinned: Vec<f64> = Vec.new()
+            for i in 0..planes.len() {
+                if i % 2 == 0 {
+                    thinned.push(planes[i])
+                }
+            }
+            planes = thinned
+            est = dfrm_est_tris(cur.clone(), planes.clone(), eps, axi)
+        }
+    }
+    let out: PolyMesh = dfrm_subdivide_triangulated_at_planes(cur, axis, planes, eps, op_id)
+    let pre_shells: Vec<(Vec<u64>, f64)> = dfrm_capture_shell_signs(out.clone())
+    let bb: Aabb = out.aabb()
+    let c: Vec3 = bb.center()
+    let sz: Vec3 = bb.size()
+    let tangents: Vec<Vec3> = Vec.new()
+    for i in 0..n {
+        let t: Vec3 = if i == 0 {
+            Vec3.sub(path[1], path[0])
+        } else if i == n - 1 {
+            Vec3.sub(path[n - 1], path[n - 2])
+        } else {
+            Vec3.sub(path[i + 1], path[i - 1])
+        }
+        tangents.push(Vec3.normalized(t))
+    }
+    let normals: Vec<Vec3> = Vec.new()
+    let binormals: Vec<Vec3> = Vec.new()
+    let t0v: Vec3 = tangents[0]
+    let cur_n: Vec3 = if t0v.z.abs() < 0.9 {
+        Vec3.normalized(Vec3.cross(t0v, V3_Z))
+    } else {
+        Vec3.normalized(Vec3.cross(t0v, V3_Y))
+    }
+    let cur_b: Vec3 = Vec3.normalized(Vec3.cross(t0v, cur_n))
+    normals.push(cur_n)
+    binormals.push(cur_b)
+    for i in 1..n {
+        let axv: Vec3 = Vec3.cross(tangents[i - 1], tangents[i])
+        let sa: f64 = Vec3.len(axv)
+        if sa > 1e-9 {
+            let k: Vec3 = Vec3.div(axv, sa)
+            let ang: f64 = sa.atan2(Vec3.dot(tangents[i - 1], tangents[i]).clamp(-1.0, 1.0))
+            let sc: (f64, f64) = ang.sin_cos()
+            cur_n = Vec3.normalized(
+                Vec3.add(
+                    Vec3.add(Vec3.scale(cur_n, sc.1), Vec3.scale(Vec3.cross(k, cur_n), sc.0)),
+                    Vec3.scale(k, Vec3.dot(k, cur_n) * (1.0 - sc.1)),
+                )
+            )
+            cur_b = Vec3.normalized(Vec3.cross(tangents[i], cur_n))
+        }
+        normals.push(cur_n)
+        binormals.push(cur_b)
+    }
+    let min_t: f64 = Vec3.to_array(bb.min)[axi]
+    let span_t: f64 = Vec3.to_array(sz)[axi].max(1e-6)
+    for i in 0..out.verts.len() {
+        let v: Vec3 = out.verts[i]
+        let va: [f64; 3] = Vec3.to_array(v)
+        let ca: [f64; 3] = Vec3.to_array(c)
+        let u: f64 = (va[axi] - min_t) / span_t
+        let lx: f64 = if axi == 0 { v.y - ca[1] } else { v.x - ca[0] }
+        let ly: f64 = if axi == 2 { v.y - ca[1] } else { v.z - ca[2] }
+        let target_s: f64 = u.clamp(0.0, 1.0) * total_len
+        let cnt: u64 = 0
+        for s in cum {
+            if s < target_s {
+                cnt += 1
+            } else {
+                break
+            }
+        }
+        let idx: u64 = if cnt >= 1 { cnt - 1 } else { 0 }
+        if idx > n - 2 {
+            idx = n - 2
+        }
+        let seg_l: f64 = (cum[idx + 1] - cum[idx]).max(1e-9)
+        let frac: f64 = ((target_s - cum[idx]) / seg_l).clamp(0.0, 1.0)
+        let p: Vec3 = Vec3.add(Vec3.scale(path[idx], 1.0 - frac), Vec3.scale(path[idx + 1], frac))
+        let nn: Vec3 = Vec3.normalized(
+            Vec3.add(Vec3.scale(normals[idx], 1.0 - frac), Vec3.scale(normals[idx + 1], frac))
+        )
+        let nb: Vec3 = Vec3.normalized(
+            Vec3.add(Vec3.scale(binormals[idx], 1.0 - frac), Vec3.scale(binormals[idx + 1], frac))
+        )
+        out.verts[i] = Vec3.add(Vec3.add(p, Vec3.scale(nn, lx)), Vec3.scale(nb, ly))
+    }
+    out = dfrm_restore_winding(mut out, pre_shells)
+    return out
+}
+
+/// Candidate cut planes for deform_curve (sculta deform.rs build_planes closure).
+priv fn dfrm_build_planes(
+    path: Vec<Vec3>,
+    cum: Vec<f64>,
+    total_len: f64,
+    lo0: f64,
+    span0: f64,
+    eps: f64,
+    k_sub: u64,
+) -> Vec<f64> {
+    let ps: Vec<f64> = Vec.new()
+    let n: u64 = path.len()
+    for i in 0..n - 1 {
+        let s0: f64 = cum[i]
+        let s1: f64 = cum[i + 1]
+        if s1 - s0 <= 1e-12 {
+            continue
+        }
+        if i > 0 {
+            let q: f64 = lo0 + (s0 / total_len) * span0
+            if q > lo0 + eps && q < lo0 + span0 - eps {
+                ps.push(q)
+            }
+        }
+        for step in 1..k_sub {
+            let s: f64 = s0 + (s1 - s0) * step.to_f64() / k_sub.to_f64()
+            let q: f64 = lo0 + (s / total_len) * span0
+            if q > lo0 + eps && q < lo0 + span0 - eps {
+                ps.push(q)
+            }
+        }
+    }
+    ps.sort_by(|a: f64, b: f64| -> std.Ordering {
+        return std.Ord.cmp(f64_ord_u64(a), f64_ord_u64(b))
+    })
+    let dedup_tol: f64 = 1e-7 * span0
+    let deduped: Vec<f64> = Vec.new()
+    for q in ps {
+        if deduped.len() == 0 || q - deduped[deduped.len() - 1] > dedup_tol {
+            deduped.push(q)
+        }
+    }
+    return deduped
+}
+
+/// Triangle budget estimate for a plane set (sculta deform.rs est_tris closure).
+priv fn dfrm_est_tris(cur: PolyMesh, planes: Vec<f64>, eps: f64, axi: u64) -> u64 {
+    let total: u64 = 0
+    for fi in 0..cur.faces.len() {
+        let fv: Vec<u64> = cur.faces[fi].verts.clone()
+        let sp: (f64, f64) = dfrm_span3(cur.verts[fv[0]], cur.verts[fv[1]], cur.verts[fv[2]], axi)
+        let t0: f64 = sp.0
+        let t1: f64 = sp.1
+        let bt: (u64, u64) = dfrm_between(planes.clone(), t0, t1, eps)
+        let span_n: u64 = if bt.1 > bt.0 { bt.1 - bt.0 } else { 0 }
+        total += 2 * span_n + 1
+    }
+    return total
+}
+
+/// Trilinear 3D FFD lattice over the mesh AABB (sculta deform.rs:1533).
+/// `corners` must hold 8 points in [000, 100, 010, 110, 001, 101, 011, 111] order.
+pub fn deform_lattice(mesh: PolyMesh, corners: Vec<Vec3>, op_id: u32) -> PolyMesh fails { MeshErr } {
+    if mesh.faces.len() == 0 {
+        fail MeshErr { msg: "lattice: empty mesh" }
+    }
+    let out: PolyMesh = subdivide_for_deform(mesh.clone(), "z", 6, op_id)
+    let pre_shells: Vec<(Vec<u64>, f64)> = dfrm_capture_shell_signs(out.clone())
+    let bb: Aabb = out.aabb()
+    let sz: Vec3 = bb.size()
+    let sx: f64 = sz.x.max(1e-6)
+    let sy: f64 = sz.y.max(1e-6)
+    let sz_l: f64 = sz.z.max(1e-6)
+    for i in 0..out.verts.len() {
+        let v: Vec3 = out.verts[i]
+        let u: f64 = ((v.x - bb.min.x) / sx).clamp(0.0, 1.0)
+        let w: f64 = ((v.y - bb.min.y) / sy).clamp(0.0, 1.0)
+        let t: f64 = ((v.z - bb.min.z) / sz_l).clamp(0.0, 1.0)
+        let c00: Vec3 = Vec3.add(Vec3.scale(corners[0], 1.0 - u), Vec3.scale(corners[1], u))
+        let c10: Vec3 = Vec3.add(Vec3.scale(corners[2], 1.0 - u), Vec3.scale(corners[3], u))
+        let c01: Vec3 = Vec3.add(Vec3.scale(corners[4], 1.0 - u), Vec3.scale(corners[5], u))
+        let c11: Vec3 = Vec3.add(Vec3.scale(corners[6], 1.0 - u), Vec3.scale(corners[7], u))
+        let c0: Vec3 = Vec3.add(Vec3.scale(c00, 1.0 - w), Vec3.scale(c10, w))
+        let c1: Vec3 = Vec3.add(Vec3.scale(c01, 1.0 - w), Vec3.scale(c11, w))
+        out.verts[i] = Vec3.add(Vec3.scale(c0, 1.0 - t), Vec3.scale(c1, t))
+    }
+    out = dfrm_restore_winding(mut out, pre_shells)
+    return out
+}
+
+/// Scale a point about `origin` keeping the `axi` coordinate (sculta deform.rs:1562).
+priv fn dfrm_taper_point_about(p: Vec3, origin: Vec3, axi: u64, scale: f64) -> Vec3 {
+    let rel: Vec3 = Vec3.sub(p, origin)
+    if axi == 0 {
+        return Vec3.new(p.x, origin.y + rel.y * scale, origin.z + rel.z * scale)
+    }
+    if axi == 1 {
+        return Vec3.new(origin.x + rel.x * scale, p.y, origin.z + rel.z * scale)
+    }
+    return Vec3.new(origin.x + rel.x * scale, origin.y + rel.y * scale, p.z)
+}
+
+/// Vertex positions after a linear taper along `axis` (sculta deform.rs:1579).
+pub fn taper_positions(mesh: PolyMesh, axis: str, factor: f64) -> Vec<Vec3> fails { MeshErr } {
+    let slot: u64 = match axis_slot(axis) {
+        .Some(s) => s,
+        .None => fail MeshErr { msg: "taper_positions: axis must be x, y or z (got '$axis')" },
+    }
+    if !factor.is_finite() {
+        fail MeshErr { msg: "taper_positions: factor must be finite" }
+    }
+    if mesh.verts.len() == 0 {
+        fail MeshErr { msg: "taper_positions: empty mesh" }
+    }
+    let bb: Aabb = mesh.aabb()
+    let lo: f64 = Vec3.to_array(bb.min)[slot]
+    let hi: f64 = Vec3.to_array(bb.max)[slot]
+    if !has_extent(lo, hi) {
+        fail MeshErr { msg: "taper_positions: the mesh has no extent along $axis" }
+    }
+    let slope: f64 = factor / (hi - lo)
+    let scales: Vec<f64> = Vec.new()
+    for p in mesh.verts {
+        scales.push(1.0 + slope * Vec3.to_array(p)[slot])
+    }
+    for i in 0..mesh.verts.len() {
+        let p: Vec3 = mesh.verts[i]
+        let sc: f64 = scales[i]
+        if !Vec3.is_finite(p) || !sc.is_finite() || sc <= 0.0 {
+            fail MeshErr { msg: "taper_positions: vertex $i would be scaled by $sc" }
+        }
+    }
+    let out: Vec<Vec3> = Vec.new()
+    for i in 0..mesh.verts.len() {
+        out.push(dfrm_taper_point_about(mesh.verts[i], V3_ZERO, slot, scales[i]))
+    }
+    return out
+}
+
+/// Direction in which the pulse of wave_heights travels (sculta deform.rs:1616).
+pub enum WaveMotion {
+    /// Straight fronts moving both ways along X.
+    X,
+    /// Straight fronts moving both ways along Y.
+    Y,
+    /// Circular fronts in the XY plane.
+    XY,
+}
+
+/// Front travel distance for a point offset from the wave origin (sculta WaveMotion::distance).
+priv fn dfrm_wave_distance(motion: WaveMotion, offset: Vec3) -> f64 {
+    return match motion {
+        .X => offset.x.abs(),
+        .Y => offset.y.abs(),
+        .XY => offset.x.hypot(offset.y),
+    }
+}
+
+priv const DFRM_STEEPNESS: f64 = 1.5
+
+/// Gaussian-bump wave heights (sculta deform.rs:1642). Crest meets the surface smoothly;
+/// `repeat` folds u into one period of twice the width.
+pub fn wave_heights(
+    points: Vec<Vec3>,
+    motion: WaveMotion,
+    origin: Vec3,
+    offset: f64,
+    width: f64,
+    height: f64,
+    repeat: bool,
+) -> Vec<f32> fails { MeshErr } {
+    if !Vec3.is_finite(origin) || !offset.is_finite() || !height.is_finite() {
+        fail MeshErr { msg: "wave_heights: origin, offset and height must be finite" }
+    }
+    if !width.is_finite() || width <= 0.0 {
+        fail MeshErr { msg: "wave_heights: width must be finite and positive (got $width)" }
+    }
+    let period: f64 = 2.0 * width
+    let out: Vec<f32> = Vec.new()
+    for i in 0..points.len() {
+        let p: Vec3 = points[i]
+        let u: f64 = dfrm_wave_distance(motion, Vec3.sub(p, origin)) - offset
+        if !Vec3.is_finite(p) || !u.is_finite() {
+            fail MeshErr { msg: "wave_heights: point $i is not finite or too far away" }
+        }
+        if repeat {
+            u = u % period
+            if u.abs() > width {
+                if u < 0.0 {
+                    u += period
+                } else {
+                    u -= period
+                }
+            }
+        }
+        let ua: f64 = u.abs()
+        if ua >= width {
+            let zero: f32 = 0.0
+            out.push(zero)
+            continue
+        }
+        let ku: f64 = DFRM_STEEPNESS * ua
+        let crest: f64 = (-(ku * ku)).exp()
+        // DEVIATION(D1): blood f64 has no exp_m1; exp(x) - 1.0 differs only in last ulps near x = 0.
+        let drop: f64 = (-(DFRM_STEEPNESS * (width - ua)) * (DFRM_STEEPNESS * (width + ua))).exp() - 1.0
+        let value: f32 = (-height * crest * drop).to_f32()
+        if !value.is_finite() {
+            fail MeshErr { msg: "wave_heights: the height at point $i is out of range" }
+        }
+        out.push(value)
+    }
+    return out
+}

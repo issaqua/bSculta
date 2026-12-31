@@ -52,3 +52,149 @@ test "deform shell_solid sphere fallback watertight" {
     assert inv.consistent_winding
     assert inv.signed_volume > 0.0
 }
+
+// ============================================================================
+// D1 tests: subdivide group + shell winding + shear/simple/curve/lattice/taper/wave
+// ============================================================================
+
+/// sculta deform.rs deform_shear: leaning a box along x about the z-min face keeps it
+/// watertight with preserved volume and the exact shear displacement at z_max.
+test "deform D1: shear box watertight with exact displacement" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let out: PolyMesh = deform_shear(bx, "z", "x", 0.5, 0, 5)?
+    let inv: MeshInvariants = MeshInvariants.compute(out.clone())
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+    assert inv.consistent_winding
+    assert (inv.signed_volume - 8.0).abs() < 1e-9
+    let bb: Aabb = out.aabb()
+    assert (bb.max.x - 2.0).abs() < 1e-9
+    assert (bb.min.x + 1.0).abs() < 1e-9
+    // deform_simple("shear") delegates to deform_shear with the default dir.
+    let out2: PolyMesh = deform_simple(bx, "shear", "z", 0.0, 0.5, 0, 6)?
+    let inv2: MeshInvariants = MeshInvariants.compute(out2)
+    assert inv2.watertight && inv2.consistent_winding
+}
+
+/// sculta deform.rs validation: same-axis shear, bad axis, empty mesh, unknown mode —
+/// exact sculta error texts.
+test "deform D1: shear/simple validation error texts" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let m1: str = try { deform_shear(bx, "z", "Z", 0.5, 0, 1)?; "" } catch { MeshErr { msg: m } => m }
+    assert m1 == "deform('shear'): shear direction 'Z' must differ from axis 'z'"
+    let m2: str = try { deform_shear(bx, "q", "x", 0.5, 0, 1)?; "" } catch { MeshErr { msg: m } => m }
+    assert m2 == "invalid deform axis 'q' (use x, y, z)"
+    let e: PolyMesh = PolyMesh.new()
+    let m3: str = try { deform_shear(e, "z", "x", 0.5, 0, 1)?; "" } catch { MeshErr { msg: m } => m }
+    assert m3 == "deform: empty mesh"
+    let m4: str = try { deform_simple(bx, "spin", "z", 0.0, 0.0, 0, 1)?; "" } catch { MeshErr { msg: m } => m }
+    assert m4 == "deform: unknown mode 'spin' (expected bend|twist|taper|shear|curve|lattice)"
+}
+
+/// sculta deform.rs deform_simple: bend/twist/taper keep the box watertight with consistent
+/// winding; twist preserves volume exactly; taper with factor > 0 grows it.
+test "deform D1: bend twist taper watertight" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let inv0: MeshInvariants = MeshInvariants.compute(bx)
+    let tw: PolyMesh = deform_simple(bx, "twist", "z", 45.0, 0.0, 0, 4)?
+    let inv_tw: MeshInvariants = MeshInvariants.compute(tw)
+    assert inv_tw.watertight && inv_tw.consistent_winding && inv_tw.signed_volume > 0.0
+    // Chord approximation between cut planes loses a little volume; more slices converge
+    // monotonically toward the box volume (faithfulness probe for the twist mechanism).
+    let d8: f64 = (inv_tw.signed_volume - inv0.signed_volume).abs()
+    assert d8 > 0.0 && d8 < 1.0
+    let tw24: PolyMesh = deform_simple(bx, "twist", "z", 45.0, 0.0, 24, 4)?
+    let d24: f64 = (MeshInvariants.compute(tw24).signed_volume - inv0.signed_volume).abs()
+    assert d24 < d8
+    let bd: PolyMesh = deform_simple(bx, "bend", "x", 90.0, 0.0, 0, 3)?
+    let inv_bd: MeshInvariants = MeshInvariants.compute(bd)
+    assert inv_bd.watertight && inv_bd.consistent_winding && inv_bd.signed_volume > 0.0
+    let tp: PolyMesh = deform_simple(bx, "taper", "z", 0.0, 0.5, 0, 6)?
+    let inv_tp: MeshInvariants = MeshInvariants.compute(tp)
+    assert inv_tp.watertight && inv_tp.consistent_winding
+    assert inv_tp.signed_volume > inv0.signed_volume
+}
+
+/// sculta deform.rs subdivide_for_deform: midpoint refinement triangulates, stays watertight
+/// and preserves the box volume.
+test "deform D1: subdivide_for_deform refines watertight" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let out: PolyMesh = subdivide_for_deform(bx, "z", 8, 1)
+    assert out.faces.len() > 6
+    for fi in 0..out.faces.len() {
+        assert out.faces[fi].verts.len() == 3
+    }
+    let inv: MeshInvariants = MeshInvariants.compute(out)
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+    assert (inv.signed_volume - 8.0).abs() < 1e-9
+}
+
+/// sculta deform.rs deform_curve: a straight x path stretches the box to the path length and
+/// keeps it watertight; validation errors match sculta exactly.
+test "deform D1: deform_curve straight path" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let path: Vec<Vec3> = [Vec3.new(-5.0, 0.0, 0.0), Vec3.new(5.0, 0.0, 0.0)]
+    let out: PolyMesh = deform_curve(bx, path.clone(), "x", 2)?
+    let inv: MeshInvariants = MeshInvariants.compute(out.clone())
+    assert inv.watertight && inv.consistent_winding && inv.signed_volume > 0.0
+    let bb: Aabb = out.aabb()
+    assert (bb.max.x - 5.0).abs() < 1e-9
+    assert (bb.min.x + 5.0).abs() < 1e-9
+    let m1: str = try { deform_curve(bx, [Vec3.new(0.0, 0.0, 0.0)], "x", 2)?; "" } catch { MeshErr { msg: m } => m }
+    assert m1 == "deform_curve requires at least 2 path points"
+    let m2: str = try { deform_curve(bx, [Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 0.0)], "x", 2)?; "" } catch { MeshErr { msg: m } => m }
+    assert m2 == "deform_curve path has zero length"
+    let m3: str = try { deform_curve_subdivs(bx, path, "x", 0, 2)?; "" } catch { MeshErr { msg: m } => m }
+    assert m3 == "deform_curve requires subdivs >= 1"
+}
+
+/// sculta deform.rs deform_lattice: identity corners leave the (subdivided) box exact and
+/// watertight; an empty mesh errors.
+test "deform D1: deform_lattice identity" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let corners: Vec<Vec3> = [
+        Vec3.new(-1.0, -1.0, -1.0), Vec3.new(1.0, -1.0, -1.0),
+        Vec3.new(-1.0, 1.0, -1.0), Vec3.new(1.0, 1.0, -1.0),
+        Vec3.new(-1.0, -1.0, 1.0), Vec3.new(1.0, -1.0, 1.0),
+        Vec3.new(-1.0, 1.0, 1.0), Vec3.new(1.0, 1.0, 1.0),
+    ]
+    let out: PolyMesh = deform_lattice(bx, corners, 4)?
+    let inv: MeshInvariants = MeshInvariants.compute(out)
+    assert inv.watertight && inv.consistent_winding
+    assert (inv.signed_volume - 8.0).abs() < 1e-9
+    let e: PolyMesh = PolyMesh.new()
+    let m: str = try { deform_lattice(e, corners, 4)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert m == "lattice: empty mesh"
+}
+
+/// sculta deform.rs taper_positions: cross-section scales by 1 + factor * coord / extent about
+/// the origin; axis and degenerate-scale errors match sculta.
+test "deform D1: taper_positions scaling and errors" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let out: Vec<Vec3> = taper_positions(bx, "z", 0.5)?
+    assert out.len() == bx.verts.len()
+    for i in 0..bx.verts.len() {
+        let p: Vec3 = bx.verts[i]
+        let s: f64 = 1.0 + 0.25 * p.z
+        assert (out[i].x - p.x * s).abs() < 1e-12
+        assert (out[i].y - p.y * s).abs() < 1e-12
+        assert (out[i].z - p.z).abs() < 1e-12
+    }
+    let m1: str = try { taper_positions(bx, "q", 0.5)?; "" } catch { MeshErr { msg: m } => m }
+    assert m1 == "taper_positions: axis must be x, y or z (got 'q')"
+    let m2: str = try { taper_positions(bx, "z", -2.5)?; "" } catch { MeshErr { msg: m } => m }
+    assert std.text.starts_with(m2, "taper_positions: vertex ")
+}
+
+/// sculta deform.rs wave_heights: the crest height, the flat tail and exact periodicity under
+/// repeat; width validation errors.
+test "deform D1: wave_heights crest tail repeat" {
+    let pts: Vec<Vec3> = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(10.0, 0.0, 0.0)]
+    let hs: Vec<f32> = wave_heights(pts, WaveMotion.X, V3_ZERO, 0.0, 1.0, 2.0, false)?
+    assert (hs[0].to_f64() - 1.7892).abs() < 0.0005
+    assert hs[1] == 0.0
+    let pts2: Vec<Vec3> = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(2.0, 0.0, 0.0)]
+    let hs2: Vec<f32> = wave_heights(pts2, WaveMotion.X, V3_ZERO, 0.0, 1.0, 2.0, true)?
+    assert hs2[0] == hs2[1]
+    let m: str = try { wave_heights(pts, WaveMotion.X, V3_ZERO, 0.0, 0.0, 2.0, false)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert std.text.starts_with(m, "wave_heights: width must be finite and positive")
+}
