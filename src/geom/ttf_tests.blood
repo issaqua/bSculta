@@ -178,15 +178,14 @@ test "ttf two glyphs advance the pen" {
 }
 
 /// Unmapped glyph ('Z' -> gid 0 -> empty loca range) fails with the sculta text.
-pub fn blood_test_ttf_unmapped_glyph_error() -> bool {
+test "ttf unmapped glyph error text" {
     let font: Vec<u8> = mini_font_bytes()
     let m: str = try { make_text_3d_ttf("Z", font, 10.0, 2.0, 5)?; "" } catch { MeshErr { msg: mm } => mm }
     assert m == "text3d: font produced no outline geometry for 'Z'"
-    return true
 }
 
 /// Height/depth validation and bad-font header errors match sculta texts.
-pub fn blood_test_ttf_validation_errors() -> bool {
+test "ttf validation error texts" {
     let font: Vec<u8> = mini_font_bytes()
     let m1: str = try { make_text_3d_ttf("A", font, 0.0, 2.0, 5)?; "" } catch { MeshErr { msg: mm } => mm }
     assert std.text.starts_with(m1, "text3d: height must be finite and > 0")
@@ -196,10 +195,9 @@ pub fn blood_test_ttf_validation_errors() -> bool {
     let m3: str = try { make_text_3d_ttf("A", Vec.new(), 10.0, 2.0, 5)?; "" } catch { MeshErr { msg: mm } => mm }
     assert m3 == "font: file too short to be a TrueType (.ttf) font"
     // OTTO magic -> CFF rejection.
-    let otto: Vec<u8> = ftb_u32(Vec.new(), 79 * 16777216 + 84 * 65536 + 84 * 256 + 79)
+    let otto: Vec<u8> = ftb_zeros(ftb_u32(Vec.new(), 79 * 16777216 + 84 * 65536 + 84 * 256 + 79), 8)
     let m4: str = try { make_text_3d_ttf("A", otto, 10.0, 2.0, 5)?; "" } catch { MeshErr { msg: mm } => mm }
     assert m4 == "font: OpenType CFF (.otf) outlines are not supported; provide a TrueType (.ttf) font"
-    return true
 }
 
 /// glyph_id/advance_width/extract_contours direct probes on the synthetic font.
