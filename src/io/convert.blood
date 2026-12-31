@@ -1,0 +1,1055 @@
+// ============================================================================
+// convert.blood — port of sculta-core `convert.rs` (1359 ln, WP-05).
+//
+// Universal 3D format conversion: Format/UpAxis/PartMode/Encoding enums,
+// ConvertOptions/ConvertReport/ConvertError, LoadedConversion (+ from_scene),
+// load_scene_internal/from_bytes/from_file, export_loaded_bytes/to_bytes/
+// to_file, build_report, convert_bytes/convert_file.
+//
+// Provenance: sculta/crates/sculta-core/src/convert.rs (anchors in comments).
+// Deviations (recorded per port-plan standing rules):
+//  D1. Unported format readers/writers fail loudly with TODO(WP-05 formats)
+//      (cad2d/fbx/mod/usd/vox/wrl/xml_formats + step_brep slices pending) or
+//      TODO(G-13) for the Blender-bridge blend/fbx paths.
+//  D2. GLB/glTF import warnings are not threaded: the blood readers
+//      (read_glb_parts_with_groups / read_gltf_parts_with_groups) do not
+//      expose the warning accumulator, so ConvertReport.warnings stays empty
+//      on those paths (Rust pushes glb_w.message() when present).
+//  D3. The GLB preserve->merge fallback retry (convert.rs:678-685 or_else) is
+//      skipped: read_glb_parts_with_groups is preserve-only; a preserve parse
+//      failure propagates instead of retrying with preserve=false.
+//  D4. OBJ multi-object preserve mode: only read_obj_bytes (single welded
+//      mesh) is ported (I1), so OBJ imports land as one part named
+//      default_part_name regardless of PartMode (Rust read_obj_parts keeps
+//      object names).
+//  D5. bsculpta.Scene.export_settings is the bsculpta.SceneExportSettings placeholder shape
+//      (pivot + smooth_deg — the same two fields as ExportSettings); the
+//      ExportSettings->bsculpta.SceneExportSettings mapping is field-identical.
+//  D6. std.sys.IoError is opaque: ConvertError.Io source text is "io error"
+//      (Rust renders the std::io::Error Display).
+//  D7. usize -> u64 throughout (ConvertReport counts, voxel_res, render_size).
+//  D8. bsculpta.Scene.map_world_vertices / render_preview / export_scene_bytes are
+//      loud stubs in scene.blood; the STL/PLY/PNG/DXF/SVG/OBJ/3MF/OFF/AMF/
+//      STEP export paths fail loudly until those land (the GLB path uses
+//      scene_export.blood directly, which IS ported).
+// ============================================================================
+
+// ============================================================================
+// Format (convert.rs:34-272)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum Format {
+    Glb,
+    Gltf,
+    Obj,
+    Stl,
+    ThreeMf,
+    Ply,
+    Off,
+    Usda,
+    Usdz,
+    Dae,
+    Amf,
+    X3d,
+    Wrl,
+    Fbx,
+    Vox,
+    Dxf,
+    Step,
+    Svg,
+    Png,
+    Blend,
+}
+
+/// sculta `Format::IMPORT_EXTENSIONS` (native target; const -> fn, D-free).
+pub fn Format.import_extensions() -> Vec<str> {
+    let out: Vec<str> = Vec.new();
+    out.push("glb");
+    out.push("gltf");
+    out.push("obj");
+    out.push("stl");
+    out.push("3mf");
+    out.push("ply");
+    out.push("off");
+    out.push("usda");
+    out.push("usdz");
+    out.push("dae");
+    out.push("amf");
+    out.push("x3d");
+    out.push("wrl");
+    out.push("fbx");
+    out.push("vox");
+    out.push("dxf");
+    out.push("svg");
+    out.push("blend");
+    return out;
+}
+
+/// sculta `Format::EXPORT_EXTENSIONS` (native target).
+pub fn Format.export_extensions() -> Vec<str> {
+    let out: Vec<str> = Vec.new();
+    out.push("glb");
+    out.push("gltf");
+    out.push("obj");
+    out.push("stl");
+    out.push("3mf");
+    out.push("ply");
+    out.push("off");
+    out.push("usda");
+    out.push("usdz");
+    out.push("dae");
+    out.push("amf");
+    out.push("x3d");
+    out.push("wrl");
+    out.push("vox");
+    out.push("dxf");
+    out.push("step");
+    out.push("stp");
+    out.push("svg");
+    out.push("png");
+    out.push("blend");
+    out.push("fbx");
+    return out;
+}
+
+/// ".glb, .gltf, ..." — sculta `format!(".{}", IMPORT_EXTENSIONS.join(", ."))`.
+pub fn cv_dot_join(exts: Vec<str>) -> str {
+    let out: str = ".";
+    let i: u64 = 0;
+    while i < exts.len() {
+        if i > 0 {
+            out = "${out}, .";
+        }
+        out = "${out}${exts[i]}";
+        i += 1;
+    }
+    return out;
+}
+
+/// Strip every leading '.' and lowercase (sculta `trim().trim_start_matches('.').to_ascii_lowercase()`).
+pub fn cv_clean_ext(ext: str) -> str {
+    let t: str = ext.trim();
+    let n: u64 = t.len();
+    let i: u64 = 0;
+    while i < n && t[i..i + 1] == "." {
+        i += 1;
+    }
+    let stripped: str = t[i..].clone();
+    return std.text.ascii_lower_str(stripped);
+}
+
+/// sculta `Format::from_extension` (convert.rs:113).
+pub fn Format.from_extension(ext: str) -> Format fails { ConvertError } {
+    let clean: str = cv_clean_ext(ext);
+    return match clean {
+        "glb" => .Glb,
+        "gltf" => .Gltf,
+        "obj" => .Obj,
+        "stl" => .Stl,
+        "3mf" => .ThreeMf,
+        "ply" => .Ply,
+        "off" => .Off,
+        "usda" => .Usda,
+        "usdz" => .Usdz,
+        "dae" => .Dae,
+        "amf" => .Amf,
+        "x3d" => .X3d,
+        "wrl" => .Wrl,
+        "vrml" => .Wrl,
+        "fbx" => .Fbx,
+        "vox" => .Vox,
+        "dxf" => .Dxf,
+        "step" => .Step,
+        "stp" => .Step,
+        "svg" => .Svg,
+        "png" => .Png,
+        "blend" => .Blend,
+        _ => fail ConvertError.UnsupportedFormat {
+            ext: clean.clone(),
+            import_list: cv_dot_join(Format.import_extensions()),
+            export_list: cv_dot_join(Format.export_extensions()),
+        },
+    };
+}
+
+/// sculta `Format::from_path` (convert.rs:148) — path extension after the last '.'.
+pub fn Format.from_path(path: str) -> Format fails { ConvertError } {
+    let ext: str = "";
+    let seen_dot: bool = false;
+    let n: u64 = path.len();
+    let i: u64 = 0;
+    while i < n {
+        let c: str = path[i..i + 1];
+        if c == "." {
+            seen_dot = true;
+            ext = "";
+        } else if seen_dot {
+            ext = "${ext}${c}";
+        }
+        i += 1;
+    }
+    return Format.from_extension(ext)?;
+}
+
+/// sculta `Format::extension` (convert.rs:155).
+pub fn Format.extension(f: Format) -> str {
+    return match f {
+        .Glb => "glb",
+        .Gltf => "gltf",
+        .Obj => "obj",
+        .Stl => "stl",
+        .ThreeMf => "3mf",
+        .Ply => "ply",
+        .Off => "off",
+        .Usda => "usda",
+        .Usdz => "usdz",
+        .Dae => "dae",
+        .Amf => "amf",
+        .X3d => "x3d",
+        .Wrl => "wrl",
+        .Fbx => "fbx",
+        .Vox => "vox",
+        .Dxf => "dxf",
+        .Step => "step",
+        .Svg => "svg",
+        .Png => "png",
+        .Blend => "blend",
+    };
+}
+
+/// sculta `Format::can_import` (convert.rs:182, native target).
+pub fn Format.can_import(f: Format) -> bool {
+    return match f {
+        .Step => false,
+        .Png => false,
+        _ => true,
+    };
+}
+
+/// sculta `Format::can_export` (convert.rs:211, native target: all true).
+pub fn Format.can_export(f: Format) -> bool {
+    return true;
+}
+
+/// sculta `Format::is_yup_by_default` (convert.rs:221).
+pub fn Format.is_yup_by_default(f: Format) -> bool {
+    return match f {
+        .Glb => true,
+        .Gltf => true,
+        .Blend => true,
+        .Usda => true,
+        .Usdz => true,
+        .X3d => true,
+        .Wrl => true,
+        .Fbx => true,
+        _ => false,
+    };
+}
+
+/// sculta `Format::supports_multi_part` (convert.rs:237).
+pub fn Format.supports_multi_part(f: Format) -> bool {
+    return match f {
+        .Glb => true,
+        .Gltf => true,
+        .Obj => true,
+        .ThreeMf => true,
+        .Usda => true,
+        .Usdz => true,
+        .Dae => true,
+        .Amf => true,
+        .X3d => true,
+        .Wrl => true,
+        .Dxf => true,
+        .Step => true,
+        .Svg => true,
+        .Png => true,
+        .Blend => true,
+        .Fbx => true,
+        _ => false,
+    };
+}
+
+// ============================================================================
+// UpAxis / PartMode / Encoding (convert.rs:277-366)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum UpAxis {
+    Auto,
+    YUp,
+    ZUp,
+}
+
+/// sculta `UpAxis::parse` (convert.rs:294).
+pub fn UpAxis.parse(s: str) -> UpAxis fails { ConvertError } {
+    let t: str = std.text.ascii_lower_str(s.trim());
+    return match t {
+        "auto" => .Auto,
+        "y" => .YUp,
+        "yup" => .YUp,
+        "y-up" => .YUp,
+        "y_up" => .YUp,
+        "z" => .ZUp,
+        "zup" => .ZUp,
+        "z-up" => .ZUp,
+        "z_up" => .ZUp,
+        _ => fail ConvertError.InvalidOption { msg: "unknown up-axis '${t}' (valid: auto, y, z)" },
+    };
+}
+
+/// sculta `UpAxis::resolves_yup` (convert.rs:307).
+pub fn UpAxis.resolves_yup(u: UpAxis, format: Format) -> bool {
+    return match u {
+        .Auto => Format.is_yup_by_default(format),
+        .YUp => true,
+        .ZUp => false,
+    };
+}
+
+/// sculta `UpAxis::resolved_label` (convert.rs:317).
+pub fn UpAxis.resolved_label(u: UpAxis, format: Format) -> str {
+    if UpAxis.resolves_yup(u, format) {
+        return "y";
+    }
+    return "z";
+}
+
+/// sculta `UpAxis` Display (convert.rs:326).
+pub fn UpAxis.display(u: UpAxis) -> str {
+    return match u {
+        .Auto => "auto",
+        .YUp => "y",
+        .ZUp => "z",
+    };
+}
+
+@derive(Copy, Eq)
+pub enum PartMode {
+    Preserve,
+    Merge,
+}
+
+@derive(Copy, Eq)
+pub enum Encoding {
+    Auto,
+    Binary,
+    Ascii,
+}
+
+// ============================================================================
+// ConvertOptions / ConvertReport (convert.rs:370-447)
+// ============================================================================
+
+pub struct ConvertOptions {
+    pub from_unit: Option<bsculpta.Unit>,
+    pub to_unit: Option<bsculpta.Unit>,
+    pub from_up: UpAxis,
+    pub to_up: UpAxis,
+    pub parts: PartMode,
+    pub repair: bool,
+    pub encoding: Encoding,
+    pub extrude_depth: f64,
+    pub section_z: Option<f64>,
+    pub voxel_res: u64,
+    pub export_settings: ExportSettings,
+    pub render_size: u64,
+    pub render_view: str,
+}
+
+/// sculta `ConvertOptions::default()` (convert.rs:399).
+pub fn ConvertOptions.default() -> ConvertOptions {
+    return ConvertOptions {
+        from_unit: .None,
+        to_unit: .None,
+        from_up: .Auto,
+        to_up: .Auto,
+        parts: .Preserve,
+        repair: false,
+        encoding: .Auto,
+        extrude_depth: 1.0,
+        section_z: .None,
+        voxel_res: 32,
+        export_settings: ExportSettings.default(),
+        render_size: 512,
+        render_view: "quad",
+    };
+}
+
+/// sculta `ConvertOptions::new()` (convert.rs:422).
+pub fn ConvertOptions.new() -> ConvertOptions {
+    return ConvertOptions.default();
+}
+
+pub struct ConvertReport {
+    pub input_format: str,
+    pub output_format: str,
+    pub source_unit: str,
+    pub target_unit: str,
+    pub source_up: str,
+    pub target_up: str,
+    pub parts: u64,
+    pub part_names: Vec<str>,
+    pub verts: u64,
+    pub faces: u64,
+    pub tris: u64,
+    pub watertight: bool,
+    pub non_manifold_edges: u64,
+    pub boundary_edges: u64,
+    pub size: [f64; 3],
+    pub bytes_written: u64,
+    pub warnings: Vec<str>,
+}
+
+// ============================================================================
+// ConvertError (convert.rs:452-481) — thiserror Display parity via .message
+// ============================================================================
+
+pub enum ConvertError {
+    UnsupportedFormat { ext: str, import_list: str, export_list: str },
+    FormatCannotImport { format: Format, import_list: str, hint: str },
+    FormatCannotExport { format: Format },
+    InvalidOption { msg: str },
+    Io { path: str, source: str },
+    Import { msg: str },
+    Export { msg: str },
+    EmptyScene,
+}
+
+/// Sculta-exact display text per variant (thiserror `#[error(...)]`).
+pub fn ConvertError.message(e: ConvertError) -> str {
+    return match e {
+        .UnsupportedFormat { ext, import_list, export_list } => {
+            "unsupported format '.${ext}' (import: ${import_list}; export: ${export_list})"
+        },
+        .FormatCannotImport { format, import_list, hint } => {
+            "format '.${Format.extension(format)}' is export-only (supported inputs: ${import_list})${hint}"
+        },
+        .FormatCannotExport { format } => {
+            "format '.${Format.extension(format)}' cannot be exported in this build"
+        },
+        .InvalidOption { msg } => "invalid conversion option: ${msg}",
+        .Io { path, source } => "I/O error on '${path}': ${source}",
+        .Import { msg } => "import failed: ${msg}",
+        .Export { msg } => "export failed: ${msg}",
+        .EmptyScene => "input produced no geometry",
+    };
+}
+
+// ============================================================================
+// LoadedConversion (convert.rs:484-594)
+// ============================================================================
+
+pub struct LoadedConversion {
+    pub scene: bsculpta.Scene,
+    pub input_format_label: str,
+    pub source_unit: bsculpta.Unit,
+    pub target_unit: bsculpta.Unit,
+    pub source_up: str,
+    pub warnings: Vec<str>,
+}
+
+/// sculta `yup_to_zup` / `zup_to_yup` (convert.rs:596-602).
+pub fn cv_yup_to_zup_v(v: bsculpta.Vec3) -> bsculpta.Vec3 {
+    return bsculpta.Vec3.new(v.x, -v.z, v.y);
+}
+
+pub fn cv_zup_to_yup_v(v: bsculpta.Vec3) -> bsculpta.Vec3 {
+    return bsculpta.Vec3.new(v.x, v.z, -v.y);
+}
+
+/// sculta `transform_mesh_verts(mesh, yup_to_zup)` (convert.rs:604) — to_yup
+/// selects zup_to_yup instead (no closures in blood, G-03 workaround).
+pub fn cv_transform_verts(mesh: bsculpta.PolyMesh, to_yup: bool) -> bsculpta.PolyMesh {
+    let verts: Vec<bsculpta.Vec3> = mesh.verts.clone();
+    let i: u64 = 0;
+    while i < verts.len() {
+        let v: bsculpta.Vec3 = verts[i].clone();
+        if to_yup {
+            verts[i] = cv_zup_to_yup_v(v);
+        } else {
+            verts[i] = cv_yup_to_zup_v(v);
+        }
+        i += 1;
+    }
+    return bsculpta.PolyMesh {
+        verts,
+        faces: mesh.faces.clone(),
+        materials: mesh.materials.clone(),
+        smooth_angle_deg: mesh.smooth_angle_deg,
+        weighted_normals: mesh.weighted_normals,
+        pivot: mesh.pivot.clone(),
+        render_meta: mesh.render_meta.clone(),
+        surfaces: mesh.surfaces.clone(),
+        placement_count: mesh.placement_count,
+        intents: mesh.intents.clone(),
+        next_lineage: mesh.next_lineage,
+        si_cert: mesh.si_cert.clone(),
+        manifold_cert: mesh.manifold_cert.clone(),
+    };
+}
+
+/// sculta `ensure_can_import` (convert.rs:610) — step_import_hint from glb.blood.
+pub fn cv_ensure_can_import(format: Format) fails { ConvertError } {
+    if Format.can_import(format) {
+        return;
+    }
+    let hint: str = match step_import_hint(Format.extension(format)) {
+        .Some(h) => ". ${h} or run `sculta-cad convert`",
+        .None => "",
+    };
+    fail ConvertError.FormatCannotImport {
+        format,
+        import_list: cv_dot_join(Format.import_extensions()),
+        hint,
+    };
+}
+
+/// sculta `ensure_can_export` (convert.rs:625).
+pub fn cv_ensure_can_export(format: Format) fails { ConvertError } {
+    if !Format.can_export(format) {
+        fail ConvertError.FormatCannotExport { format };
+    }
+    return;
+}
+
+/// sculta `apply_axis_override_if_needed` (convert.rs:633).
+pub fn cv_apply_axis_override(parts: Vec<(str, str, bsculpta.PolyMesh)>, file_already_yup_converted: bool, from_up: UpAxis) -> Vec<(str, str, bsculpta.PolyMesh)> {
+    let out: Vec<(str, str, bsculpta.PolyMesh)> = Vec.new();
+    let i: u64 = 0;
+    while i < parts.len() {
+        let p: (str, str, bsculpta.PolyMesh) = parts[i].clone();
+        let m: bsculpta.PolyMesh = if file_already_yup_converted && from_up == .ZUp {
+            cv_transform_verts(p.2.clone(), true)
+        } else if !file_already_yup_converted && from_up == .YUp {
+            cv_transform_verts(p.2.clone(), false)
+        } else {
+            p.2.clone()
+        };
+        out.push((p.0.clone(), p.1.clone(), m));
+        i += 1;
+    }
+    return out;
+}
+
+/// Name-dedup suffix loop (convert.rs:954-957 / 568-571): base, base_2, base_3, ...
+pub fn cv_unique_name(s: bsculpta.Scene, base: str) -> str {
+    let name: str = base.clone();
+    let suffix: u64 = 2;
+    while std.Map.lookup(s.parts, name.clone()) is .Some {
+        name = "${base}_${suffix}";
+        suffix += 1;
+    }
+    return name;
+}
+
+/// sculta `LoadedConversion::from_scene` (convert.rs:499).
+pub fn LoadedConversion.from_scene(scene: bsculpta.Scene, input_format_label: str, opts: ConvertOptions) -> LoadedConversion fails { ConvertError } {
+    let nodes: Vec<SceneExportNode> = bsculpta.Scene.placed_nodes(scene);
+    let parts: Vec<(str, str, bsculpta.PolyMesh)> = Vec.new();
+    let i: u64 = 0;
+    while i < nodes.len() {
+        let n: SceneExportNode = nodes[i].clone();
+        parts.push((n.name.clone(), n.group.clone().unwrap_or(""), SceneExportNode.world_mesh(n)));
+        i += 1;
+    }
+    if parts.len() == 0 {
+        fail ConvertError.EmptyScene;
+    }
+    if opts.from_up == .YUp {
+        parts = cv_apply_axis_override(parts, false, .YUp);
+    }
+    let source_unit: bsculpta.Unit = opts.from_unit.unwrap_or(scene.unit);
+    let target_unit: bsculpta.Unit = opts.to_unit.unwrap_or(source_unit);
+    let scale: f64 = bsculpta.Unit.meters_per_unit(source_unit) / bsculpta.Unit.meters_per_unit(target_unit);
+    if (scale - 1.0).abs() > 1e-12 {
+        let sv: bsculpta.Vec3 = bsculpta.Vec3.new(scale, scale, scale);
+        let j: u64 = 0;
+        while j < parts.len() {
+            let p: (str, str, bsculpta.PolyMesh) = parts[j].clone();
+            parts[j] = (p.0.clone(), p.1.clone(), bsculpta.PolyMesh.scale(mut p.2.clone(), sv));
+            j += 1;
+        }
+    }
+    if opts.parts == .Merge && parts.len() > 1 {
+        let first: (str, str, bsculpta.PolyMesh) = parts[0].clone();
+        let merged: bsculpta.PolyMesh = first.2.clone();
+        let k: u64 = 1;
+        while k < parts.len() {
+            merged = bsculpta.PolyMesh.append_mesh(mut merged, parts[k].2.clone());
+            k += 1;
+        }
+        parts = Vec.new();
+        parts.push((first.0.clone(), "", merged));
+    }
+    let warnings: Vec<str> = Vec.new();
+    if opts.repair {
+        let ropts: bsculpta.RepairOptions = bsculpta.RepairOptions.default();
+        let m2: u64 = 0;
+        while m2 < parts.len() {
+            let p: (str, str, bsculpta.PolyMesh) = parts[m2].clone();
+            let rep: (bsculpta.PolyMesh, bsculpta.RepairReport) = bsculpta.repair_mesh(p.2.clone(), ropts);
+            parts[m2] = (p.0.clone(), p.1.clone(), rep.0.clone());
+            if !rep.1.watertight_after {
+                warnings.push(bsculpta.RepairReport.summary(rep.1, p.0.clone()));
+            }
+            m2 += 1;
+        }
+    }
+    let out_scene: bsculpta.Scene = bsculpta.Scene.new();
+    out_scene.strict_manifold = false;
+    out_scene.max_faces_per_part = 0;
+    out_scene.unit = target_unit;
+    // D5: ExportSettings -> bsculpta.SceneExportSettings (field-identical shape); the
+    // Rust default-compare becomes a pivot/smooth_deg field compare.
+    let opts_es: ExportSettings = opts.export_settings;
+    let es_default: ExportSettings = ExportSettings.default();
+    let use_opts: bool = opts_es.pivot != es_default.pivot || opts_es.smooth_deg != es_default.smooth_deg;
+    out_scene.export_settings = if use_opts {
+        bsculpta.SceneExportSettings { pivot: opts_es.pivot, smooth_deg: opts_es.smooth_deg }
+    } else {
+        scene.export_settings.clone()
+    };
+    let idx: u64 = 0;
+    while idx < parts.len() {
+        let p: (str, str, bsculpta.PolyMesh) = parts[idx].clone();
+        let base2: str = if p.0.trim().len() == 0 {
+            cv_part_name(idx + 1)
+        } else {
+            p.0.clone()
+        };
+        let name: str = cv_unique_name(out_scene, base2);
+        try { bsculpta.Scene.set_part(mut out_scene, name.clone(), p.2.clone())? } catch {
+            e => fail ConvertError.Import { msg: bsculpta.SceneError.message(e) },
+        };
+        if p.1.len() > 0 {
+            try { bsculpta.Scene.set_part_group(mut out_scene, name.clone(), p.1.clone())? } catch {
+                e => fail ConvertError.Import { msg: bsculpta.SceneError.message(e) },
+            };
+        }
+        idx += 1;
+    }
+    let source_up: str = match opts.from_up {
+        .YUp => "y",
+        .Auto => "z",
+        .ZUp => "z",
+    };
+    return LoadedConversion {
+        scene: out_scene,
+        input_format_label: input_format_label.clone(),
+        source_unit,
+        target_unit,
+        source_up,
+        warnings,
+    };
+}
+
+/// "part_{n}" naming helper (1-based), mirroring `format!("part_{}", idx + 1)`.
+pub fn cv_part_name(n: u64) -> str {
+    return "part_${n}";
+}// ============================================================================
+// load_scene_internal (convert.rs:655-981)
+// ============================================================================
+
+/// sculta path helpers: stem (file_stem) and parent dir for gltf base_dir.
+priv fn cv_file_stem(path: str) -> str {
+    let b: Vec<u8> = std.text.into_bytes(path.clone()).into_vec();
+    let n: u64 = b.len();
+    let start: u64 = 0;
+    let i: u64 = 0;
+    while i < n {
+        if b[i] == 47 {
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let dot: u64 = 0;
+    let dot_found: bool = false;
+    i = start;
+    while i < n {
+        if b[i] == 46 {
+            dot = i;
+            dot_found = true;
+        }
+        i += 1;
+    }
+    let end: u64 = if dot_found { dot } else { n };
+    let sub: Vec<u8> = Vec.new();
+    i = start;
+    while i < end {
+        sub.push(b[i]);
+        i += 1;
+    }
+    let stem: str = try { std.text.from_utf8(sub)? } catch { _ => "mesh" };
+    if stem.trim().len() == 0 {
+        return "mesh";
+    }
+    return stem;
+}
+
+priv fn cv_parent_dir(path: str) -> Option<str> {
+    let b: Vec<u8> = std.text.into_bytes(path.clone()).into_vec();
+    let n: u64 = b.len();
+    let last: u64 = 0;
+    let found: bool = false;
+    let i: u64 = 0;
+    while i < n {
+        if b[i] == 47 {
+            last = i;
+            found = true;
+        }
+        i += 1;
+    }
+    if !found {
+        return .None;
+    }
+    let sub: Vec<u8> = Vec.new();
+    i = 0;
+    while i < last {
+        sub.push(b[i]);
+        i += 1;
+    }
+    let dir: str = try { std.text.from_utf8(sub)? } catch { _ => "" };
+    if dir.len() == 0 {
+        return .Some("/");
+    }
+    return .Some(dir);
+}
+
+/// sculta `load_scene_internal` (convert.rs:655).
+pub fn cv_load_scene_internal(input: Vec<u8>, format: Format, base_dir: Option<str>, default_part_name: str, opts: ConvertOptions) -> LoadedConversion needs { std.sys.Fs } fails { ConvertError, std.sys.IoError } {
+    cv_ensure_can_import(format)?;
+    let warnings: Vec<str> = Vec.new();
+    let preserve: bool = opts.parts == .Preserve;
+    let gltf_yup: Option<bool> = match opts.from_up {
+        .Auto => .None,
+        .YUp => .Some(true),
+        .ZUp => .Some(false),
+    };
+    let detected_source_up: Option<str> = .None;
+    let lim: imp_limits = imp_default_limits();
+    let parts: Vec<(str, str, bsculpta.PolyMesh)> = Vec.new();
+    let intrinsic_unit: Option<bsculpta.Unit> = .None;
+    if format == .Glb {
+        // D2/D3: no warning threading, no preserve-fallback retry.
+        let triples: Vec<(str, str, bsculpta.PolyMesh)> = try {
+            read_glb_parts_with_groups(input, lim, gltf_yup)?
+        } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Import { msg: m },
+            std.sys.IoError { .. } => fail ConvertError.Io { path: "<memory>", source: "io error" },
+        };
+        parts = triples;
+        intrinsic_unit = .Some(.Meter);
+    } else if format == .Gltf {
+        let triples: Vec<(str, str, bsculpta.PolyMesh)> = try {
+            read_gltf_parts_with_groups(input, base_dir, lim, gltf_yup)?
+        } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Import { msg: m },
+            std.sys.IoError { .. } => fail ConvertError.Io { path: "<memory>", source: "io error" },
+        };
+        parts = triples;
+        intrinsic_unit = .Some(.Meter);
+    } else if format == .Obj {
+        // D4: single welded mesh regardless of preserve.
+        let text: str = try { std.text.from_utf8(input)? } catch { _ => fail ConvertError.Import { msg: "OBJ not UTF-8" } };
+        let mesh: bsculpta.PolyMesh = try { read_obj_bytes(text, lim)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Import { msg: m },
+        };
+        parts.push((default_part_name.clone(), "", mesh));
+    } else if format == .Stl {
+        let mesh: bsculpta.PolyMesh = try { read_stl_bytes(input, lim)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Import { msg: m },
+        };
+        let mesh2: bsculpta.PolyMesh = if opts.from_up == .YUp { cv_transform_verts(mesh, false) } else { mesh };
+        parts.push((default_part_name.clone(), "", mesh2));
+    } else if format == .Blend {
+        fail ConvertError.Import { msg: ".blend import requires a filesystem path (use convert_file or load_scene_from_file)" };
+    } else {
+        // D1: 3mf/usda/usdz/dae/amf/x3d/wrl/fbx/vox/dxf/svg/ply/off readers pending.
+        fail ConvertError.Import { msg: "TODO(WP-05 formats) ${Format.extension(format)} reader not ported (convert.rs load_scene_internal)" };
+    }
+    if parts.len() == 0 {
+        fail ConvertError.EmptyScene;
+    }
+    if !preserve && parts.len() > 1 {
+        let first: (str, str, bsculpta.PolyMesh) = parts[0].clone();
+        let merged: bsculpta.PolyMesh = first.2.clone();
+        let k: u64 = 1;
+        while k < parts.len() {
+            merged = bsculpta.PolyMesh.append_mesh(mut merged, parts[k].2.clone());
+            k += 1;
+        }
+        let name: str = if first.0.trim().len() == 0 { default_part_name.clone() } else { first.0.clone() };
+        parts = Vec.new();
+        parts.push((name, "", merged));
+    }
+    let source_unit: bsculpta.Unit = .Meter;
+    let target_unit: bsculpta.Unit = .Meter;
+    if opts.from_unit is .Some && opts.to_unit is .Some {
+        source_unit = opts.from_unit.unwrap_or(.Meter);
+        target_unit = opts.to_unit.unwrap_or(.Meter);
+    } else if opts.from_unit is .Some {
+        source_unit = opts.from_unit.unwrap_or(.Meter);
+        target_unit = source_unit;
+    } else if opts.to_unit is .Some {
+        source_unit = intrinsic_unit.unwrap_or(opts.to_unit.unwrap_or(.Meter));
+        target_unit = opts.to_unit.unwrap_or(.Meter);
+    } else if intrinsic_unit is .Some {
+        source_unit = intrinsic_unit.unwrap_or(.Meter);
+        target_unit = source_unit;
+    }
+    let scale: f64 = bsculpta.Unit.meters_per_unit(source_unit) / bsculpta.Unit.meters_per_unit(target_unit);
+    if (scale - 1.0).abs() > 1e-12 {
+        let sv: bsculpta.Vec3 = bsculpta.Vec3.new(scale, scale, scale);
+        let j: u64 = 0;
+        while j < parts.len() {
+            let p: (str, str, bsculpta.PolyMesh) = parts[j].clone();
+            parts[j] = (p.0.clone(), p.1.clone(), bsculpta.PolyMesh.scale(mut p.2.clone(), sv));
+            j += 1;
+        }
+    }
+    if opts.repair {
+        let ropts: bsculpta.RepairOptions = bsculpta.RepairOptions.default();
+        let m2: u64 = 0;
+        while m2 < parts.len() {
+            let p: (str, str, bsculpta.PolyMesh) = parts[m2].clone();
+            let rep: (bsculpta.PolyMesh, bsculpta.RepairReport) = bsculpta.repair_mesh(p.2.clone(), ropts);
+            parts[m2] = (p.0.clone(), p.1.clone(), rep.0.clone());
+            if !rep.1.watertight_after {
+                warnings.push(bsculpta.RepairReport.summary(rep.1, p.0.clone()));
+            }
+            m2 += 1;
+        }
+    }
+    let scene: bsculpta.Scene = bsculpta.Scene.new();
+    scene.strict_manifold = false;
+    scene.max_faces_per_part = 0;
+    scene.unit = target_unit;
+    // D5: ExportSettings -> bsculpta.SceneExportSettings placeholder field mapping.
+    let opts_es: ExportSettings = opts.export_settings;
+    scene.export_settings = bsculpta.SceneExportSettings { pivot: opts_es.pivot, smooth_deg: opts_es.smooth_deg };
+    let idx: u64 = 0;
+    while idx < parts.len() {
+        let p: (str, str, bsculpta.PolyMesh) = parts[idx].clone();
+        let fallback: str = if idx == 0 && default_part_name.len() > 0 {
+            default_part_name.clone()
+        } else {
+            cv_part_name(idx + 1)
+        };
+        let base: str = if p.0.trim().len() == 0 { fallback } else { p.0.clone() };
+        let name: str = cv_unique_name(scene, base);
+        try { bsculpta.Scene.set_part(mut scene, name.clone(), p.2.clone())? } catch {
+            e => fail ConvertError.Import { msg: bsculpta.SceneError.message(e) },
+        };
+        if p.1.len() > 0 {
+            try { bsculpta.Scene.set_part_group(mut scene, name.clone(), p.1.clone())? } catch {
+                e => fail ConvertError.Import { msg: bsculpta.SceneError.message(e) },
+            };
+        }
+        idx += 1;
+    }
+    let source_up: str = match opts.from_up {
+        .Auto => detected_source_up.unwrap_or(UpAxis.resolved_label(.Auto, format)),
+        _ => UpAxis.resolved_label(opts.from_up, format),
+    };
+    return LoadedConversion {
+        scene,
+        input_format_label: Format.extension(format),
+        source_unit,
+        target_unit,
+        source_up,
+        warnings,
+    };
+}
+
+/// sculta `load_scene_from_bytes` (convert.rs:987).
+pub fn load_scene_from_bytes(input: Vec<u8>, format: Format, opts: ConvertOptions) -> LoadedConversion needs { std.sys.Fs } fails { ConvertError, std.sys.IoError } {
+    return cv_load_scene_internal(input, format, .None, "mesh", opts)?;
+}
+
+/// sculta `load_scene_from_file` (convert.rs:1002) — blend bridge stays a
+/// loud TODO(G-13) stub (D1/D8).
+pub fn load_scene_from_file(input: str, format_override: Option<Format>, opts: ConvertOptions) -> LoadedConversion needs { std.sys.Fs } fails { ConvertError, std.sys.IoError } {
+    let format: Format = match format_override {
+        .Some(f) => f,
+        .None => Format.from_path(input)?,
+    };
+    cv_ensure_can_import(format)?;
+    let stem: str = cv_file_stem(input);
+    if format == .Blend {
+        fail ConvertError.Import { msg: "TODO(G-13) read_blend_to_glb_bytes (Blender bridge) not ported (convert.rs:1020)" };
+    }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(input)? } catch {
+        _ => fail ConvertError.Io { path: input.clone(), source: "io error" },
+    };
+    return cv_load_scene_internal(bytes, format, cv_parent_dir(input), stem, opts)?;
+}// ============================================================================
+// Export half (convert.rs:1033-1359)
+// ============================================================================
+
+/// sculta `collect_refs` (convert.rs:1033-1042) — owned world meshes, parts then
+/// instances; EmptyScene when the scene has no parts or instances.
+pub fn cv_collect_refs(scene: bsculpta.Scene) -> Vec<(str, bsculpta.PolyMesh)> fails { ConvertError } {
+    let nodes: Vec<SceneExportNode> = bsculpta.Scene.placed_nodes(scene);
+    let out: Vec<(str, bsculpta.PolyMesh)> = Vec.new();
+    let i: u64 = 0;
+    while i < nodes.len() {
+        let n: SceneExportNode = nodes[i].clone();
+        out.push((n.name.clone(), SceneExportNode.world_mesh(n)));
+        i += 1;
+    }
+    if out.len() == 0 {
+        fail ConvertError.EmptyScene;
+    }
+    return out;
+}
+
+/// Scene GLB export through the ported writer (scene_export.blood:150), since
+/// scene.blood's Scene.export_scene_glb_bytes_with_options is still a stub.
+priv fn cv_scene_glb_bytes(scene: bsculpta.Scene, export_yup: bool) -> Vec<u8> fails { ConvertError } {
+    let nodes: Vec<SceneExportNode> = bsculpta.Scene.placed_nodes(scene);
+    let opts: GlbSceneOptions = GlbSceneOptions.default();
+    opts.yup = export_yup;
+    return try { write_scene_glb_bytes_with_options(nodes, scene.unit, opts)? } catch {
+        bsculpta.MeshErr { msg: m } => fail ConvertError.Export { msg: m },
+    };
+}
+
+/// Loud TODO for unported scene writers (D1/D8), mirroring the Rust anchor.
+priv fn cv_export_todo(fmt: Format, anchor: str) -> Vec<u8> fails { ConvertError } {
+    fail ConvertError.Export { msg: "TODO(WP-05) ${Format.extension(fmt)} scene writer not ported (${anchor})" };
+}
+
+/// sculta `export_loaded_bytes` (convert.rs:1044).
+pub fn cv_export_loaded_bytes(scene: bsculpta.Scene, format: Format, opts: ConvertOptions) -> Vec<u8> fails { ConvertError } {
+    cv_ensure_can_export(format)?;
+    let export_yup: bool = UpAxis.resolves_yup(opts.to_up, format);
+    if format == .Glb {
+        return cv_scene_glb_bytes(scene, export_yup)?;
+    }
+    if format == .Gltf {
+        let glb: Vec<u8> = cv_scene_glb_bytes(scene, export_yup)?;
+        return try { glb_to_gltf_bytes(glb)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Export { msg: m },
+        };
+    }
+    if format == .Usda || format == .Usdz || format == .Dae || format == .X3d || format == .Wrl {
+        cv_collect_refs(scene)?;
+        return cv_export_todo(format, "convert.rs:1072-1104")?;
+    }
+    if format == .Blend || format == .Fbx {
+        fail ConvertError.Export {
+            msg: ".${Format.extension(format)} export requires an output file path via local Blender bridge (use convert_file or export_loaded_to_file)",
+        };
+    }
+    if format == .Stl || format == .Ply || format == .Vox {
+        // map_world_vertices is a loud TODO(WP-06) stub; the merged-mesh step is
+        // real, the STL/PLY/VOX writers are unported (export.rs:3591+).
+        if export_yup {
+            try { bsculpta.Scene.map_world_vertices(scene)? } catch {
+                e => fail ConvertError.Export { msg: bsculpta.SceneError.message(e) },
+            };
+        }
+        try { bsculpta.Scene.merged_scene_mesh(scene)? } catch {
+            e => fail ConvertError.Export { msg: bsculpta.SceneError.message(e) },
+        };
+        return cv_export_todo(format, "convert.rs:1109-1150")?;
+    }
+    if format == .Dxf || format == .Svg || format == .Png || format == .Obj || format == .ThreeMf || format == .Off || format == .Amf || format == .Step {
+        // Routes through the loud Scene.export_scene_bytes / render stubs (D8).
+        let target: bsculpta.Scene = if export_yup {
+            try { bsculpta.Scene.map_world_vertices(scene)? } catch {
+                e => fail ConvertError.Export { msg: bsculpta.SceneError.message(e) },
+            };
+        } else {
+            scene
+        };
+        let ext: str = Format.extension(format);
+        return try { target.export_scene_bytes(ext)? } catch {
+            e => fail ConvertError.Export { msg: bsculpta.SceneError.message(e) },
+        };
+    }
+    fail ConvertError.Export { msg: "unreachable format arm" };
+}
+
+/// sculta `build_report` (convert.rs:1215).
+pub fn cv_build_report(loaded: LoadedConversion, output_format: Format, opts: ConvertOptions, bytes_written: u64) -> ConvertReport fails { ConvertError } {
+    let merged: bsculpta.PolyMesh = try { bsculpta.Scene.merged_scene_mesh(loaded.scene)? } catch {
+        e => fail ConvertError.Export { msg: bsculpta.SceneError.message(e) },
+    };
+    let inv: bsculpta.MeshInvariants = bsculpta.MeshInvariants.compute(merged);
+    let part_names: Vec<str> = bsculpta.Scene.part_names(loaded.scene);
+    return ConvertReport {
+        input_format: loaded.input_format_label.clone(),
+        output_format: Format.extension(output_format),
+        source_unit: bsculpta.Unit.symbol(loaded.source_unit),
+        target_unit: bsculpta.Unit.symbol(loaded.target_unit),
+        source_up: loaded.source_up.clone(),
+        target_up: UpAxis.resolved_label(opts.to_up, output_format),
+        parts: part_names.len(),
+        part_names,
+        verts: inv.verts,
+        faces: inv.faces,
+        tris: inv.tris,
+        watertight: inv.watertight,
+        non_manifold_edges: inv.non_manifold_edges,
+        boundary_edges: inv.boundary_edges,
+        size: inv.size,
+        bytes_written,
+        warnings: loaded.warnings.clone(),
+    };
+}
+
+/// sculta `export_loaded_to_bytes` (convert.rs:1252).
+pub fn export_loaded_to_bytes(loaded: LoadedConversion, output_format: Format, opts: ConvertOptions) -> (Vec<u8>, ConvertReport) fails { ConvertError } {
+    let bytes: Vec<u8> = cv_export_loaded_bytes(loaded.scene, output_format, opts)?;
+    let report: ConvertReport = cv_build_report(loaded, output_format, opts, bytes.len())?;
+    return (bytes, report);
+}
+
+/// sculta `export_loaded_to_file` (convert.rs:1266). Blend/Fbx stay loud
+/// TODO(G-13) Blender-bridge stubs (D1).
+pub fn export_loaded_to_file(loaded: LoadedConversion, output: str, format_override: Option<Format>, opts: ConvertOptions) -> ConvertReport needs { std.sys.Fs } fails { ConvertError } {
+    let output_format: Format = match format_override {
+        .Some(f) => f,
+        .None => Format.from_path(output)?,
+    };
+    cv_ensure_can_export(output_format)?;
+    let export_yup: bool = UpAxis.resolves_yup(opts.to_up, output_format);
+    if output_format == .Blend || output_format == .Fbx {
+        cv_scene_glb_bytes(loaded.scene, export_yup)?;
+        if output_format == .Blend {
+            fail ConvertError.Export { msg: "TODO(G-13) write_blend_from_glb_bytes (Blender bridge) not ported (convert.rs:1290)" };
+        }
+        fail ConvertError.Export { msg: "TODO(G-13) write_fbx_from_glb_bytes (Blender bridge) not ported (convert.rs:1307)" };
+    }
+    let bytes: Vec<u8> = cv_export_loaded_bytes(loaded.scene, output_format, opts)?;
+    let parent: Option<str> = cv_parent_dir(output);
+    if parent is .Some {
+        let pdir: str = parent.unwrap_or("");
+        if pdir.len() > 0 {
+            try { std.sys.Fs.make_dir_all(pdir)? } catch {
+                _ => fail ConvertError.Io { path: pdir, source: "io error" },
+            };
+        }
+    }
+    try { std.sys.Fs.write(output, bytes)? } catch {
+        _ => fail ConvertError.Io { path: output.clone(), source: "io error" },
+    };
+    return cv_build_report(loaded, output_format, opts, bytes.len())?;
+}
+
+/// sculta `convert_bytes` (convert.rs:1335).
+pub fn convert_bytes(input: Vec<u8>, from: Format, to: Format, opts: ConvertOptions) -> (Vec<u8>, ConvertReport) needs { std.sys.Fs } fails { ConvertError, std.sys.IoError } {
+    cv_ensure_can_export(to)?;
+    let loaded: LoadedConversion = load_scene_from_bytes(input, from, opts)?;
+    return export_loaded_to_bytes(loaded, to, opts)?;
+}
+
+/// sculta `convert_file` (convert.rs:1350).
+pub fn convert_file(input: str, output: str, opts: ConvertOptions) -> ConvertReport needs { std.sys.Fs } fails { ConvertError, std.sys.IoError } {
+    let to: Format = Format.from_path(output)?;
+    cv_ensure_can_export(to)?;
+    let loaded: LoadedConversion = load_scene_from_file(input, .None, opts)?;
+    return export_loaded_to_file(loaded, output, .Some(to), opts)?;
+}

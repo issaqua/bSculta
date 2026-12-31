@@ -1,0 +1,78 @@
+// convert_tests.blood — inline tests for src/io/convert.blood (WP-05).
+
+test "convert: from_scene + export_loaded_to_bytes GLB round-trip reports box invariants" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+    let box: bsculpta.PolyMesh = bsculpta.make_box(2.0, 2.0, 2.0, 42);
+    let scene: bsculpta.Scene = bsculpta.Scene.new();
+    bsculpta.Scene.set_part(mut scene, "bolt", box)?;
+    let opts: ConvertOptions = ConvertOptions.new();
+    let loaded: LoadedConversion = LoadedConversion.from_scene(scene, "glb", opts)?;
+    let (bytes, report): (Vec<u8>, ConvertReport) = export_loaded_to_bytes(loaded, .Glb, opts)?;
+    assert(bytes.len() > 12);
+    assert(report.parts == 1);
+    assert(report.part_names.len() == 1);
+    assert(report.verts == 8);
+    assert(report.faces == 6);
+    assert(report.watertight);
+    assert(report.input_format == "glb");
+    assert(report.output_format == "glb");
+    assert(report.bytes_written == bytes.len());
+    }
+}
+
+test "convert: convert_bytes GLB->GLB round-trips through load_scene_internal" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let box: bsculpta.PolyMesh = bsculpta.make_box(1.0, 1.0, 1.0, 7);
+        let nodes: Vec<(str, bsculpta.PolyMesh, [f64; 3])> = Vec.new();
+        nodes.push(("proto", box.clone(), [0.0, 0.0, 0.0]));
+        let glb: Vec<u8> = write_scene_glb_bytes(nodes, true)?;
+        let opts: ConvertOptions = ConvertOptions.new();
+        let (out, report): (Vec<u8>, ConvertReport) = convert_bytes(glb, .Glb, .Glb, opts)?;
+        assert(out.len() > 12);
+        assert(report.parts == 1);
+        assert(report.verts == 8);
+        assert(report.faces == 6);
+    }
+}
+
+test "convert: convert_bytes OBJ->GLB imports text OBJ as one part" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let obj: str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        let input: Vec<u8> = std.text.into_bytes(obj.clone()).into_vec();
+        let opts: ConvertOptions = ConvertOptions.new();
+        let (_out, report): (Vec<u8>, ConvertReport) = convert_bytes(input, .Obj, .Glb, opts)?;
+        assert(report.parts == 1);
+        assert(report.verts == 3);
+        assert(report.faces == 1);
+    }
+}
+
+test "convert: Format.from_extension parity and UnsupportedFormat text" {
+    assert(Format.from_extension(".glb")? == .Glb);
+    assert(Format.from_extension("STL")? == .Stl);
+    assert(Format.from_extension(".3mf")? == .ThreeMf);
+    let em: str = try { let _f: Format = Format.from_extension(".xyz")?; "" } catch {
+        ConvertError.UnsupportedFormat { ext, import_list, export_list } => {
+            ConvertError.message(ConvertError.UnsupportedFormat { ext, import_list, export_list })
+        },
+        _ => ?,
+    };
+    assert(em == "unsupported format '.xyz' (import: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg, .blend; export: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .vox, .dxf, .step, .stp, .svg, .png, .blend, .fbx)");
+}
+
+test "convert: EmptyScene from empty scene and Step export-only hint" {
+    let scene: bsculpta.Scene = bsculpta.Scene.new();
+    let opts: ConvertOptions = ConvertOptions.new();
+    let em: str = try { let _l: LoadedConversion = LoadedConversion.from_scene(scene, "glb", opts)?; "" } catch {
+        ConvertError.EmptyScene => ConvertError.message(ConvertError.EmptyScene),
+        _ => ?,
+    };
+    assert(em == "input produced no geometry");
+    let em2: str = try { cv_ensure_can_import(.Step)?; "" } catch {
+        ConvertError.FormatCannotImport { format, import_list, hint } => {
+            ConvertError.message(ConvertError.FormatCannotImport { format, import_list, hint })
+        },
+        _ => ?,
+    };
+    assert(em2.starts_with("format '.step' is export-only (supported inputs: .glb,"));
+}
