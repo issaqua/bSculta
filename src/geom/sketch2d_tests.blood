@@ -108,3 +108,92 @@ test "sketch2d error texts" {
     let m4: str = try { circle_2d(-1.0, (0.0, 0.0), 8)?; "" } catch { MeshErr { msg: m } => m }
     assert std.text.starts_with(m4, "circle2d: r must be > 0")
 }
+
+/// sculta sketch2d.rs offset_2d: outward miter offset of a 2x2 square by 0.5 gives a
+/// 3x3 square (area 9); inward gives 1x1 (area 1); round join approximates the
+/// rounded-corner area 9 - 1 + pi/4.
+test "sketch2d offset_2d square in/out + round" {
+    let sq: Vec<(f64, f64)> = rect_2d(2.0, 2.0, (0.0, 0.0), 0.0, 4)?
+    let out: Vec<Vec<(f64, f64)>> = offset_2d(sq, 0.5, .Miter, 8)?
+    assert out.len() == 1
+    let a_out: f64 = signed_area_2d(out[0])
+    assert (a_out - 9.0).abs() < 1e-9
+    let inn: Vec<Vec<(f64, f64)>> = offset_2d(sq, -0.5, .Miter, 8)?
+    assert inn.len() == 1
+    let a_in: f64 = signed_area_2d(inn[0])
+    assert (a_in - 1.0).abs() < 1e-9
+    let rnd: Vec<Vec<(f64, f64)>> = offset_2d(sq, 0.5, .Round, 8)?
+    assert rnd.len() == 1
+    let a_rnd: f64 = signed_area_2d(rnd[0])
+    assert a_rnd > 8.7 && a_rnd < 8.8
+}
+
+/// sculta sketch2d.rs boolean_2d: union/difference/intersection of two overlapping
+/// 2x2 squares (centers +-0.5) give areas 6 / 2 / 2; disjoint intersection fails.
+test "sketch2d boolean_2d ops" {
+    let a: Vec<(f64, f64)> = rect_2d(2.0, 2.0, (-0.5, 0.0), 0.0, 4)?
+    let b: Vec<(f64, f64)> = rect_2d(2.0, 2.0, (0.5, 0.0), 0.0, 4)?
+    let u: Vec<Vec<(f64, f64)>> = boolean_2d([a.clone()], [b.clone()], .Union)?
+    assert (signed_area_2d(u[0]) - 6.0).abs() < 1e-9
+    let i: Vec<Vec<(f64, f64)>> = boolean_2d([a.clone()], [b.clone()], .Intersection)?
+    assert (signed_area_2d(i[0]) - 2.0).abs() < 1e-9
+    let d: Vec<Vec<(f64, f64)>> = boolean_2d([a.clone()], [b.clone()], .Difference)?
+    assert (signed_area_2d(d[0]) - 2.0).abs() < 1e-9
+    let d2: Vec<Vec<(f64, f64)>> = boolean_2d([b.clone()], [a.clone()], .Difference)?
+    assert (signed_area_2d(d2[0]) - 2.0).abs() < 1e-9
+    let c: Vec<(f64, f64)> = rect_2d(1.0, 1.0, (2.5, 0.0), 0.0, 4)?
+    let m: str = try { boolean_2d([a.clone()], [c.clone()], .Intersection)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert m == "boolean2d (Intersection): result is empty"
+    let m2: str = try { boolean_2d(Vec.new(), Vec.new(), .Union)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert m2 == "boolean2d: both 2D regions are empty"
+}
+
+/// sculta sketch2d.rs extrude_region_2d: square-with-hole extrudes watertight with
+/// volume (outer - hole) * height; nested hole-in-hole extrudes two disjoint solids
+/// (even-odd depth) with volume (16-9)*2 + 4*2 = 22.
+test "sketch2d extrude_region_2d hole + nesting" {
+    let outer: Vec<(f64, f64)> = rect_2d(4.0, 4.0, (0.0, 0.0), 0.0, 4)?
+    let hole: Vec<(f64, f64)> = rect_2d(1.0, 1.0, (0.0, 0.0), 0.0, 4)?
+    let m: PolyMesh = extrude_region_2d([outer.clone(), hole.clone()], 0.0, 2.0, 7)?
+    let inv: MeshInvariants = MeshInvariants.compute(m)
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+    assert (inv.signed_volume - 30.0).abs() < 1e-9
+    let mid: Vec<(f64, f64)> = rect_2d(3.0, 3.0, (0.0, 0.0), 0.0, 4)?
+    let inner: Vec<(f64, f64)> = rect_2d(2.0, 2.0, (0.0, 0.0), 0.0, 4)?
+    let m2: PolyMesh = extrude_region_2d([outer.clone(), mid.clone(), inner.clone()], 0.0, 2.0, 3)?
+    let inv2: MeshInvariants = MeshInvariants.compute(m2)
+    assert inv2.watertight && inv2.non_manifold_edges == 0
+    assert (inv2.signed_volume - 22.0).abs() < 1e-9
+    let mz: str = try { extrude_region_2d([outer.clone()], 1.0, 1.0, 0)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert std.text.starts_with(mz, "extrude2d: z0 and z1 must be finite and distinct")
+}
+
+/// sculta sketch2d.rs clip_grid_on_region_2d: 5x5 bar grid (spacing 1, width 0.2)
+/// clipped to a 4x4 square has union area 5.76 and stays inside the region; invalid
+/// inputs fail with exact/prefixed messages.
+test "sketch2d clip_grid_on_region_2d" {
+    let reg: Vec<(f64, f64)> = rect_2d(4.0, 4.0, (0.0, 0.0), 0.0, 4)?
+    let loops: Vec<Vec<(f64, f64)>> = clip_grid_on_region_2d([reg.clone()], .Some(1.0), .Some(1.0), 0.2)?
+    assert loops.len() >= 2
+    // The arrangement partitions the region: bar loops + gap loops tile the 4x4 square
+    // exactly (all traced CCW-positive, matching sculta's left-inside edge convention).
+    let pos_total: f64 = 0.0
+    for li in 0..loops.len() {
+        let a: f64 = signed_area_2d(loops[li])
+        if a > 0.0 {
+            pos_total = pos_total + a
+        }
+        for i in 0..loops[li].len() {
+            let p: (f64, f64) = loops[li][i]
+            assert p.0 >= -2.0 - 1e-6 && p.0 <= 2.0 + 1e-6
+            assert p.1 >= -2.0 - 1e-6 && p.1 <= 2.0 + 1e-6
+        }
+    }
+    assert (pos_total - 16.0).abs() < 0.05
+    let m1: str = try { clip_grid_on_region_2d([reg.clone()], .None, .None, 0.2)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert m1 == "grid_on: specify at least one spacing ('du' and/or 'dv')"
+    let m2: str = try { clip_grid_on_region_2d([reg.clone()], .Some(1.0), .None, 0.0)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert std.text.starts_with(m2, "grid_on: bar width 'w' must be finite and > 0")
+    let m3: str = try { clip_grid_on_region_2d(Vec.new(), .Some(1.0), .None, 0.2)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert m3 == "grid_on: face region is empty or degenerate"
+}

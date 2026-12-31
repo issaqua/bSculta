@@ -952,3 +952,247 @@ priv fn loop_satisfies_inward(lp: Vec<(f64, f64)>, orig_ccw: Vec<(f64, f64)>, ab
     }
     return true
 }
+
+/// 2D region boolean (union/difference/intersection) of multi-loop regions via one
+/// planar-arrangement pass (sculta `boolean_2d`). Returns CCW outer + CW hole loops.
+pub fn boolean_2d(region_a: Vec<Vec<(f64, f64)>>, region_b: Vec<Vec<(f64, f64)>>, op: BoolOp2d) -> Vec<Vec<(f64, f64)>> fails { MeshErr } {
+    let clean_a: Vec<Vec<(f64, f64)>> = Vec.new()
+    for li in 0..region_a.len() {
+        let l: Vec<(f64, f64)> = clean_loop_2d(region_a[li])
+        if l.len() >= 3 && signed_area_2d(l).abs() > 1e-12 {
+            clean_a.push(l)
+        }
+    }
+    let clean_b: Vec<Vec<(f64, f64)>> = Vec.new()
+    for li in 0..region_b.len() {
+        let l: Vec<(f64, f64)> = clean_loop_2d(region_b[li])
+        if l.len() >= 3 && signed_area_2d(l).abs() > 1e-12 {
+            clean_b.push(l)
+        }
+    }
+    if clean_a.len() == 0 && clean_b.len() == 0 {
+        fail MeshErr { msg: "boolean2d: both 2D regions are empty" }
+    }
+    let segs: Vec<ArrSeg> = Vec.new()
+    for li in 0..clean_a.len() {
+        let lp: Vec<(f64, f64)> = clean_a[li]
+        for i in 0..lp.len() {
+            let a: (f64, f64) = lp[i]
+            let b: (f64, f64) = lp[(i + 1) % lp.len()]
+            segs.push(.{ ax: a.0, ay: a.1, bx: b.0, by: b.1 })
+        }
+    }
+    for li in 0..clean_b.len() {
+        let lp: Vec<(f64, f64)> = clean_b[li]
+        for i in 0..lp.len() {
+            let a: (f64, f64) = lp[i]
+            let b: (f64, f64) = lp[(i + 1) % lp.len()]
+            segs.push(.{ ax: a.0, ay: a.1, bx: b.0, by: b.1 })
+        }
+    }
+    let mode: ArrClassify = if op is .Union {
+        .BoolUnion
+    } else if op is .Difference {
+        .BoolDifference
+    } else {
+        .BoolIntersection
+    }
+    let d: ArrData = .{ orig_ccw: Vec.new(), raw_poly: Vec.new(), region_a: clean_a, region_b: clean_b, bars_u: Vec.new(), bars_v: Vec.new(), hw: 0.0, abs_d: 0.0 }
+    let loops: Vec<Vec<(f64, f64)>> = extract_arrangement_loops(segs, mode, d)
+    if loops.len() == 0 {
+        let opname: str = if op is .Union { "Union" } else if op is .Difference { "Difference" } else { "Intersection" }
+        fail MeshErr { msg: "boolean2d ($opname): result is empty" }
+    }
+    return loops
+}
+
+/// Extrude a multi-loop 2D region (even-odd outer/hole nesting) from z0 to z1 into a
+/// strictly watertight PolyMesh (sculta `extrude_region_2d`).
+pub fn extrude_region_2d(loops: Vec<Vec<(f64, f64)>>, z0: f64, z1: f64, op_id: u32) -> PolyMesh fails { MeshErr } {
+    if !z0.is_finite() || !z1.is_finite() || (z1 - z0).abs() <= 1e-9 {
+        fail MeshErr { msg: "extrude2d: z0 and z1 must be finite and distinct (got z0=$z0, z1=$z1)" }
+    }
+    let za: f64 = z0.min(z1)
+    let zb: f64 = z0.max(z1)
+    let clean: Vec<Vec<(f64, f64)>> = Vec.new()
+    for li in 0..loops.len() {
+        let l: Vec<(f64, f64)> = clean_loop_2d(loops[li])
+        if l.len() >= 3 && signed_area_2d(l).abs() > 1e-10 {
+            clean.push(l)
+        }
+    }
+    if clean.len() == 0 {
+        fail MeshErr { msg: "extrude2d: no closed non-degenerate 2D contours found" }
+    }
+    let n: u64 = clean.len()
+    let areas: Vec<f64> = Vec.new()
+    for i in 0..n {
+        areas.push(signed_area_2d(clean[i]).abs())
+    }
+    // Smallest-area containing loop per contour = parent (even-odd nesting)
+    let parent: Vec<Option<u64>> = Vec.new()
+    for i in 0..n {
+        let probe: (f64, f64) = clean[i][0]
+        let best_p: Option<u64> = .None
+        let best_area: f64 = std.f64.INFINITY
+        for j in 0..n {
+            if i != j && areas[j] > areas[i] && areas[j] < best_area && point_in_loop_2d(probe, clean[j]) {
+                best_area = areas[j]
+                best_p = .Some(j)
+            }
+        }
+        parent.push(best_p)
+    }
+    let depth_of: Vec<u64> = Vec.new()
+    for i in 0..n {
+        let d: u64 = 0
+        let cur: Option<u64> = parent[i]
+        for _step in 0..(n + 1) {
+            if cur is .None {
+                break
+            }
+            let p: u64 = if cur is .Some(x) { x } else { 0 }
+            d = d + 1
+            if d > n {
+                break
+            }
+            cur = parent[p]
+        }
+        depth_of.push(d)
+    }
+    let solids: Vec<PolyMesh> = Vec.new()
+    for i in 0..n {
+        if depth_of[i] % 2 != 0 {
+            continue
+        }
+        let outer: Vec<(f64, f64)> = clean[i].clone()
+        let outer_ccw: Vec<(f64, f64)> = if signed_area_2d(outer) < 0.0 { reverse_pts(outer) } else { outer }
+        let holes: Vec<Vec<(f64, f64)>> = Vec.new()
+        for j in 0..n {
+            if parent[j] is .Some(pi) {
+                if pi == i {
+                    let h: Vec<(f64, f64)> = clean[j].clone()
+                    let hole_cw: Vec<(f64, f64)> = if signed_area_2d(h) > 0.0 { reverse_pts(h) } else { h }
+                    holes.push(hole_cw)
+                }
+            }
+        }
+        let oid: u32 = std.u32.wrapping_add(op_id, i.to_u32())
+        let solid: PolyMesh = if holes.len() == 0 {
+            make_extrude_2d(outer_ccw, za, zb, oid)?
+        } else {
+            make_extrude_2d_with_holes(outer_ccw, holes, za, zb, oid)?
+        }
+        solids.push(solid)
+    }
+    if solids.len() == 0 {
+        fail MeshErr { msg: "extrude2d: no valid outer 2D contours found" }
+    }
+    let merged: PolyMesh = solids[0].clone()
+    for si in 1..solids.len() {
+        merged = PolyMesh.append_mesh(mut merged, solids[si].clone())
+    }
+    return merged
+}
+
+/// Bar center coordinates along one grid axis (sculta `collect_bars` closure).
+priv fn collect_bar_centers(step: Option<f64>, lo: f64, hi: f64, hw: f64, label: str) -> Vec<f64> fails { MeshErr } {
+    let out: Vec<f64> = Vec.new()
+    if step is .None {
+        return out
+    }
+    let s: f64 = if step is .Some(x) { x } else { 0.0 }
+    let k0: i64 = ((lo - hw) / s).floor().to_i64()
+    let k1: i64 = ((hi + hw) / s).ceil().to_i64()
+    let count: i64 = k1.saturating_sub(k0).saturating_add(1)
+    if count > 256 {
+        fail MeshErr { msg: "grid_on: $count '$label' bars across face exceeds limit (256); increase '$label'" }
+    }
+    for k in k0..(k1 + 1) {
+        let c: f64 = k.to_f64() * s
+        if c + hw > lo + 1e-9 && c - hw < hi - 1e-9 {
+            out.push(c)
+        }
+    }
+    return out
+}
+
+/// Clip an axis-aligned bar grid (spacing `du`/`dv`, bar width `width`, anchored at
+/// (0,0)) to a multi-loop 2D region in one arrangement pass (sculta
+/// `clip_grid_on_region_2d`). Returns CCW outer + CW hole contours ready for
+/// `extrude_region_2d`.
+pub fn clip_grid_on_region_2d(region_in: Vec<Vec<(f64, f64)>>, du: Option<f64>, dv: Option<f64>, width: f64) -> Vec<Vec<(f64, f64)>> fails { MeshErr } {
+    if !width.is_finite() || width <= 1e-6 {
+        fail MeshErr { msg: "grid_on: bar width 'w' must be finite and > 0 (got $width)" }
+    }
+    if du is .None && dv is .None {
+        fail MeshErr { msg: "grid_on: specify at least one spacing ('du' and/or 'dv')" }
+    }
+    if du is .Some(s) {
+        if !s.is_finite() || s <= 1e-6 {
+            fail MeshErr { msg: "grid_on: spacing 'du' must be finite and > 0 (got $s)" }
+        }
+    }
+    if dv is .Some(s) {
+        if !s.is_finite() || s <= 1e-6 {
+            fail MeshErr { msg: "grid_on: spacing 'dv' must be finite and > 0 (got $s)" }
+        }
+    }
+    let clean_region: Vec<Vec<(f64, f64)>> = Vec.new()
+    for li in 0..region_in.len() {
+        let l: Vec<(f64, f64)> = clean_loop_2d(region_in[li])
+        if l.len() >= 3 && signed_area_2d(l).abs() > 1e-12 {
+            clean_region.push(l)
+        }
+    }
+    if clean_region.len() == 0 {
+        fail MeshErr { msg: "grid_on: face region is empty or degenerate" }
+    }
+    let u_min: f64 = std.f64.INFINITY
+    let u_max: f64 = -std.f64.INFINITY
+    let v_min: f64 = std.f64.INFINITY
+    let v_max: f64 = -std.f64.INFINITY
+    for li in 0..clean_region.len() {
+        let lp: Vec<(f64, f64)> = clean_region[li]
+        for i in 0..lp.len() {
+            let p: (f64, f64) = lp[i]
+            u_min = u_min.min(p.0)
+            u_max = u_max.max(p.0)
+            v_min = v_min.min(p.1)
+            v_max = v_max.max(p.1)
+        }
+    }
+    let hw: f64 = 0.5 * width
+    let span: f64 = (u_max - u_min).max(v_max - v_min).max(width)
+    let pad: f64 = span * 0.05 + width
+    let u_bars: Vec<f64> = collect_bar_centers(du, u_min, u_max, hw, "du")?
+    let v_bars: Vec<f64> = collect_bar_centers(dv, v_min, v_max, hw, "dv")?
+    if u_bars.len() == 0 && v_bars.len() == 0 {
+        return Vec.new()
+    }
+    let segs: Vec<ArrSeg> = Vec.new()
+    for li in 0..clean_region.len() {
+        let lp: Vec<(f64, f64)> = clean_region[li]
+        for i in 0..lp.len() {
+            let a: (f64, f64) = lp[i]
+            let b: (f64, f64) = lp[(i + 1) % lp.len()]
+            segs.push(.{ ax: a.0, ay: a.1, bx: b.0, by: b.1 })
+        }
+    }
+    let va: f64 = v_min - pad
+    let vb: f64 = v_max + pad
+    for ui in 0..u_bars.len() {
+        let uk: f64 = u_bars[ui]
+        segs.push(.{ ax: uk - hw, ay: va, bx: uk - hw, by: vb })
+        segs.push(.{ ax: uk + hw, ay: va, bx: uk + hw, by: vb })
+    }
+    let ua: f64 = u_min - pad
+    let ub: f64 = u_max + pad
+    for vi in 0..v_bars.len() {
+        let vj: f64 = v_bars[vi]
+        segs.push(.{ ax: ua, ay: vj - hw, bx: ub, by: vj - hw })
+        segs.push(.{ ax: ua, ay: vj + hw, bx: ub, by: vj + hw })
+    }
+    let d: ArrData = .{ orig_ccw: Vec.new(), raw_poly: Vec.new(), region_a: clean_region, region_b: Vec.new(), bars_u: u_bars, bars_v: v_bars, hw: hw, abs_d: 0.0 }
+    return extract_arrangement_loops(segs, .GridBars, d)
+}
