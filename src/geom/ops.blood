@@ -2901,3 +2901,323 @@ pub fn shell_solid(mesh: PolyMesh, thickness: f64, open_top: bool, op_id: u32) -
     }
     fail MeshErr { msg: "shell_solid: non-prism solidify path not ported yet — TODO(WP-04 deform: sculta deform.rs solidify_mesh)" }
 }
+
+// ============================================================================
+// Scatter + convex hull (sculta ops.rs 6526-6775)
+// ============================================================================
+
+priv const SH_GOLDEN: u64 = 11400714819323198485
+priv const SH_K2: u64 = 13787848793156543929
+priv const SH_K3: u64 = 10723151780598845931
+
+/// splitmix64 finalizer (sculta ops.rs:6556).
+priv fn sh_splitmix(z_in: u64) -> u64 {
+    let z1: u64 = std.u64.wrapping_add(z_in, SH_GOLDEN)
+    let z2: u64 = std.u64.wrapping_mul(z1 ^ (z1 >> 30), SH_K2)
+    let z3: u64 = std.u64.wrapping_mul(z2 ^ (z2 >> 27), SH_K3)
+    return z3 ^ (z3 >> 31)
+}
+
+/// 53-bit unit float from splitmix output (sculta ops.rs:6563).
+priv fn sh_to_unit(bits: u64) -> f64 {
+    return (bits >> 11).to_f64() * (1.0 / (1u64 << 53).to_f64())
+}
+
+/// sculta ops.rs:6526 — Area-weighted deterministic random points on selected faces.
+pub fn scatter_points(mesh: PolyMesh, count: u64, seed: u64, selector: Option<FaceSelector>) -> Vec<Vec3> fails { MeshErr } {
+    if count == 0 {
+        return Vec.new()
+    }
+    if mesh.verts.len() == 0 || mesh.faces.len() == 0 {
+        fail MeshErr { msg: "scatter: empty mesh" }
+    }
+    let face_indices: Vec<u64> = if selector is .Some(sel) {
+        FaceSelector.select(sel, mesh)
+    } else {
+        let v: Vec<u64> = Vec.new()
+        for i in 0..mesh.faces.len() {
+            v.push(i)
+        }
+        v
+    }
+    if face_indices.len() == 0 {
+        fail MeshErr { msg: "scatter: face selector matched 0 faces" }
+    }
+    let tris: Vec<(Vec3, Vec3, Vec3, f64)> = Vec.new()
+    let total_area: f64 = 0.0
+    for fi in face_indices {
+        for tri in PolyMesh.triangulate_face(mesh, fi) {
+            let pa: Vec3 = mesh.verts[tri[0]]
+            let pb: Vec3 = mesh.verts[tri[1]]
+            let pc: Vec3 = mesh.verts[tri[2]]
+            let area: f64 = 0.5 * Vec3.len(Vec3.cross(Vec3.sub(pb, pa), Vec3.sub(pc, pa)))
+            if area.is_finite() && area > 1e-18 {
+                total_area = total_area + area
+                tris.push((pa, pb, pc, total_area))
+            }
+        }
+    }
+    if tris.len() == 0 || total_area <= 0.0 {
+        fail MeshErr { msg: "scatter: selected faces have zero surface area" }
+    }
+    let out: Vec<Vec3> = Vec.new()
+    for i in 0..count {
+        let base: u64 = std.u64.wrapping_add(std.u64.wrapping_mul(seed, SH_GOLDEN), std.u64.wrapping_mul(i, SH_K2))
+        let u0: f64 = sh_to_unit(sh_splitmix(base ^ 1)) * total_area
+        let r1: f64 = sh_to_unit(sh_splitmix(base ^ 2)).sqrt()
+        let r2: f64 = sh_to_unit(sh_splitmix(base ^ 3))
+        // partition_point: first cumulative area >= u0, clamped to the last triangle.
+        let idx: u64 = tris.len()
+        for j in 0..tris.len() {
+            if !(tris[j].3 < u0) {
+                idx = j
+                break
+            }
+        }
+        idx = cr_min_u64(idx, tris.len() - 1)
+        let pa: Vec3 = tris[idx].0
+        let pb: Vec3 = tris[idx].1
+        let pc: Vec3 = tris[idx].2
+        let w0: f64 = 1.0 - r1
+        let w1: f64 = r1 * (1.0 - r2)
+        let w2: f64 = r1 * r2
+        out.push(Vec3.add(Vec3.add(Vec3.scale(pa, w0), Vec3.scale(pb, w1)), Vec3.scale(pc, w2)))
+    }
+    return out
+}
+
+/// make_face for the hull seed tetrahedron (sculta ops.rs:6650 closure): outward normal + plane d.
+priv fn sh_make_face(pts: Vec<Vec3>, center: Vec3, a: u64, b: u64, c: u64) -> ([u64; 3], Vec3, f64) {
+    let tri: [u64; 3] = [a, b, c]
+    let n: Vec3 = Vec3.cross(Vec3.sub(pts[tri[1]], pts[tri[0]]), Vec3.sub(pts[tri[2]], pts[tri[0]]))
+    if Vec3.dot(n, Vec3.sub(pts[tri[0]], center)) < 0.0 {
+        tri = [tri[0], tri[2], tri[1]]
+        n = Vec3.scale(n, -1.0)
+    }
+    let nu: Vec3 = Vec3.normalized(n)
+    let d: f64 = Vec3.dot(nu, pts[tri[0]])
+    return (tri, nu, d)
+}
+
+/// sculta ops.rs:6593 — Watertight 3D convex hull (incremental horizon-ridge algorithm, #354).
+pub fn convex_hull_points(points: Vec<Vec3>, op_id: u32) -> PolyMesh fails { MeshErr } {
+    if points.len() < 4 {
+        fail MeshErr { msg: "hull: requires at least 4 non-coplanar 3D points" }
+    }
+    let bb: Aabb = Aabb.empty()
+    for p in points {
+        if !p.is_finite() {
+            fail MeshErr { msg: "hull: input contains non-finite vertex coordinates" }
+        }
+        Aabb.include(mut bb, p)
+    }
+    let scale: f64 = Aabb.size(bb).len().max(1.0)
+    let eps: f64 = 1e-9 * scale
+    let eps_sq: f64 = eps * eps
+    // Deterministic spatial deduplication via quantized grid + exact check.
+    let pts: Vec<Vec3> = Vec.new()
+    let dq_keys: Vec<(i64, i64, i64)> = Vec.new()
+    let dq_vals: Vec<Vec<u64>> = Vec.new()
+    let inv_q: f64 = 1.0 / eps.max(1e-12)
+    for p in points {
+        let key: (i64, i64, i64) = ((p.x * inv_q).round().to_i64(), (p.y * inv_q).round().to_i64(), (p.z * inv_q).round().to_i64())
+        let dup: bool = false
+        for ki in 0..dq_keys.len() {
+            if dq_keys[ki].0 == key.0 && dq_keys[ki].1 == key.1 && dq_keys[ki].2 == key.2 {
+                for idx in dq_vals[ki] {
+                    if Vec3.len_sq(Vec3.sub(pts[idx], p)) <= eps_sq {
+                        dup = true
+                    }
+                }
+            }
+        }
+        if !dup {
+            pts.push(p)
+            let found: bool = false
+            for ki in 0..dq_keys.len() {
+                if dq_keys[ki].0 == key.0 && dq_keys[ki].1 == key.1 && dq_keys[ki].2 == key.2 {
+                    dq_vals[ki].push(pts.len() - 1)
+                    found = true
+                }
+            }
+            if !found {
+                dq_keys.push(key)
+                let b: Vec<u64> = Vec.new()
+                b.push(pts.len() - 1)
+                dq_vals.push(b)
+            }
+        }
+    }
+    if pts.len() < 4 {
+        fail MeshErr { msg: "hull: requires at least 4 distinct non-coplanar points" }
+    }
+    // Seed initial non-degenerate tetrahedron from extreme points.
+    let i0: u64 = 0
+    for i in 1..pts.len() {
+        if pts[i].x < pts[i0].x || (pts[i].x == pts[i0].x && (pts[i].y < pts[i0].y || (pts[i].y == pts[i0].y && pts[i].z < pts[i0].z))) {
+            i0 = i
+        }
+    }
+    let i1: u64 = 0
+    let b1: f64 = -1.0
+    for i in 0..pts.len() {
+        let d: f64 = Vec3.len_sq(Vec3.sub(pts[i], pts[i0]))
+        if i == 0 || d >= b1 {
+            b1 = d
+            i1 = i
+        }
+    }
+    let e01: Vec3 = Vec3.sub(pts[i1], pts[i0])
+    if Vec3.len(e01) <= eps {
+        fail MeshErr { msg: "hull: input points collapse to a single point" }
+    }
+    let i2: u64 = 0
+    let b2: f64 = -1.0
+    for i in 0..pts.len() {
+        let d: f64 = Vec3.len_sq(Vec3.cross(Vec3.sub(pts[i], pts[i0]), e01))
+        if i == 0 || d >= b2 {
+            b2 = d
+            i2 = i
+        }
+    }
+    let base_n: Vec3 = Vec3.cross(e01, Vec3.sub(pts[i2], pts[i0]))
+    if Vec3.len(base_n) <= eps * Vec3.len(e01) {
+        fail MeshErr { msg: "hull: input points are collinear (zero volume)" }
+    }
+    let base_unit: Vec3 = Vec3.normalized(base_n)
+    let i3: u64 = 0
+    let b3: f64 = -1.0
+    for i in 0..pts.len() {
+        let d: f64 = Vec3.dot(Vec3.sub(pts[i], pts[i0]), base_unit).abs()
+        if i == 0 || d >= b3 {
+            b3 = d
+            i3 = i
+        }
+    }
+    if Vec3.dot(Vec3.sub(pts[i3], pts[i0]), base_unit).abs() <= eps {
+        fail MeshErr { msg: "hull: input points are coplanar (zero volume)" }
+    }
+    let center: Vec3 = Vec3.scale(Vec3.add(Vec3.add(Vec3.add(pts[i0], pts[i1]), pts[i2]), pts[i3]), 0.25)
+    let faces: Vec<([u64; 3], Vec3, f64)> = Vec.new()
+    faces.push(sh_make_face(pts, center, i0, i1, i2))
+    faces.push(sh_make_face(pts, center, i0, i1, i3))
+    faces.push(sh_make_face(pts, center, i1, i2, i3))
+    faces.push(sh_make_face(pts, center, i2, i0, i3))
+    // Incremental insertion with exact horizon-edge extraction; face collection order is
+    // the new-face order (sculta comment preserved).
+    let plane_eps: f64 = 1e-8 * scale
+    for pi in 4..pts.len() {
+        if pi == i0 || pi == i1 || pi == i2 || pi == i3 {
+            continue
+        }
+        let p: Vec3 = pts[pi]
+        let visible: Vec<u64> = Vec.new()
+        for fi in 0..faces.len() {
+            if Vec3.dot(faces[fi].1, p) - faces[fi].2 > plane_eps {
+                visible.push(fi)
+            }
+        }
+        if visible.len() == 0 {
+            continue
+        }
+        let ec_keys: Vec<(u64, u64)> = Vec.new()
+        let ec_vals: Vec<u64> = Vec.new()
+        for fi in visible {
+            let tri: [u64; 3] = faces[fi].0
+            let uvs: [(u64, u64); 3] = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])]
+            for uv in uvs {
+                let found: u64 = NONE_V
+                for k in 0..ec_keys.len() {
+                    if ec_keys[k].0 == uv.0 && ec_keys[k].1 == uv.1 {
+                        found = k
+                    }
+                }
+                if found != NONE_V {
+                    ec_vals[found] = ec_vals[found] + 1
+                } else {
+                    ec_keys.push(uv)
+                    ec_vals.push(1)
+                }
+            }
+        }
+        let horizon: Vec<(u64, u64)> = Vec.new()
+        for fi in visible {
+            let tri: [u64; 3] = faces[fi].0
+            let uvs: [(u64, u64); 3] = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])]
+            for uv in uvs {
+                let cnt: u64 = 0
+                let has: bool = false
+                let has_rev: bool = false
+                for k in 0..ec_keys.len() {
+                    if ec_keys[k].0 == uv.0 && ec_keys[k].1 == uv.1 {
+                        cnt = ec_vals[k]
+                        has = true
+                    }
+                    if ec_keys[k].0 == uv.1 && ec_keys[k].1 == uv.0 {
+                        has_rev = true
+                    }
+                }
+                if has && cnt == 1 && !has_rev {
+                    horizon.push(uv)
+                }
+            }
+        }
+        if horizon.len() == 0 {
+            continue
+        }
+        // Remove visible faces (descending index order keeps indices valid; rebuild per removal).
+        for kk in 0..visible.len() {
+            let fi: u64 = visible[visible.len() - 1 - kk]
+            let nf: Vec<([u64; 3], Vec3, f64)> = Vec.new()
+            for j in 0..faces.len() {
+                if j != fi {
+                    nf.push(faces[j])
+                }
+            }
+            faces = nf
+        }
+        for uv in horizon {
+            let n: Vec3 = Vec3.cross(Vec3.sub(pts[uv.1], pts[uv.0]), Vec3.sub(p, pts[uv.0]))
+            let nlen: f64 = Vec3.len(n)
+            if nlen <= 1e-12 * scale * scale {
+                continue
+            }
+            let nu: Vec3 = Vec3.scale(n, 1.0 / nlen)
+            let d: f64 = Vec3.dot(nu, pts[uv.0])
+            faces.push(([uv.0, uv.1, pi], nu, d))
+        }
+    }
+    // Compact active vertices into a watertight PolyMesh.
+    let mesh: PolyMesh = PolyMesh.new()
+    let vmap_keys: Vec<u64> = Vec.new()
+    let vmap_vals: Vec<u64> = Vec.new()
+    for f in faces {
+        let fv: Vec<u64> = Vec.new()
+        for vi in f.0 {
+            let found: u64 = NONE_V
+            for k in 0..vmap_keys.len() {
+                if vmap_keys[k] == vi {
+                    found = vmap_vals[k]
+                }
+            }
+            if found == NONE_V {
+                let (ni, m2): (u64, PolyMesh) = PolyMesh.add_vert(mesh, pts[vi])
+                mesh = m2
+                vmap_keys.push(vi)
+                vmap_vals.push(ni)
+                fv.push(ni)
+            } else {
+                fv.push(found)
+            }
+        }
+        let (_fi, m2): (u64, PolyMesh) = PolyMesh.add_face(mesh, fv, op_id, .Some("hull"))
+        mesh = m2
+    }
+    let (_, w2): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut mesh)
+    mesh = w2
+    let inv: MeshInvariants = MeshInvariants.compute(mesh)
+    if !MeshInvariants.is_valid_solid(inv) {
+        fail MeshErr { msg: "hull: resulting convex hull failed manifold check (B=${inv.boundary_edges}, NM=${inv.non_manifold_edges}, V=${inv.verts}, F=${inv.faces})" }
+    }
+    return PolyMesh.add_certificates(mesh, true, true)
+}
