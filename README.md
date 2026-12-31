@@ -5,9 +5,15 @@ the [blood](https://github.com/anomalyco/blood) programming language — a
 real-world test of blood, done by porting a complete application rather than
 toy examples.
 
-**This repository currently contains the toolchain container and the repo
-scaffold only.** No Sculta logic has been ported yet; the port lands module by
-module following the architecture analysis (see [docs/README.md](docs/README.md)).
+**Port in progress (WP-04).** Ported so far, all verified by `blood check` +
+`blood test --engine native` inside the pinned toolchain container:
+`src/core/` (analytic, invariants, math, mesh, op_cache, selector, units),
+`src/geom/` (boolean, boolean_boxes, bvh4, cdt, primitives, remesh, repair,
+sdf_blend, ops, curves) and `src/scene/` (scene). Within WP-04, remaining:
+deform/solidify, bevel + bevel_pro, decimate, imprint, sketch2d, ttf, topology;
+WP-05…WP-12 not started. The port lands module by module following the
+architecture analysis (see [docs/README.md](docs/README.md)); per-module done
+marks and the gap list live in the port plan and gap register.
 
 ## Documents
 
@@ -64,6 +70,21 @@ Where no docker daemon exists (estate hosts), the same image runs as a
 digest-pinned cluster pod (`estate/bsculpta-toolchain:0.0.26`,
 `@sha256:a0dbc75b…`); compile/test runs happen there, never on the host.
 
+Dev-loop commands used for the port (k8s raw-API sync/run, no docker needed):
+
+```sh
+# sync the tree into a uniquely-named ConfigMap, then run check/tests in a pod
+CTAR_EXCLUDE="--exclude=./.git --exclude=./docs --exclude=./tests/parity/expected \
+  --exclude=./tests/parity/fixtures/meshes" \
+  bash bin/cluster.sh sync <unique-cm-name> repo
+bash bin/cluster.sh run <unique-cm-name> 'blood check . 2>&1 | tail -20' 400
+bash bin/cluster.sh run <unique-cm-name> 'blood test --engine native 2>&1 | tail -6' 400
+```
+
+Foreground runs must stay under 600s (the harness auto-promotes longer runs to
+tracked background processes). `blood test --engine native` is required; the
+parity suite under `tests/parity/` is pinned (never edit expected fixtures).
+
 ## Layout
 
 ```
@@ -101,4 +122,4 @@ docs/               toolchain pin + architecture analysis, gap register, port pl
 - bSculta: https://github.com/issaqua/bSculta — MIT (see LICENSE)
 
 ---
-scaffold stamped `shell-devops-engineer@task/t_033f4ff0`; README merge (scaffold + analysis Documents) stamped `rex@org`.
+scaffold stamped `shell-devops-engineer@task/t_033f4ff0`; README merge (scaffold + analysis Documents) stamped `rex@org`; port status + dev-loop stamped `developer@task/t_d5b1e45e`.
