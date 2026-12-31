@@ -166,3 +166,64 @@ test "bevel_pro B1: tag_planar_bevel_surfaces tags both triangles; finish_bevel 
     let em: str = try { bvp_finish_bevel(mut m6, m6.clone(), "test")?; "" } catch { MeshErr { msg: mm } => mm }
     assert em == "test: resulting mesh failed solid invariants"
 }
+
+test "bevel_pro B2a: charts on box - no uvs, continuous, representative first" {
+    let (v0, m0): (u64, PolyMesh) = PolyMesh.add_vert(PolyMesh.new(), Vec3.new(0.0, 0.0, 0.0))
+    let (v1, m1): (u64, PolyMesh) = PolyMesh.add_vert(m0, Vec3.new(1.0, 0.0, 0.0))
+    let (v2, m2): (u64, PolyMesh) = PolyMesh.add_vert(m1, Vec3.new(1.0, 1.0, 0.0))
+    let (v3, m3): (u64, PolyMesh) = PolyMesh.add_vert(m2, Vec3.new(0.0, 1.0, 0.0))
+    let (v4, m4): (u64, PolyMesh) = PolyMesh.add_vert(m3, Vec3.new(0.0, 0.0, 1.0))
+    let (_f0, m5): (u64, PolyMesh) = PolyMesh.add_face(m4, [v0, v1, v2], 1, .None)
+    let (_f1, m6): (u64, PolyMesh) = PolyMesh.add_face(m5, [v0, v1, v3], 1, .None)
+    let charts_o: Option<VertexCapCharts> = bvp_vertex_cap_charts_new(m6)
+    if charts_o is .None {
+        std.test.assert_msg(false, "charts should build on the 2-face mesh")
+    }
+    let charts: VertexCapCharts = charts_o.unwrap_or(VertexCapCharts { verts: Vec.new(), faces: Vec.new(), charts: Vec.new(), edge_faces: Map.new(), face_islands: Vec.new(), has_uvs: false, has_colors: false, scale: 1.0 })
+    assert !(charts.has_uvs)
+    assert !(charts.has_colors)
+    assert bvp_vertex_is_uv_continuous(charts.clone(), v1, [0, 1])
+    assert bvp_pick_representative_face(charts.clone(), [2, 0, 1]) == 2
+    assert charts.charts[0].uv_area == 0.0
+    assert charts.scale >= 1.0
+}
+
+test "bevel_pro B2a: uv seam splits faces, representative by chart area" {
+    let (v0, m0): (u64, PolyMesh) = PolyMesh.add_vert(PolyMesh.new(), Vec3.new(0.0, 0.0, 0.0))
+    let (v1, m1): (u64, PolyMesh) = PolyMesh.add_vert(m0, Vec3.new(1.0, 0.0, 0.0))
+    let (v2, m2): (u64, PolyMesh) = PolyMesh.add_vert(m1, Vec3.new(0.0, 1.0, 0.0))
+    let (v3, m3): (u64, PolyMesh) = PolyMesh.add_vert(m2, Vec3.new(0.0, 0.0, 1.0))
+    let (_f0, m4): (u64, PolyMesh) = PolyMesh.add_face(m3, [v0, v1, v2], 1, .None)
+    let (_f1, m5): (u64, PolyMesh) = PolyMesh.add_face(m4, [v0, v1, v3], 1, .None)
+    let f0: Face = m5.faces[0].clone()
+    let f0u: Face = Face { verts: f0.verts, uvs: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], colors: f0.colors, mat_id: f0.mat_id, surface: f0.surface, lineage: f0.lineage, tags: f0.tags, op_id: f0.op_id }
+    let f1: Face = m5.faces[1].clone()
+    let f1u: Face = Face { verts: f1.verts, uvs: [[5.0, 5.0], [6.0, 5.0], [5.0, 6.0]], colors: f1.colors, mat_id: f1.mat_id, surface: f1.surface, lineage: f1.lineage, tags: f1.tags, op_id: f1.op_id }
+    let m6: PolyMesh = PolyMesh { verts: m5.verts, faces: [f0u, f1u], materials: m5.materials, smooth_angle_deg: m5.smooth_angle_deg, weighted_normals: m5.weighted_normals, pivot: m5.pivot, render_meta: m5.render_meta, surfaces: m5.surfaces, placement_count: m5.placement_count, intents: m5.intents, next_lineage: m5.next_lineage, si_cert: m5.si_cert, manifold_cert: m5.manifold_cert }
+    let charts_o: Option<VertexCapCharts> = bvp_vertex_cap_charts_new(m6)
+    if charts_o is .None {
+        std.test.assert_msg(false, "charts should build on the uv mesh")
+    }
+    let charts: VertexCapCharts = charts_o.unwrap_or(VertexCapCharts { verts: Vec.new(), faces: Vec.new(), charts: Vec.new(), edge_faces: Map.new(), face_islands: Vec.new(), has_uvs: false, has_colors: false, scale: 1.0 })
+    assert charts.has_uvs
+    assert !(bvp_edge_is_uv_continuous(charts.clone(), v0, v1))
+    assert !(bvp_vertex_is_uv_continuous(charts.clone(), v0, [0, 1]))
+    assert !(bvp_vertex_is_uv_continuous(charts.clone(), v1, [0, 1]))
+    assert bvp_vertex_is_uv_continuous(charts.clone(), v2, [0])
+    assert bvp_pick_representative_face(charts.clone(), [1, 0]) == 0
+    assert charts.face_islands[0] == 0
+    assert charts.face_islands[1] == 1
+}
+
+test "bevel_pro B2a: orient_poly_outward flips clockwise polys" {
+    let verts: Vec<Vec3> = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(1.0, 1.0, 0.0)]
+    let ccw: Vec<u64> = [0, 1, 2]
+    bvp_orient_poly_outward(mut ccw, verts.clone(), Vec3.new(0.0, 0.0, 1.0))
+    assert ccw == [0, 1, 2]
+    let cw: Vec<u64> = [2, 1, 0]
+    bvp_orient_poly_outward(mut cw, verts.clone(), Vec3.new(0.0, 0.0, 1.0))
+    assert cw == [0, 1, 2]
+    let tiny: Vec<u64> = [0, 1]
+    bvp_orient_poly_outward(mut tiny, verts.clone(), Vec3.new(0.0, 0.0, 1.0))
+    assert tiny == [0, 1]
+}

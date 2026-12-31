@@ -401,3 +401,408 @@ pub fn bvp_finish_bevel(mut out: PolyMesh, source: PolyMesh, caller: str) fails 
         fail MeshErr { msg: "$caller: self-intersection detected" }
     }
 }
+
+pub const BVP_UV_SEAM_TOL: f64 = 1e-4 + 1e-7
+
+/// One corner of a bevel strip quad that still needs its UV/color sampled.
+pub struct BevelUvCorner {
+    pub out_vert: u64,
+    pub src_vert: u64,
+    pub src_face: u64,
+    pub uv: [f32; 2],
+}
+
+pub struct StripLayerMask {
+    pub seams: Vec<bool>,
+    pub independent_samples: Vec<bool>,
+}
+
+/// Per-face orthonormal chart frame + UV/color affine fits + UV area.
+///
+/// Deviation from the Rust `FaceChart` (private): declared pub for the
+/// same-module sibling-test-file convention; fields stay internal.
+pub struct FaceChart {
+    pub origin: Vec3,
+    pub normal: Vec3,
+    pub e1: Vec3,
+    pub e2: Vec3,
+    pub uv_affine: Option<Vec<Vec<f64>>>,
+    pub color_affine: Option<Vec<Vec<f64>>>,
+    pub uv_area: f64,
+    pub tris: Vec<([u64; 3], Vec<Vec3>)>,
+}
+
+/// UV/color island charts over the whole mesh (port of `VertexCapCharts`).
+///
+/// Deviations: Rust methods -> free `bvp_*` functions taking the struct by
+/// value (thread-through ownership, cloned at call sites); `sample_uv` /
+/// `sample_color` deferred with the strip/junction sampling slice (they need
+/// spatial::closest_barycentric_on_tri, WP-07).
+pub struct VertexCapCharts {
+    pub verts: Vec<Vec3>,
+    pub faces: Vec<FaceData>,
+    pub charts: Vec<FaceChart>,
+    pub edge_faces: Map<(u64, u64), Vec<u64>>,
+    pub face_islands: Vec<u64>,
+    pub has_uvs: bool,
+    pub has_colors: bool,
+    pub scale: f64,
+}
+
+priv struct FaceData {
+    verts: Vec<u64>,
+    uvs: Vec<[f32; 2]>,
+    colors: Vec<[f32; 4]>,
+}
+
+/// Construct charts for `mesh` (port of `VertexCapCharts::new`).
+///
+/// Deviation: Rust `Result<Self, String>` -> Option (the engine only uses
+/// `.ok()`, so the error string is unobservable there).
+pub fn bvp_vertex_cap_charts_new(mesh: PolyMesh) -> Option<VertexCapCharts> {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        return .None
+    }
+    let any_uv: bool = false
+    for fi in 0..mesh.faces.len() {
+        if mesh.faces[fi].uvs.len() > 0 {
+            any_uv = true
+        }
+    }
+    let any_col: bool = false
+    for fi in 0..mesh.faces.len() {
+        if mesh.faces[fi].colors.len() > 0 {
+            any_col = true
+        }
+    }
+    let faces: Vec<FaceData> = Vec.new()
+    let charts: Vec<FaceChart> = Vec.new()
+    let edge_faces: Map<(u64, u64), Vec<u64>> = Map.new()
+    for fi in 0..mesh.faces.len() {
+        let f: Face = mesh.faces[fi].clone()
+        if f.verts.len() < 3 {
+            return .None
+        }
+        if any_uv {
+            if f.uvs.len() != f.verts.len() {
+                return .None
+            }
+            for ui in 0..f.uvs.len() {
+                let u2: [f32; 2] = f.uvs[ui]
+                if !(u2[0].is_finite() && u2[1].is_finite()) {
+                    return .None
+                }
+            }
+        }
+        if any_col {
+            if f.colors.len() != f.verts.len() {
+                return .None
+            }
+            for ci in 0..f.colors.len() {
+                let c4: [f32; 4] = f.colors[ci]
+                let fin: bool = true
+                for k in 0..4 {
+                    if !(c4[k].is_finite()) {
+                        fin = false
+                    }
+                }
+                if !(fin) {
+                    return .None
+                }
+            }
+        }
+        for i in 0..f.verts.len() {
+            let u: u64 = f.verts[i]
+            let v: u64 = f.verts[(i + 1) % f.verts.len()]
+            let ek: (u64, u64) = edge_key(u, v)
+            let ex: Option<Vec<u64>> = std.Map.lookup(edge_faces, ek)
+            let lst: Vec<u64> = ex.unwrap_or(Vec.new())
+            lst.push(fi)
+            std.Map.insert(mut edge_faces, ek, lst)
+        }
+        let fd: FaceData = FaceData { verts: f.verts.clone(), uvs: f.uvs.clone(), colors: f.colors.clone() }
+        faces.push(fd)
+        let fc: FaceChart = bvp_build_face_chart(mesh.clone(), fi, any_uv, any_col)
+        charts.push(fc)
+    }
+    let scale: f64 = (mesh.aabb().size().len()).max(1.0)
+    let islands: Vec<u64> = Vec.new()
+    for _i in 0..mesh.faces.len() {
+        islands.push(0)
+    }
+    let ch: VertexCapCharts = VertexCapCharts {
+        verts: mesh.verts.clone(),
+        faces,
+        charts,
+        edge_faces,
+        face_islands: islands,
+        has_uvs: any_uv,
+        has_colors: any_col,
+        scale,
+    }
+    let ch2: VertexCapCharts = ch
+    bvp_compute_uv_islands(mut ch2)
+    return .Some(ch2)
+}
+
+/// Per-face chart construction (port of `build_face_chart`).
+priv fn bvp_build_face_chart(mesh: PolyMesh, fi: u64, any_uv: bool, any_col: bool) -> FaceChart {
+    let f: Face = mesh.faces[fi].clone()
+    let origin: Vec3 = mesh.verts[f.verts[0]]
+    let n0: Vec3 = mesh.face_normal(fi)
+    let normal: Vec3 = if n0.len_sq() < 0.5 { V3_Z } else { n0 }
+    let e1: Vec3 = V3_ZERO
+    for k in 1..f.verts.len() {
+        let d: Vec3 = Vec3.sub(mesh.verts[f.verts[k]], origin)
+        let proj: Vec3 = Vec3.sub(d, Vec3.scale(normal, Vec3.dot(d, normal)))
+        if proj.len_sq() > 1e-18 {
+            e1 = proj.normalized()
+            break
+        }
+    }
+    if e1.len_sq() < 0.5 {
+        let seed: Vec3 = if normal.x.abs() < 0.9 { V3_X } else { V3_Y }
+        e1 = Vec3.cross(normal, seed).normalized()
+    }
+    let e2: Vec3 = Vec3.cross(normal, e1).normalized()
+    let xy: Vec<[f64; 2]> = Vec.new()
+    for vii in 0..f.verts.len() {
+        let rel: Vec3 = Vec3.sub(mesh.verts[f.verts[vii]], origin)
+        xy.push([Vec3.dot(rel, e1), Vec3.dot(rel, e2)])
+    }
+    let tris: Vec<([u64; 3], Vec<Vec3>)> = Vec.new()
+    let corner_tris: Vec<[u64; 3]> = PolyMesh.triangulate_face_corners(mesh.clone(), fi)
+    for ti in 0..corner_tris.len() {
+        let c: [u64; 3] = corner_tris[ti]
+        let wp: Vec<Vec3> = Vec.new()
+        for ci in 0..3 {
+            wp.push(mesh.verts[f.verts[c[ci]]])
+        }
+        tris.push((c, wp))
+    }
+    let uv_area: f64 = 0.0
+    if any_uv && f.uvs.len() == f.verts.len() {
+        let area_acc: f64 = 0.0
+        for ti in 0..tris.len() {
+            let (c, _wp): ([u64; 3], Vec<Vec3>) = tris[ti].clone()
+            let a: [f32; 2] = f.uvs[c[0]]
+            let b: [f32; 2] = f.uvs[c[1]]
+            let d: [f32; 2] = f.uvs[c[2]]
+            let ux: f64 = b[0].to_f64() - a[0].to_f64()
+            let uy: f64 = b[1].to_f64() - a[1].to_f64()
+            let vx: f64 = d[0].to_f64() - a[0].to_f64()
+            let vy: f64 = d[1].to_f64() - a[1].to_f64()
+            area_acc = area_acc + 0.5 * (ux * vy - uy * vx).abs()
+        }
+        uv_area = area_acc
+    }
+    let uv_affine: Option<Vec<Vec<f64>>> = .None
+    if any_uv && f.uvs.len() == f.verts.len() {
+        let vals_u: Vec<f64> = Vec.new()
+        for i in 0..f.uvs.len() {
+            vals_u.push(f.uvs[i][0].to_f64())
+        }
+        let vals_v: Vec<f64> = Vec.new()
+        for i in 0..f.uvs.len() {
+            vals_v.push(f.uvs[i][1].to_f64())
+        }
+        let fu: Option<Vec<f64>> = bvp_fit_affine_2d(xy.clone(), vals_u)
+        let fv: Option<Vec<f64>> = bvp_fit_affine_2d(xy.clone(), vals_v)
+        if fu is .Some(cu) {
+            if fv is .Some(cv) {
+                uv_affine = .Some([cu, cv])
+            }
+        }
+    }
+    let color_affine: Option<Vec<Vec<f64>>> = .None
+    if any_col && f.colors.len() == f.verts.len() {
+        let coeffs: Vec<Vec<f64>> = Vec.new()
+        for _ch in 0..4 {
+            coeffs.push([0.0, 0.0, 0.0])
+        }
+        let ok: bool = true
+        for ch in 0..4 {
+            let vals: Vec<f64> = Vec.new()
+            for ci in 0..f.colors.len() {
+                vals.push(f.colors[ci][ch].to_f64())
+            }
+            let fit: Option<Vec<f64>> = bvp_fit_affine_2d(xy.clone(), vals)
+            if fit is .Some(cf) {
+                coeffs[ch] = cf
+            } else {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            color_affine = .Some(coeffs)
+        }
+    }
+    return FaceChart { origin, normal, e1, e2, uv_affine, color_affine, uv_area, tris }
+}
+
+/// BFS face islands across UV-continuous edges (port of `compute_uv_islands`;
+/// Rust VecDeque -> index-head queue).
+priv fn bvp_compute_uv_islands(mut ch: VertexCapCharts) {
+    let nf: u64 = ch.faces.len()
+    let adj: Vec<Vec<u64>> = Vec.new()
+    for _i in 0..nf {
+        adj.push(Vec.new())
+    }
+    for entry in std.Map.entries(ch.edge_faces) {
+        let (ek, fs): ((u64, u64), Vec<u64>) = entry
+        let (u, v): (u64, u64) = ek
+        if fs.len() == 2 && bvp_edge_is_uv_continuous(ch.clone(), u, v) {
+            let a0: Vec<u64> = adj[fs[0]].clone()
+            a0.push(fs[1])
+            adj[fs[0]] = a0
+            let a1: Vec<u64> = adj[fs[1]].clone()
+            a1.push(fs[0])
+            adj[fs[1]] = a1
+        }
+    }
+    let visited: Vec<bool> = Vec.new()
+    for _i in 0..nf {
+        visited.push(false)
+    }
+    let island: u64 = 0
+    for start in 0..nf {
+        if visited[start] {
+            continue
+        }
+        visited[start] = true
+        ch.face_islands[start] = island
+        let q: Vec<u64> = Vec.new()
+        q.push(start)
+        let head: u64 = 0
+        while head < q.len() {
+            let cur: u64 = q[head]
+            head = head + 1
+            for ni in 0..adj[cur].len() {
+                let nbr: u64 = adj[cur][ni]
+                if !(visited[nbr]) {
+                    visited[nbr] = true
+                    ch.face_islands[nbr] = island
+                    q.push(nbr)
+                }
+            }
+        }
+        island = island + 1
+    }
+}
+
+pub fn bvp_edge_is_uv_continuous(ch: VertexCapCharts, u: u64, v: u64) -> bool {
+    if !(ch.has_uvs) {
+        return true
+    }
+    let ek: (u64, u64) = edge_key(u, v)
+    let fs_o: Option<Vec<u64>> = std.Map.lookup(ch.edge_faces, ek)
+    if fs_o is .None {
+        return false
+    }
+    let fs: Vec<u64> = fs_o.unwrap_or(Vec.new())
+    if fs.len() != 2 {
+        return false
+    }
+    let f0: u64 = fs[0]
+    let f1: u64 = fs[1]
+    let u0: Option<[f32; 2]> = bvp_face_corner_uv(ch.clone(), f0, u)
+    let u1: Option<[f32; 2]> = bvp_face_corner_uv(ch.clone(), f1, u)
+    let v0: Option<[f32; 2]> = bvp_face_corner_uv(ch.clone(), f0, v)
+    let v1: Option<[f32; 2]> = bvp_face_corner_uv(ch.clone(), f1, v)
+    if u0 is .Some(a) {
+        if u1 is .Some(b) {
+            if v0 is .Some(c) {
+                if v1 is .Some(d) {
+                    return bvp_uvs_match(a, b) && bvp_uvs_match(c, d)
+                }
+            }
+        }
+    }
+    return false
+}
+
+pub fn bvp_face_corner_uv(ch: VertexCapCharts, fi: u64, vi: u64) -> Option<[f32; 2]> {
+    if !(ch.has_uvs) {
+        return .None
+    }
+    let f: FaceData = ch.faces[fi].clone()
+    let pos: Option<u64> = .None
+    for i in 0..f.verts.len() {
+        if f.verts[i] == vi {
+            pos = .Some(i)
+        }
+    }
+    if pos is .Some(p) {
+        let uvs: [f32; 2] = f.uvs[p]
+        return .Some(uvs)
+    }
+    return .None
+}
+
+pub fn bvp_uvs_match(a: [f32; 2], b: [f32; 2]) -> bool {
+    let d0: f64 = a[0].to_f64() - b[0].to_f64()
+    let d1: f64 = a[1].to_f64() - b[1].to_f64()
+    return d0.abs() <= BVP_UV_SEAM_TOL && d1.abs() <= BVP_UV_SEAM_TOL
+}
+
+pub fn bvp_vertex_is_uv_continuous(ch: VertexCapCharts, vi: u64, incident_faces: Vec<u64>) -> bool {
+    if !(ch.has_uvs) || incident_faces.len() <= 1 {
+        return true
+    }
+    let uv0_o: Option<[f32; 2]> = bvp_face_corner_uv(ch.clone(), incident_faces[0], vi)
+    if uv0_o is .None {
+        return true
+    }
+    let uv0: [f32; 2] = uv0_o.unwrap_or([0.0, 0.0])
+    for i in 1..incident_faces.len() {
+        let fi: u64 = incident_faces[i]
+        let uv_o: Option<[f32; 2]> = bvp_face_corner_uv(ch.clone(), fi, vi)
+        let cont: bool = if uv_o is .Some(uv) { bvp_uvs_match(uv0, uv) } else { false }
+        if !(cont) {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn bvp_pick_representative_face(ch: VertexCapCharts, incident_faces: Vec<u64>) -> u64 {
+    if !(ch.has_uvs) || incident_faces.len() == 0 {
+        if incident_faces.len() > 0 {
+            return incident_faces[0]
+        }
+        return 0
+    }
+    let best_fi: u64 = incident_faces[0]
+    let best_area: f64 = ch.charts[best_fi].uv_area
+    for i in 1..incident_faces.len() {
+        let fi: u64 = incident_faces[i]
+        let area: f64 = ch.charts[fi].uv_area
+        if area > best_area + 1e-9 || ((area - best_area).abs() <= 1e-9 && fi < best_fi) {
+            best_fi = fi
+            best_area = area
+        }
+    }
+    return best_fi
+}
+
+/// Flip `poly` so its signed area faces `n_ref` (port of `orient_poly_outward`).
+pub fn bvp_orient_poly_outward(mut poly: Vec<u64>, verts: Vec<Vec3>, n_ref: Vec3) {
+    if poly.len() < 3 || n_ref.len_sq() < 1e-12 {
+        return
+    }
+    let ax: f64 = 0.0
+    let ay: f64 = 0.0
+    let az: f64 = 0.0
+    for i in 0..poly.len() {
+        let a: Vec3 = verts[poly[i]]
+        let b: Vec3 = verts[poly[(i + 1) % poly.len()]]
+        ax = ax + (a.y - b.y) * (a.z + b.z)
+        ay = ay + (a.z - b.z) * (a.x + b.x)
+        az = az + (a.x - b.x) * (a.y + b.y)
+    }
+    let n: Vec3 = Vec3.new(ax, ay, az)
+    if Vec3.dot(n, n_ref) < 0.0 {
+        poly.reverse()
+    }
+}
