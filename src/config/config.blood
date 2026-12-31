@@ -1,0 +1,388 @@
+// Stamp: developer@task/t_d5b1e45e/config
+//
+// config.blood — bSculta config surface (task t_990b3275): import-limit
+// defaults + env/flag precedence (sculta-core `import.rs` limits trio +
+// sculta-cli `main.rs` `--max-faces`/`--max-import-bytes` ladder) and MCP
+// roots (sculta-core `fs_roots.rs`: parse_roots_from / parse_mcp_root_args /
+// canonical_path / normalize_lexically / check_inside_roots).
+//
+// Ports Sculta's `Result<T, String>` to `fails { CfgErr }` (message parity;
+// same idiom as core/mesh.blood MeshErr). No namespace declaration: root
+// namespace like io/import.blood, so imp_limits/imp_apply_env/
+// imp_with_overrides are referenced bare.
+//
+// Deviations (documented):
+// - Rust process-wide AtomicUsize limit overrides have no blood counterpart
+//   (no mutable globals): limits travel as an explicit imp_limits struct
+//   (src/io/import.blood header records the same decision). cfg_resolve_limits
+//   composes defaults < env < CLI flags — sculta's precedence (apply_env_
+//   import_limits at startup, then set_import_limits from flags).
+// - VarError::NotUnicode ("SCULTA_MCP_ROOT is not valid UTF-8", cli/main.rs
+//   doctor): blood env values are structurally str (UTF-8), so the branch is
+//   unreachable; the doctor status mapping itself is WP-09.
+// - std::env::split_paths: cfg_split_keep_empty reproduces the fail-closed
+//   empty-piece rejection the fs_roots tests pin (":", "dir:", "a::b" are
+//   errors, never dropped roots).
+// - is_dir/symlink probes: Stat.kind is priv outside std, so cfg_is_dir uses
+//   Fs.list (succeeds on a directory) and cfg_canonical_path uses
+//   Fs.read_link (succeeds only on a symlink; POSIX readlink fails EINVAL on
+//   anything else). Divergence: a directory without read permission reads as
+//   "not a folder" here where Rust's is_dir() says true — fail-closed
+//   direction, and roots must be usable folders anyway. The fs_roots
+//   "cannot read symlink '{p}': {e}" branch needs lstat-then-readlink to
+//   disagree (EIO-class race only); unreachable through the probe, dropped.
+// - Exit codes stay with the CLI (WP-09): config returns usage-message bodies;
+//   cli/main.rs usage_error prints "ERR: {msg}" and exits 2.
+// - BLENDER_BIN / BLENDER_TIMEOUT_SECS (export.rs): G-13 out of scope — no
+//   config counterpart. SCULTA_MCP_LOG (mcp/main.rs): WP-10 surface.
+
+pub struct CfgErr {
+    pub msg: str,
+}
+
+priv const CFG_MAX_SYMLINK_HOPS: u64 = 40
+priv const CFG_SEP_SLASH: u8 = 47 // '/'
+priv const CFG_SEP_COLON: u8 = 58 // ':'
+
+// --- import limits: defaults < env < CLI flags ---
+
+/// Resolve the active import budgets: built-in defaults, then
+/// SCULTA_MAX_IMPORT_BYTES / SCULTA_MAX_FACES (import.rs apply_env_import_limits),
+/// then --max-import-bytes / --max-faces flag values (import.rs set_import_limits).
+/// The per-step semantics live in import.blood: env trims, applies only parsed
+/// values > 0, silently ignores anything else.
+pub fn cfg_resolve_limits(env: std.sys.EnvMap, cli_bytes: Option<u64>, cli_faces: Option<u64>) -> imp_limits {
+    return imp_with_overrides(imp_apply_env(env), cli_bytes, cli_faces)
+}
+
+/// Rust `raw.parse::<usize>()` + `n > 0` for CLI flag values: no trim, optional
+/// '+', no whitespace, u64 range — the same accept set as std.text.parse_u64
+/// (Rust usize is u64 on this platform). 0 and anything unparseable are None.
+pub fn cfg_flag_u64(raw: str) -> Option<u64> {
+    let v: u64 = std.text.parse_u64(raw) ?? 0
+    if v > 0 {
+        return .Some(v)
+    }
+    return .None
+}
+
+/// The --max-faces / --max-import-bytes flag ladder (cli/main.rs): `flag` is
+/// the full flag name as it appears in the message ("--max-faces"); a missing
+/// value is "{flag} requires a positive integer"; an unparseable or
+/// non-positive value is "{flag} must be a positive integer (got '{raw}')".
+/// One text source for both flags; the CLI adds "ERR: " and exit 2.
+pub fn cfg_positive_flag(flag: str, raw: Option<str>) -> u64 fails { CfgErr } {
+    let s: str = if raw is .Some(x) {
+        x
+    } else {
+        fail CfgErr { msg: "${flag} requires a positive integer" }
+    }
+    let v: u64 = std.text.parse_u64(s) ?? 0
+    if v > 0 {
+        return v
+    }
+    fail CfgErr { msg: "${flag} must be a positive integer (got '${s}')" }
+}
+
+// --- MCP roots (fs_roots.rs) ---
+
+/// Split on `sep` keeping empty pieces (std::env::split_paths fail-closed
+/// parity: a blank piece is a refused root, never a dropped one). G-09: offsets
+/// land on ASCII separators, never mid-char.
+priv fn cfg_split_keep_empty(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == sep {
+            out.push((s[start..i]).clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push((s[start..n]).clone())
+    return out
+}
+
+/// Rust Path::is_dir() probe (Stat.kind priv outside std): Fs.list succeeds on
+/// a directory, fails otherwise — fail-closed for unreadable dirs (deviation
+/// above).
+priv fn cfg_is_dir(p: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        let _entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    return ok
+}
+
+/// Rust normalize_lexically: fold `.` and `..` over the components of `p`
+/// (interior `.` and empty pieces vanish; `..` pops, never below the root; a
+/// relative path that pops past its first component collapses to "" —
+/// PathBuf::pop semantics).
+pub fn cfg_normalize_lexically(p: str) -> str {
+    let absolute: bool = p.starts_with("/")
+    let segs: Vec<str> = cfg_split_keep_empty(p, CFG_SEP_SLASH)
+    let out: Vec<str> = Vec.new()
+    for seg in segs {
+        if seg.len() > 0 && seg != "." && seg != ".." {
+            out.push(seg.clone())
+        } else if seg == ".." {
+            if out.len() > 0 {
+                let _popped: str = out.pop() ?? ""
+            }
+        }
+    }
+    let joined: str = std.text.join(out, "/")
+    if absolute {
+        if joined.len() == 0 {
+            return "/"
+        }
+        return "/${joined}"
+    }
+    return joined
+}
+
+/// PathBuf::push parity for the tail joins: a trailing separator on `base`
+/// collapses, an empty base yields `part`. (Call sites guarantee `part` is a
+/// single component, never absolute.)
+priv fn cfg_push_seg(base: str, part: str) -> str {
+    if base.ends_with("/") || base.len() == 0 {
+        return "${base}${part}"
+    }
+    return "${base}/${part}"
+}
+
+/// PathBuf::join parity for the cwd / relative-symlink-target joins: empty base
+/// yields the child; a trailing separator on base collapses. (Call sites
+/// guarantee `child` is relative — absolute targets bypass the join.)
+priv fn cfg_join(base: str, child: str) -> str {
+    if base.len() == 0 {
+        return child.clone()
+    }
+    if base.ends_with("/") {
+        return "${base}${child}"
+    }
+    return "${base}/${child}"
+}
+
+/// The final component of an absolute path after trailing separators (Rust
+/// `components().next_back()` for the Normal/ParentDir/CurDir arms; None at the
+/// root, where the match falls to the `_` arm).
+priv fn cfg_last_raw(p: str) -> Option<str> {
+    let n: u64 = p.len()
+    let end: u64 = n
+    while end > 0 && p.byte(end - 1) == CFG_SEP_SLASH {
+        end -= 1
+    }
+    if end == 0 {
+        return .None
+    }
+    let i: u64 = end
+    while i > 0 && p.byte(i - 1) != CFG_SEP_SLASH {
+        i -= 1
+    }
+    return .Some((p[i..end]).clone())
+}
+
+/// Rust canonical_path: resolve symlinks (including dangling links; at most
+/// CFG_MAX_SYMLINK_HOPS outer iterations) and collapse `.`/`..` in the
+/// not-yet-existing tail. Fs.resolve is the canonicalize step; Fs.read_link is
+/// the symlink probe (Stat.kind priv outside std).
+pub fn cfg_canonical_path(p: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { CfgErr } {
+    let abs0: str = if p.starts_with("/") {
+        p
+    } else {
+        let cwd: str = std.sys.cwd() ?? ""
+        if cwd.len() == 0 {
+            p
+        } else {
+            cfg_join(cwd, p)
+        }
+    }
+    let abs: str = abs0
+    for _hop in 0..CFG_MAX_SYMLINK_HOPS {
+        let cur: str = abs.clone()
+        let tail: Vec<str> = Vec.new()
+        let next: str = ""
+        let hopped: bool = false
+        while !hopped {
+            let real_o: Option<str> = {
+                let r: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(cur)
+                r.ok()
+            }
+            if real_o is .Some(real) {
+                let joined: str = real
+                let tn: u64 = tail.len()
+                for k in 0..tn {
+                    joined = cfg_push_seg(joined, tail[tn - 1 - k])
+                }
+                return cfg_normalize_lexically(joined)
+            }
+            let target_o: Option<str> = {
+                let r: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(cur)
+                r.ok()
+            }
+            if target_o is .Some(target) {
+                let base: str = if target.starts_with("/") {
+                    target
+                } else {
+                    let parent: str = {
+                        let pr: Result<str, std.NotFound> = try std.path.parent(cur)
+                        pr.ok() ?? ""
+                    }
+                    cfg_join(parent, target)
+                }
+                let nxt: str = base
+                let tn: u64 = tail.len()
+                for k in 0..tn {
+                    nxt = cfg_push_seg(nxt, tail[tn - 1 - k])
+                }
+                next = cfg_normalize_lexically(nxt)
+                hopped = true
+            } else {
+                // Walk up one component (Rust: symlink_metadata miss -> the
+                // parent/components match; `_` returns normalize(abs)).
+                let parent_o: Option<str> = {
+                    let pr: Result<str, std.NotFound> = try std.path.parent(cur)
+                    pr.ok()
+                }
+                let last_o: Option<str> = cfg_last_raw(cur)
+                if parent_o is .None || last_o is .None {
+                    return cfg_normalize_lexically(abs)
+                }
+                let ps: str = parent_o ?? ""
+                let last: str = last_o ?? ""
+                if last == "." {
+                    cur = ps
+                } else if last == ".." {
+                    tail.push("..")
+                    cur = ps
+                } else {
+                    tail.push(last)
+                    cur = ps
+                }
+            }
+        }
+        abs = next
+    }
+    fail CfgErr { msg: "path '${p}' exceeds symlink resolution limit" }
+}
+
+/// Rust parse_roots_from: `--root DIR` / `--root=DIR` args plus SCULTA_MCP_ROOT
+/// (PATH-style, empty pieces refused), fail-closed: a bare `--root`, a blank
+/// value, a blank piece or a value that is not an existing folder is an error,
+/// never a dropped root. No roots (no args, unset or empty env): unrestricted
+/// (empty list). Roots come back canonicalized.
+pub fn cfg_parse_roots_from(args: Vec<str>, env_root: Option<str>) -> Vec<str> needs { std.sys.Fs, std.sys.FsSys } fails { CfgErr } {
+    let raw: Vec<str> = Vec.new()
+    let i: u64 = 0
+    let n: u64 = args.len()
+    while i < n {
+        let s: str = args[i]
+        if s == "--root" {
+            if i + 1 < n {
+                raw.push(args[i + 1].clone())
+                i += 2
+            } else {
+                fail CfgErr { msg: "--root needs a folder" }
+            }
+        } else if s.starts_with("--root=") {
+            raw.push((s[7..s.len()]).clone())
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if env_root is .Some(e) && !(e.len() == 0) {
+        let pieces: Vec<str> = cfg_split_keep_empty(e, CFG_SEP_COLON)
+        for piece in pieces {
+            raw.push(piece.clone())
+        }
+    }
+    let out: Vec<str> = Vec.new()
+    for s in raw {
+        let dir: str = s.trim()
+        if dir.len() == 0 || !cfg_is_dir(dir) {
+            fail CfgErr { msg: "--root '${dir}' is not a folder" }
+        }
+        let cp: Result<str, CfgErr> = try cfg_canonical_path(dir)
+        if cp.is_ok() {
+            out.push(cp.ok() ?? "")
+        } else {
+            let em: str = if cp.err() is .Some(e) { e.msg } else { "" }
+            fail CfgErr { msg: "--root '${dir}' cannot be resolved: ${em}" }
+        }
+    }
+    return out
+}
+
+/// Rust parse_mcp_root_args: the args after `--mcp` accept only `--root DIR` /
+/// `--root=DIR` (a typo such as `--roots` fails loudly instead of starting an
+/// unrestricted server); blank values refuse; then parse_roots_from.
+pub fn cfg_parse_mcp_root_args(args: Vec<str>, env_root: Option<str>) -> Vec<str> needs { std.sys.Fs, std.sys.FsSys } fails { CfgErr } {
+    let i: u64 = 0
+    let n: u64 = args.len()
+    while i < n {
+        let s: str = args[i]
+        if s == "--root" {
+            let v: str = if i + 1 < n { args[i + 1] } else { "" }
+            if v.trim().len() == 0 {
+                fail CfgErr { msg: "--root needs a folder" }
+            }
+            i += 2
+        } else if s.starts_with("--root=") {
+            let rest: str = (s[7..s.len()]).clone()
+            if rest.trim().len() == 0 {
+                fail CfgErr { msg: "--root needs a folder" }
+            }
+            i += 1
+        } else {
+            fail CfgErr { msg: "--mcp only accepts --root DIR (got '${s}')" }
+        }
+    }
+    return cfg_parse_roots_from(args, env_root)?
+}
+
+/// Rust Path::starts_with: component-wise, not textual ("/tmp/a" does not
+/// prefix "/tmp/ab"). Both sides are canonical absolute paths here, so empty
+/// pieces appear only as the leading root marker on both.
+priv fn cfg_path_starts_with(p: str, root: str) -> bool {
+    let ps: Vec<str> = cfg_split_keep_empty(p, CFG_SEP_SLASH)
+    let rs: Vec<str> = cfg_split_keep_empty(root, CFG_SEP_SLASH)
+    if rs.len() > ps.len() {
+        return false
+    }
+    for k in 0..rs.len() {
+        if ps[k] != rs[k] {
+            return false
+        }
+    }
+    return true
+}
+
+/// Rust check_inside_roots: with roots set, `p` must resolve inside one of them;
+/// `what` names the path in the error ("output path", "input path", ...). An
+/// empty root list is unrestricted. canonical_path errors propagate unwrapped.
+pub fn cfg_check_inside_roots(roots: Vec<str>, p: str, what: str) -> () needs { std.sys.Fs, std.sys.FsSys } fails { CfgErr } {
+    if roots.len() == 0 {
+        return
+    }
+    let real: str = cfg_canonical_path(p)?
+    for root in roots {
+        if cfg_path_starts_with(real, root) {
+            return
+        }
+    }
+    let list: str = ""
+    let rn: u64 = roots.len()
+    for k in 0..rn {
+        if k > 0 {
+            list = "${list}, "
+        }
+        list = "${list}${roots[k]}"
+    }
+    fail CfgErr { msg: "${what} '${p}' is outside the allowed --root folder(s): ${list}" }
+}

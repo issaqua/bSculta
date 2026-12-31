@@ -260,6 +260,15 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   4. NOTE lines (implicit single export, consumed helpers) byte-match. BH-CLI-07/08.
   5. Broken-pipe (`| head -1`) exits quietly, code 0. BH-CLI-20.
   6. Env limits + `--max-faces`/`--max-import-bytes`/`--no-fs`/`--fs-root` enforced. BH-CLI-15/21.
+- **Config slice COMPLETE** (t_990b3275): `src/config/config.blood` ports the `fs_roots.rs`
+  sandbox (fail-closed `--root`/`SCULTA_MCP_ROOT` parsing, symlink-aware `canonical_path`,
+  component-wise `check_inside_roots`), the import-limits trio (defaults < env < flags
+  precedence) and the `cli/main.rs` flag ladder texts (exit-2 usage errors, text source shared
+  with WP-09). 11 test blocks (defaults/overrides/malformed parity with fs_roots.rs +
+  import.rs + cli/main.rs); container gate: blood check green, native 330/330. WP-09 wires
+  `--max-faces`/`--max-import-bytes`/`--root` onto it; WP-10 roots sandbox uses
+  `cfg_check_inside_roots`. No gap stubs (G-13 `BLENDER_BIN`/`SCULTA_MCP_LOG` out of scope,
+  recorded in the module header).
 
 ## WP-10 — MCP server
 

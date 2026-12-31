@@ -1,0 +1,229 @@
+// developer@task/t_d5b1e45e/config — config surface tests (task t_990b3275).
+// Mirrors sculta import.rs limits semantics, cli/main.rs --max-faces /
+// --max-import-bytes ladder texts, and fs_roots.rs mod tests
+// (mcp_root_args_reject_unknown_flags, roots_fail_closed) plus canonical_path
+// symlink/dangling/dot-dot parity fixtures.
+
+// --- import limits: defaults, env, flags ---
+
+test "config: import limits default to 32 MiB / 200k faces" {
+    let lim: imp_limits = cfg_resolve_limits(std.sys.EnvMap.empty(), .None, .None)
+    assert lim.max_bytes == 33554432
+    assert lim.max_faces == 200000
+}
+
+test "config: env overrides apply when positive; invalid values are silently ignored" {
+    let e1: std.sys.EnvMap = std.sys.EnvMap.from([("SCULTA_MAX_IMPORT_BYTES", "1000"), ("SCULTA_MAX_FACES", " 42 ")])?
+    let lim1: imp_limits = cfg_resolve_limits(e1, .None, .None)
+    assert lim1.max_bytes == 1000
+    assert lim1.max_faces == 42
+    // unparseable / zero / negative / blank env values fall back to defaults
+    let e2: std.sys.EnvMap = std.sys.EnvMap.from([("SCULTA_MAX_IMPORT_BYTES", "abc"), ("SCULTA_MAX_FACES", "0")])?
+    let lim2: imp_limits = cfg_resolve_limits(e2, .None, .None)
+    assert lim2.max_bytes == 33554432
+    assert lim2.max_faces == 200000
+    let e3: std.sys.EnvMap = std.sys.EnvMap.from([("SCULTA_MAX_FACES", "-5")])?
+    let lim3: imp_limits = cfg_resolve_limits(e3, .None, .None)
+    assert lim3.max_faces == 200000
+    let e4: std.sys.EnvMap = std.sys.EnvMap.from([("SCULTA_MAX_IMPORT_BYTES", "")])?
+    let lim4: imp_limits = cfg_resolve_limits(e4, .None, .None)
+    assert lim4.max_bytes == 33554432
+}
+
+test "config: CLI flags outrank env, env outranks defaults" {
+    let e: std.sys.EnvMap = std.sys.EnvMap.from([("SCULTA_MAX_FACES", "100"), ("SCULTA_MAX_IMPORT_BYTES", "500")])?
+    let lim: imp_limits = cfg_resolve_limits(e, .Some(10), .Some(20))
+    assert lim.max_bytes == 10
+    assert lim.max_faces == 20
+    let lim2: imp_limits = cfg_resolve_limits(e, .None, .Some(20))
+    assert lim2.max_bytes == 500
+    assert lim2.max_faces == 20
+    let lim3: imp_limits = cfg_resolve_limits(std.sys.EnvMap.empty(), .Some(7), .None)
+    assert lim3.max_bytes == 7
+    assert lim3.max_faces == 200000
+}
+
+test "config: flag value accept set matches Rust usize parse (>0 only)" {
+    assert (cfg_flag_u64("5") ?? 0) == 5
+    assert (cfg_flag_u64("+5") ?? 0) == 5
+    assert (cfg_flag_u64("18446744073709551615") ?? 0) == 18446744073709551615
+    assert (cfg_flag_u64("0") ?? 99) == 99
+    assert (cfg_flag_u64("-1") ?? 99) == 99
+    assert (cfg_flag_u64(" 5") ?? 99) == 99
+    assert (cfg_flag_u64("5 ") ?? 99) == 99
+    assert (cfg_flag_u64("") ?? 99) == 99
+    assert (cfg_flag_u64("abc") ?? 99) == 99
+    assert (cfg_flag_u64("18446744073709551616") ?? 99) == 99
+}
+
+test "config: flag ladder texts match cli/main.rs usage errors" {
+    let m1: str = try { let _v: u64 = cfg_positive_flag("--max-faces", .None)?; "" } catch { CfgErr { msg: mm } => mm }
+    assert m1 == "--max-faces requires a positive integer"
+    let m2: str = try { let _v: u64 = cfg_positive_flag("--max-import-bytes", .Some("x"))?; "" } catch { CfgErr { msg: mm } => mm }
+    assert m2 == "--max-import-bytes must be a positive integer (got 'x')"
+    let m3: str = try { let _v: u64 = cfg_positive_flag("--max-faces", .Some("0"))?; "" } catch { CfgErr { msg: mm } => mm }
+    assert m3 == "--max-faces must be a positive integer (got '0')"
+    let okv: u64 = cfg_positive_flag("--max-faces", .Some("3000"))?
+    assert okv == 3000
+}
+
+// --- roots: fail-closed parsing (fs_roots.rs fixtures) ---
+
+test "config: roots unset/empty are unrestricted; a folder canonicalizes to itself" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "cfg-roots")?
+        let r0: Vec<str> = cfg_parse_roots_from(Vec.new(), .None)?
+        assert r0.len() == 0
+        let r1: Vec<str> = cfg_parse_roots_from(Vec.new(), .Some(""))?
+        assert r1.len() == 0
+        let r2: Vec<str> = cfg_parse_roots_from(Vec.new(), .Some(root.clone()))?
+        assert r2.len() == 1
+        let expect: str = cfg_canonical_path(root)?
+        assert r2[0] == expect
+        assert r2[0] == root
+        let r3: Vec<str> = cfg_parse_roots_from(["--root", root.clone()], .None)?
+        assert r3.len() == 1
+        assert r3[0] == expect
+        let r4: Vec<str> = cfg_parse_roots_from(["--root=${root}"], .None)?
+        assert r4.len() == 1
+        assert r4[0] == expect
+        std.os.remove_all(root)?
+    }
+}
+
+test "config: roots fail closed like fs_roots roots_fail_closed" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "cfg-roots-fail")?
+        let missing: str = std.path.join(root, "sculta-no-such-root-folder")
+        // Every way of naming no folder is an error, never a dropped root.
+        let e1: str = try { let _r: Vec<str> = cfg_parse_roots_from(["--root"], .None)?; "" } catch { CfgErr { msg: m } => m }
+        assert e1 == "--root needs a folder"
+        let e2: str = try { let _r: Vec<str> = cfg_parse_roots_from(["--root", ""], .None)?; "" } catch { CfgErr { msg: m } => m }
+        assert e2 == "--root '' is not a folder"
+        let e3: str = try { let _r: Vec<str> = cfg_parse_roots_from(["--root", " "], .None)?; "" } catch { CfgErr { msg: m } => m }
+        assert e3 == "--root '' is not a folder"
+        let e4: str = try { let _r: Vec<str> = cfg_parse_roots_from(["--root="], .None)?; "" } catch { CfgErr { msg: m } => m }
+        assert e4 == "--root '' is not a folder"
+        let e5: str = try { let _r: Vec<str> = cfg_parse_roots_from(["--root", missing.clone()], .None)?; "" } catch { CfgErr { msg: m } => m }
+        assert e5 == "--root '${missing}' is not a folder"
+        let e6: str = try { let _r: Vec<str> = cfg_parse_roots_from(["--root", root.clone(), "--root="], .None)?; "" } catch { CfgErr { msg: m } => m }
+        assert e6 == "--root '' is not a folder"
+        let e7: str = try { let _r: Vec<str> = cfg_parse_roots_from(Vec.new(), .Some(":"))?; "" } catch { CfgErr { msg: m } => m }
+        assert e7 == "--root '' is not a folder"
+        let e8: str = try { let _r: Vec<str> = cfg_parse_roots_from(Vec.new(), .Some("${root}:"))?; "" } catch { CfgErr { msg: m } => m }
+        assert e8 == "--root '' is not a folder"
+        let e9: str = try { let _r: Vec<str> = cfg_parse_roots_from(Vec.new(), .Some("${root}::${root}"))?; "" } catch { CfgErr { msg: m } => m }
+        assert e9 == "--root '' is not a folder"
+        let e10: str = try { let _r: Vec<str> = cfg_parse_roots_from(Vec.new(), .Some(missing.clone()))?; "" } catch { CfgErr { msg: m } => m }
+        assert e10 == "--root '${missing}' is not a folder"
+        // a regular file is not a folder either
+        let afile: str = std.path.join(root, "notadir")
+        std.sys.Fs.write(afile, [117u8])?
+        let e11: str = try { let _r: Vec<str> = cfg_parse_roots_from(["--root", afile.clone()], .None)?; "" } catch { CfgErr { msg: m } => m }
+        assert e11 == "--root '${afile}' is not a folder"
+        std.os.remove_all(root)?
+    }
+}
+
+test "config: mcp root args reject unknown flags and blanks (mcp_root_args_reject_unknown_flags)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "cfg-mcp-args")?
+        let a0: Vec<str> = cfg_parse_mcp_root_args(Vec.new(), .None)?
+        assert a0.len() == 0
+        let a1: Vec<str> = cfg_parse_mcp_root_args(["--root", root.clone()], .None)?
+        assert a1.len() == 1
+        let a2: Vec<str> = cfg_parse_mcp_root_args(["--root=${root}", "--root", "/"], .None)?
+        assert a2.len() == 2
+        let a3: Vec<str> = cfg_parse_mcp_root_args(Vec.new(), .Some(root.clone()))?
+        assert a3.len() == 1
+        let m1: str = try { let _r: Vec<str> = cfg_parse_mcp_root_args(["--roots", root.clone()], .None)?; "" } catch { CfgErr { msg: m } => m }
+        assert m1 == "--mcp only accepts --root DIR (got '--roots')"
+        let m2: str = try { let _r: Vec<str> = cfg_parse_mcp_root_args(["--root"], .None)?; "" } catch { CfgErr { msg: m } => m }
+        assert m2 == "--root needs a folder"
+        let m3: str = try { let _r: Vec<str> = cfg_parse_mcp_root_args(["--root="], .None)?; "" } catch { CfgErr { msg: m } => m }
+        assert m3 == "--root needs a folder"
+        let missing: str = std.path.join(root, "sculta-no-such-root-folder")
+        let m4: str = try { let _r: Vec<str> = cfg_parse_mcp_root_args(["--root", missing.clone()], .None)?; "" } catch { CfgErr { msg: m } => m }
+        assert m4 == "--root '${missing}' is not a folder"
+        let m5: str = try { let _r: Vec<str> = cfg_parse_mcp_root_args(Vec.new(), .Some(":"))?; "" } catch { CfgErr { msg: m } => m }
+        assert m5 == "--root '' is not a folder"
+        std.os.remove_all(root)?
+    }
+}
+
+test "config: check_inside_roots is component-wise and unrestricted when empty" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "cfg-inside")?
+        let a: str = std.path.join(root, "a")
+        let ab: str = std.path.join(root, "ab")
+        std.os.mkdir_all(a)?
+        std.os.mkdir_all(ab)?
+        let roots: Vec<str> = cfg_parse_roots_from(["--root", a.clone()], .None)?
+        // empty root list: unrestricted
+        cfg_check_inside_roots(Vec.new(), ab, "output path")?
+        // inside: ok
+        cfg_check_inside_roots(roots, std.path.join(a, "b.txt"), "output path")?
+        // sibling textual prefix "/a" vs "/ab": outside (component-wise)
+        let e1: str = try { cfg_check_inside_roots(roots, ab, "output path")?; "" } catch { CfgErr { msg: m } => m }
+        let canon_ab: str = cfg_canonical_path(ab)?
+        assert canon_ab == ab
+        let canon_a: str = cfg_canonical_path(a)?
+        assert e1 == "output path '${ab}' is outside the allowed --root folder(s): ${canon_a}"
+        // canonical root itself: inside
+        cfg_check_inside_roots(roots, canon_a, "input path")?
+        // dot-dot escape: outside
+        let e2: str = try { cfg_check_inside_roots(roots, std.path.join(a, ".."), "input path")?; "" } catch { CfgErr { msg: m } => m }
+        assert e2 == "input path '${std.path.join(a, "..")}' is outside the allowed --root folder(s): ${canon_a}"
+        std.os.remove_all(root)?
+    }
+}
+
+// --- canonical_path / normalize_lexically ---
+
+test "config: normalize_lexically folds dots and parents with PathBuf semantics" {
+    assert cfg_normalize_lexically("/a/../b") == "/b"
+    assert cfg_normalize_lexically("/..") == "/"
+    assert cfg_normalize_lexically("/../../a") == "/a"
+    assert cfg_normalize_lexically("a/..") == ""
+    assert cfg_normalize_lexically("./x") == "x"
+    assert cfg_normalize_lexically("/a/./b//c/") == "/a/b/c"
+    assert cfg_normalize_lexically("") == ""
+    assert cfg_normalize_lexically("/") == "/"
+    let sp: Vec<str> = cfg_split_keep_empty("a::b", CFG_SEP_COLON)
+    assert sp.len() == 3
+    assert sp[1] == ""
+}
+
+test "config: canonical_path resolves links, dangling targets and dot-dot tails" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let root: str = std.os.temp_dir("/tmp", "cfg-canon")?
+        let realdir: str = std.path.join(root, "real")
+        std.os.mkdir_all(realdir)?
+        // existing dir: identity
+        assert cfg_canonical_path(root)? == root
+        // relative path joins cwd
+        let cwd: str = std.sys.cwd()?
+        let rel: str = cfg_canonical_path("cfgrel")?
+        assert rel == "${cwd}/cfgrel"
+        // dot-dot over an existing prefix, missing tail folded
+        let dd: str = cfg_canonical_path(std.path.join(root, "a/../b"))?
+        assert dd == std.path.join(root, "b")
+        // symlink -> absolute target
+        let link: str = std.path.join(root, "link")
+        std.sys.Fs.symlink(realdir, link)?
+        assert cfg_canonical_path(link)? == cfg_canonical_path(realdir)?
+        // symlink -> relative target
+        let rlink: str = std.path.join(root, "rlink")
+        std.sys.Fs.symlink("real", rlink)?
+        assert cfg_canonical_path(rlink)? == cfg_canonical_path(realdir)?
+        // dangling symlink: folds lexically onto the (missing) target
+        let dlink: str = std.path.join(root, "dangle")
+        std.sys.Fs.symlink(std.path.join(root, "gone"), dlink)?
+        assert cfg_canonical_path(dlink)? == std.path.join(root, "gone")
+        // symlink chain
+        let chain: str = std.path.join(root, "chain")
+        std.sys.Fs.symlink(link, chain)?
+        assert cfg_canonical_path(chain)? == cfg_canonical_path(realdir)?
+        std.os.remove_all(root)?
+    }
+}
