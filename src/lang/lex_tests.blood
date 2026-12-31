@@ -1,0 +1,199 @@
+// src/lang/lex_tests.blood — parity tests for lex.blood (pipeline.rs tokenize +
+// KwArgs + operator helpers). Error texts asserted verbatim against pipeline.rs.
+
+test "lex: tokenize basics" {
+    let t = bsculpta.tokenize("box(1, 2.5, x)")?
+    assert t[0] == (bsculpta.Tok.Ident("box"), 1)
+    assert t[1] == (bsculpta.Tok.LParen, 1)
+    assert t[2] == (bsculpta.Tok.Num(1.0), 1)
+    assert t[3] == (bsculpta.Tok.Comma, 1)
+    assert t[4] == (bsculpta.Tok.Num(2.5), 1)
+    assert t[5] == (bsculpta.Tok.Comma, 1)
+    assert t[6] == (bsculpta.Tok.Ident("x"), 1)
+    assert t[7] == (bsculpta.Tok.RParen, 1)
+    assert t[8] == (bsculpta.Tok.Eof, 1)
+    assert t.len() == 9
+}
+
+test "lex: newline suppression and continuations" {
+    // Multi-line pipe: the newline is suppressed when the NEXT line starts with '|';
+    // `line` still advances (Rust increments before the suppression check).
+    let t1 = bsculpta.tokenize("a\n| b")?
+    assert t1[0] == (bsculpta.Tok.Ident("a"), 1)
+    assert t1[1] == (bsculpta.Tok.Pipe, 2)
+    assert t1[2] == (bsculpta.Tok.Ident("b"), 2)
+    assert t1[3] == (bsculpta.Tok.Eof, 2)
+    assert t1.len() == 4
+    // Trailing '+' at end of line suppresses the newline.
+    let t2 = bsculpta.tokenize("a +\nb")?
+    assert t2.len() == 4
+    assert t2[1] == (bsculpta.Tok.Plus, 1)
+    // ';' is a newline; the following '\n' emits a second Newline token (Rust parity).
+    let t3 = bsculpta.tokenize("a;\nb")?
+    assert t3[1] == (bsculpta.Tok.Newline, 1)
+    assert t3[2] == (bsculpta.Tok.Newline, 2)
+    assert t3[3] == (bsculpta.Tok.Ident("b"), 2)
+    assert t3[4] == (bsculpta.Tok.Eof, 2)
+}
+
+test "lex: comments and line continuation" {
+    // A leading '#' comment leaves the '\n' to emit a Newline token (Rust parity).
+    let t1 = bsculpta.tokenize("# c\na")?
+    assert t1[0] == (bsculpta.Tok.Newline, 2)
+    assert t1[1] == (bsculpta.Tok.Ident("a"), 2)
+    assert t1[2] == (bsculpta.Tok.Eof, 2)
+    // Backslash-newline continuation: line advances, no token.
+    let t2 = bsculpta.tokenize("a \\\n b")?
+    assert t2[0] == (bsculpta.Tok.Ident("a"), 1)
+    assert t2[1] == (bsculpta.Tok.Ident("b"), 2)
+    assert t2.len() == 3
+}
+
+test "lex: // comment error vs floor division" {
+    let t = bsculpta.tokenize("a // b")?
+    assert t[1] == (bsculpta.Tok.SlashSlash, 1)
+    let e: str = try { let _x = bsculpta.tokenize("// x")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "line 1: '//' is floor division, not a comment; start comments with '#'"
+    let e2: str = try { let _x = bsculpta.tokenize("a = 1\n// c")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "line 2: '//' is floor division, not a comment; start comments with '#'"
+}
+
+test "lex: string tokens and unterminated" {
+    let t1 = bsculpta.tokenize("\"hi\"")?
+    assert t1[0] == (bsculpta.Tok.Str("hi"), 1)
+    let t2 = bsculpta.tokenize("'h'")?
+    assert t2[0] == (bsculpta.Tok.Str("h"), 1)
+    // Multi-line string: token belongs to the opening quote's line.
+    let t3 = bsculpta.tokenize("\"a\nb\" c")?
+    assert t3[0] == (bsculpta.Tok.Str("a\nb"), 1)
+    assert t3[1] == (bsculpta.Tok.Ident("c"), 2)
+    let e: str = try { let _x = bsculpta.tokenize("\"unterminated")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "line 1: unterminated string literal"
+}
+
+test "lex: number forms and errors" {
+    let t1 = bsculpta.tokenize(".5")?
+    assert t1[0] == (bsculpta.Tok.Num(0.5), 1)
+    let t2 = bsculpta.tokenize("1e3")?
+    assert t2[0] == (bsculpta.Tok.Num(1000.0), 1)
+    let t3 = bsculpta.tokenize("1e-3")?
+    let tk3: bsculpta.Tok = t3[0].0
+    if tk3 is .Num(v3) {
+        assert v3 > 0.000999 && v3 < 0.001001
+    } else {
+        assert false
+    }
+    let e1: str = try { let _x = bsculpta.tokenize("1e999")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e1 == "line 1: non-finite number '1e999' (out of range)"
+    let e2: str = try { let _x = bsculpta.tokenize("1.2.3")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "line 1: invalid number '1.2.3'"
+}
+
+test "lex: bang and amp errors" {
+    let e1: str = try { let _x = bsculpta.tokenize("a ! b")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e1 == "line 1: unexpected character '!' (use 'not' for negation or '!=' for inequality)"
+    let e2: str = try { let _x = bsculpta.tokenize("a & b")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "line 1: unexpected character '&' (use 'and' for logical AND)"
+}
+
+test "lex: colon errors by statement shape" {
+    let e1: str = try { let _x = bsculpta.tokenize("for x in a:")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e1 == "line 1: Sculta-Pipe has no 'for' statement. Build a list with [expr for x in range(n)] or [expr for x in list], e.g. row = union([box(1, 1, 1, at=(2*i, 0, 0)) for i in range(4)])"
+    let e2: str = try { let _x = bsculpta.tokenize("if x:")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "line 1: Sculta-Pipe has no imperative 'if' block; use a conditional expression (a if cond else b) or a comprehension filter ([expr for x in xs if cond])"
+    // The `if` fall-through needs rest[0] to be exactly `Eq` (Rust `[(Tok::Eq, _), ..]`);
+    // `if x == 1:` has rest[0] = Ident, so it takes statement_if_error instead.
+    let e3: str = try { let _x = bsculpta.tokenize("if = 1:")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e3 == "line 1: unexpected character ':'"
+    let e4: str = try { let _x = bsculpta.tokenize("a:")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e4 == "line 1: unexpected character ':'"
+    // Inside brackets the colon is a slice token.
+    let t = bsculpta.tokenize("a[1:]")?
+    assert t[3] == (bsculpta.Tok.Colon, 1)
+}
+
+test "lex: unexpected characters" {
+    let e1: str = try { let _x = bsculpta.tokenize("a $ b")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e1 == "line 1: unexpected character '$'"
+    let e2: str = try { let _x = bsculpta.tokenize("a é b")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "line 1: unexpected character 'é'"
+}
+
+test "lex: operator_at and starts_for_header" {
+    let o1 = bsculpta.operator_at(std.text.into_bytes("==").into_vec())
+    if o1 is .Some(p1) {
+        assert p1.0 == bsculpta.Tok.EqEq && p1.1 == 2
+    } else {
+        assert false
+    }
+    let o2 = bsculpta.operator_at(std.text.into_bytes(",").into_vec())
+    if o2 is .Some(p2) {
+        assert p2.0 == bsculpta.Tok.Comma && p2.1 == 1
+    } else {
+        assert false
+    }
+    assert bsculpta.operator_at(std.text.into_bytes("").into_vec()) is .None
+    assert bsculpta.operator_at(std.text.into_bytes("[").into_vec()) is .None
+    let f1: Vec<(bsculpta.Tok, u64)> = [(bsculpta.Tok.Ident("for"), 1), (bsculpta.Tok.Ident("x"), 1), (bsculpta.Tok.Ident("in"), 1)]
+    assert bsculpta.starts_for_header(f1)
+    let f2: Vec<(bsculpta.Tok, u64)> = [(bsculpta.Tok.Ident("for"), 1), (bsculpta.Tok.Ident("x"), 1)]
+    assert !bsculpta.starts_for_header(f2)
+}
+
+test "lex: KwArgs semantics incl. swap-remove order" {
+    let k = bsculpta.KwArgs.new()
+    assert bsculpta.KwArgs.is_empty(k)
+    let k2: bsculpta.KwArgs = k
+    bsculpta.KwArgs.insert(mut k2, move "a", move bsculpta.Val.Num(1.0))
+    bsculpta.KwArgs.insert(mut k2, move "b", move bsculpta.Val.Num(2.0))
+    bsculpta.KwArgs.insert(mut k2, move "c", move bsculpta.Val.Num(3.0))
+    assert bsculpta.KwArgs.len(k2) == 3
+    assert bsculpta.KwArgs.contains_key(k2, "b")
+    assert !bsculpta.KwArgs.contains_key(k2, "z")
+    let g = bsculpta.KwArgs.get(k2, "b")
+    if g is .Some(bv) {
+        if bv is .Num(n) {
+            assert n == 2.0
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // get_any: order of `names` decides, not script order.
+    bsculpta.KwArgs.insert(mut k2, move "y", move bsculpta.Val.Num(9.0))
+    let ga = bsculpta.KwArgs.get_any(k2, ["x", "y"])
+    if ga is .Some(av) {
+        if av is .Num(an) {
+            assert an == 9.0
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // remove("b"): swap_remove moves "c" into slot 1, then pops.
+    let rem = bsculpta.KwArgs.remove(mut k2, "b")
+    if rem is .Some(rv) {
+        if rv is .Num(rn) {
+            assert rn == 2.0
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    assert bsculpta.KwArgs.keys(k2) == ["a", "c"]
+    assert bsculpta.KwArgs.remove(mut k2, "zz") is .None
+}
+
+test "lex: Tok.describe parity" {
+    assert bsculpta.Tok.describe(bsculpta.Tok.Ident("a")) == "identifier 'a'"
+    assert bsculpta.Tok.describe(bsculpta.Tok.Num(1.5)) == "number '1.5'"
+    assert bsculpta.Tok.describe(bsculpta.Tok.Num(100.0)) == "number '100'"
+    assert bsculpta.Tok.describe(bsculpta.Tok.Str("s")) == "string \"s\""
+    assert bsculpta.Tok.describe(bsculpta.Tok.LParen) == "'('"
+    assert bsculpta.Tok.describe(bsculpta.Tok.StarStar) == "'**'"
+    assert bsculpta.Tok.describe(bsculpta.Tok.Newline) == "end of line"
+    assert bsculpta.Tok.describe(bsculpta.Tok.Eof) == "end of input"
+}

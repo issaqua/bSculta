@@ -34,6 +34,7 @@ pub struct LangErr {
 
 // pipeline.rs:75 — tokenizer variants. The parser (Tok -> statements) lands with
 // pipeline.blood; the enum + LambdaDef are ported now because Val::Lambda needs them.
+@derive(std.Eq)
 pub enum Tok {
     Ident(str),
     Num(f64),
@@ -62,6 +63,94 @@ pub enum Tok {
     SlashSlash,
     Newline,
     Eof,
+}
+
+// pipeline.rs:105 — human-readable token name for parser error messages.
+// D5 (val.blood): `number '{v}'` uses f64 Display parity via push_f64_shortest_compact.
+pub fn Tok.describe(t: Tok) -> str {
+    if t is .Ident(s) {
+        return "identifier '${s}'"
+    }
+    if t is .Num(v) {
+        let n: f64 = v.clone()
+        let out: str = "number '"
+        std.text.push_f64_shortest_compact(mut out, n)
+        out.push("'")
+        return out
+    }
+    if t is .Str(s) {
+        return "string \"${s}\""
+    }
+    if t is .LParen {
+        return "'('"
+    }
+    if t is .RParen {
+        return "')'"
+    }
+    if t is .LBracket {
+        return "'['"
+    }
+    if t is .RBracket {
+        return "']'"
+    }
+    if t is .Comma {
+        return "','"
+    }
+    if t is .Colon {
+        return "':'"
+    }
+    if t is .Eq {
+        return "'='"
+    }
+    if t is .EqEq {
+        return "'=='"
+    }
+    if t is .BangEq {
+        return "'!='"
+    }
+    if t is .Lt {
+        return "'<'"
+    }
+    if t is .Le {
+        return "'<='"
+    }
+    if t is .Gt {
+        return "'>'"
+    }
+    if t is .Ge {
+        return "'>='"
+    }
+    if t is .Pipe {
+        return "'|'"
+    }
+    if t is .Plus {
+        return "'+'"
+    }
+    if t is .Minus {
+        return "'-'"
+    }
+    if t is .Arrow {
+        return "'->'"
+    }
+    if t is .Star {
+        return "'*'"
+    }
+    if t is .StarStar {
+        return "'**'"
+    }
+    if t is .Percent {
+        return "'%'"
+    }
+    if t is .Slash {
+        return "'/'"
+    }
+    if t is .SlashSlash {
+        return "'//'"
+    }
+    if t is .Newline {
+        return "end of line"
+    }
+    return "end of input"
 }
 
 // pipeline.rs:411 — first-class inline closure / macro reference (#167).

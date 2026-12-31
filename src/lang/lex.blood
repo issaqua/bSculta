@@ -1,0 +1,466 @@
+// lex.blood — pipeline.rs :22-418 (KwArgs, ArgNames, tokenize) + :654-684 limit constants.
+// Ported from sculta-lang/src/pipeline.rs (WP-06, run 316).
+//
+// Deviations from the Rust original:
+//   D1  KwArgs/ArgNames accessors take and return owned `Val`/`str` (Rust borrows);
+//       blood clone semantics (same trade-off as val.blood D8).
+//   D2  usize line/column counters -> u64 (val.blood D3 precedent).
+//   D3  `tokenize(src: str)` scans a `Vec<u8>` copy; token text is recovered with
+//       `std.text.from_utf8` over byte ranges. Every slice endpoint is a quote
+//       position or an ASCII run, so the ranges are char-boundary safe — the Rust
+//       original slices `&str` at the same offsets.
+//   D4  `operator_at` takes the remaining bytes as `Vec<u8>` (Rust `&[u8]`).
+//   D5  `KwArgs.remove` moves the last pair into the removed slot and pops, instead
+//       of `swap_remove` (no blood equivalent); order semantics match Rust.
+//   D6  `Tok.describe` lives in val.blood next to the enum (associated fn).
+//   D7  limit constants are `pub const u64` (Rust `usize`).
+
+namespace bsculpta
+
+// ---- pipeline.rs :654-684 limit constants ----
+
+pub const MAX_PARSE_DEPTH: u64 = 128
+pub const MAX_BATCH_POINTS: u64 = 512
+pub const MAX_JOIN_BYTES: u64 = 16 * 1024 * 1024
+pub const MAX_COMP_ITERS: u64 = 2048
+pub const MAX_TOTAL_COMP_STEPS: u64 = 32768
+pub const MAX_MACRO_DEPTH: u64 = 16
+pub const MAX_MACRO_CALLS: u64 = 8192
+pub const MAX_LAMBDA_EVALS: u64 = 262144
+
+// ---- KwArgs (pipeline.rs :22-66) ----
+
+pub struct KwArgs {
+    pub pairs: Vec<(str, Val)>
+}
+
+pub fn KwArgs.new() -> KwArgs {
+    return KwArgs { pairs: [] }
+}
+
+pub fn KwArgs.is_empty(k: KwArgs) -> bool {
+    return k.pairs.len() == 0
+}
+
+pub fn KwArgs.len(k: KwArgs) -> u64 {
+    return k.pairs.len()
+}
+
+pub fn KwArgs.contains_key(k: KwArgs, key: str) -> bool {
+    let i: u64 = 0
+    while i < k.pairs.len() {
+        if k.pairs[i].0 == key {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pub fn KwArgs.get(k: KwArgs, key: str) -> Option<Val> {
+    let i: u64 = 0
+    while i < k.pairs.len() {
+        if k.pairs[i].0 == key {
+            return .Some(k.pairs[i].1.clone())
+        }
+        i += 1
+    }
+    return .None
+}
+
+pub fn KwArgs.insert(mut k: KwArgs, move key: str, move val: Val) {
+    k.pairs.push((key, val))
+}
+
+pub fn KwArgs.remove(mut k: KwArgs, key: str) -> Option<Val> {
+    let idx: u64 = k.pairs.len()
+    let i: u64 = 0
+    while i < k.pairs.len() {
+        if k.pairs[i].0 == key {
+            idx = i
+            break
+        }
+        i += 1
+    }
+    if idx == k.pairs.len() {
+        return .None
+    }
+    // D5: swap_remove equivalent — the last pair takes the removed slot, then the
+    // tail is rebuilt without it (no blood `pop`/`swap_remove`).
+    let last: u64 = k.pairs.len() - 1
+    let removed: Val = k.pairs[idx].1.clone()
+    let kept: Vec<(str, Val)> = Vec.with_capacity(last)
+    let j: u64 = 0
+    while j < last {
+        if j != idx {
+            kept.push(k.pairs[j].clone())
+        }
+        j += 1
+    }
+    k.pairs = kept
+    return .Some(removed)
+}
+
+pub fn KwArgs.keys(k: KwArgs) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(k.pairs.len())
+    let i: u64 = 0
+    while i < k.pairs.len() {
+        out.push(k.pairs[i].0.clone())
+        i += 1
+    }
+    return out
+}
+
+pub fn KwArgs.values(k: KwArgs) -> Vec<Val> {
+    let out: Vec<Val> = Vec.with_capacity(k.pairs.len())
+    let i: u64 = 0
+    while i < k.pairs.len() {
+        out.push(k.pairs[i].1.clone())
+        i += 1
+    }
+    return out
+}
+
+/// The value of the first of `names` that the call supplied. The order of `names`
+/// decides, not the order in the script.
+pub fn KwArgs.get_any(k: KwArgs, names: Vec<str>) -> Option<Val> {
+    let i: u64 = 0
+    while i < names.len() {
+        let o: Option<Val> = KwArgs.get(k, names[i].clone())
+        if o is .Some(v) {
+            return .Some(v)
+        }
+        i += 1
+    }
+    return .None
+}
+
+// ---- ArgNames (pipeline.rs :68-73) ----
+// Rust `kw: HashMap<String, String>` -> `std.Map` (mesh.blood D-note precedent).
+
+pub struct ArgNames {
+    pub pos: Vec<Option<str>>
+    pub kw: std.Map<str, str>
+}
+
+pub fn ArgNames.new() -> ArgNames {
+    return ArgNames { pos: [], kw: std.Map.new() }
+}
+
+// ---- tokenize support (pipeline.rs :140-176) ----
+
+/// Whether a statement's tokens begin with a loop header, `for NAME in`.
+pub fn starts_for_header(stmt: Vec<(Tok, u64)>) -> bool {
+    if stmt.len() < 3 {
+        return false
+    }
+    if stmt[0].0 is .Ident(kw) {
+        if kw != "for" {
+            return false
+        }
+        if stmt[1].0 is .Ident(_mid) {
+            if stmt[2].0 is .Ident(op) {
+                return op == "in"
+            }
+        }
+    }
+    return false
+}
+
+/// The operator or separator that `rest` begins with, and its width in bytes.
+/// Brackets, `:` and `;` depend on nesting depth and are not included.
+pub fn operator_at(rest: Vec<u8>) -> Option<(Tok, u64)> {
+    if rest.len() >= 2 {
+        let a: u8 = rest[0]
+        let b: u8 = rest[1]
+        if a == '=' && b == '=' {
+            return .Some((Tok.EqEq, 2))
+        }
+        if a == '!' && b == '=' {
+            return .Some((Tok.BangEq, 2))
+        }
+        if a == '<' && b == '=' {
+            return .Some((Tok.Le, 2))
+        }
+        if a == '>' && b == '=' {
+            return .Some((Tok.Ge, 2))
+        }
+        if a == '-' && b == '>' {
+            return .Some((Tok.Arrow, 2))
+        }
+        if a == '*' && b == '*' {
+            return .Some((Tok.StarStar, 2))
+        }
+        if a == '/' && b == '/' {
+            return .Some((Tok.SlashSlash, 2))
+        }
+    }
+    if rest.len() == 0 {
+        return .None
+    }
+    let a: u8 = rest[0]
+    if a == '=' {
+        return .Some((Tok.Eq, 1))
+    }
+    if a == '<' {
+        return .Some((Tok.Lt, 1))
+    }
+    if a == '>' {
+        return .Some((Tok.Gt, 1))
+    }
+    if a == '|' {
+        return .Some((Tok.Pipe, 1))
+    }
+    if a == '+' {
+        return .Some((Tok.Plus, 1))
+    }
+    if a == '-' {
+        return .Some((Tok.Minus, 1))
+    }
+    if a == '*' {
+        return .Some((Tok.Star, 1))
+    }
+    if a == '/' {
+        return .Some((Tok.Slash, 1))
+    }
+    if a == '%' {
+        return .Some((Tok.Percent, 1))
+    }
+    if a == ',' {
+        return .Some((Tok.Comma, 1))
+    }
+    return .None
+}
+
+// ---- tokenize (pipeline.rs :176-418) ----
+
+pub fn tokenize(src: str) -> Vec<(Tok, u64)> fails { LangErr } {
+    let bytes: Vec<u8> = std.text.into_bytes(src.clone()).into_vec()
+    let len: u64 = bytes.len()
+    let out: Vec<(Tok, u64)> = Vec.with_capacity(len / 4 + 8)
+    let i: u64 = 0
+    let line: u64 = 1
+    let depth: i64 = 0
+
+    while i < len {
+        let b: u8 = bytes[i]
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+            continue
+        }
+        if b == '\\' {
+            if i + 1 < len && bytes[i + 1] == '\n' {
+                i += 2
+                line += 1
+                continue
+            }
+            if i + 2 < len && bytes[i + 1] == '\r' && bytes[i + 2] == '\n' {
+                i += 3
+                line += 1
+                continue
+            }
+        }
+        if b == '#' {
+            while i < len && bytes[i] != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if b == '\n' {
+            line += 1
+            i += 1
+            if depth == 0 {
+                // Consume the entire contiguous run of whitespace/newlines/comments in
+                // O(N) total time; if the next real character is '|', suppress the
+                // newline (multi-line pipe).
+                while i < len {
+                    let nb: u8 = bytes[i]
+                    if nb == '\n' {
+                        line += 1
+                        i += 1
+                    } else if nb == ' ' || nb == '\t' || nb == '\r' {
+                        i += 1
+                    } else if nb == '#' {
+                        while i < len && bytes[i] != '\n' {
+                            i += 1
+                        }
+                    } else {
+                        break
+                    }
+                }
+                if i < len && bytes[i] == '|' {
+                    continue
+                }
+                let last_is_plus: bool = out.len() > 0 && out[out.len() - 1].0 is .Plus
+                let plus_continues: bool = i < len && bytes[i] == '+' && out.len() > 0 && !(out[out.len() - 1].0 is .Newline)
+                if plus_continues || last_is_plus {
+                    continue
+                }
+                out.push((Tok.Newline, line))
+            }
+            continue
+        }
+        let rest: Vec<u8> = bytes[i..].to_vec()
+        let op_o: Option<(Tok, u64)> = operator_at(rest)
+        if op_o is .Some(op) {
+            let tok: Tok = op.0
+            let width: u64 = op.1
+            // `//` cannot begin a statement, so there it is a C-style comment.
+            let begins_statement: bool = depth == 0 && (out.len() == 0 || out[out.len() - 1].0 is .Newline)
+            if begins_statement && tok is .SlashSlash {
+                fail LangErr { msg: pipe_slash_comment_error(line) }
+            }
+            out.push((tok, line))
+            i += width
+            continue
+        }
+        if b == '(' {
+            depth += 1
+            out.push((Tok.LParen, line))
+            i += 1
+            continue
+        }
+        if b == ')' {
+            depth -= 1
+            out.push((Tok.RParen, line))
+            i += 1
+            continue
+        }
+        if b == '[' {
+            depth += 1
+            out.push((Tok.LBracket, line))
+            i += 1
+            continue
+        }
+        if b == ']' {
+            depth -= 1
+            out.push((Tok.RBracket, line))
+            i += 1
+            continue
+        }
+        if b == ':' && depth > 0 {
+            out.push((Tok.Colon, line))
+            i += 1
+            continue
+        }
+        if b == '!' {
+            fail LangErr { msg: "line ${line}: unexpected character '!' (use 'not' for negation or '!=' for inequality)" }
+        }
+        if b == '&' {
+            fail LangErr { msg: "line ${line}: unexpected character '&' (use 'and' for logical AND)" }
+        }
+        if b == ':' && depth == 0 {
+            // Only a loop or `if` header puts a colon here. Look at how the statement began.
+            let stmt_start: u64 = 0
+            let k: u64 = out.len()
+            while k > 0 {
+                k -= 1
+                if out[k].0 is .Newline {
+                    stmt_start = k + 1
+                    break
+                }
+            }
+            let statement: Vec<(Tok, u64)> = out[stmt_start..].to_vec()
+            if starts_for_header(statement) {
+                let first_line: u64 = statement[0].1
+                fail LangErr { msg: pipe_statement_for_error(first_line) }
+            }
+            if statement.len() > 0 {
+                if statement[0].0 is .Ident(word) {
+                    if word == "if" {
+                        let rest_is_eq: bool = statement.len() >= 2 && statement[1].0 is .Eq
+                        if !rest_is_eq {
+                            fail LangErr { msg: pipe_statement_if_error(line) }
+                        }
+                    }
+                }
+            }
+            fail LangErr { msg: "line ${line}: unexpected character ':'" }
+        }
+        if b == ';' {
+            out.push((Tok.Newline, line))
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let q: u8 = b
+            // The token and an unterminated-string error belong to the line of the opening quote.
+            let open_line: u64 = line
+            i += 1
+            let str_start: u64 = i
+            while i < len && bytes[i] != q {
+                if bytes[i] == '\n' {
+                    line += 1
+                }
+                i += 1
+            }
+            if i >= len {
+                fail LangErr { msg: "line ${open_line}: unterminated string literal" }
+            }
+            let s: str = try {
+                std.text.from_utf8(bytes[str_start..i].to_vec())?
+            } catch {
+                std.Malformed { .. } => fail LangErr { msg: "line ${open_line}: unterminated string literal" }
+            }
+            i += 1
+            out.push((Tok.Str(s), open_line))
+            continue
+        }
+        if (b >= '0' && b <= '9') || (b == '.' && i + 1 < len && bytes[i + 1] >= '0' && bytes[i + 1] <= '9') {
+            let start: u64 = i
+            if b == '.' {
+                i += 1
+            }
+            while i < len {
+                let nb: u8 = bytes[i]
+                let sign_after_exp: bool = (nb == '+' || nb == '-') && i > start && (bytes[i - 1] == 'e' || bytes[i - 1] == 'E')
+                if (nb >= '0' && nb <= '9') || nb == '.' || nb == 'e' || nb == 'E' || sign_after_exp {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let ns: str = try {
+                std.text.from_utf8(bytes[start..i].to_vec())?
+            } catch {
+                std.Malformed { .. } => fail LangErr { msg: "line ${line}: invalid number" }
+            }
+            let v_o: Option<f64> = try { .Some(std.num.parse_f64(ns.clone())?) } catch { _ => .None }
+            if v_o is .Some(v) {
+                // `1e999` parses fine but overflows to inf, which would leak into geometry and exports.
+                if !v.is_finite() {
+                    fail LangErr { msg: "line ${line}: non-finite number '${ns}' (out of range)" }
+                }
+                out.push((Tok.Num(v), line))
+            } else {
+                fail LangErr { msg: "line ${line}: invalid number '${ns}'" }
+            }
+            continue
+        }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            let start: u64 = i
+            i += 1
+            while i < len {
+                let nb: u8 = bytes[i]
+                let alnum: bool = (nb >= 'a' && nb <= 'z') || (nb >= 'A' && nb <= 'Z') || (nb >= '0' && nb <= '9')
+                if alnum || nb == '_' {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let s: str = try {
+                std.text.from_utf8(bytes[start..i].to_vec())?
+            } catch {
+                std.Malformed { .. } => fail LangErr { msg: "line ${line}: invalid identifier" }
+            }
+            out.push((Tok.Ident(s), line))
+            continue
+        }
+        let d: std.text.Decoded = std.text.decode_char(src, i)
+        let ch: str = src[i..(i + d.len)].clone()
+        fail LangErr { msg: "line ${line}: unexpected character '${ch}'" }
+    }
+    out.push((Tok.Eof, line))
+    return out
+}
