@@ -1,0 +1,890 @@
+// developer@task/t_d5b1e45e — WP-05 formats/wrl slice.
+// Provenance: sculta/crates/sculta-core/src/formats/wrl.rs (621 ln), anchors
+// in comments. Container gate is the only build environment (port-plan rule).
+// Deviations (recorded per port-plan standing rules):
+//  D1. usize -> u64; isize coordIndex -> i64 (std.num.parse_i64). Rust
+//      Result<T, String> -> T fails { bsculpta.MeshErr } with identical
+//      message texts; MAX_IMPORT_BYTES/FACES/VERTS (33554432/200000/600000)
+//      inlined into the messages (blood cannot interpolate consts).
+//  D2. HashSet<String> used -> Vec<str> + fc_push_unique_name (formats_common,
+//      linear scan; insertion order and _2/_3 suffix sequence identical).
+//      Writer takes owned parts (Rust &[(&str, &PolyMesh)]) — same D2 shape
+//      as the usd writer slice.
+//  D3. Rust "{:.5}" fixed-decimal formatting -> usd_fmt5 (usd.blood, made pub
+//      this slice) — same approximation as usd D3.
+//  D4. representative_color (mod.rs:199) -> usd_rep_color (usd.blood pub).
+//  D5. PositionWelder -> fm_weld_vertex (formats_mod.blood pub; exact bit
+//      keys, -0.0 normalisation).
+//  D6. ensure_outward_winding_if_closed: Rust discards the Result at
+//      wrl.rs:581 (no `?`); blood propagates via `?` — the function returns
+//      early on empty meshes and never fails on non-empty face meshes.
+//  D7. mat4 family reused from formats_common fc_mat4_* (same mod.rs
+//      formulas as wrl.rs's local mat4 module).
+//  D8. std.text.from_utf8 Malformed carries no Display detail ->
+//      "VRML invalid UTF-8: invalid UTF-8 sequence" (same convention as usd).
+//  D9. Rust enum equality (`tok == open`) -> numeric kind codes; blood has no
+//      == on enums.
+//  D10. PROVENANCE_VERSION: env!("CARGO_PKG_VERSION") -> fixed "0.6.0"
+//      (sculta Cargo.toml:23), same as the export_opts/usd slices.
+
+const WRL_MAX_BYTES: u64 = 33554432
+const WRL_MAX_FACES: u64 = 200000
+const WRL_MAX_VERTS: u64 = 600000
+const WRL_MAX_DEPTH: u64 = 64
+
+// ============================================================================
+// WrlTok (wrl.rs:107-113)
+// ============================================================================
+
+pub enum WrlTok {
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Word { word: str },
+}
+
+// D9: kind codes — 0 LBrace, 1 RBrace, 2 LBracket, 3 RBracket, 4 Word, 5 EOF.
+priv fn wrl_tok_kind(t: WrlTok) -> u64 {
+    match t {
+        WrlTok.LBrace => 0,
+        WrlTok.RBrace => 1,
+        WrlTok.LBracket => 2,
+        WrlTok.RBracket => 3,
+        _ => 4,
+    }
+}
+
+// wrl.rs:115-177 — tokenize_wrl (byte lexer; # line comments, "..." strings
+// kept verbatim incl. escape sequences, commas/whitespace skipped).
+priv fn wrl_tokenize(src: str) -> Vec<WrlTok> {
+    let toks: Vec<WrlTok> = Vec.new()
+    let tb: [u8] = src
+    let i: u64 = 0
+    while i < tb.len() {
+        let b: u8 = tb[i]
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 44 {
+            i += 1
+            continue
+        }
+        if b == 35 {
+            // '#': skip to (not incl.) newline; the newline is whitespace.
+            while i < tb.len() && tb[i] != 10 {
+                i += 1
+            }
+            continue
+        }
+        if b == 34 {
+            i += 1
+            let start: u64 = i
+            while i < tb.len() && tb[i] != 34 {
+                if tb[i] == 92 && i + 1 < tb.len() {
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            toks.push(WrlTok.Word { word: src[start..i].clone() })
+            if i < tb.len() {
+                i += 1
+            }
+            continue
+        }
+        if b == 123 {
+            toks.push(WrlTok.LBrace)
+            i += 1
+            continue
+        }
+        if b == 125 {
+            toks.push(WrlTok.RBrace)
+            i += 1
+            continue
+        }
+        if b == 91 {
+            toks.push(WrlTok.LBracket)
+            i += 1
+            continue
+        }
+        if b == 93 {
+            toks.push(WrlTok.RBracket)
+            i += 1
+            continue
+        }
+        let start: u64 = i
+        while i < tb.len() {
+            let c: u8 = tb[i]
+            let ws: bool = c == 32 || c == 9 || c == 10 || c == 13 || c == 12
+            let stop: bool = c == 123 || c == 125 || c == 91 || c == 93 || c == 44 || c == 35 || c == 34
+            if ws || stop {
+                break
+            }
+            i += 1
+        }
+        toks.push(WrlTok.Word { word: src[start..i].clone() })
+    }
+    return toks
+}
+
+// ============================================================================
+// WrlParser (wrl.rs:179-186) — threaded as an owned ctx (blood: no mut params,
+// no methods; usd.blood UsdParseCtx precedent).
+// ============================================================================
+
+struct WrlCtx {
+    toks: Vec<WrlTok>,
+    pos: u64,
+    convert_yup: bool,
+    parts: Vec<(str, bsculpta.PolyMesh)>,
+    used: Vec<str>,
+    total_faces: u64,
+}
+
+// wrl.rs:189-191 peek.
+priv fn wrl_peek(ctx: WrlCtx) -> Option<WrlTok> {
+    if ctx.pos >= ctx.toks.len() {
+        return .None
+    }
+    return .Some(ctx.toks[ctx.pos].clone())
+}
+
+// wrl.rs:193-199 next.
+priv fn wrl_next(move ctx: WrlCtx) -> (WrlCtx, Option<WrlTok>) {
+    let ctx2: WrlCtx = ctx
+    if ctx2.pos >= ctx2.toks.len() {
+        return (ctx2, .None)
+    }
+    let t: WrlTok = ctx2.toks[ctx2.pos].clone()
+    ctx2.pos = ctx2.pos + 1
+    return (ctx2, .Some(t))
+}
+
+// D9 helper: kind at pos (5 = EOF), no advance.
+priv fn wrl_kind(ctx: WrlCtx) -> u64 {
+    if ctx.pos >= ctx.toks.len() {
+        return 5
+    }
+    let t: WrlTok = ctx.toks[ctx.pos].clone()
+    return wrl_tok_kind(t)
+}
+
+priv fn wrl_peek_is(ctx: WrlCtx, kind: u64) -> bool {
+    return wrl_kind(ctx) == kind
+}
+
+// Word payload at pos, or "" for non-Word/EOF (D9).
+priv fn wrl_peek_word(ctx: WrlCtx) -> str {
+    if ctx.pos >= ctx.toks.len() {
+        return ""
+    }
+    let t: WrlTok = ctx.toks[ctx.pos].clone()
+    let out: str = ""
+    match t {
+        WrlTok.Word { word: w } => {
+            out = w
+        }
+        _ => {}
+    }
+    return out
+}
+
+// wrl.rs:201-210 next_f64 — consumes ONLY on a finite parse.
+priv fn wrl_next_f64(move ctx: WrlCtx) -> (WrlCtx, Option<f64>) {
+    let ctx2: WrlCtx = ctx
+    let out: Option<f64> = .None
+    if ctx2.pos < ctx2.toks.len() {
+        let t: WrlTok = ctx2.toks[ctx2.pos].clone()
+        match t {
+            WrlTok.Word { word: w } => {
+                let pf: Option<f64> = try { .Some(std.num.parse_f64(w)?) } catch { _ => .None }
+                if pf is .Some(v) {
+                    if v.is_finite() {
+                        ctx2.pos = ctx2.pos + 1
+                        out = .Some(v)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return (ctx2, out)
+}
+
+// wrl.rs:212-228 skip_balanced (open/close as kind codes, D9).
+priv fn wrl_skip_balanced(move ctx: WrlCtx, open: u64, close: u64) -> WrlCtx {
+    let ctx2: WrlCtx = ctx
+    if wrl_kind(ctx2) != open {
+        return ctx2
+    }
+    ctx2.pos = ctx2.pos + 1
+    let depth: u64 = 1
+    while wrl_kind(ctx2) != 5 {
+        let (c1, t_o): (WrlCtx, Option<WrlTok>) = wrl_next(ctx2)
+        ctx2 = c1
+        if t_o is .None {
+            break
+        }
+        let t: WrlTok = t_o.unwrap_or(WrlTok.LBrace)
+        let k: u64 = wrl_tok_kind(t)
+        if k == open {
+            depth = depth + 1
+        } else if k == close {
+            depth = depth - 1
+            if depth == 0 {
+                break
+            }
+        }
+    }
+    return ctx2
+}
+
+// wrl.rs:230-250 parse_f64_array (finite parses only; all tokens advance).
+priv fn wrl_parse_f64_array(move ctx: WrlCtx) -> (WrlCtx, Vec<f64>) {
+    let ctx2: WrlCtx = ctx
+    let out: Vec<f64> = Vec.new()
+    if wrl_kind(ctx2) == 2 {
+        ctx2.pos = ctx2.pos + 1
+        while wrl_kind(ctx2) != 5 {
+            if wrl_kind(ctx2) == 3 {
+                ctx2.pos = ctx2.pos + 1
+                break
+            }
+            let t: WrlTok = ctx2.toks[ctx2.pos].clone()
+            match t {
+                WrlTok.Word { word: w } => {
+                    let v: Option<f64> = try { .Some(std.num.parse_f64(w)?) } catch { _ => .None }
+                    if v is .Some(vv) {
+                        if vv.is_finite() {
+                            out.push(vv)
+                        }
+                    }
+                }
+                _ => {}
+            }
+            ctx2.pos = ctx2.pos + 1
+        }
+    }
+    return (ctx2, out)
+}
+
+// wrl.rs:252-270 parse_isize_array (D1: isize -> i64; no finite filter).
+priv fn wrl_parse_i64_array(move ctx: WrlCtx) -> (WrlCtx, Vec<i64>) {
+    let ctx2: WrlCtx = ctx
+    let out: Vec<i64> = Vec.new()
+    if wrl_kind(ctx2) == 2 {
+        ctx2.pos = ctx2.pos + 1
+        while wrl_kind(ctx2) != 5 {
+            if wrl_kind(ctx2) == 3 {
+                ctx2.pos = ctx2.pos + 1
+                break
+            }
+            let t: WrlTok = ctx2.toks[ctx2.pos].clone()
+            match t {
+                WrlTok.Word { word: w } => {
+                    let v: Option<i64> = try { .Some(std.num.parse_i64(w)?) } catch { _ => .None }
+                    if v is .Some(vv) {
+                        out.push(vv)
+                    }
+                }
+                _ => {}
+            }
+            ctx2.pos = ctx2.pos + 1
+        }
+    }
+    return (ctx2, out)
+}
+
+// ============================================================================
+// Recursive-descent geometry parser (wrl.rs:272-586)
+// ============================================================================
+
+// wrl.rs:485-586 parse_ifs — IndexedFaceSet body: point/coordIndex capture,
+// then face assembly with welder + flip + outward winding.
+priv fn wrl_parse_ifs(move ctx: WrlCtx, name: str, xf: [[f64; 4]; 4], color: Option<[f32; 4]>) -> WrlCtx fails { bsculpta.MeshErr } {
+    let ctx2: WrlCtx = ctx
+    ctx2.pos = ctx2.pos + 1 // '{'
+    let pts: Vec<bsculpta.Vec3> = Vec.new()
+    let coord_idx: Vec<i64> = Vec.new()
+    let depth: u64 = 1
+    while wrl_kind(ctx2) != 5 {
+        let (c1, t_o): (WrlCtx, Option<WrlTok>) = wrl_next(ctx2)
+        ctx2 = c1
+        if t_o is .None {
+            break
+        }
+        let t: WrlTok = t_o.unwrap_or(WrlTok.LBrace)
+        let k: u64 = wrl_tok_kind(t)
+        if k == 0 {
+            depth = depth + 1
+            continue
+        }
+        if k == 1 {
+            depth = depth - 1
+            if depth == 0 {
+                break
+            }
+            continue
+        }
+        if k == 4 {
+            match t {
+                WrlTok.Word { word: w } => {
+                    if w == "point" {
+                        let (c2, nums): (WrlCtx, Vec<f64>) = wrl_parse_f64_array(ctx2)
+                        ctx2 = c2
+                        if nums.len() / 3 > WRL_MAX_VERTS {
+                            fail bsculpta.MeshErr { msg: "VRML exceeds max vertex budget (600000)" }
+                        }
+                        let np: Vec<bsculpta.Vec3> = Vec.new()
+                        let ci: u64 = 0
+                        while ci + 3 <= nums.len() {
+                            np.push(bsculpta.Vec3.new(nums[ci], nums[ci + 1], nums[ci + 2]))
+                            ci += 3
+                        }
+                        pts = np
+                    } else if w == "coordIndex" {
+                        let (c2, ci2): (WrlCtx, Vec<i64>) = wrl_parse_i64_array(ctx2)
+                        ctx2 = c2
+                        coord_idx = ci2
+                    }
+                }
+                _ => {}
+            }
+            continue
+        }
+        if k == 2 {
+            ctx2.pos = ctx2.pos - 1
+            ctx2 = wrl_skip_balanced(ctx2, 2, 3)
+        }
+    }
+
+    if pts.len() == 0 || coord_idx.len() == 0 {
+        return ctx2
+    }
+    let flip: bool = fc_mat4_det3(xf) < 0.0
+    let mesh: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    if color is .Some(rgba) {
+        let mat: bsculpta.Material = bsculpta.Material.default()
+        mat.name = name.clone()
+        mat.color = rgba
+        mesh.materials.push(mat)
+    }
+    let weld: std.Map<str, u64> = std.Map.new()
+    let imported_tag: Vec<bsculpta.Tag> = [bsculpta.Tag.from("imported")]
+    let ring: Vec<u64> = Vec.new()
+    // coord_idx chained with a final -1 sentinel (wrl.rs:546).
+    let ci: u64 = 0
+    while ci <= coord_idx.len() {
+        let idx: i64 = if ci < coord_idx.len() { coord_idx[ci] } else { -1 }
+        if idx < 0 {
+            if ring.len() >= 3 {
+                if ctx2.total_faces >= WRL_MAX_FACES {
+                    fail bsculpta.MeshErr { msg: "VRML exceeds max face budget (200000)" }
+                }
+                if ring[0] == ring[ring.len() - 1] {
+                    let _last: u64 = ring.pop() ?? 0
+                }
+                if flip {
+                    let rev: Vec<u64> = Vec.new()
+                    let kk: u64 = ring.len()
+                    while kk > 0 {
+                        rev.push(ring[kk - 1])
+                        kk -= 1
+                    }
+                    ring = rev
+                }
+                if ring.len() >= 3 {
+                    let (fid, mesh2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_face_with_tags(mesh, ring.clone(), 0, .None, imported_tag.clone())
+                    mesh = mesh2
+                    ctx2.total_faces = ctx2.total_faces + 1
+                }
+            }
+            ring = Vec.new()
+        } else {
+            let iu: u64 = idx.to_u64()
+            if iu >= pts.len() {
+                fail bsculpta.MeshErr { msg: "VRML coordIndex out of bounds" }
+            }
+            let p0: bsculpta.Vec3 = pts[iu]
+            let wp: bsculpta.Vec3 = fc_mat4_apply(xf, p0)
+            let zp: bsculpta.Vec3 = if ctx2.convert_yup {
+                bsculpta.Vec3.new(wp.x, 0.0 - wp.z, wp.y)
+            } else {
+                wp
+            }
+            let (vi, mesh2, weld2): (u64, bsculpta.PolyMesh, std.Map<str, u64>) = fm_weld_vertex(mesh, weld, zp)
+            mesh = mesh2
+            weld = weld2
+            if ring.len() == 0 || ring[ring.len() - 1] != vi {
+                ring.push(vi)
+            }
+        }
+        ci += 1
+    }
+    if mesh.faces.len() > 0 {
+        mesh = ensure_outward_winding_if_closed(mesh)?
+        let unique: str = fc_push_unique_name(name, ctx2.used)
+        ctx2.used.push(unique.clone())
+        ctx2.parts.push((unique, mesh))
+    }
+    return ctx2
+}
+
+// wrl.rs:415-483 parse_shape — Shape node: Material capture + first
+// IndexedFaceSet re-parse with the collected color.
+priv fn wrl_parse_shape(move ctx: WrlCtx, name: str, xf: [[f64; 4]; 4]) -> WrlCtx fails { bsculpta.MeshErr } {
+    let ctx2: WrlCtx = ctx
+    ctx2.pos = ctx2.pos + 1 // '{'
+    let color: Option<[f32; 4]> = .None
+    let ifs_pos: Option<u64> = .None
+    let depth: u64 = 1
+    while wrl_kind(ctx2) != 5 {
+        let (c1, t_o): (WrlCtx, Option<WrlTok>) = wrl_next(ctx2)
+        ctx2 = c1
+        if t_o is .None {
+            break
+        }
+        let t: WrlTok = t_o.unwrap_or(WrlTok.LBrace)
+        let k: u64 = wrl_tok_kind(t)
+        if k == 1 {
+            depth = depth - 1
+            if depth == 0 {
+                break
+            }
+            continue
+        }
+        if k == 4 {
+            match t {
+                WrlTok.Word { word: w } => {
+                    if w == "Material" && wrl_peek_is(ctx2, 0) {
+                        ctx2.pos = ctx2.pos + 1
+                        let c: [f32; 4] = [0.75, 0.78, 0.82, 1.0]
+                        let got: bool = false
+                        while wrl_kind(ctx2) != 5 {
+                            let (c2, mt_o): (WrlCtx, Option<WrlTok>) = wrl_next(ctx2)
+                            ctx2 = c2
+                            if mt_o is .None {
+                                break
+                            }
+                            let mt: WrlTok = mt_o.unwrap_or(WrlTok.LBrace)
+                            let mk: u64 = wrl_tok_kind(mt)
+                            if mk == 1 {
+                                break
+                            }
+                            if mk == 4 {
+                                match mt {
+                                    WrlTok.Word { word: kw } => {
+                                        if kw == "diffuseColor" {
+                                            let (c3, v1): (WrlCtx, Option<f64>) = wrl_next_f64(ctx2)
+                                            ctx2 = c3
+                                            let (c3, v2): (WrlCtx, Option<f64>) = wrl_next_f64(ctx2)
+                                            ctx2 = c3
+                                            let (c3, v3): (WrlCtx, Option<f64>) = wrl_next_f64(ctx2)
+                                            ctx2 = c3
+                                            if v1 is .Some(a) && v2 is .Some(b) && v3 is .Some(d) {
+                                                c[0] = a.to_f32().clamp(0.0, 1.0)
+                                                c[1] = b.to_f32().clamp(0.0, 1.0)
+                                                c[2] = d.to_f32().clamp(0.0, 1.0)
+                                                got = true
+                                            }
+                                        } else if kw == "transparency" {
+                                            let (c3, v1): (WrlCtx, Option<f64>) = wrl_next_f64(ctx2)
+                                            ctx2 = c3
+                                            if v1 is .Some(t2) {
+                                                c[3] = (1.0 - t2.to_f32()).clamp(0.0, 1.0)
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if got {
+                            color = .Some(c)
+                        }
+                    } else if w == "IndexedFaceSet" && wrl_peek_is(ctx2, 0) {
+                        ifs_pos = .Some(ctx2.pos)
+                        ctx2 = wrl_skip_balanced(ctx2, 0, 1)
+                    }
+                }
+                _ => {}
+            }
+            continue
+        }
+        if k == 0 {
+            // Enter Appearance (or other nested node) transparently.
+            depth = depth + 1
+            continue
+        }
+        if k == 2 {
+            ctx2.pos = ctx2.pos - 1
+            ctx2 = wrl_skip_balanced(ctx2, 2, 3)
+        }
+    }
+    let end_pos: u64 = ctx2.pos
+    if ifs_pos is .Some(ip) {
+        ctx2.pos = ip
+        ctx2 = wrl_parse_ifs(ctx2, name, xf, color)?
+    }
+    ctx2.pos = end_pos
+    return ctx2
+}
+
+// wrl.rs:327-413 parse_transform — translation/rotation/scale + deferred
+// children re-parse from recorded start positions.
+priv fn wrl_parse_transform(move ctx: WrlCtx, parent_xf: [[f64; 4]; 4], depth: u64) -> WrlCtx fails { bsculpta.MeshErr } {
+    let ctx2: WrlCtx = ctx
+    ctx2.pos = ctx2.pos + 1 // '{'
+    let tx: f64 = 0.0
+    let ty: f64 = 0.0
+    let tz: f64 = 0.0
+    let rx: f64 = 0.0
+    let ry: f64 = 0.0
+    let rz: f64 = 1.0
+    let ra: f64 = 0.0
+    let sx: f64 = 1.0
+    let sy: f64 = 1.0
+    let sz: f64 = 1.0
+    let child_starts: Vec<u64> = Vec.new()
+    while wrl_kind(ctx2) != 5 {
+        let (c1, t_o): (WrlCtx, Option<WrlTok>) = wrl_next(ctx2)
+        ctx2 = c1
+        if t_o is .None {
+            break
+        }
+        let t: WrlTok = t_o.unwrap_or(WrlTok.LBrace)
+        let k: u64 = wrl_tok_kind(t)
+        if k == 1 {
+            break
+        }
+        if k == 4 {
+            match t {
+                WrlTok.Word { word: w } => {
+                    if w == "translation" {
+                        let (c2, v1): (WrlCtx, Option<f64>) = wrl_next_f64(ctx2)
+                        ctx2 = c2
+                        let (c2, v2): (WrlCtx, Option<f64>) = wrl_next_f64(ctx2)
+                        ctx2 = c2
+                        let (c2, v3): (WrlCtx, Option<f64>) = wrl_next_f64(ctx2)
+                        ctx2 = c2
+                        if v1 is .Some(a) && v2 is .Some(b) && v3 is .Some(d) {
+                            tx = a
+                            ty = b
+                            tz = d
+                        }
+                    } else if w == "rotation" {
+                        let (c2, v1): (WrlCtx, Option<f64>) = wrl_next_f64(ctx2)
+                        ctx2 = c2
+                        let (c2, v2): (WrlCtx, Option<f64>) = wrl_next_f64(ctx2)
+                        ctx2 = c2
+                        let (c2, v3): (WrlCtx, Option<f64>) = wrl_next_f64(ctx2)
+                        ctx2 = c2
+                        let (c2, v4): (WrlCtx, Option<f64>) = wrl_next_f64(ctx2)
+                        ctx2 = c2
+                        if v1 is .Some(a) && v2 is .Some(b) && v3 is .Some(d) && v4 is .Some(e) {
+                            rx = a
+                            ry = b
+                            rz = d
+                            ra = e
+                        }
+                    } else if w == "scale" {
+                        let (c2, v1): (WrlCtx, Option<f64>) = wrl_next_f64(ctx2)
+                        ctx2 = c2
+                        let (c2, v2): (WrlCtx, Option<f64>) = wrl_next_f64(ctx2)
+                        ctx2 = c2
+                        let (c2, v3): (WrlCtx, Option<f64>) = wrl_next_f64(ctx2)
+                        ctx2 = c2
+                        if v1 is .Some(a) && v2 is .Some(b) && v3 is .Some(d) {
+                            sx = a
+                            sy = b
+                            sz = d
+                        }
+                    } else if w == "children" {
+                        if wrl_peek_is(ctx2, 2) {
+                            child_starts.push(ctx2.pos + 1)
+                            ctx2 = wrl_skip_balanced(ctx2, 2, 3)
+                        } else if wrl_kind(ctx2) == 4 {
+                            // Single unbracketed child node (wrl.rs:366-379).
+                            child_starts.push(ctx2.pos)
+                            if wrl_peek_word(ctx2) == "DEF" {
+                                ctx2.pos = ctx2.pos + 2
+                            }
+                            if wrl_kind(ctx2) == 4 {
+                                ctx2.pos = ctx2.pos + 1
+                            }
+                            if wrl_peek_is(ctx2, 0) {
+                                ctx2 = wrl_skip_balanced(ctx2, 0, 1)
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue
+        }
+        if k == 0 {
+            ctx2.pos = ctx2.pos - 1
+            ctx2 = wrl_skip_balanced(ctx2, 0, 1)
+            continue
+        }
+        if k == 2 {
+            ctx2.pos = ctx2.pos - 1
+            ctx2 = wrl_skip_balanced(ctx2, 2, 3)
+        }
+    }
+    let end_pos: u64 = ctx2.pos
+
+    let tr: [[f64; 4]; 4] = fc_mat4_identity()
+    tr[0][3] = tx
+    tr[1][3] = ty
+    tr[2][3] = tz
+    let rmat: [[f64; 4]; 4] = fc_mat4_from_axis_angle(bsculpta.Vec3.new(rx, ry, rz), ra)
+    let sc: [[f64; 4]; 4] = fc_mat4_identity()
+    sc[0][0] = sx
+    sc[1][1] = sy
+    sc[2][2] = sz
+    let world_xf: [[f64; 4]; 4] = fc_mat4_mul(parent_xf, fc_mat4_mul(tr, fc_mat4_mul(rmat, sc)))
+
+    let ci: u64 = 0
+    while ci < child_starts.len() {
+        ctx2.pos = child_starts[ci]
+        ctx2 = wrl_parse_nodes(ctx2, world_xf, depth + 1)?
+        ci += 1
+    }
+    ctx2.pos = end_pos
+    return ctx2
+}
+
+// wrl.rs:272-325 parse_nodes.
+priv fn wrl_parse_nodes(move ctx: WrlCtx, xf: [[f64; 4]; 4], depth: u64) -> WrlCtx fails { bsculpta.MeshErr } {
+    if depth > WRL_MAX_DEPTH {
+        fail bsculpta.MeshErr { msg: "VRML scene exceeds max nesting depth" }
+    }
+    let ctx2: WrlCtx = ctx
+    let pending_def: Option<str> = .None
+    while wrl_kind(ctx2) != 5 {
+        let (c1, t_o): (WrlCtx, Option<WrlTok>) = wrl_next(ctx2)
+        ctx2 = c1
+        if t_o is .None {
+            break
+        }
+        let t: WrlTok = t_o.unwrap_or(WrlTok.LBrace)
+        let k: u64 = wrl_tok_kind(t)
+        if k == 1 || k == 3 {
+            break
+        }
+        if k == 0 {
+            ctx2.pos = ctx2.pos - 1
+            ctx2 = wrl_skip_balanced(ctx2, 0, 1)
+            continue
+        }
+        if k == 2 {
+            ctx2.pos = ctx2.pos - 1
+            ctx2 = wrl_skip_balanced(ctx2, 2, 3)
+            continue
+        }
+        match t {
+            WrlTok.Word { word: w } => {
+                if w == "DEF" {
+                    let (c2, nt): (WrlCtx, Option<WrlTok>) = wrl_next(ctx2)
+                    ctx2 = c2
+                    if nt is .Some(_) {
+                        let ntt: WrlTok = nt.unwrap_or(WrlTok.LBrace)
+                        match ntt {
+                            WrlTok.Word { word: nm } => {
+                                pending_def = .Some(nm)
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if w == "Transform" || w == "Group" {
+                    pending_def = .None
+                    if wrl_peek_is(ctx2, 0) {
+                        ctx2 = wrl_parse_transform(ctx2, xf, depth + 1)?
+                    }
+                } else if w == "Shape" {
+                    let name: str = pending_def.unwrap_or("shape")
+                    pending_def = .None
+                    if wrl_peek_is(ctx2, 0) {
+                        ctx2 = wrl_parse_shape(ctx2, name, xf)?
+                    }
+                } else if w == "IndexedFaceSet" {
+                    let name: str = pending_def.unwrap_or("mesh")
+                    pending_def = .None
+                    if wrl_peek_is(ctx2, 0) {
+                        ctx2 = wrl_parse_ifs(ctx2, name, xf, .None)?
+                    }
+                } else {
+                    pending_def = .None
+                }
+            }
+            _ => {}
+        }
+    }
+    return ctx2
+}
+
+// ============================================================================
+// Public readers (wrl.rs:590-621)
+// ============================================================================
+
+/// sculta `read_wrl_parts` (wrl.rs:590-608).
+pub fn read_wrl_parts(bytes: Vec<u8>, convert_yup: bool) -> Vec<(str, bsculpta.PolyMesh)> fails { bsculpta.MeshErr } {
+    if bytes.len() > WRL_MAX_BYTES {
+        fail bsculpta.MeshErr { msg: "VRML exceeds max size (33554432 bytes)" }
+    }
+    let text: str = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => fail bsculpta.MeshErr { msg: "VRML invalid UTF-8: invalid UTF-8 sequence" }
+    }
+    let ctx: WrlCtx = WrlCtx {
+        toks: wrl_tokenize(text),
+        pos: 0,
+        convert_yup,
+        parts: Vec.new(),
+        used: Vec.new(),
+        total_faces: 0,
+    }
+    let ctx2: WrlCtx = wrl_parse_nodes(ctx, fc_mat4_identity(), 0)?
+    if ctx2.parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "VRML contained no valid IndexedFaceSet geometry" }
+    }
+    return ctx2.parts
+}
+
+/// sculta `read_wrl_bytes` (wrl.rs:611-621).
+pub fn read_wrl_bytes(bytes: Vec<u8>) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    let parts: Vec<(str, bsculpta.PolyMesh)> = read_wrl_parts(bytes, true)?
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "VRML contained no valid geometry" }
+    }
+    let merged: bsculpta.PolyMesh = parts[0].1.clone()
+    let i: u64 = 1
+    while i < parts.len() {
+        merged = bsculpta.PolyMesh.append_mesh(mut merged, parts[i].1.clone())
+        i += 1
+    }
+    return merged
+}
+
+// ============================================================================
+// Writer (wrl.rs:15-100)
+// ============================================================================
+
+// wrl.rs:34-44 name sanitiser — char-based: non-ASCII char -> one '_'
+// (multi-byte sequences skipped whole), leading digit gets a '_' prefix.
+// NOTE: no "Mesh" fallback for empty input (unlike usd_sanitize); an empty
+// name flows into fc_push_unique_name -> "part" (wrl.rs has no fallback).
+priv fn wrl_sanitize_name(name: str) -> str {
+    let ob: Vec<u8> = Vec.new()
+    let ci: u64 = 0
+    let i: u64 = 0
+    let tb: [u8] = name
+    while i < tb.len() {
+        let ch: u8 = tb[i]
+        if ch >= 128 {
+            ob.push(95)
+            i += 1
+            while i < tb.len() && tb[i] >= 128 && tb[i] <= 191 {
+                i += 1
+            }
+            ci += 1
+            continue
+        }
+        let keep: bool = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+        if keep {
+            if ci == 0 && ch >= 48 && ch <= 57 {
+                ob.push(95)
+            }
+            ob.push(ch)
+        } else {
+            ob.push(95)
+        }
+        ci += 1
+        i += 1
+    }
+    let out: str = try { std.text.from_utf8(ob)? } catch { std.Malformed { .. } => "" }
+    return out
+}
+
+/// sculta `write_scene_wrl_bytes` (wrl.rs:15-95; D2 owned parts).
+pub fn write_scene_wrl_bytes(parts: Vec<(str, bsculpta.PolyMesh)>, yup: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let non_empty: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    let i: u64 = 0
+    while i < parts.len() {
+        let np: (str, bsculpta.PolyMesh) = parts[i].clone()
+        if np.1.verts.len() > 0 && np.1.faces.len() > 0 {
+            non_empty.push(np)
+        }
+        i += 1
+    }
+    if non_empty.len() == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty scene to VRML" }
+    }
+    let out: str = std.text.with_capacity(4096)
+    out.push("#VRML V2.0 utf8\n")
+    out.push("# Exported by sculta-core 0.6.0\n")
+    let used: Vec<str> = Vec.new()
+    let pi: u64 = 0
+    while pi < non_empty.len() {
+        let mesh: bsculpta.PolyMesh = non_empty[pi].1.clone()
+        let clean: str = wrl_sanitize_name(non_empty[pi].0.clone())
+        let def_name: str = fc_push_unique_name(clean, used)
+        used.push(def_name.clone())
+        let col: [f32; 4] = usd_rep_color(mesh)
+        let c0: str = usd_fmt5(col[0].to_f64())
+        let c1: str = usd_fmt5(col[1].to_f64())
+        let c2: str = usd_fmt5(col[2].to_f64())
+        let tr: str = usd_fmt5((1.0 - col[3]).clamp(0.0, 1.0).to_f64())
+        out.push("DEF ${def_name} Shape {\n")
+        out.push("  appearance Appearance {\n")
+        out.push("    material Material { diffuseColor ${c0} ${c1} ${c2} transparency ${tr} }\n")
+        out.push("  }\n")
+        out.push("  geometry IndexedFaceSet {\n")
+        out.push("    solid TRUE\n")
+        out.push("    coord Coordinate {\n")
+        out.push("      point [ ")
+        let vi: u64 = 0
+        while vi < mesh.verts.len() {
+            if vi > 0 {
+                out.push(", ")
+            }
+            let v: bsculpta.Vec3 = mesh.verts[vi]
+            let p: bsculpta.Vec3 = if yup { bsculpta.Vec3.new(v.x, v.z, 0.0 - v.y) } else { v }
+            let px: str = fmt_coord(p.x)
+            let py: str = fmt_coord(p.y)
+            let pz: str = fmt_coord(p.z)
+            out.push("${px} ${py} ${pz}")
+            vi += 1
+        }
+        out.push(" ]\n")
+        out.push("    }\n")
+        out.push("    coordIndex [ ")
+        let first: bool = true
+        let fi: u64 = 0
+        while fi < mesh.faces.len() {
+            let fv: Vec<u64> = mesh.faces[fi].verts.clone()
+            let vj: u64 = 0
+            while vj < fv.len() {
+                if !first {
+                    out.push(", ")
+                }
+                first = false
+                let idx: u64 = fv[vj]
+                out.push("${idx}")
+                vj += 1
+            }
+            out.push(", -1")
+            fi += 1
+        }
+        out.push(" ]\n")
+        out.push("  }\n")
+        out.push("}\n")
+        pi += 1
+    }
+    return std.text.into_bytes(out).into_vec()
+}
+
+/// sculta `write_wrl_bytes` (wrl.rs:98-100).
+pub fn write_wrl_bytes(mesh: bsculpta.PolyMesh, yup: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let one: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    one.push(("mesh", mesh.clone()))
+    return write_scene_wrl_bytes(one, yup)?
+}

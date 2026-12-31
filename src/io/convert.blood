@@ -11,7 +11,8 @@
 //  D1. Unported format readers/writers fail loudly with TODO(WP-05 formats)
 //      (cad2d DONE via cad2d.blood; fbx DONE via fbx.blood; 3mf/ply/off +
 //      glb_to_gltf DONE via formats_mod.blood; usda/usdz DONE via usd.blood;
-//      vox/wrl/xml_formats + step_brep slices pending) or
+//      vox DONE via vox.blood; wrl DONE via wrl.blood; xml_formats +
+//      step_brep slices pending) or
 //      TODO(G-13) for the Blender-bridge blend/fbx paths.
 //  D2. GLB/glTF import warnings are not threaded: the blood readers
 //      (read_glb_parts_with_groups / read_gltf_parts_with_groups) do not
@@ -848,6 +849,21 @@ pub fn cv_load_scene_internal(input: Vec<u8>, format: Format, base_dir: Option<s
             vi += 1;
         }
         parts = cv_apply_axis_override(vox_items, false, opts.from_up);
+    } else if format == .Wrl {
+        // convert.rs:781-789: read_wrl_parts(input, conv_yup); no axis
+        // override (formats/wrl slice); empty material names.
+        let conv_yup: bool = UpAxis.resolves_yup(opts.from_up, .Wrl);
+        let wrl_res: Vec<(str, bsculpta.PolyMesh)> = try { read_wrl_parts(input, conv_yup)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Import { msg: m },
+        };
+        let wrl_items: Vec<(str, str, bsculpta.PolyMesh)> = Vec.new();
+        let wi: u64 = 0;
+        while wi < wrl_res.len() {
+            let np: (str, bsculpta.PolyMesh) = wrl_res[wi].clone();
+            wrl_items.push((np.0.clone(), "", np.1.clone()));
+            wi += 1;
+        }
+        parts = wrl_items;
     } else if format == .Ply || format == .Off {
         // convert.rs:855-874: single part, yup_to_zup when from_up == YUp.
         let mesh: bsculpta.PolyMesh = if format == .Ply {
@@ -862,7 +878,7 @@ pub fn cv_load_scene_internal(input: Vec<u8>, format: Format, base_dir: Option<s
         let mesh2: bsculpta.PolyMesh = if opts.from_up == .YUp { cv_transform_verts(mesh, false) } else { mesh };
         parts.push((default_part_name.clone(), "", mesh2));
     } else {
-        // D1: dae/amf/x3d/wrl readers pending.
+        // D1: dae/amf/x3d readers pending (wrl wired via wrl.blood).
         fail ConvertError.Import { msg: "TODO(WP-05 formats) ${Format.extension(format)} reader not ported (convert.rs load_scene_internal)" };
     }
     if parts.len() == 0 {
@@ -1044,7 +1060,14 @@ pub fn cv_export_loaded_bytes(scene: bsculpta.Scene, format: Format, opts: Conve
         };
         return bytes;
     }
-    if format == .Dae || format == .X3d || format == .Wrl {
+    if format == .Wrl {
+        // convert.rs:1099-1104: collect_refs + write_scene_wrl_bytes.
+        let refs: Vec<(str, bsculpta.PolyMesh)> = cv_collect_refs(scene)?;
+        return try { write_scene_wrl_bytes(refs, export_yup)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Export { msg: m },
+        };
+    }
+    if format == .Dae || format == .X3d {
         cv_collect_refs(scene)?;
         return cv_export_todo(format, "convert.rs:1072-1104")?;
     }

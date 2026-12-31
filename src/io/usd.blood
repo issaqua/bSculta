@@ -103,7 +103,7 @@ pub fn usd_rep_color(mesh: bsculpta.PolyMesh) -> [f32; 4] {
 }
 
 // Rust "{:.5}" approximation (D3): fixed 5 decimal digits.
-priv fn usd_fmt5(v: f64) -> str {
+pub fn usd_fmt5(v: f64) -> str {
     let scaled: f64 = v * 100000.0
     let r: f64 = scaled.round()
     let neg: bool = r < 0.0

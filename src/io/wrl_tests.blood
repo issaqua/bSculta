@@ -1,0 +1,72 @@
+// developer@task/t_d5b1e45e — formats/wrl slice tests (WP-05): bare-Shape
+// import, writer round-trip, Transform children translation, and exact
+// error-text parity with wrl.rs. Harness mirrors usd_tests.blood (error
+// capture via the glb_tests.blood:76 try/catch pattern).
+
+priv fn wrl_t_tri() -> bsculpta.PolyMesh {
+    let m: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    m.verts.push(bsculpta.Vec3.new(0.0, 0.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(1.0, 0.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(0.0, 1.0, 0.0))
+    m.materials.push(bsculpta.Material.default())
+    let fv: Vec<u64> = Vec.new()
+    fv.push(0)
+    fv.push(1)
+    fv.push(2)
+    m.faces.push(bsculpta.Face.new(fv, 1, 0))
+    return m
+}
+
+test "formats/wrl import parses bare Shape IndexedFaceSet" {
+    let doc: str = "#VRML V2.0 utf8\nShape { geometry IndexedFaceSet { coord Coordinate { point [ 0 0 0, 1 0 0, 1 1 0 ] } coordIndex [ 0 1 2 -1 ] } }\n"
+    let res: Vec<(str, bsculpta.PolyMesh)> = read_wrl_parts(std.text.into_bytes(doc).into_vec(), false)?
+    assert res.len() == 1
+    assert res[0].0 == "shape"
+    assert res[0].1.verts.len() == 3
+    assert res[0].1.faces.len() == 1
+    assert res[0].1.faces[0].verts.len() == 3
+}
+
+test "formats/wrl writer round-trip preserves topology" {
+    let mesh: bsculpta.PolyMesh = wrl_t_tri()
+    let bytes: Vec<u8> = write_wrl_bytes(mesh, false)?
+    let text: str = std.text.from_utf8(bytes)?
+    assert text.starts_with("#VRML V2.0 utf8\n")
+    assert text.contains("# Exported by sculta-core 0.6.0\n")
+    assert text.contains("DEF mesh Shape")
+    assert text.contains("solid TRUE")
+    let res: Vec<(str, bsculpta.PolyMesh)> = read_wrl_parts(bytes, false)?
+    assert res.len() == 1
+    assert res[0].0 == "mesh"
+    assert res[0].1.verts.len() == 3
+    assert res[0].1.faces.len() == 1
+    assert res[0].1.faces[0].verts.len() == 3
+}
+
+test "formats/wrl Transform children translation applies" {
+    let doc: str = "#VRML V2.0 utf8\nTransform { translation 10 0 0 children Shape { geometry IndexedFaceSet { coord Coordinate { point [ 0 0 0, 1 0 0, 0 1 0 ] } coordIndex [ 0 1 2 -1 ] } } }\n"
+    let res: Vec<(str, bsculpta.PolyMesh)> = read_wrl_parts(std.text.into_bytes(doc).into_vec(), false)?
+    assert res.len() == 1
+    assert res[0].0 == "shape"
+    assert res[0].1.verts.len() == 3
+    let max_x: f64 = 0.0
+    let i: u64 = 0
+    while i < res[0].1.verts.len() {
+        let v: bsculpta.Vec3 = res[0].1.verts[i]
+        if v.x > max_x {
+            max_x = v.x
+        }
+        i += 1
+    }
+    assert max_x > 9.0
+}
+
+test "formats/wrl error parity" {
+    let empty: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    let m1: str = try { let _b: Vec<u8> = write_wrl_bytes(empty, false)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m1 == "cannot export empty scene to VRML"
+    let m2: str = try { let _r: Vec<(str, bsculpta.PolyMesh)> = read_wrl_parts(std.text.into_bytes("hello").into_vec(), false)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m2 == "VRML contained no valid IndexedFaceSet geometry"
+    let m3: str = try { let _r: Vec<(str, bsculpta.PolyMesh)> = read_wrl_parts(std.text.into_bytes("Shape { geometry IndexedFaceSet { coord Coordinate { point [ 0 0 0 ] } coordIndex [ 5 -1 ] } }").into_vec(), false)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m3 == "VRML coordIndex out of bounds"
+}
