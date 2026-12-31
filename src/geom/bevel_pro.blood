@@ -1,0 +1,116 @@
+// bevel_pro.blood — port of sculta-core `bevel_pro.rs` (developer@task/t_d5b1e45e).
+//
+// Slice A: the superellipse profile sampler only — `sample_superellipse_2d`,
+// `even_half_profile`, `superellipse_exponent` (bevel_pro.rs:993-1069). The rest
+// of bevel_pro.rs (profile-driven bevel construction) lands with the bevel core
+// slice; ops.rs `superellipse_arc_points` delegates here.
+//
+// Deviations: Rust `impl Iterator` chains materialised as Vecs; `partition_point`
+// reimplemented as an explicit binary search; `div_ceil` as (n + 1) / 2; reversed
+// range iteration as a descending while loop (no `let mut` in blood).
+
+namespace bsculpta
+
+pub const BVP_STEPS: u64 = 256
+pub const BVP_LN_2: f64 = 0.6931471805599453
+
+priv fn bvp_superellipse_exponent(shape: f64) -> f64 {
+    return -2.0 * BVP_LN_2 / shape.ln()
+}
+
+priv fn bvp_point(t: f64, r: f64, diagonal: f64) -> [f64; 2] {
+    if r >= 1.0 {
+        let y: f64 = t * diagonal
+        let x: f64 = std.f64.pow(1.0 - std.f64.pow(y, r), 1.0 / r)
+        return [x, y]
+    }
+    let x: f64 = 1.0 - t * (1.0 - diagonal)
+    let y: f64 = std.f64.pow(-std.f64.expm1(r * x.ln()), 1.0 / r)
+    return [x, y]
+}
+
+/// First index with `lengths[idx] >= target` (Rust `partition_point(|l| l < target)`).
+priv fn bvp_partition_point(lengths: Vec<f64>, target: f64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = lengths.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if lengths[mid] < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+priv fn bvp_even_half_profile(fractions: Vec<f64>, shape: f64) -> Vec<[f64; 2]> {
+    let r: f64 = bvp_superellipse_exponent(shape)
+    let diagonal: f64 = shape.sqrt()
+    let lengths: Vec<f64> = Vec.new()
+    lengths.push(0.0)
+    let last: [f64; 2] = bvp_point(0.0, r, diagonal)
+    for i in 1..(BVP_STEPS + 1) {
+        let t: f64 = i.to_f64() / BVP_STEPS.to_f64()
+        let next: [f64; 2] = bvp_point(t, r, diagonal)
+        let step: f64 = (next[0] - last[0]).hypot(next[1] - last[1])
+        lengths.push(lengths[i - 1] + step)
+        last = next
+    }
+    let total: f64 = lengths[BVP_STEPS]
+    let out: Vec<[f64; 2]> = Vec.new()
+    for fraction in fractions {
+        let target: f64 = fraction * total
+        let i0: u64 = bvp_partition_point(lengths.clone(), target)
+        let i: u64 = if i0 < 1 { 1 } else { if i0 > BVP_STEPS { BVP_STEPS } else { i0 } }
+        let within: f64 = (target - lengths[i - 1]) / (lengths[i] - lengths[i - 1])
+        out.push(bvp_point((i.to_f64() - 1.0 + within) / BVP_STEPS.to_f64(), r, diagonal))
+    }
+    return out
+}
+
+/// Points at the given arc-length `fractions` of the superellipse `x^r + y^r = 1`
+/// from `(1, 0)` to `(0, 1)`; the second half mirrors the first.
+pub fn sample_superellipse_2d(segments: u64, shape: f64) -> Vec<[f64; 2]> {
+    let segs: u64 = if segments < 1 { 1 } else { segments }
+    let half: u64 = segs / 2
+    let fractions: Vec<f64> = Vec.new()
+    for i in 1..(half + 1) {
+        fractions.push(2.0 * i.to_f64() / segs.to_f64())
+    }
+    let points: Vec<[f64; 2]> = Vec.new()
+    points.push([1.0, 0.0])
+    let eps: f64 = 1e-12
+    if shape <= 0.0 {
+        for t in fractions {
+            points.push([1.0 - t, 0.0])
+        }
+    } else if shape >= 1.0 {
+        for t in fractions {
+            points.push([1.0, t])
+        }
+    } else if (shape - 0.5).abs() <= eps {
+        for t in fractions {
+            let (sn, cs): (f64, f64) = (t * std.f64.PI / 4.0).sin_cos()
+            points.push([cs, sn])
+        }
+    } else {
+        let prof: Vec<[f64; 2]> = bvp_even_half_profile(fractions, shape)
+        for p in prof {
+            points.push(p)
+        }
+    }
+    if segs % 2 == 0 {
+        // The middle sample lies on the diagonal exactly.
+        let diag: f64 = shape.clamp(0.0, 1.0).sqrt()
+        points[segs / 2] = [diag, diag]
+    }
+    let n: u64 = (segs + 1) / 2
+    let j: u64 = n
+    while j > 0 {
+        j = j - 1
+        let pi: [f64; 2] = points[j]
+        points.push([pi[1], pi[0]])
+    }
+    return points
+}

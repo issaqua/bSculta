@@ -1,0 +1,55 @@
+// bevel_pro_tests.blood — tests for bevel_pro.blood slice A (developer@task/t_d5b1e45e).
+
+namespace bsculpta
+
+test "bevel_pro: circular profile is a quarter arc at equal angles" {
+    let pts: Vec<[f64; 2]> = sample_superellipse_2d(4, 0.5)
+    assert pts.len() == 5
+    assert (pts[0][0] - 1.0).abs() < 1e-12
+    assert pts[0][1].abs() < 1e-12
+    assert (pts[1][0] - 0.9238795325112867).abs() < 1e-9
+    assert (pts[1][1] - 0.3826834323650898).abs() < 1e-9
+    assert (pts[2][0] - 0.7071067811865476).abs() < 1e-9
+    assert (pts[2][1] - 0.7071067811865476).abs() < 1e-9
+    assert (pts[4][0]).abs() < 1e-12
+    assert (pts[4][1] - 1.0).abs() < 1e-12
+    for p in pts {
+        let r2: f64 = p[0] * p[0] + p[1] * p[1]
+        assert (r2 - 1.0).abs() < 1e-9
+    }
+}
+
+test "bevel_pro: chamfer profile is the straight diagonal" {
+    let pts: Vec<[f64; 2]> = sample_superellipse_2d(2, 0.25)
+    assert pts.len() == 3
+    assert (pts[1][0] - 0.5).abs() < 1e-12
+    assert (pts[1][1] - 0.5).abs() < 1e-12
+    assert (pts[2][0]).abs() < 1e-12
+    assert (pts[2][1] - 1.0).abs() < 1e-12
+}
+
+test "bevel_pro: squircle profile lies on x^r + y^r = 1 and mirrors" {
+    let pts: Vec<[f64; 2]> = sample_superellipse_2d(6, 0.75)
+    assert pts.len() == 7
+    let r: f64 = -2.0 * 0.6931471805599453 / 0.75f64.ln()
+    for p in pts {
+        let v: f64 = std.f64.pow(p[0], r) + std.f64.pow(p[1], r)
+        assert (v - 1.0).abs() < 1e-9
+    }
+    for i in 0..7 {
+        let q: [f64; 2] = pts[6 - i]
+        let p: [f64; 2] = pts[i]
+        assert (p[0] - q[1]).abs() < 1e-12
+        assert (p[1] - q[0]).abs() < 1e-12
+    }
+    let diag: f64 = 0.75f64.sqrt()
+    assert (pts[3][0] - diag).abs() < 1e-12
+    assert (pts[3][1] - diag).abs() < 1e-12
+}
+
+test "bevel_pro: single segment gives the two endpoints" {
+    let pts: Vec<[f64; 2]> = sample_superellipse_2d(1, 0.5)
+    assert pts.len() == 2
+    assert (pts[0][0] - 1.0).abs() < 1e-12
+    assert (pts[1][1] - 1.0).abs() < 1e-12
+}
