@@ -1,0 +1,132 @@
+// developer@task/t_d5b1e45e — bSculta instancing tests (WP-05 pull-forward,
+// port-plan :90). Ports sculta instancing.rs tests: exact Trs recovery,
+// reflection-safe dedup, and the int4 scene-pack policy.
+
+test "instancing: exact Trs recovery for translation + rigid-scale copies" {
+    let proto: bsculpta.PolyMesh = bsculpta.make_box(0.4, 0.2, 1.2, 1)
+    let c1: bsculpta.PolyMesh = proto.clone()
+    c1.translate(bsculpta.Vec3.new(3.5, -1.25, 0.8))
+    let c2: bsculpta.PolyMesh = proto.clone()
+    c2.scale(bsculpta.Vec3.new(1.5, 0.75, 2.0))
+    c2.rotate_deg(25.0, -40.0, 65.0)
+    c2.translate(bsculpta.Vec3.new(-2.0, 4.0, 1.1))
+    let nodes: Vec<SceneExportNode> = Vec.new()
+    nodes.push(SceneExportNode { name: "bar_0", group: .Some("drum"), mesh: proto.clone(), trs: Trs.identity() })
+    nodes.push(SceneExportNode { name: "bar_1", group: .Some("drum"), mesh: c1.clone(), trs: Trs.identity() })
+    nodes.push(SceneExportNode { name: "bar_2", group: .Some("drum"), mesh: c2.clone(), trs: Trs.identity() })
+    let dedup: DeduplicatedScene = inst_deduplicate_scene_nodes(nodes)
+    assert dedup.stats.unique_meshes == 1
+    assert dedup.stats.translation_hits == 1
+    assert dedup.stats.rigid_scale_hits == 1
+    assert dedup.instances.len() == 3
+    let origs: Vec<bsculpta.PolyMesh> = Vec.new()
+    origs.push(proto.clone())
+    origs.push(c1)
+    origs.push(c2)
+    for i in 0..dedup.instances.len() {
+        let inst: DedupInstance = dedup.instances[i]
+        let trs_yup: Trs = inst.trs.to_gltf_space(true, 1.0)
+        let orig: bsculpta.PolyMesh = origs[i]
+        for j in 0..proto.verts.len() {
+            let vp: bsculpta.Vec3 = proto.verts[j]
+            let vo: bsculpta.Vec3 = orig.verts[j]
+            let rec: bsculpta.Vec3 = inst.trs.apply_point(vp)
+            assert bsculpta.Vec3.len(bsculpta.Vec3.sub(rec, vo)) < 1e-6
+            let vp_yup: bsculpta.Vec3 = bsculpta.Vec3.new(vp.x, vp.z, -vp.y)
+            let vo_yup: bsculpta.Vec3 = bsculpta.Vec3.new(vo.x, vo.z, -vo.y)
+            let rec_yup: bsculpta.Vec3 = trs_yup.apply_point(vp_yup)
+            assert bsculpta.Vec3.len(bsculpta.Vec3.sub(rec_yup, vo_yup)) < 1e-6
+        }
+    }
+}
+
+test "instancing: reflected copies are not deduplicated" {
+    let proto: bsculpta.PolyMesh = bsculpta.make_cylinder(0.3, 1.0, 16, 1)
+    let mirrored: bsculpta.PolyMesh = proto.clone()
+    for i in 0..mirrored.verts.len() {
+        mirrored.verts[i].x = -mirrored.verts[i].x
+    }
+    let nodes: Vec<SceneExportNode> = Vec.new()
+    nodes.push(SceneExportNode { name: "a", group: .None, mesh: proto.clone(), trs: Trs.identity() })
+    nodes.push(SceneExportNode { name: "b", group: .None, mesh: mirrored, trs: Trs.identity() })
+    let dedup: DeduplicatedScene = inst_deduplicate_scene_nodes(nodes)
+    assert dedup.stats.unique_meshes == 2
+}
+
+test "instancing: int4 scene-pack policy routes all four regimes" {
+    let base: ClusterPackFeatures = ClusterPackFeatures {
+        instance_count: 1,
+        faces_per_instance: 120,
+        verts_per_instance: 80,
+        material_count: 1,
+        has_uvs: false,
+        has_rotation: false,
+        has_nonuniform_scale: false,
+        spatial_spread_ratio: 1.0,
+        same_group_fraction: 1.0,
+        allow_gpu_instancing: false,
+        preserve_node_names: false,
+    }
+    let r0: ScenePackStrategy = inst_choose_scene_pack_strategy(base)
+    assert r0 is .Standalone
+    let arch: ClusterPackFeatures = ClusterPackFeatures {
+        instance_count: 64,
+        faces_per_instance: 120,
+        verts_per_instance: 80,
+        material_count: 1,
+        has_uvs: false,
+        has_rotation: false,
+        has_nonuniform_scale: false,
+        spatial_spread_ratio: 1.0,
+        same_group_fraction: 1.0,
+        allow_gpu_instancing: false,
+        preserve_node_names: false,
+    }
+    let r1: ScenePackStrategy = inst_choose_scene_pack_strategy(arch)
+    assert r1 is .DataInstance
+    let grille: ClusterPackFeatures = ClusterPackFeatures {
+        instance_count: 64,
+        faces_per_instance: 120,
+        verts_per_instance: 80,
+        material_count: 1,
+        has_uvs: false,
+        has_rotation: false,
+        has_nonuniform_scale: false,
+        spatial_spread_ratio: 3.0,
+        same_group_fraction: 1.0,
+        allow_gpu_instancing: true,
+        preserve_node_names: false,
+    }
+    let r2: ScenePackStrategy = inst_choose_scene_pack_strategy(grille)
+    assert r2 is .GpuInstance
+    let wide: ClusterPackFeatures = ClusterPackFeatures {
+        instance_count: 64,
+        faces_per_instance: 120,
+        verts_per_instance: 80,
+        material_count: 1,
+        has_uvs: false,
+        has_rotation: false,
+        has_nonuniform_scale: false,
+        spatial_spread_ratio: 28.0,
+        same_group_fraction: 1.0,
+        allow_gpu_instancing: true,
+        preserve_node_names: false,
+    }
+    let r3: ScenePackStrategy = inst_choose_scene_pack_strategy(wide)
+    assert r3 is .GpuInstanceSpatialCells
+    let named: ClusterPackFeatures = ClusterPackFeatures {
+        instance_count: 64,
+        faces_per_instance: 120,
+        verts_per_instance: 80,
+        material_count: 1,
+        has_uvs: false,
+        has_rotation: false,
+        has_nonuniform_scale: false,
+        spatial_spread_ratio: 28.0,
+        same_group_fraction: 1.0,
+        allow_gpu_instancing: true,
+        preserve_node_names: true,
+    }
+    let r4: ScenePackStrategy = inst_choose_scene_pack_strategy(named)
+    assert r4 is .DataInstance
+}

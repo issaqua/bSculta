@@ -1,0 +1,913 @@
+// developer@task/t_2af99c74 — bSculta scene instancing (WP-05 pull-forward, WP-07 surface).
+// Port of sculta instancing.rs (lines 1-1130): the glTF Trs transform, mat3/quat helpers,
+// the O(V) structural-signature + 4-point canonical-frame scene deduplication, and the
+// quantized int4 scene-pack policy. Pulled forward from WP-07 per the port plan's
+// "stubs deferred to WP-07 if not needed earlier" clause: export.rs's scene GLB writer
+// (write_grouped_scene_glb) and export_opts.rs depend on this surface.
+//
+// Deviations (documented):
+// - Rust keys prototypes by Arc<PolyMesh> pointer identity; blood has no stable mesh
+//   identity, so the pointer fast path is dropped and every candidate goes through the
+//   structural-signature + TRS-recovery path. Dedup results (and GLB bytes) are
+//   identical; the ptr fast path was an O(1) optimisation only (DedupStats.ptr_hits
+//   stays 0).
+// - Rust caches the canonical frame per prototype entry (Option<Option<Frame>>);
+//   blood recomputes it per candidate. Same result, O(V) per candidate.
+// - UV/color quantisation for the signature hash runs in f64 (Rust: f32 * 1e4 round).
+//   Hash-only impact: bucketing never changes output bytes (topology + full-mesh
+//   verification guard every match).
+// - Rust `usize` -> blood `u64` throughout.
+
+@derive(Copy) pub struct Trs {
+    pub translation: [f64; 3],
+    /// Unit quaternion `[x, y, z, w]` (glTF 2.0 order).
+    pub rotation: [f64; 4],
+    pub scale: [f64; 3],
+}
+
+pub fn Trs.identity() -> Trs {
+    return Trs {
+        translation: [0.0, 0.0, 0.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0, 1.0, 1.0],
+    }
+}
+
+pub fn Trs.from_translation(t: bsculpta.Vec3) -> Trs {
+    return Trs {
+        translation: [t.x, t.y, t.z],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        scale: [1.0, 1.0, 1.0],
+    }
+}
+
+pub fn Trs.from_translation_rot_deg_scale(t: bsculpta.Vec3, rot_deg: bsculpta.Vec3, scale: bsculpta.Vec3) -> Trs {
+    let r: [[f64; 3]; 3] = bsculpta.Vec3.euler_xyz_deg_matrix(rot_deg.x, rot_deg.y, rot_deg.z)
+    let q: [f64; 4] = inst_mat3_to_quat(r)
+    return Trs {
+        translation: [t.x, t.y, t.z],
+        rotation: q,
+        scale: [scale.x, scale.y, scale.z],
+    }
+}
+
+/// Extract exact glTF Trs (L = R * diag(s)) from a linear matrix + translation.
+/// None when singular, reflected (det <= 0) or sheared.
+pub fn Trs.from_mat3_translation(l: [[f64; 3]; 3], t: bsculpta.Vec3) -> Option<Trs> {
+    let det: f64 = inst_mat3_det(l)
+    if !det.is_finite() || det <= 1e-12 {
+        return .None
+    }
+    let c0: bsculpta.Vec3 = bsculpta.Vec3.new(l[0][0], l[1][0], l[2][0])
+    let c1: bsculpta.Vec3 = bsculpta.Vec3.new(l[0][1], l[1][1], l[2][1])
+    let c2: bsculpta.Vec3 = bsculpta.Vec3.new(l[0][2], l[1][2], l[2][2])
+    let sx: f64 = bsculpta.Vec3.len(c0)
+    let sy: f64 = bsculpta.Vec3.len(c1)
+    let sz: f64 = bsculpta.Vec3.len(c2)
+    if sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
+        return .None
+    }
+    let r0: bsculpta.Vec3 = bsculpta.Vec3.scale(c0, 1.0 / sx)
+    let r1: bsculpta.Vec3 = bsculpta.Vec3.scale(c1, 1.0 / sy)
+    let r2: bsculpta.Vec3 = bsculpta.Vec3.scale(c2, 1.0 / sz)
+    if bsculpta.Vec3.dot(r0, r1).abs() > 1e-3 || bsculpta.Vec3.dot(r0, r2).abs() > 1e-3 || bsculpta.Vec3.dot(r1, r2).abs() > 1e-3 {
+        return .None
+    }
+    if bsculpta.Vec3.dot(bsculpta.Vec3.cross(r0, r1), r2) < 0.999 {
+        return .None
+    }
+    let u0: bsculpta.Vec3 = bsculpta.Vec3.normalized(r0)
+    let u1: bsculpta.Vec3 = bsculpta.Vec3.normalized(bsculpta.Vec3.sub(r1, bsculpta.Vec3.scale(u0, bsculpta.Vec3.dot(u0, r1))))
+    let u2: bsculpta.Vec3 = bsculpta.Vec3.normalized(bsculpta.Vec3.cross(u0, u1))
+    let r: [[f64; 3]; 3] = [[u0.x, u1.x, u2.x], [u0.y, u1.y, u2.y], [u0.z, u1.z, u2.z]]
+    let q: [f64; 4] = inst_mat3_to_quat(r)
+    return .Some(Trs {
+        translation: [t.x, t.y, t.z],
+        rotation: q,
+        scale: [sx, sy, sz],
+    })
+}
+
+pub fn Trs.rotation_mat3(t: Trs) -> [[f64; 3]; 3] {
+    return inst_quat_to_mat3(t.rotation)
+}
+
+pub fn Trs.linear_mat3(t: Trs) -> [[f64; 3]; 3] {
+    let r: [[f64; 3]; 3] = inst_quat_to_mat3(t.rotation)
+    let sx: f64 = t.scale[0]
+    let sy: f64 = t.scale[1]
+    let sz: f64 = t.scale[2]
+    return [
+        [r[0][0] * sx, r[0][1] * sy, r[0][2] * sz],
+        [r[1][0] * sx, r[1][1] * sy, r[1][2] * sz],
+        [r[2][0] * sx, r[2][1] * sy, r[2][2] * sz],
+    ]
+}
+
+pub fn Trs.apply_point(t: Trs, p: bsculpta.Vec3) -> bsculpta.Vec3 {
+    let sp: bsculpta.Vec3 = bsculpta.Vec3.new(p.x * t.scale[0], p.y * t.scale[1], p.z * t.scale[2])
+    let r: [[f64; 3]; 3] = inst_quat_to_mat3(t.rotation)
+    let rp: bsculpta.Vec3 = bsculpta.Vec3.mul_mat3(sp, r)
+    return bsculpta.Vec3.new(rp.x + t.translation[0], rp.y + t.translation[1], rp.z + t.translation[2])
+}
+
+/// Conservatively transform an AABB by transforming all 8 corners (sculta transform_aabb).
+pub fn Trs.transform_aabb(t: Trs, bb: bsculpta.Aabb) -> bsculpta.Aabb {
+    if !bsculpta.Aabb.is_valid(bb) {
+        return bb
+    }
+    let out: bsculpta.Aabb = bsculpta.Aabb.empty()
+    for x in [bb.min.x, bb.max.x] {
+        for y in [bb.min.y, bb.max.y] {
+            for z in [bb.min.z, bb.max.z] {
+                bsculpta.Aabb.include(mut out, Trs.apply_point(t, bsculpta.Vec3.new(x, y, z)))
+            }
+        }
+    }
+    return out
+}
+
+/// Compose `self * inner` (inner first). None when the composition introduces shear.
+pub fn Trs.compose(t: Trs, inner: Trs) -> Option<Trs> {
+    if Trs.is_identity(t) {
+        return .Some(inner)
+    }
+    if Trs.is_identity(inner) {
+        return .Some(t)
+    }
+    let l_a: [[f64; 3]; 3] = Trs.linear_mat3(t)
+    let l_b: [[f64; 3]; 3] = Trs.linear_mat3(inner)
+    let l: [[f64; 3]; 3] = inst_mat3_mul(l_a, l_b)
+    let tb: bsculpta.Vec3 = bsculpta.Vec3.new(inner.translation[0], inner.translation[1], inner.translation[2])
+    let tv: bsculpta.Vec3 = bsculpta.Vec3.add(bsculpta.Vec3.mul_mat3(tb, l_a), bsculpta.Vec3.new(t.translation[0], t.translation[1], t.translation[2]))
+    return Trs.from_mat3_translation(l, tv)
+}
+
+/// Express a world placement in a rigid parent's coordinates (sculta relative_to_rigid).
+pub fn Trs.relative_to_rigid(t: Trs, parent: Trs) -> Trs {
+    let out: Trs = t
+    out.translation[0] -= parent.translation[0]
+    out.translation[1] -= parent.translation[1]
+    out.translation[2] -= parent.translation[2]
+    if Trs.has_rotation(parent) {
+        let px: f64 = 0.0 - parent.rotation[0]
+        let py: f64 = 0.0 - parent.rotation[1]
+        let pz: f64 = 0.0 - parent.rotation[2]
+        let pw: f64 = parent.rotation[3]
+        let inverse: [[f64; 3]; 3] = inst_quat_to_mat3([px, py, pz, pw])
+        let tv: bsculpta.Vec3 = bsculpta.Vec3.mul_mat3(bsculpta.Vec3.new(out.translation[0], out.translation[1], out.translation[2]), inverse)
+        out.translation = [tv.x, tv.y, tv.z]
+        out.rotation = inst_mat3_to_quat(inst_mat3_mul(inverse, inst_quat_to_mat3(t.rotation)))
+    }
+    return out
+}
+
+/// Z-up model-unit TRS -> glTF space (`yup`, `unit_scale = meters_per_unit`).
+pub fn Trs.to_gltf_space(t: Trs, yup: bool, unit_scale: f64) -> Trs {
+    if !yup {
+        return Trs {
+            translation: [t.translation[0] * unit_scale, t.translation[1] * unit_scale, t.translation[2] * unit_scale],
+            rotation: t.rotation,
+            scale: t.scale,
+        }
+    }
+    let tt: [f64; 3] = [t.translation[0] * unit_scale, t.translation[2] * unit_scale, 0.0 - t.translation[1] * unit_scale]
+    let ss: [f64; 3] = [t.scale[0], t.scale[2], t.scale[1]]
+    let q: [f64; 4] = if Trs.has_rotation(t) {
+        let r: [[f64; 3]; 3] = inst_quat_to_mat3(t.rotation)
+        let r_yup: [[f64; 3]; 3] = [
+            [r[0][0], r[0][2], 0.0 - r[0][1]],
+            [r[2][0], r[2][2], 0.0 - r[2][1]],
+            [0.0 - r[1][0], 0.0 - r[1][2], r[1][1]],
+        ]
+        inst_mat3_to_quat(r_yup)
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+    return Trs { translation: tt, rotation: q, scale: ss }
+}
+
+pub fn Trs.has_translation(t: Trs) -> bool {
+    return t.translation[0].abs() > 1e-9 || t.translation[1].abs() > 1e-9 || t.translation[2].abs() > 1e-9
+}
+
+pub fn Trs.has_rotation(t: Trs) -> bool {
+    return t.rotation[0].abs() > 1e-7
+        || t.rotation[1].abs() > 1e-7
+        || t.rotation[2].abs() > 1e-7
+        || (t.rotation[3].abs() - 1.0).abs() > 1e-7
+}
+
+pub fn Trs.has_scale(t: Trs) -> bool {
+    return (t.scale[0] - 1.0).abs() > 1e-7 || (t.scale[1] - 1.0).abs() > 1e-7 || (t.scale[2] - 1.0).abs() > 1e-7
+}
+
+pub fn Trs.is_nonuniform_scale(t: Trs) -> bool {
+    return (t.scale[0] - t.scale[1]).abs() > 1e-5 || (t.scale[0] - t.scale[2]).abs() > 1e-5
+}
+
+pub fn Trs.is_identity(t: Trs) -> bool {
+    return !Trs.has_translation(t) && !Trs.has_rotation(t) && !Trs.has_scale(t)
+}
+
+/// TRS baked into vertex positions (sculta transform_mesh).
+pub fn Trs.transform_mesh(t: Trs, mesh: bsculpta.PolyMesh) -> bsculpta.PolyMesh {
+    if Trs.is_identity(t) {
+        return mesh.clone()
+    }
+    let out: bsculpta.PolyMesh = mesh.clone()
+    let l: [[f64; 3]; 3] = Trs.linear_mat3(t)
+    let tv: bsculpta.Vec3 = bsculpta.Vec3.new(t.translation[0], t.translation[1], t.translation[2])
+    let vs: Vec<bsculpta.Vec3> = Vec.new()
+    for v in out.verts {
+        vs.push(bsculpta.Vec3.add(bsculpta.Vec3.mul_mat3(v, l), tv))
+    }
+    out.verts = vs
+    if t.scale[0] * t.scale[1] * t.scale[2] < 0.0 {
+        out = bsculpta.PolyMesh.flip_winding(out)
+    }
+    return out
+}
+
+// ---- mat3 / quaternion helpers (instancing.rs 285-401) ----
+
+pub fn inst_mat3_det(m: [[f64; 3]; 3]) -> f64 {
+    return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+pub fn inst_mat3_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let out: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j]
+        }
+    }
+    return out
+}
+
+pub fn inst_mat3_inv(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let det: f64 = inst_mat3_det(m)
+    if !det.is_finite() || det.abs() <= 1e-18 {
+        return .None
+    }
+    let inv_d: f64 = 1.0 / det
+    return .Some([
+        [
+            (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv_d,
+            (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv_d,
+            (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv_d,
+        ],
+        [
+            (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * inv_d,
+            (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv_d,
+            (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv_d,
+        ],
+        [
+            (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * inv_d,
+            (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv_d,
+            (m[0][0] * m[1][1] - m[0][0] * m[1][0]) * inv_d,
+        ],
+    ])
+}
+
+/// Proper rotation matrix -> unit quaternion `[x, y, z, w]` (Shepperd's method, canonical hemisphere).
+pub fn inst_mat3_to_quat(m: [[f64; 3]; 3]) -> [f64; 4] {
+    let tr: f64 = m[0][0] + m[1][1] + m[2][2]
+    let (x, y, z, w): (f64, f64, f64, f64) = if tr > 0.0 {
+        let s: f64 = (tr + 1.0).sqrt() * 2.0
+        ((m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s, 0.25 * s)
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s: f64 = (1.0 + m[0][0] - m[1][1] - m[2][2]).sqrt() * 2.0
+        (0.25 * s, (m[0][1] + m[1][0]) / s, (m[0][2] + m[2][0]) / s, (m[2][1] - m[1][2]) / s)
+    } else if m[1][1] > m[2][2] {
+        let s: f64 = (1.0 + m[1][1] - m[0][0] - m[2][2]).sqrt() * 2.0
+        ((m[0][1] + m[1][0]) / s, 0.25 * s, (m[1][2] + m[2][1]) / s, (m[0][2] - m[2][0]) / s)
+    } else {
+        let s: f64 = (1.0 + m[2][2] - m[0][0] - m[1][1]).sqrt() * 2.0
+        ((m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s, (m[1][0] - m[0][1]) / s)
+    }
+    let len: f64 = (x * x + y * y + z * z + w * w).sqrt()
+    if len <= 1e-12 {
+        return [0.0, 0.0, 0.0, 1.0]
+    }
+    let inv: f64 = 1.0 / len
+    let (x2, y2, z2, w2): (f64, f64, f64, f64) = (x * inv, y * inv, z * inv, w * inv)
+    if w2 < 0.0 {
+        return [0.0 - x2, 0.0 - y2, 0.0 - z2, 0.0 - w2]
+    }
+    return [x2, y2, z2, w2]
+}
+
+pub fn inst_quat_to_mat3(q: [f64; 4]) -> [[f64; 3]; 3] {
+    let x: f64 = q[0]
+    let y: f64 = q[1]
+    let z: f64 = q[2]
+    let w: f64 = q[3]
+    let x2: f64 = x + x
+    let y2: f64 = y + y
+    let z2: f64 = z + z
+    let xx: f64 = x * x2
+    let xy: f64 = x * y2
+    let xz: f64 = x * z2
+    let yy: f64 = y * y2
+    let yz: f64 = y * z2
+    let zz: f64 = z * z2
+    let wx: f64 = w * x2
+    let wy: f64 = w * y2
+    let wz: f64 = w * z2
+    return [
+        [1.0 - (yy + zz), xy - wz, xz + wy],
+        [xy + wz, 1.0 - (xx + zz), yz - wx],
+        [xz - wy, yz + wx, 1.0 - (xx + yy)],
+    ]
+}
+// ---- Layer 1: structural signature + 4-point canonical dedup (instancing.rs 403-808) ----
+
+@derive(Copy) pub struct MeshSignature {
+    pub n_verts: u64,
+    pub n_faces: u64,
+    pub smooth_bits: u64,
+    pub weighted_normals: bool,
+    pub mat_hash: u64,
+    pub topo_uv_hash: u64,
+}
+
+pub fn inst_sig_eq(a: MeshSignature, b: MeshSignature) -> bool {
+    return a.n_verts == b.n_verts
+        && a.n_faces == b.n_faces
+        && a.smooth_bits == b.smooth_bits
+        && a.weighted_normals == b.weighted_normals
+        && a.mat_hash == b.mat_hash
+        && a.topo_uv_hash == b.topo_uv_hash
+}
+
+pub fn inst_fnv_mix(h: u64, v: u64) -> u64 {
+    return std.u64.wrapping_mul(h ^ v, 0x100000001b3)
+}
+
+/// Quantised (1e4-rounded) float -> u64 hash word (Rust `as i64 as u64` wrap; hash-only).
+pub fn inst_q64(v: f64) -> u64 {
+    let q: i64 = v.round().to_i64()
+    if q < 0 {
+        return (0 - q).to_u64()
+    }
+    return q.to_u64()
+}
+
+pub fn inst_materials_eq(a: Vec<bsculpta.Material>, b: Vec<bsculpta.Material>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn inst_faces_same(a: Vec<bsculpta.Face>, b: Vec<bsculpta.Face>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].mat_id != b[i].mat_id {
+            return false
+        }
+        let va: Vec<u64> = a[i].verts
+        let vb: Vec<u64> = b[i].verts
+        if va.len() != vb.len() {
+            return false
+        }
+        for j in 0..va.len() {
+            if va[j] != vb[j] {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+pub fn inst_compute_mesh_signature(mesh: bsculpta.PolyMesh) -> MeshSignature {
+    let fnv_offset: u64 = 0xcbf29ce484222325
+    let mat_hash: u64 = fnv_offset
+    mat_hash = inst_fnv_mix(mat_hash, mesh.materials.len())
+    for m in mesh.materials {
+        let nb: Vec<u8> = std.text.into_bytes(m.name.clone()).into_vec()
+        for b in nb {
+            mat_hash = inst_fnv_mix(mat_hash, b.to_u64())
+        }
+        for c in m.color {
+            mat_hash = inst_fnv_mix(mat_hash, c.to_bits().to_u64())
+        }
+        mat_hash = inst_fnv_mix(mat_hash, m.metallic.to_bits().to_u64())
+        mat_hash = inst_fnv_mix(mat_hash, m.roughness.to_bits().to_u64())
+        for e in m.emissive {
+            mat_hash = inst_fnv_mix(mat_hash, e.to_bits().to_u64())
+        }
+        mat_hash = inst_fnv_mix(mat_hash, m.emissive_strength.to_bits().to_u64())
+        mat_hash = inst_fnv_mix(mat_hash, m.transmission.to_bits().to_u64())
+        mat_hash = inst_fnv_mix(mat_hash, m.ior.to_bits().to_u64())
+        mat_hash = inst_fnv_mix(mat_hash, if m.double_sided { 1 } else { 0 })
+    }
+    let topo_uv_hash: u64 = fnv_offset
+    let tm: Option<bsculpta.TangentMode> = mesh.tangent_mode()
+    if tm is .None {
+        topo_uv_hash = inst_fnv_mix(topo_uv_hash, 0)
+    } else if tm is .Some(bsculpta.TangentMode.Mikk) {
+        topo_uv_hash = inst_fnv_mix(topo_uv_hash, 1)
+    } else {
+        if tm is .Some(bsculpta.TangentMode.Radial { origin, axis }) {
+            topo_uv_hash = inst_fnv_mix(topo_uv_hash, 2)
+            for v in [origin.x, origin.y, origin.z, axis.x, axis.y, axis.z] {
+                topo_uv_hash = inst_fnv_mix(topo_uv_hash, v.to_bits())
+            }
+        }
+    }
+    for f in mesh.faces {
+        let fv: Vec<u64> = f.verts
+        topo_uv_hash = inst_fnv_mix(topo_uv_hash, (fv.len() << 16) | f.mat_id.to_u64())
+        if fv.len() == 3 || fv.len() == 4 {
+            for vi in fv {
+                topo_uv_hash = inst_fnv_mix(topo_uv_hash, vi)
+            }
+        } else {
+            for vi in fv {
+                topo_uv_hash = inst_fnv_mix(topo_uv_hash, vi)
+            }
+        }
+        if f.uvs.len() > 0 {
+            topo_uv_hash = inst_fnv_mix(topo_uv_hash, f.uvs.len() | (1 << 62))
+            for uv in f.uvs {
+                topo_uv_hash = inst_fnv_mix(topo_uv_hash, inst_q64(uv[0].to_f64() * 1e4))
+                topo_uv_hash = inst_fnv_mix(topo_uv_hash, inst_q64(uv[1].to_f64() * 1e4))
+            }
+        }
+        if f.colors.len() > 0 {
+            topo_uv_hash = inst_fnv_mix(topo_uv_hash, f.colors.len() | (1 << 63))
+            for c in f.colors {
+                for ch in c {
+                    topo_uv_hash = inst_fnv_mix(topo_uv_hash, inst_q64(ch.to_f64() * 1e4))
+                }
+            }
+        }
+    }
+    let smooth_bits: u64 = if mesh.smooth_angle_deg is .Some(d) { d.to_bits() } else { 0xFFFFFFFFFFFFFFFF }
+    return MeshSignature {
+        n_verts: mesh.verts.len(),
+        n_faces: mesh.faces.len(),
+        smooth_bits: smooth_bits,
+        weighted_normals: mesh.weighted_normals,
+        mat_hash: mat_hash,
+        topo_uv_hash: topo_uv_hash,
+    }
+}
+
+@derive(Copy) pub struct InstFrame {
+    pub idx: [u64; 4],
+    pub a_inv: [[f64; 3]; 3],
+    pub diag: f64,
+}
+
+/// Greedy max-distance / max-area / max-volume 4-point canonical frame (sculta
+/// select_canonical_frame). None when the mesh is degenerate.
+pub fn inst_select_canonical_frame(mesh: bsculpta.PolyMesh) -> Option<InstFrame> {
+    let nv: u64 = mesh.verts.len()
+    if nv < 4 {
+        return .None
+    }
+    let bb: bsculpta.Aabb = mesh.aabb()
+    let diag: f64 = bsculpta.Aabb.size(bb).len()
+    if diag <= 1e-12 {
+        return .None
+    }
+    let i0: u64 = 0
+    let p0: bsculpta.Vec3 = mesh.verts[0]
+    let i1: u64 = 0
+    let best_d1: f64 = 0.0
+    let i1o: u64 = 0
+    let best_d1o: f64 = 0.0
+    for i in 0..mesh.verts.len() {
+        let d2: f64 = bsculpta.Vec3.len_sq(bsculpta.Vec3.sub(mesh.verts[i], p0))
+        if d2 > best_d1o * 1.01 {
+            best_d1o = d2
+            i1o = i
+        }
+    }
+    if best_d1o <= 1e-18 * diag * diag {
+        return .None
+    }
+    let e1: bsculpta.Vec3 = bsculpta.Vec3.sub(mesh.verts[i1o], p0)
+    let i2o: u64 = 0
+    let best_a2o: f64 = 0.0
+    for i in 0..mesh.verts.len() {
+        let a2: f64 = bsculpta.Vec3.len_sq(bsculpta.Vec3.cross(e1, bsculpta.Vec3.sub(mesh.verts[i], p0)))
+        if a2 > best_a2o * 1.01 {
+            best_a2o = a2
+            i2o = i
+        }
+    }
+    if best_a2o <= 1e-18 * diag * diag * diag * diag {
+        return .None
+    }
+    let e2: bsculpta.Vec3 = bsculpta.Vec3.sub(mesh.verts[i2o], p0)
+    let n12: bsculpta.Vec3 = bsculpta.Vec3.cross(e1, e2)
+    let i3o: u64 = 0
+    let best_vo: f64 = 0.0
+    for i in 0..mesh.verts.len() {
+        let v: f64 = bsculpta.Vec3.dot(n12, bsculpta.Vec3.sub(mesh.verts[i], p0)).abs()
+        if v > best_vo * 1.01 {
+            best_vo = v
+            i3o = i
+        }
+    }
+    if best_vo <= 1e-12 * diag * diag * diag {
+        return .None
+    }
+    let e3: bsculpta.Vec3 = bsculpta.Vec3.sub(mesh.verts[i3o], p0)
+    let a: [[f64; 3]; 3] = [[e1.x, e2.x, e3.x], [e1.y, e2.y, e3.y], [e1.z, e2.z, e3.z]]
+    let a_inv: [[f64; 3]; 3] = inst_mat3_inv(a)?
+    return .Some(InstFrame { idx: [i0, i1o, i2o, i3o], a_inv: a_inv, diag: diag })
+}
+
+pub enum MatchKind {
+    Identical,
+    Translation,
+    RigidScale,
+}
+
+/// Recover the exact Trs mapping proto onto cand (cand = trs(proto)); O(V) with
+/// strict full-mesh verification (sculta solve_trs_between).
+pub fn inst_solve_trs_between(proto: bsculpta.PolyMesh, proto_diag: f64, cand: bsculpta.PolyMesh) -> Option<(Trs, MatchKind)> {
+    let nv: u64 = proto.verts.len()
+    if nv == 0 || nv != cand.verts.len() || proto.faces.len() != cand.faces.len() {
+        return .None
+    }
+    if !inst_faces_same(proto.faces, cand.faces) {
+        return .None
+    }
+    let diag: f64 = proto_diag.max(1e-6)
+    let cand_diag: f64 = bsculpta.Aabb.size(cand.aabb()).len().max(1e-6)
+    let tol: f64 = 1e-4 * diag.max(cand_diag)
+    let tol_sq: f64 = tol * tol
+    // Fast path: pure translation (including identity).
+    let dt: bsculpta.Vec3 = bsculpta.Vec3.sub(cand.verts[0], proto.verts[0])
+    let pure_trans: bool = true
+    for i in 1..nv {
+        let diff2: bsculpta.Vec3 = bsculpta.Vec3.sub(bsculpta.Vec3.add(proto.verts[i], dt), cand.verts[i])
+        if bsculpta.Vec3.len_sq(diff2) > tol_sq {
+            pure_trans = false
+        }
+    }
+    if pure_trans {
+        if bsculpta.Vec3.len_sq(dt) <= 1e-18 {
+            return .Some((Trs.from_translation(dt), MatchKind.Identical))
+        }
+        return .Some((Trs.from_translation(dt), MatchKind.Translation))
+    }
+    // General path: 4-point canonical frame.
+    let frame: InstFrame = inst_select_canonical_frame(proto)?
+    let p0: bsculpta.Vec3 = proto.verts[frame.idx[0]]
+    let q0: bsculpta.Vec3 = cand.verts[frame.idx[0]]
+    let f1: bsculpta.Vec3 = bsculpta.Vec3.sub(cand.verts[frame.idx[1]], q0)
+    let f2: bsculpta.Vec3 = bsculpta.Vec3.sub(cand.verts[frame.idx[2]], q0)
+    let f3: bsculpta.Vec3 = bsculpta.Vec3.sub(cand.verts[frame.idx[3]], q0)
+    let b: [[f64; 3]; 3] = [[f1.x, f2.x, f3.x], [f1.y, f2.y, f3.y], [f1.z, f2.z, f3.z]]
+    let l: [[f64; 3]; 3] = inst_mat3_mul(b, frame.a_inv)
+    let t: bsculpta.Vec3 = bsculpta.Vec3.sub(q0, bsculpta.Vec3.mul_mat3(p0, l))
+    let trs: Trs = Trs.from_mat3_translation(l, t)?
+    let l_clean: [[f64; 3]; 3] = Trs.linear_mat3(trs)
+    let t_clean: bsculpta.Vec3 = bsculpta.Vec3.new(trs.translation[0], trs.translation[1], trs.translation[2])
+    for i in 0..nv {
+        let pred: bsculpta.Vec3 = bsculpta.Vec3.add(bsculpta.Vec3.mul_mat3(proto.verts[i], l_clean), t_clean)
+        if bsculpta.Vec3.len_sq(bsculpta.Vec3.sub(pred, cand.verts[i])) > tol_sq {
+            return .None
+        }
+    }
+    return .Some((trs, MatchKind.RigidScale))
+}
+
+// ---- scene export node / dedup driver (instancing.rs 663-808) ----
+
+pub struct SceneExportNode {
+    pub name: str,
+    pub group: Option<str>,
+    pub mesh: bsculpta.PolyMesh,
+    pub trs: Trs,
+}
+
+/// Borrow the prototype when possible, or bake the placement into world coordinates.
+pub fn SceneExportNode.world_mesh(n: SceneExportNode) -> bsculpta.PolyMesh {
+    if Trs.is_identity(n.trs) {
+        return n.mesh.clone()
+    }
+    return Trs.transform_mesh(n.trs, n.mesh)
+}
+
+pub struct DedupInstance {
+    pub name: str,
+    pub group: Option<str>,
+    pub proto_idx: u64,
+    pub trs: Trs,
+}
+
+pub struct DedupStats {
+    pub input_nodes: u64,
+    pub unique_meshes: u64,
+    pub deduplicated_instances: u64,
+    pub ptr_hits: u64,
+    pub translation_hits: u64,
+    pub rigid_scale_hits: u64,
+}
+
+pub struct DeduplicatedScene {
+    pub prototypes: Vec<bsculpta.PolyMesh>,
+    pub instances: Vec<DedupInstance>,
+    pub stats: DedupStats,
+}
+
+struct ProtoEntry {
+    proto_idx: u64,
+    mesh: bsculpta.PolyMesh,
+    diag: f64,
+}
+
+/// Deduplicate scene nodes by structural signature + exact TRS recovery
+/// (sculta deduplicate_scene_nodes; pointer fast path dropped — see header).
+pub fn inst_deduplicate_scene_nodes(nodes: Vec<SceneExportNode>) -> DeduplicatedScene {
+    let prototypes: Vec<bsculpta.PolyMesh> = Vec.new()
+    let instances: Vec<DedupInstance> = Vec.new()
+    let buckets: Vec<(MeshSignature, Vec<ProtoEntry>)> = Vec.new()
+    let stats: DedupStats = DedupStats {
+        input_nodes: nodes.len(),
+        unique_meshes: 0,
+        deduplicated_instances: 0,
+        ptr_hits: 0,
+        translation_hits: 0,
+        rigid_scale_hits: 0,
+    }
+    let stats_o: DedupStats = stats
+    for node in nodes {
+        if node.mesh.faces.len() == 0 || node.mesh.verts.len() == 0 {
+            continue
+        }
+        let sig: MeshSignature = inst_compute_mesh_signature(node.mesh)
+        let matched: Option<(u64, Trs)> = .None
+        let bi: u64 = 0
+        while bi < buckets.len() {
+            if !inst_sig_eq(buckets[bi].0, sig) {
+                bi += 1
+                continue
+            }
+            let entries: Vec<ProtoEntry> = buckets[bi].1
+            let ei: u64 = 0
+            while ei < entries.len() {
+                let entry: ProtoEntry = entries[ei]
+                if !inst_materials_eq(entry.mesh.materials, node.mesh.materials) {
+                    ei += 1
+                    continue
+                }
+                if inst_solve_trs_between(entry.mesh, entry.diag, node.mesh) is .Some((recovered, kind)) {
+                    if Trs.compose(node.trs, recovered) is .Some(combined) {
+                        if kind is MatchKind.RigidScale {
+                            stats_o.rigid_scale_hits += 1
+                        } else {
+                            stats_o.translation_hits += 1
+                        }
+                        stats_o.deduplicated_instances += 1
+                        matched = .Some((entry.proto_idx, combined))
+                    }
+                }
+                ei += 1
+                if matched is .Some(_) {
+                    break
+                }
+            }
+            bi += 1
+            if matched is .Some(_) {
+                break
+            }
+        }
+        if matched is .Some((proto_idx, trs)) {
+            instances.push(DedupInstance { name: node.name.clone(), group: node.group.clone(), proto_idx: proto_idx, trs: trs })
+        } else {
+            let proto_idx: u64 = prototypes.len()
+            prototypes.push(node.mesh.clone())
+            buckets.push((sig, Vec.new()))
+            let diag: f64 = bsculpta.Aabb.size(node.mesh.aabb()).len()
+            buckets[buckets.len() - 1].1.push(ProtoEntry { proto_idx: proto_idx, mesh: node.mesh.clone(), diag: diag })
+            instances.push(DedupInstance { name: node.name.clone(), group: node.group.clone(), proto_idx: proto_idx, trs: node.trs })
+        }
+    }
+    stats_o.unique_meshes = prototypes.len()
+    return DeduplicatedScene { prototypes: prototypes, instances: instances, stats: stats_o }
+}
+
+// ---- Layer 3: quantized int4 scene-pack policy (instancing.rs 810-1130) ----
+
+pub enum ScenePackStrategy {
+    Standalone,
+    DataInstance,
+    GpuInstance,
+    GpuInstanceSpatialCells,
+}
+
+pub struct GlbSceneOptions {
+    pub yup: bool,
+    pub deduplicate: bool,
+    pub gpu_instancing: bool,
+    pub preserve_node_names: bool,
+    pub by_corner: bool,
+}
+
+pub fn GlbSceneOptions.default() -> GlbSceneOptions {
+    return GlbSceneOptions {
+        yup: true,
+        deduplicate: true,
+        gpu_instancing: false,
+        preserve_node_names: false,
+        by_corner: false,
+    }
+}
+
+pub fn GlbSceneOptions.realtime() -> GlbSceneOptions {
+    return GlbSceneOptions {
+        yup: true,
+        deduplicate: true,
+        gpu_instancing: true,
+        preserve_node_names: false,
+        by_corner: false,
+    }
+}
+
+pub struct ClusterPackFeatures {
+    pub instance_count: u64,
+    pub faces_per_instance: u64,
+    pub verts_per_instance: u64,
+    pub material_count: u64,
+    pub has_uvs: bool,
+    pub has_rotation: bool,
+    pub has_nonuniform_scale: bool,
+    pub spatial_spread_ratio: f64,
+    pub same_group_fraction: f64,
+    pub allow_gpu_instancing: bool,
+    pub preserve_node_names: bool,
+}
+
+pub fn inst_pack_i4_pair(a: i8, b: i8) -> u8 {
+    return ((a.to_u8() & 0x0F) << 4) | (b.to_u8() & 0x0F)
+}
+
+pub fn inst_unpack_i4(byte: u8, high: bool) -> i32 {
+    let nibble: u8 = if high { (byte >> 4) & 0x0F } else { byte & 0x0F }
+    if nibble >= 8 {
+        return nibble.to_i32() - 16
+    }
+    return nibble.to_i32()
+}
+
+const PACK_W1: [u8; 48] = [
+    inst_pack_i4_pair(7, -4), inst_pack_i4_pair(0, 0), inst_pack_i4_pair(0, 0),
+    inst_pack_i4_pair(0, 0), inst_pack_i4_pair(0, 0), inst_pack_i4_pair(0, 0),
+    inst_pack_i4_pair(-6, 6), inst_pack_i4_pair(0, 0), inst_pack_i4_pair(0, 0),
+    inst_pack_i4_pair(0, 0), inst_pack_i4_pair(1, 0), inst_pack_i4_pair(0, 0),
+    inst_pack_i4_pair(0, 0), inst_pack_i4_pair(5, 0), inst_pack_i4_pair(0, 0),
+    inst_pack_i4_pair(0, 0), inst_pack_i4_pair(0, 6), inst_pack_i4_pair(-7, 0),
+    inst_pack_i4_pair(0, 0), inst_pack_i4_pair(0, 4), inst_pack_i4_pair(2, 0),
+    inst_pack_i4_pair(0, 0), inst_pack_i4_pair(0, 4), inst_pack_i4_pair(-7, 0),
+    inst_pack_i4_pair(0, 0), inst_pack_i4_pair(0, 4), inst_pack_i4_pair(0, 0),
+    inst_pack_i4_pair(5, 0), inst_pack_i4_pair(0, 4), inst_pack_i4_pair(-7, 0),
+    inst_pack_i4_pair(0, 0), inst_pack_i4_pair(0, 3), inst_pack_i4_pair(0, 0),
+    inst_pack_i4_pair(0, 4), inst_pack_i4_pair(0, 3), inst_pack_i4_pair(-7, 0),
+    inst_pack_i4_pair(-2, 0), inst_pack_i4_pair(0, 0), inst_pack_i4_pair(0, 0),
+    inst_pack_i4_pair(0, 0), inst_pack_i4_pair(0, 0), inst_pack_i4_pair(7, 0),
+    inst_pack_i4_pair(0, 0), inst_pack_i4_pair(2, 0), inst_pack_i4_pair(2, -1),
+    inst_pack_i4_pair(0, 0), inst_pack_i4_pair(0, 3), inst_pack_i4_pair(-6, 0),
+]
+
+const PACK_B1: [i32; 8] = [-16, -8, -96, -96, -128, -96, -16, -64]
+
+const PACK_W2: [u8; 16] = [
+    inst_pack_i4_pair(7, -5), inst_pack_i4_pair(-3, -3), inst_pack_i4_pair(-3, -3),
+    inst_pack_i4_pair(0, -2),
+    inst_pack_i4_pair(-6, 6), inst_pack_i4_pair(-2, -1), inst_pack_i4_pair(-1, -1),
+    inst_pack_i4_pair(6, -1),
+    inst_pack_i4_pair(-7, 1), inst_pack_i4_pair(7, 4), inst_pack_i4_pair(-4, -3),
+    inst_pack_i4_pair(-7, 3),
+    inst_pack_i4_pair(-7, 1), inst_pack_i4_pair(3, 3), inst_pack_i4_pair(7, 5),
+    inst_pack_i4_pair(-7, 1),
+]
+
+const PACK_B2: [i32; 4] = [0, 8, -4, -12]
+
+/// Select the glTF scene packaging strategy for a cluster via the 64-byte int4 MLP
+/// (sculta choose_scene_pack_strategy; bit-exact integer inference).
+pub fn inst_choose_scene_pack_strategy(f: ClusterPackFeatures) -> ScenePackStrategy {
+    let n: u64 = f.instance_count
+    let spread: f64 = if f.spatial_spread_ratio.is_finite() { f.spatial_spread_ratio.max(0.0) } else { 0.0 }
+    let grp_frac: f64 = if f.same_group_fraction.is_finite() { f.same_group_fraction.clamp(0.0, 1.0) } else { 0.0 }
+    let log_n: i32 = if n > 1 {
+        ((n.to_f64()).ln() / 0.6931471805599453 * 2.0).round().clamp(0.0, 16.0).to_i32()
+    } else {
+        0
+    }
+    let x: [i32; 12] = [
+        if n <= 1 { 16 } else { 0 },
+        if n >= 2 { 16 } else { 0 },
+        if n >= 4 { 16 } else { 0 },
+        if n >= 16 { 16 } else { 0 },
+        log_n,
+        if f.faces_per_instance >= 8 { 16 } else { 4 },
+        if spread >= 8.0 { 16 } else { 0 },
+        if spread >= 20.0 { 16 } else { 0 },
+        (grp_frac * 16.0).round().to_i32(),
+        if f.allow_gpu_instancing { 16 } else { 0 },
+        if f.preserve_node_names { 16 } else { 0 },
+        if f.has_nonuniform_scale { 16 } else { 0 },
+    ]
+    let h: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for hi in 0..8 {
+        let acc: i32 = PACK_B1[hi]
+        let row_off = hi * 6
+        for xi in 0..12 {
+            let w: i32 = inst_unpack_i4(PACK_W1[row_off + (xi / 2)], (xi % 2) == 0)
+            acc += w * x[xi]
+        }
+        h[hi] = if acc > 0 { acc >> 4 } else { 0 }
+    }
+    let scores: [i32; 4] = [0, 0, 0, 0]
+    for arm in 0..4 {
+        let acc: i32 = PACK_B2[arm]
+        let row_off = arm * 4
+        for hi in 0..8 {
+            let w: i32 = inst_unpack_i4(PACK_W2[row_off + (hi / 2)], (hi % 2) == 0)
+            acc += w * h[hi]
+        }
+        scores[arm] = acc
+    }
+    if !f.allow_gpu_instancing || f.preserve_node_names || n < 4 {
+        scores[2] = -1073741824
+        scores[3] = -1073741824
+    }
+    if n <= 1 {
+        return ScenePackStrategy.Standalone
+    }
+    let best_arm: u64 = 1
+    let best_score: i32 = scores[1]
+    for arm in [0u64, 2, 3] {
+        if scores[arm] > best_score {
+            best_score = scores[arm]
+            best_arm = arm
+        }
+    }
+    if best_arm == 0 {
+        return ScenePackStrategy.Standalone
+    }
+    if best_arm == 1 {
+        return ScenePackStrategy.DataInstance
+    }
+    if best_arm == 2 {
+        return ScenePackStrategy.GpuInstance
+    }
+    return ScenePackStrategy.GpuInstanceSpatialCells
+}
+
+/// Partition instance indices into up to 8 octant spatial cells (sculta
+/// partition_spatial_cells).
+pub fn inst_partition_spatial_cells(positions: Vec<[f64; 3]>, indices: Vec<u64>) -> Vec<Vec<u64>> {
+    if indices.len() < 8 {
+        let one: Vec<Vec<u64>> = Vec.new()
+        one.push(indices.clone())
+        return one
+    }
+    let bmin: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+    let bmax: [f64; 3] = [0.0 - std.f64.INFINITY, 0.0 - std.f64.INFINITY, 0.0 - std.f64.INFINITY]
+    for idx in indices {
+        let p: [f64; 3] = positions[idx]
+        for k in 0..3 {
+            bmin[k] = bmin[k].min(p[k])
+            bmax[k] = bmax[k].max(p[k])
+        }
+    }
+    let mid: [f64; 3] = [0.5 * (bmin[0] + bmax[0]), 0.5 * (bmin[1] + bmax[1]), 0.5 * (bmin[2] + bmax[2])]
+    let cells: Vec<Vec<u64>> = Vec.new()
+    for _ in 0..8 {
+        cells.push(Vec.new())
+    }
+    for idx in indices {
+        let p: [f64; 3] = positions[idx]
+        let bx: u64 = if p[0] >= mid[0] { 1 } else { 0 }
+        let by: u64 = if p[1] >= mid[1] { 1 } else { 0 }
+        let bz: u64 = if p[2] >= mid[2] { 1 } else { 0 }
+        cells[(bz << 2) | (by << 1) | bx].push(idx)
+    }
+    let out: Vec<Vec<u64>> = Vec.new()
+    for c in cells {
+        if c.len() > 0 {
+            out.push(c.clone())
+        }
+    }
+    return out
+}
