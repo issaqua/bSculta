@@ -196,10 +196,16 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   data; deviations D1-D9 in header; `unknown_name_hint`/`attach_topic_usage_hint` deferred
   within WP-06 with TODO(WP-06) — they consume repair.rs/lib.rs spec) +
   `src/lang/argcheck_tests.blood` (18 parity tests; found + fixed a dropped `ii += 1` in
-  edit_distance). Commit ef8effe; container gate: check ok, native 432/432. The plan's
+  edit_distance). Commit ef8effe; container gate: check ok, native 432/432. Evaluation-helpers
+  slice landed — `src/lang/pipe_helpers.blood` (pipeline.rs :1684-2193: slice_indices/
+  apply_slice, curve+revolve parsing, merge/hull collection, format_first_operand_label,
+  costly/sketch/refinement name tables, is_remembered_call, describe_args, eval_comparison
+  with Rust `{a:.6}`/`{:+.6}` detail-text parity; deviations D1-D9 in header) +
+  `src/lang/pipe_helpers_tests.blood` (18 parity tests). Commit 66bc2f1; container gate:
+  check ok, native 450/450. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
-  foundation). Remaining: pipeline.rs parser/dispatch/runner (:1684-9459 minus the lexed
-  parts), compact.rs (609), repair.rs (894), lib.rs spec (663).
+  foundation). Remaining: pipeline.rs Parser struct + methods (:1685-1719, :2193-9459),
+  compact.rs (609), repair.rs (894), lib.rs spec (663).
 - **Acceptance criteria**:
   1. Spec parity: `spec` output (pipe, compact, 8 topics, usage hints) byte-identical to
      sculta golden; `--gbnf` byte-identical to asset. BH-LANG-11.
