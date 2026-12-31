@@ -1,0 +1,238 @@
+// topology_tests.blood — parity tests for the topology.blood slice.
+// developer@task/t_d5b1e45e
+//
+// The Rust topology modules carry no #[cfg(test)] mods of their own; these
+// tests exercise the ported behaviour contracts (error texts are verbatim
+// sculta strings; geometry expectations derived from the Rust algorithms).
+namespace bsculpta
+
+/// Helper: append an axis-aligned outward-wound box (8 verts, 6 quads).
+priv fn tb_add_box(m: PolyMesh, cx: f64, cy: f64, cz: f64, h: f64, op_id: u32) -> PolyMesh {
+    let cs: Vec<Vec3> = [
+        Vec3.new(cx - h, cy - h, cz - h),
+        Vec3.new(cx + h, cy - h, cz - h),
+        Vec3.new(cx + h, cy + h, cz - h),
+        Vec3.new(cx - h, cy + h, cz - h),
+        Vec3.new(cx - h, cy - h, cz + h),
+        Vec3.new(cx + h, cy - h, cz + h),
+        Vec3.new(cx + h, cy + h, cz + h),
+        Vec3.new(cx - h, cy + h, cz + h),
+    ]
+    let cur: PolyMesh = m.clone()
+    let verts_out: Vec<u64> = Vec.new()
+    for p in cs {
+        let (vid, w): (u64, PolyMesh) = cur.add_vert(p)
+        cur = w
+        verts_out.push(vid)
+    }
+    let faces_idx: Vec<[u64; 4]> = [
+        [0, 3, 2, 1],
+        [4, 5, 6, 7],
+        [0, 1, 5, 4],
+        [1, 2, 6, 5],
+        [2, 3, 7, 6],
+        [3, 0, 4, 7],
+    ]
+    for f in faces_idx {
+        let q: Vec<u64> = [verts_out[f[0]], verts_out[f[1]], verts_out[f[2]], verts_out[f[3]]]
+        let (fi, w): (u64, PolyMesh) = cur.add_face(q, op_id, .None)
+        cur = w
+    }
+    return cur.clone()
+}
+
+/// Helper: strip of two unit squares (influence.rs doc-example fixture).
+priv fn tb_strip() -> PolyMesh {
+    let pts: Vec<Vec3> = [
+        Vec3.new(0.0, 0.0, 0.0),
+        Vec3.new(0.0, 1.0, 0.0),
+        Vec3.new(1.0, 0.0, 0.0),
+        Vec3.new(1.0, 1.0, 0.0),
+        Vec3.new(2.0, 0.0, 0.0),
+        Vec3.new(2.0, 1.0, 0.0),
+    ]
+    let cur: PolyMesh = PolyMesh.new()
+    for p in pts {
+        let (vid, w): (u64, PolyMesh) = cur.add_vert(p)
+        cur = w
+    }
+    let q1: Vec<u64> = [0, 2, 3, 1]
+    let (f0, w1): (u64, PolyMesh) = cur.add_face(q1, 1, .None)
+    let q2: Vec<u64> = [2, 4, 5, 3]
+    let (f1, w2): (u64, PolyMesh) = w1.add_face(q2, 1, .None)
+    return w2
+}
+
+// ---------------------------------------------------------------- bridge ----
+
+test "topology bridge_loops joins two boxes with a quad band" {
+    let m: PolyMesh = PolyMesh.new()
+    let mA: PolyMesh = tb_add_box(m, 0.0, 0.0, -2.0, 1.0, 1)
+    let mAB: PolyMesh = tb_add_box(mA, 0.0, 0.0, 2.0, 1.0, 1)
+    let loop_a: Vec<u64> = mAB.faces[1].verts
+    let loop_b: Vec<u64> = mAB.faces[6].verts
+    let res: BridgeResult = bridge_loops(mAB.clone(), loop_a, loop_b, 0, 7)?
+    let inv: MeshInvariants = MeshInvariants.compute(res.mesh.clone())
+    assert inv.watertight
+    assert inv.consistent_winding
+    assert (inv.volume - 24.0).abs() < 1e-6
+    assert res.rails.len() == 4
+}
+
+test "topology bridge_loops rejects loops of unequal length" {
+    let m: PolyMesh = PolyMesh.new()
+    let m1: PolyMesh = tb_add_box(m, 0.0, 0.0, 0.0, 1.0, 1)
+    let la: Vec<u64> = m1.faces[1].verts
+    let lb: Vec<u64> = [0, 1, 2]
+    let mm: str = try { bridge_loops(m1, la, lb, 0, 1)?; "" } catch { MeshErr { msg: e } => e }
+    assert std.text.starts_with(mm, "bridge: the loops have")
+}
+
+test "topology bridge_loops rejects a nonexistent loop vertex" {
+    let m: PolyMesh = PolyMesh.new()
+    let m1: PolyMesh = tb_add_box(m, 0.0, 0.0, 0.0, 1.0, 1)
+    let la: Vec<u64> = m1.faces[1].verts
+    let lb: Vec<u64> = [0, 1, 99, 8]
+    let mm: str = try { bridge_loops(m1, la, lb, 0, 1)?; "" } catch { MeshErr { msg: e } => e }
+    assert std.text.starts_with(mm, "bridge: vertex 99 does not exist")
+}
+
+// ------------------------------------------------------------ edge_split ----
+
+test "topology split_edge_fans opens the surface along a cut" {
+    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let f0: Vec<u64> = box.faces[0].verts
+    let e0: (u64, u64) = (f0[0], f0[1])
+    let e1: (u64, u64) = (f0[1], f0[2])
+    let res: EdgeFanSplit = split_edge_fans(box, [e0, e1])?
+    let inv: MeshInvariants = MeshInvariants.compute(res.mesh.clone())
+    assert inv.boundary_edges > 0
+    assert res.source_vertices.len() >= 8
+}
+
+test "topology split_edge_fans requires a closed manifold" {
+    let m: PolyMesh = PolyMesh.new()
+    let (v0, w0): (u64, PolyMesh) = m.add_vert(Vec3.new(0.0, 0.0, 0.0))
+    let (v1, w1): (u64, PolyMesh) = w0.add_vert(Vec3.new(1.0, 0.0, 0.0))
+    let (v2, w2): (u64, PolyMesh) = w1.add_vert(Vec3.new(1.0, 1.0, 0.0))
+    let (v3, w3): (u64, PolyMesh) = w2.add_vert(Vec3.new(0.0, 1.0, 0.0))
+    let q: Vec<u64> = [v0, v1, v2, v3]
+    let (fi, w4): (u64, PolyMesh) = w3.add_face(q, 1, .None)
+    let mm: str = try { split_edge_fans(w4, [(v0, v1)])?; "" } catch { MeshErr { msg: e } => e }
+    assert std.text.starts_with(mm, "split edges: the mesh must be a closed, consistently wound manifold")
+}
+
+test "topology split_edge_fans rejects an edge not in the mesh" {
+    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let mm: str = try { split_edge_fans(box, [(0, 6)])?; "" } catch { MeshErr { msg: e } => e }
+    assert std.text.starts_with(mm, "split edges: (0, 6) is not an edge of the mesh")
+}
+
+// ------------------------------------------------------------- boundary ----
+
+test "topology winding_plan leaves a consistent quad fan unflipped" {
+    let loops: Vec<Vec<u64>> = [[0, 1, 2], [0, 2, 3]]
+    let plan: WindingPlan = winding_plan(loops)?
+    assert plan.flip.len() == 2
+    assert !plan.flip[0]
+    assert !plan.flip[1]
+    assert plan.components.len() == 1
+    assert !plan.components[0].closed
+}
+
+test "topology winding_plan rejects a duplicate vertex" {
+    let loops: Vec<Vec<u64>> = [[0, 1, 1]]
+    let mm: str = try { winding_plan(loops)?; "" } catch { MeshErr { msg: e } => e }
+    assert std.text.starts_with(mm, "winding_plan: face 0 contains duplicate vertex 1")
+}
+
+test "topology winding_plan rejects a non-manifold edge" {
+    let loops: Vec<Vec<u64>> = [[0, 1, 2], [2, 1, 3], [3, 2, 1]]
+    let mm: str = try { winding_plan(loops)?; "" } catch { MeshErr { msg: e } => e }
+    assert std.text.starts_with(mm, "winding_plan: non-manifold edge")
+}
+
+// ------------------------------------------------------------- influence ----
+
+test "topology soft_weights edges mode matches the rust doc example" {
+    let strip: PolyMesh = tb_strip()
+    let wts: Vec<f64> = PolyMesh.soft_weights(strip, [0, 1], 2.0, Distance.Edges)?
+    assert (wts[0] - 1.0).abs() < 1e-9
+    assert (wts[2] - 0.5).abs() < 1e-9
+    assert (wts[4] - 0.0).abs() < 1e-9
+}
+
+test "topology soft_weights volume mode matches the rust doc example" {
+    let strip: PolyMesh = tb_strip()
+    let wts: Vec<f64> = PolyMesh.soft_weights(strip, [0, 1], 2.0, Distance.Volume)?
+    assert (wts[0] - 1.0).abs() < 1e-9
+    assert (wts[2] - 0.5).abs() < 1e-9
+    assert (wts[4] - 0.0).abs() < 1e-9
+}
+
+test "topology soft_weights rejects a non-positive radius" {
+    let strip: PolyMesh = tb_strip()
+    let mm: str = try { PolyMesh.soft_weights(strip, [0], 0.0, Distance.Edges)?; "" } catch { MeshErr { msg: e } => e }
+    assert std.text.starts_with(mm, "soft_weights: radius must be finite and positive")
+}
+
+test "topology soft_weights rejects an out-of-range seed" {
+    let strip: PolyMesh = tb_strip()
+    let mm: str = try { PolyMesh.soft_weights(strip, [9], 2.0, Distance.Edges)?; "" } catch { MeshErr { msg: e } => e }
+    assert std.text.starts_with(mm, "soft_weights: seed index 9 out of range")
+}
+
+// ------------------------------------------------------------- quad_ring ----
+
+test "topology cut_quad_ring cuts a band around a box edge" {
+    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let f0: Vec<u64> = box.faces[0].verts
+    let seed: [u64; 2] = [f0[0], f0[1]]
+    let res: QuadRingCut = cut_quad_ring(box, seed, [0.5], 3)?
+    let inv: MeshInvariants = MeshInvariants.compute(res.mesh.clone())
+    assert inv.watertight
+    assert res.source_faces.len() == 10
+    assert res.edges.len() == 4
+}
+
+test "topology cut_quad_ring rejects empty fractions" {
+    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let f0: Vec<u64> = box.faces[0].verts
+    let seed: [u64; 2] = [f0[0], f0[1]]
+    let fr: Vec<f64> = Vec.new()
+    let mm: str = try { cut_quad_ring(box, seed, fr, 3)?; "" } catch { MeshErr { msg: e } => e }
+    assert std.text.starts_with(mm, "cut_quad_ring: fractions must not be empty")
+}
+
+// -------------------------------------------------------------- box_grid ----
+
+test "topology box_frame builds a watertight frame" {
+    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let res: BoxFrame = box_frame(box, 0.5, 2)?
+    let inv: MeshInvariants = MeshInvariants.compute(res.mesh.clone())
+    assert inv.watertight
+    assert res.mesh.verts.len() == 40
+    assert res.mesh.faces.len() == 48
+    assert res.source_faces.len() == 48
+}
+
+test "topology box_frame rejects a width larger than the shortest side" {
+    let box: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let mm: str = try { box_frame(box, 3.0, 2)?; "" } catch { MeshErr { msg: e } => e }
+    assert std.text.starts_with(mm, "box_frame: width")
+}
+
+test "topology sharp_box_grid lattices a box" {
+    let box: PolyMesh = make_box(4.0, 4.0, 4.0, 1)
+    let res: SharpBoxGrid = sharp_box_grid(box, 2, 0.3, 4)?
+    let inv: MeshInvariants = MeshInvariants.compute(res.mesh.clone())
+    assert inv.watertight
+    assert res.source_faces.len() == 6
+}
+
+test "topology sharp_box_grid rejects a boundary on a lattice sample" {
+    let box: PolyMesh = make_box(4.0, 4.0, 4.0, 1)
+    let mm: str = try { sharp_box_grid(box, 2, 0.5, 4)?; "" } catch { MeshErr { msg: e } => e }
+    assert std.text.starts_with(mm, "sharp_box_grid: X box boundary lies on a lattice sample")
+}
+

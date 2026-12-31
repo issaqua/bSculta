@@ -1,0 +1,1321 @@
+// topology.blood — sculta-core topology operations ported to blood.
+// developer@task/t_d5b1e45e
+//
+// Ported modules (faithful rewrites of the Rust sources, same error texts):
+//   bridge.rs      -> bridge_loops (stitch two same-size vertex loops with a quad band)
+//   edge_split.rs  -> split_edge_fans (cut edge fans, duplicate vertices along cuts)
+//   boundary.rs    -> winding_plan (strict global winding plan; the best-effort
+//                     strict=false variant already lives in repair.blood as
+//                     repair_best_effort_winding, per that file's header)
+//   influence.rs   -> PolyMesh.soft_weights (Distance::Edges / Distance::Volume)
+//   quad_ring.rs   -> cut_quad_ring (band of quads around a closed quad ring)
+//   box_grid.rs    -> box_frame, sharp_box_grid (axis-aligned box lattice cuts)
+//
+// Deviations from Rust (documented, behaviour-preserving):
+//   - Rust `impl Fn` closures (survives predicate) are passed as
+//     Option<Vec<u64>> face-id sets and inlined.
+//   - BTreeMap iteration order (Rust) is reproduced by sorting entries with
+//     std.Ord.cmp before rebuilding the map (split_groups_around ring order,
+//     winding_plan edge order).
+//   - Dijkstra's binary heap (influence.rs) is replaced by a linear-scan
+//     selection with identical tie-breaking (distance asc, vertex asc), which
+//     yields the same result for the vertex counts involved.
+//   - Rust `let ... else` guards become explicit is .None checks.
+//
+// Gap register: none of G-01..G-15 apply to this module.
+
+namespace bsculpta
+
+// ============================================================================
+// bridge.rs — bridge_loops
+// ============================================================================
+
+pub struct BridgeResult {
+    pub mesh: PolyMesh,
+    pub rails: Vec<[u64; 2]>,
+}
+
+priv fn bridge_check_loops(mesh: PolyMesh, loop_a: Vec<u64>, loop_b: Vec<u64>) -> () fails { MeshErr } {
+    let la: u64 = loop_a.len()
+    let lb: u64 = loop_b.len()
+    if la != lb {
+        fail MeshErr { msg: "bridge: the loops have $la and $lb vertices; they must have the same number" }
+    }
+    if la < 3 {
+        fail MeshErr { msg: "bridge: a loop needs at least 3 vertices" }
+    }
+    let all: Vec<u64> = Vec.new()
+    for v in loop_a {
+        all.push(v)
+    }
+    for v in loop_b {
+        all.push(v)
+    }
+    let on_loop: Vec<bool> = Vec.filled(mesh.verts.len(), false)
+    for v in all {
+        if v >= mesh.verts.len() {
+            fail MeshErr { msg: "bridge: vertex $v does not exist" }
+        }
+        if on_loop[v] {
+            fail MeshErr { msg: "bridge: vertex $v occurs twice in the loops" }
+        }
+        on_loop[v] = true
+    }
+    for fi in 0..mesh.faces.len() {
+        let n: u64 = mesh.faces[fi].verts.len()
+        for v in mesh.faces[fi].verts {
+            if v >= mesh.verts.len() {
+                fail MeshErr { msg: "bridge: face $fi uses a vertex that does not exist" }
+            }
+        }
+        let uvs_ok: bool = mesh.faces[fi].uvs.len() == 0 || mesh.faces[fi].uvs.len() == n
+        let colors_ok: bool = mesh.faces[fi].colors.len() == 0 || mesh.faces[fi].colors.len() == n
+        if !uvs_ok || !colors_ok {
+            fail MeshErr { msg: "bridge: face $fi has UVs or colours on only some corners" }
+        }
+    }
+    return
+}
+
+priv fn bridge_edge_owners(mesh: PolyMesh, caps: Option<Vec<u64>>) -> Map<(u64, u64), (u64, u64)> fails { MeshErr } {
+    let owners: Map<(u64, u64), (u64, u64)> = Map.new()
+    for fi in 0..mesh.faces.len() {
+        if caps is .Some(c) {
+            if c.contains(fi) {
+                continue
+            }
+        }
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let n: u64 = fv.len()
+        for corner in 0..n {
+            let from: u64 = fv[corner]
+            let to: u64 = fv[(corner + 1) % n]
+            let key: (u64, u64) = (from, to)
+            let old_o: Option<(u64, u64)> = std.Map.lookup(owners, key)
+            if old_o is .Some(old) {
+                let other: u64 = old.0
+                fail MeshErr { msg: "bridge: faces $other and $fi both run from vertex $from to $to" }
+            }
+            std.Map.insert(mut owners, key, (fi, corner))
+        }
+    }
+    return owners
+}
+
+priv fn bridge_facing_owner(owners: Map<(u64, u64), (u64, u64)>, from: u64, to: u64) -> (u64, u64) fails { MeshErr } {
+    if std.Map.contains(owners, (from, to)) {
+        fail MeshErr { msg: "bridge: a face already runs from vertex $from to $to; is the loop reversed?" }
+    }
+    let o_o: Option<(u64, u64)> = std.Map.lookup(owners, (to, from))
+    if o_o is .None {
+        fail MeshErr { msg: "bridge: no face borders the loop edge from vertex $from to $to" }
+    }
+    let pair: (u64, u64) = o_o ?? (0, 0)
+    return pair
+}
+
+priv fn bridge_spans_from(mesh: PolyMesh, policy_from: Vec<u64>) -> Vec<SmoothSpan> {
+    let spans: Vec<SmoothSpan> = Vec.new()
+    for i in 0..policy_from.len() {
+        let policy: (Option<f64>, bool) = PolyMesh.face_smooth_policy(mesh.clone(), policy_from[i])
+        if spans.len() > 0 {
+            let last: SmoothSpan = spans[spans.len() - 1]
+            if SmoothSpan.same_policy((last.smooth_angle_deg, last.weighted_normals), policy) {
+                let last2: SmoothSpan = SmoothSpan {
+                    face_end: i + 1,
+                    smooth_angle_deg: last.smooth_angle_deg,
+                    weighted_normals: last.weighted_normals,
+                }
+                spans[spans.len() - 1] = last2
+                continue
+            }
+        }
+        let ang: Option<f64> = policy.0
+        let wt: bool = policy.1
+        spans.push(SmoothSpan { face_end: i + 1, smooth_angle_deg: ang, weighted_normals: wt })
+    }
+    return spans
+}
+
+pub fn bridge_loops(mesh: PolyMesh, loop_a: Vec<u64>, loop_b: Vec<u64>, twist: u64, op_id: u32) -> BridgeResult fails { MeshErr } {
+    bridge_check_loops(mesh.clone(), loop_a.clone(), loop_b.clone())?
+    let n: u64 = loop_a.len()
+    let rails: Vec<[u64; 2]> = Vec.new()
+    for i in 0..n {
+        let j: u64 = (twist % n + n - i) % n
+        rails.push([loop_a[i], loop_b[j]])
+    }
+    let mesh_loops: Vec<Vec<u64>> = Vec.new()
+    for fi in 0..mesh.faces.len() {
+        mesh_loops.push(mesh.faces[fi].verts.clone())
+    }
+    let fillings: DirectedFaceIndex = DirectedFaceIndex.new(mesh_loops)
+    let (ta_o, f1): (Option<(u64, u64)>, DirectedFaceIndex) = DirectedFaceIndex.take(fillings, loop_a.clone())
+    let (tb_o, f2): (Option<(u64, u64)>, DirectedFaceIndex) = DirectedFaceIndex.take(f1, loop_b.clone())
+    if ta_o is .Some(_pa) {
+        if tb_o is .None {
+            fail MeshErr { msg: "bridge: the first loop is filled by a face but the second is not" }
+        }
+    } else if tb_o is .Some(_pb) {
+        fail MeshErr { msg: "bridge: the second loop is filled by a face but the first is not" }
+    }
+    let caps: Option<Vec<u64>> = if ta_o is .Some(pa) && tb_o is .Some(pb) {
+        let c: Vec<u64> = [pa.0, pb.0]
+        .Some(c)
+    } else {
+        .None
+    }
+    let owners: Map<(u64, u64), (u64, u64)> = bridge_edge_owners(mesh.clone(), caps.clone())?
+    let out: PolyMesh = mesh.clone()
+    out.si_cert = .None
+    out.manifold_cert = .None
+    out.faces = Vec.new()
+    let policy_from: Vec<u64> = Vec.new()
+    for fi in 0..mesh.faces.len() {
+        let in_caps: bool = if caps is .Some(c) { c.contains(fi) } else { false }
+        if !in_caps {
+            out.faces.push(mesh.faces[fi].clone())
+            policy_from.push(fi)
+        }
+    }
+    for i in 0..n {
+        let ni: u64 = (i + 1) % n
+        let a0: u64 = rails[i][0]
+        let b0: u64 = rails[i][1]
+        let a1: u64 = rails[ni][0]
+        let b1: u64 = rails[ni][1]
+        let (fa, ca): (u64, u64) = bridge_facing_owner(owners.clone(), a0, a1)?
+        let (fb, cb): (u64, u64) = bridge_facing_owner(owners.clone(), b1, b0)?
+        let qv: Vec<u64> = [a0, a1, b1, b0]
+        let (quad, w1): (u64, PolyMesh) = out.add_face(qv, op_id, .Some("bridge"))
+        out = w1
+        let na: u64 = mesh.faces[fa].verts.len()
+        let nb: u64 = mesh.faces[fb].verts.len()
+        let ca_end: u64 = (ca + 1) % na
+        let cb_end: u64 = (cb + 1) % nb
+        out.faces[quad].mat_id = mesh.faces[fa].mat_id
+        if mesh.faces[fa].uvs.len() > 0 && mesh.faces[fb].uvs.len() > 0 {
+            let uva: Vec<[f32; 2]> = mesh.faces[fa].uvs
+            let uvb: Vec<[f32; 2]> = mesh.faces[fb].uvs
+            let uvs4: Vec<[f32; 2]> = [uva[ca_end], uva[ca], uvb[cb_end], uvb[cb]]
+            out.faces[quad].uvs = uvs4
+        }
+        if mesh.faces[fa].colors.len() > 0 && mesh.faces[fb].colors.len() > 0 {
+            let psa: Vec<[f32; 4]> = mesh.faces[fa].colors
+            let psb: Vec<[f32; 4]> = mesh.faces[fb].colors
+            let cols4: Vec<[f32; 4]> = [psa[ca_end], psa[ca], psb[cb_end], psb[cb]]
+            out.faces[quad].colors = cols4
+        }
+        policy_from.push(fa)
+    }
+    if PolyMesh.smooth_spans(mesh.clone()).len() > 0 {
+        out = PolyMesh.set_smooth_spans(out, bridge_spans_from(mesh.clone(), policy_from.clone()))
+    }
+    if !MeshInvariants.is_valid_solid(MeshInvariants.compute(out.clone())) {
+        fail MeshErr { msg: "bridge: the result is not a closed, valid solid" }
+    }
+    let oc: OverlapCheck = check_self_intersections(out.clone(), 40000000)
+    if oc is OverlapCheck.Overlap {
+        fail MeshErr { msg: "bridge: the band would pass through the solid or itself; try another twist" }
+    }
+    if oc is OverlapCheck.Unverified {
+        fail MeshErr { msg: "bridge: the mesh is too complex to prove free of self-intersection" }
+    }
+    return BridgeResult { mesh: out, rails: rails }
+}
+
+// ============================================================================
+// edge_split.rs — split_edge_fans
+// ============================================================================
+
+pub struct EdgeFanSplit {
+    pub mesh: PolyMesh,
+    pub source_vertices: Vec<u64>,
+}
+
+priv struct Corner {
+    pub face: u64,
+    pub from: u64,
+    pub to: u64,
+}
+
+pub fn split_edge_fans(mesh: PolyMesh, edges: Vec<(u64, u64)>) -> EdgeFanSplit fails { MeshErr } {
+    split_check_closed(mesh.clone())?
+    let rings: Map<u64, Vec<Corner>> = Map.new()
+    let chosen: Map<(u64, u64), bool> = Map.new()
+    for ev in edges.clone() {
+        let u: u64 = ev.0
+        let v: u64 = ev.1
+        if u == v || u >= mesh.verts.len() || v >= mesh.verts.len() {
+            fail MeshErr { msg: "split edges: ($u, $v) is not a valid edge" }
+        }
+        std.Map.insert(mut chosen, edge_key(u, v), true)
+        if !std.Map.contains(rings, u) {
+            let empty: Vec<Corner> = Vec.new()
+            std.Map.insert(mut rings, u, empty)
+        }
+        if !std.Map.contains(rings, v) {
+            let empty: Vec<Corner> = Vec.new()
+            std.Map.insert(mut rings, v, empty)
+        }
+    }
+    let edge_faces: Map<(u64, u64), Vec<u64>> = Map.new()
+    for fi in 0..mesh.faces.len() {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let n: u64 = fv.len()
+        for i in 0..n {
+            let v: u64 = fv[i]
+            let from: u64 = fv[(i + n - 1) % n]
+            let to: u64 = fv[(i + 1) % n]
+            std.Map.push_entry(mut rings, v, Corner { face: fi, from: from, to: to })
+            let key: (u64, u64) = edge_key(v, to)
+            if std.Map.contains(chosen, key) {
+                std.Map.push_entry(mut edge_faces, key, fi)
+            }
+        }
+    }
+    for ev in edges.clone() {
+        if !std.Map.contains(edge_faces, edge_key(ev.0, ev.1)) {
+            let u: u64 = ev.0
+            let v: u64 = ev.1
+            fail MeshErr { msg: "split edges: ($u, $v) is not an edge of the mesh" }
+        }
+    }
+    let out: PolyMesh = mesh.clone()
+    out.si_cert = .None
+    out.manifold_cert = .None
+    let source_vertices: Vec<u64> = Vec.new()
+    for i in 0..mesh.verts.len() {
+        source_vertices.push(i)
+    }
+    // Ring iteration order: Rust BTreeMap is vertex-key ordered; reproduce by sorting.
+    let raw_entries: Vec<(u64, Vec<Corner>)> = std.Map.entries(rings)
+    let ring_sorted: Vec<(u64, Vec<Corner>)> = raw_entries.clone()
+    ring_sorted.sort_by(|a: (u64, Vec<Corner>), b: (u64, Vec<Corner>)| -> std.Ordering {
+        return std.Ord.cmp(a.0, b.0)
+    })
+    for re in ring_sorted {
+        let v: u64 = re.0
+        let ring: Vec<Corner> = re.1
+        let groups: Vec<Vec<u64>> = split_groups_around(ring.clone(), chosen.clone(), v)
+        for gi in 1..groups.len() {
+            let (copy, w1): (u64, PolyMesh) = out.add_vert(mesh.verts[v])
+            out = w1
+            source_vertices.push(v)
+            for face in groups[gi].clone() {
+                let fverts: Vec<u64> = out.faces[face].verts.clone()
+                for ci in 0..fverts.len() {
+                    if fverts[ci] == v {
+                        fverts[ci] = copy
+                    }
+                }
+                out.faces[face].verts = fverts
+            }
+        }
+    }
+    // Final open-edge check: no cut edge may leave every fan unsplit.
+    for ev in edges.clone() {
+        let u: u64 = ev.0
+        let v: u64 = ev.1
+        let fl: Vec<u64> = std.Map.lookup(edge_faces, edge_key(u, v)) ?? Vec.new()
+        let e0_u: Option<u64> = split_end_vert(mesh.clone(), out.clone(), fl[0], u)
+        let e0_v: Option<u64> = split_end_vert(mesh.clone(), out.clone(), fl[0], v)
+        let all_same: bool = true
+        for f in fl.clone() {
+            let ef_u: Option<u64> = split_end_vert(mesh.clone(), out.clone(), f, u)
+            let ef_v: Option<u64> = split_end_vert(mesh.clone(), out.clone(), f, v)
+            if !(split_opt_eq(ef_u, e0_u) && split_opt_eq(ef_v, e0_v)) {
+                all_same = false
+            }
+        }
+        if all_same {
+            fail MeshErr { msg: "split edges: cutting only ($u, $v) opens nothing; the cut must continue at one of its ends" }
+        }
+    }
+    return EdgeFanSplit { mesh: out, source_vertices: source_vertices }
+}
+
+priv fn split_check_closed(mesh: PolyMesh) -> () fails { MeshErr } {
+    if mesh.faces.len() == 0 {
+        fail MeshErr { msg: "split edges: the mesh is empty" }
+    }
+    for fi in 0..mesh.faces.len() {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let corners: Vec<u64> = fv.clone()
+        let sorted: Vec<u64> = corners.clone()
+        sorted.sort()
+        let ded: Vec<u64> = Vec.new()
+        for c in sorted {
+            if ded.len() == 0 || ded[ded.len() - 1] != c {
+                ded.push(c)
+            }
+        }
+        if ded.len() < 3 || ded.len() != fv.len() {
+            fail MeshErr { msg: "split edges: face $fi is degenerate" }
+        }
+        if ded[ded.len() - 1] >= mesh.verts.len() {
+            fail MeshErr { msg: "split edges: face $fi uses a vertex that does not exist" }
+        }
+    }
+    let inv: MeshInvariants = MeshInvariants.compute(mesh.clone())
+    if inv.boundary_edges + inv.non_manifold_edges > 0 || !inv.consistent_winding || inv.components != 1 {
+        fail MeshErr { msg: "split edges: the mesh must be a closed, consistently wound manifold" }
+    }
+    return
+}
+
+priv fn split_groups_around(ring: Vec<Corner>, chosen: Map<(u64, u64), bool>, v: u64) -> Vec<Vec<u64>> {
+    let entering: Map<u64, Corner> = Map.new()
+    for c in ring.clone() {
+        std.Map.insert(mut entering, c.from, c.clone())
+    }
+    // Start just after a cut edge (Rust: ring.iter().find(is_cut(c.from))).
+    let found: Option<Corner> = .None
+    for c in ring.clone() {
+        if std.Map.contains(chosen, edge_key(v, c.from)) {
+            if found is .None {
+                found = .Some(c)
+            }
+        }
+    }
+    if found is .None {
+        return Vec.new()
+    }
+    let start: Corner = Corner { face: 0, from: 0, to: 0 }
+    if found is .Some(fc) {
+        start = fc
+    }
+    let groups: Vec<Vec<u64>> = Vec.new()
+    let at: Corner = start
+    for _ in 0..ring.len() {
+        if groups.len() > 0 && !std.Map.contains(chosen, edge_key(v, at.from)) {
+            let gl: Vec<u64> = groups[groups.len() - 1].clone()
+            gl.push(at.face)
+            groups[groups.len() - 1] = gl
+        } else {
+            let g: Vec<u64> = [at.face]
+            groups.push(g)
+        }
+        let nxt_o: Option<Corner> = std.Map.lookup(entering, at.to)
+        let nxt: Corner = Corner { face: 0, from: 0, to: 0 }
+        if nxt_o is .Some(nc) {
+            nxt = nc
+        } else {
+            nxt = at
+        }
+        at = nxt
+    }
+    groups.sort_by(|a: Vec<u64>, b: Vec<u64>| -> std.Ordering {
+        return std.Ord.cmp(split_min_face(a.clone()), split_min_face(b.clone()))
+    })
+    return groups
+}
+
+priv fn split_min_face(g: Vec<u64>) -> u64 {
+    let m: u64 = g[0]
+    for x in g {
+        if x < m {
+            m = x
+        }
+    }
+    return m
+}
+
+priv fn split_end_vert(mesh: PolyMesh, out: PolyMesh, face: u64, source: u64) -> Option<u64> {
+    let mv: Vec<u64> = mesh.faces[face].verts
+    for c in 0..mv.len() {
+        if mv[c] == source {
+            return .Some(out.faces[face].verts[c])
+        }
+    }
+    return .None
+}
+
+priv fn split_opt_eq(a: Option<u64>, b: Option<u64>) -> bool {
+    if a is .None {
+        return b is .None
+    }
+    if b is .None {
+        return false
+    }
+    return (a ?? 0) == (b ?? 0)
+}
+
+// ============================================================================
+// boundary.rs — winding_plan (strict). Best-effort (strict=false) copy:
+// repair.blood repair_best_effort_winding.
+// ============================================================================
+
+pub struct WindingComponent {
+    pub faces: Vec<u64>,
+    pub closed: bool,
+}
+
+pub struct WindingPlan {
+    pub flip: Vec<bool>,
+    pub components: Vec<WindingComponent>,
+}
+
+pub fn winding_plan(loops: Vec<Vec<u64>>) -> WindingPlan fails { MeshErr } {
+    return build_winding_plan(loops, true)?
+}
+
+priv fn build_winding_plan(loops: Vec<Vec<u64>>, strict: bool) -> WindingPlan fails { MeshErr } {
+    let nf: u64 = loops.len()
+    let adj_edges: Map<(u64, u64), Vec<(u64, bool)>> = Map.new()
+    for fi in 0..nf {
+        let verts: Vec<u64> = loops[fi].clone()
+        let n: u64 = verts.len()
+        if strict {
+            if n < 3 {
+                fail MeshErr { msg: "winding_plan: face $fi has fewer than 3 vertices" }
+            }
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if verts[i] == verts[j] {
+                        let vi: u64 = verts[i]
+                        fail MeshErr { msg: "winding_plan: face $fi contains duplicate vertex $vi" }
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            let u: u64 = verts[i]
+            let v: u64 = verts[(i + 1) % n]
+            let key: (u64, u64) = edge_key(u, v)
+            let forward: bool = u < v
+            std.Map.push_entry(mut adj_edges, key, (fi, forward))
+        }
+    }
+    // Deterministic edge order (Rust BTreeMap sorts by edge key).
+    let raw_entries: Vec<((u64, u64), Vec<(u64, bool)>)> = std.Map.entries(adj_edges)
+    let sorted_entries: Vec<((u64, u64), Vec<(u64, bool)>)> = raw_entries.clone()
+    sorted_entries.sort_by(|a: ((u64, u64), Vec<(u64, bool)>), b: ((u64, u64), Vec<(u64, bool)>)| -> std.Ordering {
+        let c: std.Ordering = std.Ord.cmp(a.0.0, b.0.0)
+        if c is std.Ordering.Equal {
+            return std.Ord.cmp(a.0.1, b.0.1)
+        }
+        return c
+    })
+    let adj_sorted: Map<(u64, u64), Vec<(u64, bool)>> = Map.new()
+    for se in sorted_entries {
+        std.Map.insert(mut adj_sorted, se.0, se.1.clone())
+    }
+    let face_adj: Vec<Vec<(u64, bool)>> = Vec.filled(nf, Vec.new())
+    for se in std.Map.entries(adj_sorted) {
+        let key: (u64, u64) = se.0
+        let list: Vec<(u64, bool)> = se.1
+        let u: u64 = key.0
+        let v: u64 = key.1
+        if list.len() > 2 {
+            if strict {
+                let n: u64 = list.len()
+                fail MeshErr { msg: "winding_plan: non-manifold edge ($u, $v) shared by $n faces" }
+            }
+            continue
+        }
+        if list.len() == 2 {
+            let f0: u64 = list[0].0
+            let d0: bool = list[0].1
+            let f1: u64 = list[1].0
+            let d1: bool = list[1].1
+            if f0 == f1 {
+                if strict {
+                    fail MeshErr { msg: "winding_plan: face $f0 reuses edge ($u, $v)" }
+                }
+                continue
+            }
+            let need_flip_rel: bool = d0 == d1
+            let fa0: Vec<(u64, bool)> = face_adj[f0].clone()
+            fa0.push((f1, need_flip_rel))
+            face_adj[f0] = fa0
+            let fa1: Vec<(u64, bool)> = face_adj[f1].clone()
+            fa1.push((f0, need_flip_rel))
+            face_adj[f1] = fa1
+        }
+    }
+    let visited: Vec<bool> = Vec.filled(nf, false)
+    let flip: Vec<bool> = Vec.filled(nf, false)
+    let components: Vec<WindingComponent> = Vec.new()
+    for start in 0..nf {
+        if visited[start] {
+            continue
+        }
+        let comp_faces: Vec<u64> = Vec.new()
+        let q: std.VecDeque<u64> = std.VecDeque.new<u64>()
+        visited[start] = true
+        std.VecDeque.push_back(mut q, start)
+        while !std.VecDeque.is_empty(q) {
+            let uu: u64 = std.VecDeque.pop_front(mut q) ?? 0
+            comp_faces.push(uu)
+            let adj_u: Vec<(u64, bool)> = face_adj[uu]
+            for nb in adj_u {
+                let vv: u64 = nb.0
+                let need: bool = nb.1
+                let expected: bool = flip[uu] != need
+                if !visited[vv] {
+                    visited[vv] = true
+                    flip[vv] = expected
+                    std.VecDeque.push_back(mut q, vv)
+                } else if strict && flip[vv] != expected {
+                    fail MeshErr { msg: "winding_plan: contradictory winding cycle between faces $uu and $vv" }
+                }
+            }
+        }
+        let comp_edges: Map<(u64, u64), u64> = Map.new()
+        for fi in comp_faces.clone() {
+            let verts: Vec<u64> = loops[fi].clone()
+            let n: u64 = verts.len()
+            for i in 0..n {
+                let key: (u64, u64) = edge_key(verts[i], verts[(i + 1) % n])
+                let c: u64 = std.Map.lookup(comp_edges, key) ?? 0
+                std.Map.insert(mut comp_edges, key, c + 1)
+            }
+        }
+        let ce: Vec<((u64, u64), u64)> = std.Map.entries(comp_edges)
+        let closed: bool = ce.len() > 0
+        for e in ce {
+            if e.1 != 2 {
+                closed = false
+            }
+        }
+        components.push(WindingComponent { faces: comp_faces, closed: closed })
+    }
+    return WindingPlan { flip: flip, components: components }
+}
+
+// ============================================================================
+// influence.rs — PolyMesh.soft_weights
+// ============================================================================
+
+pub enum Distance {
+    Edges,
+    Volume,
+}
+
+priv fn smoothstep_falloff(dist: f64, radius: f64) -> f64 {
+    if dist <= 0.0 {
+        return 1.0
+    }
+    if dist >= radius {
+        return 0.0
+    }
+    let t: f64 = dist / radius
+    return 1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+pub fn PolyMesh.soft_weights(m: PolyMesh, seeds: Vec<u64>, radius: f64, mode: Distance) -> Vec<f64> fails { MeshErr } {
+    if !radius.is_finite() || radius <= 0.0 {
+        fail MeshErr { msg: "soft_weights: radius must be finite and positive (got $radius)" }
+    }
+    let nv: u64 = m.verts.len()
+    for s in seeds.clone() {
+        if s >= nv {
+            fail MeshErr { msg: "soft_weights: seed index $s out of range (verts=$nv)" }
+        }
+    }
+    for vi in 0..nv {
+        if !m.verts[vi].is_finite() {
+            fail MeshErr { msg: "soft_weights: vertex $vi has non-finite position" }
+        }
+    }
+    if seeds.len() == 0 {
+        return Vec.filled(nv, 0.0)
+    }
+    if mode is Distance.Volume {
+        let weights: Vec<f64> = Vec.new()
+        for vi in 0..nv {
+            let p: Vec3 = m.verts[vi]
+            let min_d: f64 = std.f64.INFINITY
+            for s in seeds.clone() {
+                let d: f64 = Vec3.len(Vec3.sub(p, m.verts[s]))
+                if d < min_d {
+                    min_d = d
+                }
+            }
+            weights.push(smoothstep_falloff(min_d, radius))
+        }
+        return weights
+    }
+    // Distance::Edges — Dijkstra on the polygon edge graph. Rust uses a binary
+    // heap with (dist, vert) ordering; a linear-scan selection with the same
+    // tie-break yields identical results (see file header deviation note).
+    let adj: Vec<Vec<(u64, f64)>> = Vec.filled(nv, Vec.new())
+    for fi in 0..m.faces.len() {
+        let fv: Vec<u64> = m.faces[fi].verts
+        let n: u64 = fv.len()
+        for i in 0..n {
+            let u: u64 = fv[i]
+            let v: u64 = fv[(i + 1) % n]
+            if u == v || u >= nv || v >= nv {
+                continue
+            }
+            let len: f64 = Vec3.len(Vec3.sub(m.verts[v], m.verts[u]))
+            let au: Vec<(u64, f64)> = adj[u].clone()
+            au.push((v, len))
+            adj[u] = au
+            let av: Vec<(u64, f64)> = adj[v].clone()
+            av.push((u, len))
+            adj[v] = av
+        }
+    }
+    for i in 0..nv {
+        let nb: Vec<(u64, f64)> = adj[i]
+        let sorted: Vec<(u64, f64)> = nb.clone()
+        sorted.sort_by(|a: (u64, f64), b: (u64, f64)| -> std.Ordering {
+            let c: std.Ordering = std.Ord.cmp(a.0, b.0)
+            if c is std.Ordering.Equal {
+                return std.Ord.cmp(a.1, b.1)
+            }
+            return c
+        })
+        let seen: Map<u64, bool> = Map.new()
+        let ded: Vec<(u64, f64)> = Vec.new()
+        for x in sorted {
+            if !std.Map.contains(seen, x.0) {
+                std.Map.insert(mut seen, x.0, true)
+                ded.push(x)
+            }
+        }
+        adj[i] = ded
+    }
+    let dist: Vec<f64> = Vec.filled(nv, std.f64.INFINITY)
+    let done: Vec<bool> = Vec.filled(nv, false)
+    for s in seeds.clone() {
+        if dist[s] > 0.0 {
+            dist[s] = 0.0
+        }
+    }
+    for _ in 0..nv {
+        let best_u: u64 = nv
+        let best_d: f64 = std.f64.INFINITY
+        for u in 0..nv {
+            if done[u] {
+                continue
+            }
+            let du: f64 = dist[u]
+            if du < best_d || (du == best_d && u < best_u) {
+                best_d = du
+                best_u = u
+            }
+        }
+        if best_u >= nv {
+            break
+        }
+        if dist[best_u] >= radius {
+            break
+        }
+        done[best_u] = true
+        let nb: Vec<(u64, f64)> = adj[best_u]
+        for x in nb {
+            let nd: f64 = dist[best_u] + x.1
+            if nd < dist[x.0] && nd < radius {
+                dist[x.0] = nd
+            }
+        }
+    }
+    let weights: Vec<f64> = Vec.new()
+    for vi in 0..nv {
+        weights.push(smoothstep_falloff(dist[vi], radius))
+    }
+    return weights
+}
+
+// ============================================================================
+// quad_ring.rs — cut_quad_ring
+// ============================================================================
+
+pub struct QuadRingCut {
+    pub mesh: PolyMesh,
+    pub source_faces: Vec<u64>,
+    pub edges: Vec<[u64; 2]>,
+}
+
+priv fn lerp_f32_2(a: [f32; 2], b: [f32; 2], t: f64) -> [f32; 2] {
+    let s: f64 = 1.0 - t
+    return [(a[0].to_f64() * s + b[0].to_f64() * t).to_f32(), (a[1].to_f64() * s + b[1].to_f64() * t).to_f32()]
+}
+
+priv fn lerp_f32_4(a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
+    let s: f64 = 1.0 - t
+    return [
+        (a[0].to_f64() * s + b[0].to_f64() * t).to_f32(),
+        (a[1].to_f64() * s + b[1].to_f64() * t).to_f32(),
+        (a[2].to_f64() * s + b[2].to_f64() * t).to_f32(),
+        (a[3].to_f64() * s + b[3].to_f64() * t).to_f32(),
+    ]
+}
+
+priv fn qr_is_convex_planar_quad(mesh: PolyMesh, fi: u64, plane_tol: f64) -> bool {
+    let fv: Vec<u64> = mesh.faces[fi].verts
+    if fv.len() != 4 {
+        return false
+    }
+    let p: Vec<Vec3> = [mesh.verts[fv[0]], mesh.verts[fv[1]], mesh.verts[fv[2]], mesh.verts[fv[3]]]
+    let n: Vec3 = PolyMesh.face_normal(mesh.clone(), fi)
+    let nl: f64 = Vec3.len(n)
+    if !nl.is_finite() || nl <= 1e-12 {
+        return false
+    }
+    let unit_n: Vec3 = Vec3.scale(n, 1.0 / nl)
+    let c: Vec3 = Vec3.scale(Vec3.add(Vec3.add(p[0], p[1]), Vec3.add(p[2], p[3])), 0.25)
+    for pt in p.clone() {
+        if Vec3.dot(Vec3.sub(pt, c), unit_n).abs() > plane_tol {
+            return false
+        }
+    }
+    for i in 0..4 {
+        let e1: Vec3 = Vec3.sub(p[(i + 1) % 4], p[i])
+        let e2: Vec3 = Vec3.sub(p[(i + 2) % 4], p[(i + 1) % 4])
+        if Vec3.dot(Vec3.cross(e1, e2), unit_n) <= 1e-12 {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn cut_quad_ring(mesh: PolyMesh, edge: [u64; 2], fractions: Vec<f64>, op_id: u32) -> QuadRingCut fails { MeshErr } {
+    if fractions.len() == 0 {
+        fail MeshErr { msg: "cut_quad_ring: fractions must not be empty" }
+    }
+    let prev_t: f64 = 0.0
+    for t in fractions.clone() {
+        if !t.is_finite() || t <= 0.0 || t >= 1.0 || t <= prev_t {
+            fail MeshErr { msg: "cut_quad_ring: fractions must be finite, strictly in (0, 1), and strictly increasing (bad value $t)" }
+        }
+        prev_t = t
+    }
+    let nv: u64 = mesh.verts.len()
+    let seed_a: u64 = edge[0]
+    let seed_b: u64 = edge[1]
+    if seed_a == seed_b || seed_a >= nv || seed_b >= nv {
+        fail MeshErr { msg: "cut_quad_ring: invalid seed edge [$seed_a, $seed_b]" }
+    }
+    let inv: MeshInvariants = MeshInvariants.compute(mesh.clone())
+    if !inv.watertight || !inv.consistent_winding || inv.boundary_edges > 0 || inv.non_manifold_edges > 0 || inv.non_manifold_verts > 0 {
+        fail MeshErr { msg: "cut_quad_ring: input mesh must be a closed oriented solid" }
+    }
+    for fi in 0..mesh.faces.len() {
+        if mesh.faces[fi].uvs.len() > 0 && mesh.faces[fi].uvs.len() != mesh.faces[fi].verts.len() {
+            fail MeshErr { msg: "cut_quad_ring: incomplete UV array on face $fi" }
+        }
+        if mesh.faces[fi].colors.len() > 0 && mesh.faces[fi].colors.len() != mesh.faces[fi].verts.len() {
+            fail MeshErr { msg: "cut_quad_ring: incomplete color array on face $fi" }
+        }
+    }
+    let he_map: Map<(u64, u64), (u64, u64)> = Map.new()
+    for fi in 0..mesh.faces.len() {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let n: u64 = fv.len()
+        for ci in 0..n {
+            let u: u64 = fv[ci]
+            let v: u64 = fv[(ci + 1) % n]
+            let key: (u64, u64) = (u, v)
+            if std.Map.contains(he_map, key) {
+                fail MeshErr { msg: "cut_quad_ring: duplicate directed edge ($u, $v)" }
+            }
+            std.Map.insert(mut he_map, key, (fi, ci))
+        }
+    }
+    if !std.Map.contains(he_map, (seed_a, seed_b)) || !std.Map.contains(he_map, (seed_b, seed_a)) {
+        fail MeshErr { msg: "cut_quad_ring: [$seed_a, $seed_b] is not a mesh edge" }
+    }
+    let bb: Aabb = PolyMesh.aabb(mesh.clone())
+    let char_len: f64 = bb.size().len().max(1.0)
+    let plane_tol: f64 = 1e-5 * char_len
+    let surf_tol: f64 = 1e-4 * char_len
+    // Walk the closed quad ring.
+    let ring_edges: Vec<[u64; 2]> = Vec.new()
+    let ring_quads: Vec<(u64, u64)> = Vec.new()
+    let visited_edges: Map<(u64, u64), bool> = Map.new()
+    let visited_faces: Map<u64, bool> = Map.new()
+    let cur_a: u64 = seed_a
+    let cur_b: u64 = seed_b
+    while true {
+        let ek: (u64, u64) = edge_key(cur_a, cur_b)
+        if std.Map.contains(visited_edges, ek) {
+            fail MeshErr { msg: "cut_quad_ring: ring revisited an edge without closing cleanly" }
+        }
+        std.Map.insert(mut visited_edges, ek, true)
+        ring_edges.push([cur_a, cur_b])
+        let he_o: Option<(u64, u64)> = std.Map.lookup(he_map, (cur_a, cur_b))
+        if he_o is .None {
+            fail MeshErr { msg: "cut_quad_ring: broken half-edge adjacency" }
+        }
+        let he: (u64, u64) = he_o ?? (0, 0)
+        let fi: u64 = he.0
+        let ci_a: u64 = he.1
+        if std.Map.contains(visited_faces, fi) {
+            fail MeshErr { msg: "cut_quad_ring: quad ring self-intersects" }
+        }
+        std.Map.insert(mut visited_faces, fi, true)
+        if !qr_is_convex_planar_quad(mesh.clone(), fi, plane_tol) {
+            fail MeshErr { msg: "cut_quad_ring: face $fi is not a convex planar quad" }
+        }
+        ring_quads.push((fi, ci_a))
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let next_b: u64 = fv[(ci_a + 2) % 4]
+        let next_a: u64 = fv[(ci_a + 3) % 4]
+        if next_a == seed_a && next_b == seed_b {
+            break
+        }
+        if next_a == seed_b && next_b == seed_a {
+            fail MeshErr { msg: "cut_quad_ring: Mobius/reversed orientation around quad ring" }
+        }
+        cur_a = next_a
+        cur_b = next_b
+    }
+    // Reject repeated endpoints.
+    let used_verts: Map<u64, bool> = Map.new()
+    for re in ring_edges.clone() {
+        let a: u64 = re[0]
+        let b: u64 = re[1]
+        if std.Map.contains(used_verts, a) || std.Map.contains(used_verts, b) {
+            fail MeshErr { msg: "cut_quad_ring: ring edges share a repeated endpoint" }
+        }
+        std.Map.insert(mut used_verts, a, true)
+        std.Map.insert(mut used_verts, b, true)
+    }
+    let k: u64 = fractions.len()
+    let n_ring: u64 = ring_edges.len()
+    let new_vert_count: u64 = n_ring * k
+    if new_vert_count > 1000000 {
+        fail MeshErr { msg: "cut_quad_ring: generated vertex count ($new_vert_count) exceeds limit (1000000)" }
+    }
+    let out: PolyMesh = PolyMesh.new()
+    out.verts = mesh.verts.clone()
+    out.materials = mesh.materials.clone()
+    out.smooth_angle_deg = mesh.smooth_angle_deg
+    out.weighted_normals = mesh.weighted_normals
+    out.surfaces = mesh.surfaces.clone()
+    let edge_samples: Vec<Vec<u64>> = Vec.new()
+    for ei in 0..n_ring {
+        let a: u64 = ring_edges[ei][0]
+        let b: u64 = ring_edges[ei][1]
+        let pa: Vec3 = mesh.verts[a]
+        let pb: Vec3 = mesh.verts[b]
+        let f_left: u64 = ring_quads[ei].0
+        let f_right: u64 = ring_quads[(ei + n_ring - 1) % n_ring].0
+        let vids: Vec<u64> = Vec.new()
+        for t in fractions.clone() {
+            let p: Vec3 = Vec3.lerp(pa, pb, t)
+            for fi in [f_left, f_right] {
+                let sur_o: Option<SurfaceRef> = mesh.faces[fi].surface
+                if sur_o is .Some(sr) {
+                    if sr.id < mesh.surfaces.len().to_u32() {
+                        let surf: AnalyticSurface = mesh.surfaces[sr.id]
+                        if AnalyticSurface.signed_distance(surf, p).abs() > surf_tol {
+                            fail MeshErr { msg: "cut_quad_ring: sample on face $fi departs from analytic surface" }
+                        }
+                    }
+                }
+            }
+            let (vid, w): (u64, PolyMesh) = out.add_vert(p)
+            out = w
+            vids.push(vid)
+        }
+        edge_samples.push(vids)
+    }
+    let ring_face_pos: Map<u64, u64> = Map.new()
+    for pos in 0..n_ring {
+        std.Map.insert(mut ring_face_pos, ring_quads[pos].0, pos)
+    }
+    let source_faces: Vec<u64> = Vec.new()
+    for fi in 0..mesh.faces.len() {
+        let pos_o: Option<u64> = std.Map.lookup(ring_face_pos, fi)
+        if pos_o is .None {
+            out.faces.push(mesh.faces[fi].clone())
+            source_faces.push(fi)
+            continue
+        }
+        let pos: u64 = pos_o ?? 0
+        let ci_a: u64 = ring_quads[pos].1
+        let ci_b: u64 = (ci_a + 1) % 4
+        let ci_c: u64 = (ci_a + 2) % 4
+        let ci_d: u64 = (ci_a + 3) % 4
+        let f: Face = mesh.faces[fi]
+        let va: u64 = f.verts[ci_a]
+        let vb: u64 = f.verts[ci_b]
+        let vc: u64 = f.verts[ci_c]
+        let vd: u64 = f.verts[ci_d]
+        let left_v: Vec<u64> = edge_samples[pos]
+        let right_v: Vec<u64> = edge_samples[(pos + 1) % n_ring]
+        let left_chain: Vec<(u64, f64)> = Vec.new()
+        left_chain.push((va, 0.0))
+        for j in 0..k {
+            left_chain.push((left_v[j], fractions[j]))
+        }
+        left_chain.push((vb, 1.0))
+        let right_chain: Vec<(u64, f64)> = Vec.new()
+        right_chain.push((vd, 0.0))
+        for j in 0..k {
+            right_chain.push((right_v[j], fractions[j]))
+        }
+        right_chain.push((vc, 1.0))
+        for band in 0..(k + 1) {
+            let t0: f64 = if band == 0 { 0.0 } else { fractions[band - 1] }
+            let t1: f64 = if band == k { 1.0 } else { fractions[band] }
+            let nf: Face = mesh.faces[fi].clone()
+            let v0: u64 = left_chain[band].0
+            let v1: u64 = left_chain[band + 1].0
+            let v2: u64 = right_chain[band + 1].0
+            let v3: u64 = right_chain[band].0
+            let qverts: Vec<u64> = [v0, v1, v2, v3]
+            nf.verts = qverts
+            nf.op_id = op_id
+            if f.uvs.len() > 0 {
+                let u_a: [f32; 2] = f.uvs[ci_a]
+                let u_b: [f32; 2] = f.uvs[ci_b]
+                let u_c: [f32; 2] = f.uvs[ci_c]
+                let u_d: [f32; 2] = f.uvs[ci_d]
+                let uvs4: Vec<[f32; 2]> = [lerp_f32_2(u_a, u_b, t0), lerp_f32_2(u_a, u_b, t1), lerp_f32_2(u_d, u_c, t1), lerp_f32_2(u_d, u_c, t0)]
+                nf.uvs = uvs4
+            }
+            if f.colors.len() > 0 {
+                let c_a: [f32; 4] = f.colors[ci_a]
+                let c_b: [f32; 4] = f.colors[ci_b]
+                let c_c: [f32; 4] = f.colors[ci_c]
+                let c_d: [f32; 4] = f.colors[ci_d]
+                let cols4: Vec<[f32; 4]> = [lerp_f32_4(c_a, c_b, t0), lerp_f32_4(c_a, c_b, t1), lerp_f32_4(c_d, c_c, t1), lerp_f32_4(c_d, c_c, t0)]
+                nf.colors = cols4
+            }
+            out.faces.push(nf)
+            source_faces.push(fi)
+        }
+    }
+    let edges_out: Vec<[u64; 2]> = Vec.new()
+    for j in 0..k {
+        for pos in 0..n_ring {
+            edges_out.push([edge_samples[pos][j], edge_samples[(pos + 1) % n_ring][j]])
+        }
+    }
+    out.si_cert = .None
+    out.manifold_cert = .None
+    return QuadRingCut { mesh: out, source_faces: source_faces, edges: edges_out }
+}
+
+// ============================================================================
+// box_grid.rs — box_frame, sharp_box_grid
+// ============================================================================
+
+pub struct BoxFrame {
+    pub mesh: PolyMesh,
+    pub source_faces: Vec<u64>,
+}
+
+pub struct SharpBoxGrid {
+    pub mesh: PolyMesh,
+    pub source_faces: Vec<u64>,
+}
+
+priv struct ValidBox {
+    pub bb: Aabb,
+    pub vert_corner: Vec<u64>,
+    pub panel_normals: Vec<Vec3>,
+    pub panel_source: Vec<u64>,
+}
+
+priv fn validate_axis_aligned_box(mesh: PolyMesh, caller: str) -> ValidBox fails { MeshErr } {
+    let nv: u64 = mesh.verts.len()
+    let nf: u64 = mesh.faces.len()
+    if nv != 8 || nf != 6 {
+        fail MeshErr { msg: "$caller: expected an 8-vertex, 6-face axis-aligned box (got V=$nv, F=$nf)" }
+    }
+    let bb: Aabb = PolyMesh.aabb(mesh.clone())
+    let sz: Vec3 = bb.size()
+    let min_side: f64 = sz.x.min(sz.y).min(sz.z)
+    if !sz.is_finite() || min_side <= 1e-12 {
+        fail MeshErr { msg: "$caller: degenerate box extents" }
+    }
+    let tol: f64 = (Vec3.len(sz) * 1e-7).max(1e-10)
+    let vert_corner: Vec<u64> = Vec.filled(8, 0)
+    let corner_seen: Vec<bool> = Vec.filled(8, false)
+    for vi in 0..nv {
+        let p: Vec3 = mesh.verts[vi]
+        let dx_min: bool = (p.x - bb.min.x).abs() <= tol
+        let dx_max: bool = (p.x - bb.max.x).abs() <= tol
+        if !dx_min && !dx_max {
+            fail MeshErr { msg: "$caller: vertex does not lie on axis-aligned box corners" }
+        }
+        let dy_min: bool = (p.y - bb.min.y).abs() <= tol
+        let dy_max: bool = (p.y - bb.max.y).abs() <= tol
+        if !dy_min && !dy_max {
+            fail MeshErr { msg: "$caller: vertex does not lie on axis-aligned box corners" }
+        }
+        let dz_min: bool = (p.z - bb.min.z).abs() <= tol
+        let dz_max: bool = (p.z - bb.max.z).abs() <= tol
+        if !dz_min && !dz_max {
+            fail MeshErr { msg: "$caller: vertex does not lie on axis-aligned box corners" }
+        }
+        let bx: u64 = if dx_min { 0 } else { 1 }
+        let by: u64 = if dy_min { 0 } else { 1 }
+        let bz: u64 = if dz_min { 0 } else { 1 }
+        let mask: u64 = bx | (by << 1) | (bz << 2)
+        if corner_seen[mask] {
+            fail MeshErr { msg: "$caller: duplicate box corner vertex" }
+        }
+        corner_seen[mask] = true
+        vert_corner[vi] = mask
+    }
+    let panel_seen: Vec<bool> = Vec.filled(6, false)
+    let panel_normals: Vec<Vec3> = Vec.filled(6, V3_ZERO)
+    let panel_source: Vec<u64> = Vec.filled(6, 0)
+    let center: Vec3 = bb.center()
+    for fi in 0..nf {
+        if mesh.faces[fi].verts.len() != 4 {
+            fail MeshErr { msg: "$caller: face $fi is not a quad" }
+        }
+        let masks: Vec<u64> = [vert_corner[mesh.faces[fi].verts[0]], vert_corner[mesh.faces[fi].verts[1]], vert_corner[mesh.faces[fi].verts[2]], vert_corner[mesh.faces[fi].verts[3]]]
+        let all_and: u64 = masks[0] & masks[1] & masks[2] & masks[3]
+        let all_or: u64 = masks[0] | masks[1] | masks[2] | masks[3]
+        let hit_panel: u64 = 99
+        let hit_axis: u64 = 0
+        let hit_sign: f64 = 0.0
+        for bit_idx in 0..3 {
+            let bit: u64 = 1u64 << bit_idx
+            if (all_and & bit) != 0 {
+                hit_panel = bit_idx * 2 + 1
+                hit_axis = bit_idx
+                hit_sign = 1.0
+                break
+            }
+            if (all_or & bit) == 0 {
+                hit_panel = bit_idx * 2
+                hit_axis = bit_idx
+                hit_sign = -1.0
+                break
+            }
+        }
+        if hit_panel == 99 {
+            fail MeshErr { msg: "$caller: face $fi is not aligned with a box face" }
+        }
+        if panel_seen[hit_panel] {
+            fail MeshErr { msg: "$caller: duplicate box panel" }
+        }
+        panel_seen[hit_panel] = true
+        panel_source[hit_panel] = fi
+        let expected_n: Vec3 = if hit_axis == 0 {
+            Vec3.new(hit_sign, 0.0, 0.0)
+        } else if hit_axis == 1 {
+            Vec3.new(0.0, hit_sign, 0.0)
+        } else {
+            Vec3.new(0.0, 0.0, hit_sign)
+        }
+        let fnrm: Vec3 = PolyMesh.face_normal(mesh.clone(), fi)
+        if fnrm.len_sq() <= 1e-12 || Vec3.dot(fnrm.normalized(), expected_n) < 1.0 - 1e-6 {
+            fail MeshErr { msg: "$caller: face $fi is not an outward-oriented box panel" }
+        }
+        for k2 in 0..4 {
+            let x: u64 = masks[k2] ^ masks[(k2 + 1) % 4]
+            if !(x != 0 && (x & (x - 1)) == 0) {
+                fail MeshErr { msg: "$caller: face $fi has non-perimeter corner order" }
+            }
+        }
+        let fcenter: Vec3 = Vec3.scale(
+            Vec3.add(
+                Vec3.add(mesh.verts[mesh.faces[fi].verts[0]], mesh.verts[mesh.faces[fi].verts[1]]),
+                Vec3.add(mesh.verts[mesh.faces[fi].verts[2]], mesh.verts[mesh.faces[fi].verts[3]]),
+            ),
+            0.25,
+        )
+        if Vec3.dot(Vec3.sub(fcenter, center), expected_n) <= 0.0 {
+            fail MeshErr { msg: "$caller: face $fi faces inward" }
+        }
+        panel_normals[hit_panel] = expected_n
+    }
+    return ValidBox { bb: bb, vert_corner: vert_corner, panel_normals: panel_normals, panel_source: panel_source }
+}
+
+pub fn box_frame(mesh: PolyMesh, width: f64, op_id: u32) -> BoxFrame fails { MeshErr } {
+    if !width.is_finite() || width <= 0.0 {
+        fail MeshErr { msg: "box_frame: width must be finite and positive" }
+    }
+    let vbox: ValidBox = validate_axis_aligned_box(mesh.clone(), "box_frame")?
+    let bb: Aabb = vbox.bb
+    let sz: Vec3 = bb.size()
+    let min_side: f64 = sz.x.min(sz.y).min(sz.z)
+    if width >= min_side - 1e-12 {
+        fail MeshErr { msg: "box_frame: width ($width) must be strictly smaller than shortest side ($min_side)" }
+    }
+    let half: f64 = width * 0.5
+    let out: PolyMesh = PolyMesh.new()
+    out.materials = mesh.materials.clone()
+    let outer_corner_vid: Vec<u64> = Vec.filled(8, 0)
+    let inner_corner_vid: Vec<u64> = Vec.filled(8, 0)
+    for mask in 0..8 {
+        let sx: f64 = if (mask & 1) != 0 { 1.0 } else { -1.0 }
+        let sy: f64 = if (mask & 2) != 0 { 1.0 } else { -1.0 }
+        let szs: f64 = if (mask & 4) != 0 { 1.0 } else { -1.0 }
+        let corner: Vec3 = Vec3.new(
+            if (mask & 1) != 0 { bb.max.x } else { bb.min.x },
+            if (mask & 2) != 0 { bb.max.y } else { bb.min.y },
+            if (mask & 4) != 0 { bb.max.z } else { bb.min.z },
+        )
+        let diag: Vec3 = Vec3.new(sx, sy, szs)
+        let (ov, w1): (u64, PolyMesh) = out.add_vert(Vec3.add(corner, Vec3.scale(diag, half)))
+        out = w1
+        outer_corner_vid[mask] = ov
+        let (iv, w2): (u64, PolyMesh) = out.add_vert(Vec3.sub(corner, Vec3.scale(diag, half)))
+        out = w2
+        inner_corner_vid[mask] = iv
+    }
+    let source_faces: Vec<u64> = Vec.new()
+    for fi in 0..mesh.faces.len() {
+        let n: Vec3 = vbox.panel_normals[fi]
+        let open_vids: Vec<u64> = Vec.filled(4, 0)
+        let masks: Vec<u64> = Vec.filled(4, 0)
+        for k2 in 0..4 {
+            let vi: u64 = mesh.faces[fi].verts[k2]
+            let mask: u64 = vbox.vert_corner[vi]
+            masks[k2] = mask
+            let diag: Vec3 = Vec3.new(
+                if (mask & 1) != 0 { 1.0 } else { -1.0 },
+                if (mask & 2) != 0 { 1.0 } else { -1.0 },
+                if (mask & 4) != 0 { 1.0 } else { -1.0 },
+            )
+            let tangent_out: Vec3 = Vec3.sub(diag, Vec3.scale(n, Vec3.dot(diag, n)))
+            let (ovid, w): (u64, PolyMesh) = out.add_vert(Vec3.sub(mesh.verts[vi], Vec3.scale(tangent_out, half)))
+            out = w
+            open_vids[k2] = ovid
+        }
+        for k2 in 0..4 {
+            let kn: u64 = (k2 + 1) % 4
+            let m0: u64 = masks[k2]
+            let m1: u64 = masks[kn]
+            let r_out0: u64 = outer_corner_vid[m0]
+            let r_out1: u64 = outer_corner_vid[m1]
+            let r_in0: u64 = inner_corner_vid[m0]
+            let r_in1: u64 = inner_corner_vid[m1]
+            let o0: u64 = open_vids[k2]
+            let o1: u64 = open_vids[kn]
+            let qo: Vec<u64> = [r_out0, r_out1, o1, o0]
+            let (fo, w1): (u64, PolyMesh) = out.add_face(qo, op_id, .None)
+            out = w1
+            out.faces[fo].mat_id = mesh.faces[fi].mat_id
+            source_faces.push(fi)
+            let qi: Vec<u64> = [o0, o1, r_in1, r_in0]
+            let (fi_in, w2): (u64, PolyMesh) = out.add_face(qi, op_id, .None)
+            out = w2
+            out.faces[fi_in].mat_id = mesh.faces[fi].mat_id
+            source_faces.push(fi)
+        }
+    }
+    return BoxFrame { mesh: out, source_faces: source_faces }
+}
+
+priv fn axis_stops(c: f64, extent: f64, label: str, h: f64, fill: f64) -> Vec<f64> fails { MeshErr } {
+    let half: f64 = extent * 0.5
+    let ratio: f64 = half / h
+    let nearest: f64 = ratio.round()
+    if (ratio - nearest).abs() <= 1e-9 {
+        fail MeshErr { msg: "sharp_box_grid: $label box boundary lies on a lattice sample (fill=$fill)" }
+    }
+    let m: u64 = ratio.floor().to_u64()
+    let stops: Vec<f64> = Vec.new()
+    stops.push(c - half)
+    for i in 1..(2 * m + 1) {
+        let offset: f64 = (i.to_f64() - m.to_f64()) - 0.5
+        stops.push(c + offset * h)
+    }
+    stops.push(c + half)
+    return stops
+}
+
+priv fn tgb_get_vid(out: PolyMesh, mut vid_map: Map<(u64, u64, u64), u64>, xs: Vec<f64>, ys: Vec<f64>, zs: Vec<f64>, ix: u64, iy: u64, iz: u64) -> (u64, PolyMesh) {
+    let key: (u64, u64, u64) = (ix, iy, iz)
+    let ex_o: Option<u64> = std.Map.lookup(vid_map, key)
+    if ex_o is .Some(v) {
+        return (v, out.clone())
+    }
+    let p: Vec3 = Vec3.new(xs[ix], ys[iy], zs[iz])
+    let (vid, w): (u64, PolyMesh) = out.add_vert(p)
+    std.Map.insert(mut vid_map, key, vid)
+    return (vid, w)
+}
+
+priv fn tgb_emit_panel(out: PolyMesh, mut vid_map: Map<(u64, u64, u64), u64>, xs: Vec<f64>, ys: Vec<f64>, zs: Vec<f64>, coords: [(u64, u64, u64); 4], panel_id: u64, panel_source: Vec<u64>, mat_mesh: PolyMesh, mut source_faces: Vec<u64>, op_id: u32) -> PolyMesh {
+    let src_fi: u64 = panel_source[panel_id]
+    let (v0, o1): (u64, PolyMesh) = tgb_get_vid(out, mut vid_map, xs, ys, zs, coords[0].0, coords[0].1, coords[0].2)
+    let (v1, o2): (u64, PolyMesh) = tgb_get_vid(o1, mut vid_map, xs, ys, zs, coords[1].0, coords[1].1, coords[1].2)
+    let (v2, o3): (u64, PolyMesh) = tgb_get_vid(o2, mut vid_map, xs, ys, zs, coords[2].0, coords[2].1, coords[2].2)
+    let (v3, o4): (u64, PolyMesh) = tgb_get_vid(o3, mut vid_map, xs, ys, zs, coords[3].0, coords[3].1, coords[3].2)
+    let q: Vec<u64> = [v0, v1, v2, v3]
+    let (fi, o5): (u64, PolyMesh) = o4.add_face(q, op_id, .None)
+    o5.faces[fi].mat_id = mat_mesh.faces[src_fi].mat_id
+    source_faces.push(src_fi)
+    return o5
+}
+
+pub fn sharp_box_grid(mesh: PolyMesh, depth: u32, fill: f64, op_id: u32) -> SharpBoxGrid fails { MeshErr } {
+    if !(depth >= 1 && depth <= 7) {
+        fail MeshErr { msg: "sharp_box_grid: depth must be in 1..=7 (got $depth)" }
+    }
+    if !fill.is_finite() || fill <= 0.0 || fill >= 1.0 {
+        fail MeshErr { msg: "sharp_box_grid: fill must be finite and strictly between 0 and 1 (got $fill)" }
+    }
+    let vbox: ValidBox = validate_axis_aligned_box(mesh.clone(), "sharp_box_grid")?
+    let bb: Aabb = vbox.bb
+    let sz: Vec3 = bb.size()
+    let center: Vec3 = bb.center()
+    let max_dim: f64 = sz.x.max(sz.y).max(sz.z)
+    let n_cells: f64 = 1.0
+    let d: u32 = depth
+    while d > 0 {
+        n_cells = n_cells * 2.0
+        d = d - 1
+    }
+    let h: f64 = max_dim / (fill * n_cells)
+    let xs: Vec<f64> = axis_stops(center.x, sz.x, "X", h, fill)?
+    let ys: Vec<f64> = axis_stops(center.y, sz.y, "Y", h, fill)?
+    let zs: Vec<f64> = axis_stops(center.z, sz.z, "Z", h, fill)?
+    let nx: u64 = xs.len() - 1
+    let ny: u64 = ys.len() - 1
+    let nz: u64 = zs.len() - 1
+    let out: PolyMesh = PolyMesh.new()
+    out.materials = mesh.materials.clone()
+    let vid_map: Map<(u64, u64, u64), u64> = Map.new()
+    let source_faces: Vec<u64> = Vec.new()
+    // Panel 0: -X (ix = 0)
+    for iy in 0..ny {
+        for iz in 0..nz {
+            let coords: [(u64, u64, u64); 4] = [(0, iy, iz), (0, iy, iz + 1), (0, iy + 1, iz + 1), (0, iy + 1, iz)]
+            out = tgb_emit_panel(out, mut vid_map, xs.clone(), ys.clone(), zs.clone(), coords, 0, vbox.panel_source.clone(), mesh.clone(), mut source_faces, op_id)
+        }
+    }
+    // Panel 1: +X (ix = nx)
+    for iy in 0..ny {
+        for iz in 0..nz {
+            let coords: [(u64, u64, u64); 4] = [(nx, iy, iz), (nx, iy + 1, iz), (nx, iy + 1, iz + 1), (nx, iy, iz + 1)]
+            out = tgb_emit_panel(out, mut vid_map, xs.clone(), ys.clone(), zs.clone(), coords, 1, vbox.panel_source.clone(), mesh.clone(), mut source_faces, op_id)
+        }
+    }
+    // Panel 2: -Y (iy = 0)
+    for ix in 0..nx {
+        for iz in 0..nz {
+            let coords: [(u64, u64, u64); 4] = [(ix, 0, iz), (ix + 1, 0, iz), (ix + 1, 0, iz + 1), (ix, 0, iz + 1)]
+            out = tgb_emit_panel(out, mut vid_map, xs.clone(), ys.clone(), zs.clone(), coords, 2, vbox.panel_source.clone(), mesh.clone(), mut source_faces, op_id)
+        }
+    }
+    // Panel 3: +Y (iy = ny)
+    for ix in 0..nx {
+        for iz in 0..nz {
+            let coords: [(u64, u64, u64); 4] = [(ix, ny, iz), (ix, ny, iz + 1), (ix + 1, ny, iz + 1), (ix + 1, ny, iz)]
+            out = tgb_emit_panel(out, mut vid_map, xs.clone(), ys.clone(), zs.clone(), coords, 3, vbox.panel_source.clone(), mesh.clone(), mut source_faces, op_id)
+        }
+    }
+    // Panel 4: -Z (iz = 0)
+    for ix in 0..nx {
+        for iy in 0..ny {
+            let coords: [(u64, u64, u64); 4] = [(ix, iy, 0), (ix, iy + 1, 0), (ix + 1, iy + 1, 0), (ix + 1, iy, 0)]
+            out = tgb_emit_panel(out, mut vid_map, xs.clone(), ys.clone(), zs.clone(), coords, 4, vbox.panel_source.clone(), mesh.clone(), mut source_faces, op_id)
+        }
+    }
+    // Panel 5: +Z (iz = nz)
+    for ix in 0..nx {
+        for iy in 0..ny {
+            let coords: [(u64, u64, u64); 4] = [(ix, iy, nz), (ix + 1, iy, nz), (ix + 1, iy + 1, nz), (ix, iy + 1, nz)]
+            out = tgb_emit_panel(out, mut vid_map, xs.clone(), ys.clone(), zs.clone(), coords, 5, vbox.panel_source.clone(), mesh.clone(), mut source_faces, op_id)
+        }
+    }
+    return SharpBoxGrid { mesh: out, source_faces: source_faces }
+}
