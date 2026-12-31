@@ -1,0 +1,445 @@
+// ============================================================================
+// formats_common.blood — shared codec helpers extracted from sculta-core
+// `formats/mod.rs` (WP-05 formats slices).
+//
+// Ports (mod.rs anchors):
+//  - XmlTag / XmlEvent + local_name + attr        (mod.rs:448-477)
+//  - xml_unescape                                 (mod.rs:479-520)
+//  - scan_xml_events / scan_xml_tags              (mod.rs:521-678)
+//  - fmt_coord                                    (mod.rs:1937-1947)
+//
+// These helpers are consumed by the cad2d slice (SVG reader) and will be
+// reused by the xml_formats (dae/amf/x3d), usd and wrl slices; the mod slice
+// (3mf/ply/off/obj-split/glb→gltf) ports the remaining mod.rs bodies against
+// this file instead of re-deriving them.
+//
+// Deviations (recorded per port-plan standing rules):
+//  - usize -> u64 throughout (D7 convention from convert.blood).
+//  - Rust char_indices/char API -> byte loops + std.text.from_scalar for the
+//    entity decoder; char::from_u32 validity (<= 0x10FFFF, no surrogates) is
+//    checked explicitly before from_scalar. Numeric bounds are written in
+//    decimal (blood rejects hex literals): 1114111 / 55296 / 57343.
+//  - The pinned toolchain's std.text has no find/find_from/rfind/contains/
+//    is_ascii_space and std.num has no parse_u64_radix (verified against the
+//    gate-green io/core/geom ports, which do byte-level scanning by hand);
+//    the fc_* helpers below are hand-rolled byte scans with the same Option
+//    semantics as Rust's find/rfind. fc_parse_hex_u64 rejects > 0x10FFFF
+//    mid-parse, matching Rust u32::from_str_radix + char::from_u32 (both
+//    reject the same input set).
+//  - XmlEvent uses struct-style variants (the repo-proven blood enum style;
+//    no tuple-variant constructor exists in the gate-green ports).
+//  - xml_unescape copies non-'&' bytes one at a time (push_byte); for
+//    multi-byte UTF-8 the concatenated byte sequence is identical to Rust's
+//    char-at-a-time push.
+// ============================================================================
+
+// ============================================================================
+// fc_* byte-scan helpers (stand-ins for missing std.text/num APIs)
+// ============================================================================
+
+/// Reverse byte scan: last index of `c` in `s`, or .None (Rust `rfind`).
+priv fn fc_rfind_byte(s: str, c: u8) -> Option<u64> {
+    let tb: [u8] = s
+    let i: u64 = tb.len()
+    while i > 0 {
+        i -= 1
+        if tb[i] == c {
+            return .Some(i)
+        }
+    }
+    return .None
+}
+
+/// First absolute index of `sub` at or after `from`, or .None (Rust
+/// `s[from..].find(sub)`). Empty `sub` matches at `from` (Rust returns Some(0)
+/// on the empty slice — callers never pass empty needles here).
+priv fn fc_find_sub_from(s: str, sub: str, from: u64) -> Option<u64> {
+    let tb: [u8] = s
+    let nb: [u8] = sub
+    if nb.len() == 0 {
+        return .Some(from)
+    }
+    if from + nb.len() > tb.len() {
+        return .None
+    }
+    let first: u8 = nb[0]
+    let i: u64 = from
+    while i + nb.len() <= tb.len() {
+        if tb[i] == first {
+            let j: u64 = 1
+            let ok: bool = true
+            while ok && j < nb.len() {
+                if tb[i + j] != nb[j] {
+                    ok = false
+                } else {
+                    j += 1
+                }
+            }
+            if ok {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    return .None
+}
+
+/// Rust `s.contains(c)` for a single byte.
+priv fn fc_contains_byte(s: str, c: u8) -> bool {
+    let tb: [u8] = s
+    let i: u64 = 0
+    while i < tb.len() {
+        if tb[i] == c {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Rust `u8::is_ascii_whitespace`: 0x09..=0x0D and 0x20.
+priv fn fc_is_ws(b: u8) -> bool {
+    return (b >= 9 && b <= 13) || b == 32
+}
+
+/// Rust `u32::from_str_radix(digits, 16).ok()` bounded by char::from_u32:
+/// rejects empty, non-hex digits, and anything > 0x10FFFF (early reject is
+/// behaviour-identical: Rust rejects the same inputs via parse or from_u32).
+priv fn fc_parse_hex_u64(digits: str) -> Option<u64> {
+    let tb: [u8] = digits
+    if tb.len() == 0 {
+        return .None
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < tb.len() {
+        let b: u8 = tb[i]
+        let d: u64 = 0
+        if b >= 48 && b <= 57 {
+            d = (b - 48).to_u64()
+        } else if b >= 97 && b <= 122 {
+            d = (b - 97 + 10).to_u64()
+        } else if b >= 65 && b <= 90 {
+            d = (b - 65 + 10).to_u64()
+        } else {
+            return .None
+        }
+        v = v * 16 + d
+        if v > 1114111 {
+            return .None
+        }
+        i += 1
+    }
+    return .Some(v)
+}
+
+// ============================================================================
+// XmlTag / XmlEvent (mod.rs:448-477)
+// ============================================================================
+
+pub struct XmlTag {
+    pub name: str,
+    pub attrs: Vec<(str, str)>,
+    pub is_end: bool,
+    pub is_self_closing: bool,
+}
+
+/// Port of `XmlTag::local_name` (mod.rs:456): text after the last ':'.
+pub fn XmlTag.local_name(t: XmlTag) -> str {
+    let idx: Option<u64> = fc_rfind_byte(t.name, 58) // ':'
+    if idx is .Some(i) {
+        return t.name[(i + 1)..].clone()
+    }
+    return t.name.clone()
+}
+
+/// Port of `XmlTag::attr` (mod.rs:460): first attribute whose key, or the key's
+/// local part after ':', equals `key` ignoring ASCII case.
+pub fn XmlTag.attr(t: XmlTag, key: str) -> Option<str> {
+    let want: str = std.text.ascii_lower_str(key)
+    let i: u64 = 0
+    while i < t.attrs.len() {
+        let kv: (str, str) = t.attrs[i].clone()
+        let k: str = std.text.ascii_lower_str(kv.0)
+        if k == want {
+            return .Some(kv.1)
+        }
+        let lidx: Option<u64> = fc_rfind_byte(kv.0, 58) // ':'
+        if lidx is .Some(li) {
+            let kloc: str = kv.0[(li + 1)..].clone()
+            let local: str = std.text.ascii_lower_str(kloc)
+            if local == want {
+                return .Some(kv.1)
+            }
+        }
+        i += 1
+    }
+    return .None
+}
+
+pub enum XmlEvent {
+    Tag { tag: XmlTag },
+    Text { text: str },
+}
+
+// ============================================================================
+// xml_unescape (mod.rs:479-520)
+// ============================================================================
+
+priv fn xml_entity_char(entity: str) -> Option<str> {
+    if entity == "amp" {
+        return .Some("&")
+    }
+    if entity == "lt" {
+        return .Some("<")
+    }
+    if entity == "gt" {
+        return .Some(">")
+    }
+    if entity == "quot" {
+        return .Some("\"")
+    }
+    if entity == "apos" {
+        return .Some("'")
+    }
+    let lower: str = std.text.ascii_lower_str(entity)
+    if std.text.starts_with(lower, "#x") {
+        let digits: str = entity[2..]
+        let v: Option<u64> = fc_parse_hex_u64(digits)
+        if v is .Some(u) {
+            if u <= 1114111 && (u < 55296 || u > 57343) {
+                return .Some(std.text.from_scalar(u.to_u32()))
+            }
+        }
+        return .None
+    }
+    if std.text.starts_with(lower, "#") {
+        let digits: str = entity[1..]
+        let v: Option<u64> = try { .Some(std.num.parse_u64(digits)?) } catch { _ => .None }
+        if v is .Some(u) {
+            if u <= 1114111 && (u < 55296 || u > 57343) {
+                return .Some(std.text.from_scalar(u.to_u32()))
+            }
+        }
+        return .None
+    }
+    return .None
+}
+
+pub fn xml_unescape(s: str) -> str {
+    if !fc_contains_byte(s, 38) { // '&'
+        return s.clone()
+    }
+    let out: str = std.text.with_capacity(s.len())
+    let tb: [u8] = s
+    let i: u64 = 0
+    while i < tb.len() {
+        if tb[i] != 38 { // '&'
+            std.text.push_byte(mut out, tb[i])
+            i += 1
+            continue
+        }
+        // rest = &s[i+1..]; find ';'.
+        let semi: Option<u64> = fc_find_sub_from(s, ";", i + 1)
+        if semi is .None {
+            out.push("&")
+            i += 1
+            continue
+        }
+        let semi_u: u64 = semi.unwrap_or(i + 1)
+        let entity: str = s[(i + 1)..semi_u]
+        let decoded: Option<str> = xml_entity_char(entity)
+        if decoded is .Some(c) {
+            out.push(c)
+            // Skip the remaining entity bytes up to and including ';'.
+            i = semi_u + 1
+        } else {
+            out.push("&")
+            i += 1
+        }
+    }
+    return out
+}
+
+// ============================================================================
+// scan_xml_events (mod.rs:521-665)
+// ============================================================================
+
+pub fn scan_xml_events(xml: str) -> Vec<XmlEvent> fails { bsculpta.MeshErr } {
+    let tb: [u8] = xml
+    let len: u64 = tb.len()
+    let i: u64 = 0
+    let events: Vec<XmlEvent> = Vec.new()
+    while i < len {
+        let rel_lt: Option<u64> = fc_find_sub_from(xml, "<", i)
+        if rel_lt is .None {
+            let tail: str = std.text.trim(xml[i..].clone())
+            if tail.len() > 0 {
+                events.push(.Text { text: xml_unescape(tail) })
+            }
+            break
+        }
+        let lt: u64 = rel_lt.unwrap_or(i)
+        if lt > i {
+            let text: str = std.text.trim(xml[i..lt].clone())
+            if text.len() > 0 {
+                events.push(.Text { text: xml_unescape(text) })
+            }
+        }
+        i = lt + 1
+        if i >= len {
+            break
+        }
+        if std.text.starts_with(xml[i..], "!--") {
+            let end: Option<u64> = fc_find_sub_from(xml, "-->", i + 3)
+            if end is .None {
+                fail bsculpta.MeshErr { msg: "unterminated XML comment" }
+            }
+            i = end.unwrap_or(i) + 3
+            continue
+        }
+        if std.text.starts_with(xml[i..], "![CDATA[") {
+            let end: Option<u64> = fc_find_sub_from(xml, "]]>", i + 8)
+            if end is .None {
+                fail bsculpta.MeshErr { msg: "unterminated XML CDATA" }
+            }
+            let e: u64 = end.unwrap_or(i)
+            let text: str = std.text.trim(xml[(i + 8)..e].clone())
+            if text.len() > 0 {
+                events.push(.Text { text: text })
+            }
+            i = e + 3
+            continue
+        }
+        if tb[i] == 63 { // '?'
+            let end: Option<u64> = fc_find_sub_from(xml, "?>", i + 1)
+            if end is .None {
+                fail bsculpta.MeshErr { msg: "unterminated XML processing instruction" }
+            }
+            i = end.unwrap_or(i) + 2
+            continue
+        }
+        if tb[i] == 33 { // '!'
+            let end: Option<u64> = fc_find_sub_from(xml, ">", i + 1)
+            if end is .None {
+                fail bsculpta.MeshErr { msg: "unterminated XML declaration" }
+            }
+            i = end.unwrap_or(i) + 1
+            continue
+        }
+
+        let is_end: bool = tb[i] == 47 // '/'
+        if is_end {
+            i += 1
+        }
+        while i < len && fc_is_ws(tb[i]) {
+            i += 1
+        }
+        let name_start: u64 = i
+        while i < len && !fc_is_ws(tb[i]) && tb[i] != 62 && tb[i] != 47 {
+            i += 1
+        }
+        let name: str = xml[name_start..i].clone()
+        if name.len() == 0 {
+            fail bsculpta.MeshErr { msg: "malformed XML tag with empty name" }
+        }
+
+        let attrs: Vec<(str, str)> = Vec.new()
+        let is_self_closing: bool = false
+        loop {
+            while i < len && fc_is_ws(tb[i]) {
+                i += 1
+            }
+            if i >= len {
+                fail bsculpta.MeshErr { msg: "unterminated XML tag '<${name}'" }
+            }
+            if tb[i] == 62 { // '>'
+                i += 1
+                break
+            }
+            if tb[i] == 47 { // '/'
+                is_self_closing = true
+                i += 1
+                while i < len && fc_is_ws(tb[i]) {
+                    i += 1
+                }
+                if i >= len || tb[i] != 62 {
+                    fail bsculpta.MeshErr { msg: "malformed self-closing XML tag '<${name}'" }
+                }
+                i += 1
+                break
+            }
+            let key_start: u64 = i
+            while i < len && !fc_is_ws(tb[i]) && tb[i] != 61 && tb[i] != 62 && tb[i] != 47 {
+                i += 1
+            }
+            let key: str = xml[key_start..i].clone()
+            while i < len && fc_is_ws(tb[i]) {
+                i += 1
+            }
+            if i >= len || tb[i] != 61 { // '='
+                fail bsculpta.MeshErr { msg: "XML attribute '${key}' missing '=' in '<${name}>'" }
+            }
+            i += 1
+            while i < len && fc_is_ws(tb[i]) {
+                i += 1
+            }
+            if i >= len || (tb[i] != 34 && tb[i] != 39) { // '"' / '\''
+                fail bsculpta.MeshErr { msg: "XML attribute '${key}' missing quote in '<${name}>'" }
+            }
+            let quote: u8 = tb[i]
+            i += 1
+            let val_start: u64 = i
+            while i < len && tb[i] != quote {
+                i += 1
+            }
+            if i >= len {
+                fail bsculpta.MeshErr { msg: "unterminated XML attribute '${key}' in '<${name}>'" }
+            }
+            let val: str = xml_unescape(xml[val_start..i].clone())
+            i += 1
+            attrs.push((key, val))
+        }
+
+        events.push(.Tag { tag: XmlTag { name: name, attrs: attrs, is_end: is_end, is_self_closing: is_self_closing } })
+    }
+    return events
+}
+
+/// Port of `scan_xml_tags` (mod.rs:666-678): tag events only.
+pub fn scan_xml_tags(xml: str) -> Vec<XmlTag> fails { bsculpta.MeshErr } {
+    let events: Vec<XmlEvent> = scan_xml_events(xml)?
+    let out: Vec<XmlTag> = Vec.new()
+    let i: u64 = 0
+    while i < events.len() {
+        match events[i].clone() {
+            .Tag { tag } => out.push(tag),
+            .Text { text } => {}
+        }
+        i += 1
+    }
+    return out
+}
+
+// ============================================================================
+// fmt_coord (mod.rs:1937-1947)
+// ============================================================================
+
+/// Coordinate formatter shared by the STL/DXF/SVG writers: zero is the fixed
+/// six-decimal literal; tiny/huge magnitudes use nine decimals; the rest six.
+/// Rust `{:.N}` rounds ties-to-even — std.text.push_f64_ties_even matches
+/// (same parity dependency as invariants.blood DisplayVolume).
+pub fn fmt_coord(v: f64) -> str {
+    let s: str = std.text.with_capacity(24)
+    if v == 0.0 {
+        s.push("0.000000")
+    } else {
+        let av: f64 = v.abs()
+        if av < 1e-2 || av >= 1e7 {
+            std.text.push_f64_ties_even(mut s, v, 9)
+        } else {
+            std.text.push_f64_ties_even(mut s, v, 6)
+        }
+    }
+    return s
+}
