@@ -4784,10 +4784,9 @@ pub fn grid_on_faces(mesh: PolyMesh, sel: FaceSelector, opts: FaceGridOptions, o
 // inset_ccw_poly; max_safe_poly_inset; min_poly_clearance_2d;
 // try_bevel_z_rims; try_bevel_z_rims_footprint.
 //
-// NOT ported — loud stubs (no silent fallback), WP-04 remainder:
-//   bevel_pro::bevel_edge_pairs_profiled: profiled superellipse engine (slice B).
-// Fires only for custom_shape selections; the specialized + general paths cover
-// every other selector.
+// Also ported: bevel_pro::bevel_edge_pairs_profiled (profiled superellipse
+// engine, bevel_pro.blood slice B3) — fires for custom_shape selections via
+// the dispatch tail; an engine error falls through to the general path.
 //
 // Deviations: warning texts render f64 with blood defaults (Rust used {:.4});
 // the self-intersection guard omits the Rust witness "near (x, y, z)" suffix
@@ -5892,9 +5891,8 @@ priv fn bv_try_bevel_z_rims_footprint(mesh: PolyMesh, width: f64, segments: u64,
     return .Some((m, clamped_w, holes.len()))
 }
 
-/// sculta ops.rs:1063 — bevel dispatch (specialized exact paths + general
-/// polyhedron path ported; the profiled superellipse engine is a loud stub
-/// pending bevel_pro slice B).
+/// sculta ops.rs:1063 — bevel dispatch (specialized exact paths + profiled
+/// superellipse engine + general polyhedron path all ported).
 priv fn bv_bevel_unchecked(mesh: PolyMesh, sel: EdgeSelector, width: f64, segments: u64, shape: f64, op_id: u32) -> (PolyMesh, Option<str>) fails { MeshErr } {
     if width <= 1e-7 {
         return (mesh.clone(), .None)
@@ -5968,11 +5966,19 @@ priv fn bv_bevel_unchecked(mesh: PolyMesh, sel: EdgeSelector, width: f64, segmen
             return (beveled2, bv_join_warnings(warnings))
         }
     }
-    // Profiled superellipse engine on arbitrary edges: NOT PORTED (WP-04 remainder,
-    // bevel_pro slice B — bevel_pro::bevel_edge_pairs_profiled). Loud stub, no silent
-    // fallback to the general path (Rust would try profiled, then general).
+    // Profiled superellipse engine on arbitrary edges (ops.rs:1155-1173): tried
+    // before the general conic fallback; an engine error falls through to general.
     if custom_shape {
-        fail MeshErr { msg: "bevel: profiled superellipse engine not yet ported (WP-04 remainder: bevel_pro::bevel_edge_pairs_profiled)" }
+        let pe: Result<(PolyMesh, BevelAmounts), MeshErr> =
+            try bvp_bevel_edge_pairs_profiled(mesh.clone(), edges.clone(), width, BevelMeasure.Offset, segments2, shape, .Some(1e-4), op_id)
+        if pe is .Ok(pair) {
+            let (out_p, sizes): (PolyMesh, BevelAmounts) = pair
+            if sizes.applied < width - 1e-9 {
+                let applied_v: f64 = sizes.applied
+                warnings.push("bevel: width=$width clamped to $applied_v to fit edge geometry")
+            }
+            return (out_p, bv_join_warnings(warnings))
+        }
     }
     // General path: chamfer/fillet arbitrary selected edges via vertex-split, rational
     // conic rails & corner patches (ops.rs:1176-1191 dispatch tail).

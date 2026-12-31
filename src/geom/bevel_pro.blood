@@ -127,6 +127,7 @@ pub fn sample_superellipse_2d(segments: u64, shape: f64) -> Vec<[f64; 2]> {
 // ============================================================================
 
 /// bevel_pro.rs:22 — how the caller's bevel amount is measured.
+@derive(Eq)
 pub enum BevelMeasure {
     /// Distance slid along each adjacent face perpendicular to a beveled edge,
     /// or arc-length distance slid along each incident edge for a vertex bevel.
@@ -1406,4 +1407,680 @@ pub fn bvp_corner_patch_emit(patch: CornerPatch, mut out: PolyMesh, source: Poly
         donors.push(donor)
     }
     return (donors, out.clone())
+}
+
+// ============================================================================
+// Slice B3: the profiled superellipse engine (bevel_pro.rs:1147-1785).
+//
+// Deviations: Rust HashMap/HashSet -> point-lookup std.Map (insertion order
+// deterministic per port rule 20); closures (add_corner, record_contact,
+// get_rail, edge_offset_per_unit) -> inlined blocks / private functions;
+// Result<_, String> -> fails { MeshErr }; `&mut out` threading -> mut params
+// + rebind; get_rail read-only args cloned per call (thread-through);
+// `[0]`/`last().unwrap_or(&0)` index guards return 0 where Rust would panic
+// (unobservable on validated meshes).
+// ============================================================================
+
+/// bevel_pro.rs:1070 — one multi-edge vertex's sector records:
+/// (first sector face, corner out-vert, prev spoke vert).
+pub struct BvpJunctionSpec {
+    pub orig_v: u64,
+    pub sectors: Vec<(u64, u64, u64)>,
+}
+
+/// bevel_pro.rs:1217 — edge-offset -> face-plane offset conversion per measure.
+priv fn bvp_edge_offset_per_unit(fs: Vec<u64>, face_normals: Vec<Vec3>, measure: BevelMeasure) -> f64 fails { MeshErr } {
+    let n0: Vec3 = face_normals[fs[0]]
+    let n1: Vec3 = face_normals[fs[1]]
+    let cos_a: f64 = Vec3.dot(n0, n1).clamp(-1.0, 1.0)
+    let alpha: f64 = cos_a.acos()
+    if measure == BevelMeasure.Offset {
+        return 1.0
+    }
+    if measure == BevelMeasure.Width {
+        let c: f64 = (0.5 * alpha).cos()
+        if c <= 1e-6 {
+            fail MeshErr { msg: "bevel_edge_pairs_profiled: degenerate dihedral for Width" }
+        }
+        return 1.0 / (2.0 * c)
+    }
+    if measure == BevelMeasure.Depth {
+        let s: f64 = (0.5 * alpha).sin()
+        if s <= 1e-6 {
+            fail MeshErr { msg: "bevel_edge_pairs_profiled: flat edge invalid for Depth" }
+        }
+        return 1.0 / s
+    }
+    return 0.01
+}
+
+/// bevel_pro.rs:1330 — the rail-chain cache walker (Rust `get_rail`).
+/// mut verts / mut cache are in-out places; the chain is returned.
+priv fn bvp_get_rail(u0: u64, u1: u64, mut verts: Vec<Vec3>, mut cache: Map<(u64, u64), Vec<u64>>, corner_orig: Vec<Vec3>, corner_nrm: Vec<Vec3>, linear_rails: Map<(u64, u64), bool>, profile_2d: Vec<[f64; 2]>, segments: u64) -> Vec<u64> {
+    if u0 == u1 || segments == 1 {
+        return [u0, u1]
+    }
+    let key: (u64, u64) = edge_key(u0, u1)
+    let (lo, hi): (u64, u64) = key
+    let is_linear: bool = std.Map.contains(linear_rails, key)
+    let ex: Option<Vec<u64>> = std.Map.lookup(cache, key)
+    let chain: Vec<u64> = Vec.new()
+    if ex is .Some(c0) {
+        chain = c0
+    } else {
+        let p_lo: Vec3 = verts[lo]
+        let p_hi: Vec3 = verts[hi]
+        let orig_mid: Vec3 = Vec3.scale(Vec3.add(corner_orig[lo], corner_orig[hi]), 0.5)
+        let corner_pt: Vec3 = if is_linear {
+            Vec3.scale(Vec3.add(p_lo, p_hi), 0.5)
+        } else {
+            bvp_compute_rail_corner(p_lo, corner_nrm[lo], p_hi, corner_nrm[hi], orig_mid)
+        }
+        let opp: Vec3 = Vec3.sub(Vec3.add(p_lo, p_hi), corner_pt)
+        let e_lo: Vec3 = Vec3.sub(p_lo, opp)
+        let e_hi: Vec3 = Vec3.sub(p_hi, opp)
+        let ids: Vec<u64> = Vec.new()
+        ids.push(lo)
+        for s in 1..segments {
+            let uv: [f64; 2] = profile_2d[s]
+            let pt: Vec3 = if is_linear {
+                Vec3.lerp(p_lo, p_hi, s.to_f64() / segments.to_f64())
+            } else {
+                Vec3.add(Vec3.add(opp, Vec3.scale(e_lo, uv[0])), Vec3.scale(e_hi, uv[1]))
+            }
+            let idx: u64 = verts.len()
+            verts.push(pt)
+            ids.push(idx)
+        }
+        ids.push(hi)
+        std.Map.insert(mut cache, key, ids.clone())
+        chain = ids
+    }
+    if u0 == lo {
+        return chain
+    }
+    let rev: Vec<u64> = Vec.new()
+    for ii in 0..chain.len() {
+        rev.push(chain[chain.len() - 1 - ii])
+    }
+    return rev
+}
+
+/// bevel_pro.rs:1147 — the profiled superellipse bevel engine. Returns the
+/// beveled mesh plus the amount actually applied (clamped against the contact
+/// limit when the caller passed a margin).
+pub fn bvp_bevel_edge_pairs_profiled(mesh: PolyMesh, edges: Vec<(u64, u64)>, amount: f64, measure: BevelMeasure, segments: u64, shape: f64, clamp_margin: Option<f64>, op_id: u32) -> (PolyMesh, BevelAmounts) fails { MeshErr } {
+    if !(amount.is_finite()) || amount <= 0.0 {
+        fail MeshErr { msg: "bevel_edge_pairs_profiled: amount must be positive and finite" }
+    }
+    if segments == 0 {
+        fail MeshErr { msg: "bevel_edge_pairs_profiled: segments must be >= 1" }
+    }
+    if !(shape.is_finite()) || !(shape >= 0.0 && shape <= 1.0) {
+        fail MeshErr { msg: "bevel_edge_pairs_profiled: shape must be in [0, 1]" }
+    }
+    if clamp_margin is .Some(m) {
+        if !(m.is_finite()) || !(m >= 0.0 && m < 1.0) {
+            fail MeshErr { msg: "bevel_edge_pairs_profiled: clamp_margin must be in [0, 1)" }
+        }
+    }
+    if edges.len() == 0 {
+        fail MeshErr { msg: "bevel_edge_pairs_profiled: empty edge list" }
+    }
+    let inv: MeshInvariants = MeshInvariants.compute(mesh.clone())
+    if !MeshInvariants.is_valid_solid(inv) {
+        fail MeshErr { msg: "bevel_edge_pairs_profiled: input mesh must be a closed valid solid" }
+    }
+
+    let adj: EdgeAdjacency = PolyMesh.build_adjacency(mesh.clone())
+    let sel_set: Map<(u64, u64), bool> = Map.new()
+    let sel_order: Vec<(u64, u64)> = Vec.new()
+    for e in edges {
+        let (u, v): (u64, u64) = e
+        if u == v || u >= mesh.verts.len() || v >= mesh.verts.len() {
+            fail MeshErr { msg: "bevel_edge_pairs_profiled: invalid edge ($u, $v)" }
+        }
+        let k: (u64, u64) = edge_key(u, v)
+        if std.Map.contains(sel_set, k) {
+            fail MeshErr { msg: "bevel_edge_pairs_profiled: duplicate edge ($u, $v)" }
+        }
+        let inc_o: Option<Vec<u64>> = std.Map.lookup(adj.edge_faces, k)
+        if inc_o is .None {
+            fail MeshErr { msg: "bevel_edge_pairs_profiled: missing edge ($u, $v)" }
+        }
+        let inc: Vec<u64> = inc_o.unwrap_or(Vec.new())
+        if inc.len() != 2 {
+            fail MeshErr { msg: "bevel_edge_pairs_profiled: non-manifold edge ($u, $v)" }
+        }
+        std.Map.insert(mut sel_set, k, true)
+        sel_order.push(k)
+    }
+
+    let face_normals: Vec<Vec3> = Vec.new()
+    for fi in 0..mesh.faces.len() {
+        face_normals.push(mesh.face_normal(fi))
+    }
+    let edge_rate: Map<(u64, u64), f64> = Map.new()
+    for ek in sel_order {
+        let inc_o2: Option<Vec<u64>> = std.Map.lookup(adj.edge_faces, ek)
+        let fs: Vec<u64> = inc_o2.unwrap_or(Vec.new())
+        let per: f64 = bvp_edge_offset_per_unit(fs, face_normals.clone(), measure)?
+        std.Map.insert(mut edge_rate, ek, per)
+    }
+
+    let affected_verts: Map<u64, bool> = Map.new()
+    for ek in sel_order {
+        std.Map.insert(mut affected_verts, ek.0, true)
+        std.Map.insert(mut affected_verts, ek.1, true)
+    }
+
+    let corner_orig: Vec<Vec3> = Vec.new()
+    let corner_rate: Vec<Vec3> = Vec.new()
+    let corner_nrm: Vec<Vec3> = Vec.new()
+    let face_corner_map: Map<(u64, u64), Vec<u64>> = Map.new()
+    let linear_rails: Map<(u64, u64), bool> = Map.new()
+    let junctions: Vec<BvpJunctionSpec> = Vec.new()
+    let cap_corner_polys: Vec<(Vec<u64>, u16)> = Vec.new()
+
+    for vi in 0..mesh.verts.len() {
+        let vi64: u64 = vi
+        let p: Vec3 = mesh.verts[vi]
+        let is_affected: bool = std.Map.contains(affected_verts, vi64)
+        if !(is_affected) {
+            let cid: u64 = corner_orig.len()
+            corner_orig.push(p)
+            corner_rate.push(V3_ZERO)
+            corner_nrm.push(V3_ZERO)
+            for fi in 0..mesh.faces.len() {
+                let fv: Vec<u64> = mesh.faces[fi].verts
+                let has: bool = false
+                for v in fv {
+                    if v == vi64 {
+                        has = true
+                    }
+                }
+                if has {
+                    std.Map.insert(mut face_corner_map, (fi, vi64), [cid])
+                }
+            }
+            continue
+        }
+        let fan: Vec<(u64, u64, u64)> = bvp_vertex_face_fan(mesh.clone(), vi64)?
+        let d: u64 = fan.len()
+        let sel_pos: Vec<u64> = Vec.new()
+        for k in 0..d {
+            let ek2: (u64, u64) = edge_key(vi64, fan[k].2)
+            if std.Map.contains(sel_set, ek2) {
+                sel_pos.push(k)
+            }
+        }
+        if sel_pos.len() == 0 {
+            let cid: u64 = corner_orig.len()
+            corner_orig.push(p)
+            corner_rate.push(V3_ZERO)
+            corner_nrm.push(V3_ZERO)
+            for k in 0..d {
+                std.Map.insert(mut face_corner_map, (fan[k].0, vi64), [cid])
+            }
+            continue
+        }
+
+        if sel_pos.len() == 1 {
+            let s: u64 = sel_pos[0]
+            let rec_left: (u64, u64, u64) = fan[s]
+            let rec_right: (u64, u64, u64) = fan[(s + 1) % d]
+            let w_sel: u64 = rec_left.2
+            let w_left: u64 = rec_left.1
+            let w_right: u64 = rec_right.2
+            let ek: (u64, u64) = edge_key(vi64, w_sel)
+            let r_edge_o: Option<f64> = std.Map.lookup(edge_rate, ek)
+            let r_edge: f64 = r_edge_o.unwrap_or(0.0)
+            let v_sel: Vec3 = Vec3.sub(mesh.verts[w_sel], p)
+            let v_left: Vec3 = Vec3.sub(mesh.verts[w_left], p)
+            let v_right: Vec3 = Vec3.sub(mesh.verts[w_right], p)
+            let l_sel: f64 = v_sel.len()
+            let l_left: f64 = v_left.len()
+            let l_right: f64 = v_right.len()
+            if l_sel <= 1e-12 || l_left <= 1e-12 || l_right <= 1e-12 {
+                fail MeshErr { msg: "bevel: degenerate edge at vertex $vi64" }
+            }
+            let u_sel: Vec3 = Vec3.div(v_sel, l_sel)
+            let u_left: Vec3 = Vec3.div(v_left, l_left)
+            let u_right: Vec3 = Vec3.div(v_right, l_right)
+            let sin_left: f64 = Vec3.cross(u_left, u_sel).len()
+            let sin_right: f64 = Vec3.cross(u_right, u_sel).len()
+            if sin_left <= 1e-4 || sin_right <= 1e-4 {
+                fail MeshErr { msg: "bevel: collinear rail at vertex $vi64" }
+            }
+            let slide_left: f64 = if measure == BevelMeasure.Percent { r_edge * l_left } else { r_edge / sin_left }
+            let slide_right: f64 = if measure == BevelMeasure.Percent { r_edge * l_right } else { r_edge / sin_right }
+            let vl: u64 = corner_orig.len()
+            corner_orig.push(p)
+            corner_rate.push(Vec3.scale(u_left, slide_left))
+            corner_nrm.push(face_normals[rec_left.0])
+            let vr: u64 = corner_orig.len()
+            corner_orig.push(p)
+            corner_rate.push(Vec3.scale(u_right, slide_right))
+            corner_nrm.push(face_normals[rec_right.0])
+            std.Map.insert(mut face_corner_map, (rec_left.0, vi64), [vl])
+            std.Map.insert(mut face_corner_map, (rec_right.0, vi64), [vr])
+            if d == 3 {
+                let f_cap: u64 = fan[(s + 2) % 3].0
+                std.Map.insert(mut linear_rails, edge_key(vr, vl), true)
+                std.Map.insert(mut face_corner_map, (f_cap, vi64), [vr, vl])
+            } else {
+                let vm: u64 = corner_orig.len()
+                corner_orig.push(p)
+                corner_rate.push(V3_ZERO)
+                corner_nrm.push(V3_ZERO)
+                let start_cap: u64 = (s + 2) % d
+                let end_cap: u64 = (s + d - 1) % d
+                std.Map.insert(mut linear_rails, edge_key(vr, vm), true)
+                std.Map.insert(mut linear_rails, edge_key(vm, vl), true)
+                std.Map.insert(mut face_corner_map, (fan[start_cap].0, vi64), [vr, vm])
+                std.Map.insert(mut face_corner_map, (fan[end_cap].0, vi64), [vm, vl])
+                let k: u64 = (start_cap + 1) % d
+                while k != end_cap {
+                    std.Map.insert(mut face_corner_map, (fan[k].0, vi64), [vm])
+                    k = (k + 1) % d
+                }
+                cap_corner_polys.push(([vl, vm, vr], mesh.faces[rec_left.0].mat_id))
+            }
+            continue
+        }
+
+        let m: u64 = sel_pos.len()
+        let first_sel_at_v: Option<(u64, u64)> = .None
+        for ek3 in sel_order {
+            if ek3.0 == vi64 || ek3.1 == vi64 {
+                first_sel_at_v = .Some(ek3)
+            }
+        }
+        let start_s: u64 = 0
+        if first_sel_at_v is .Some(ekf) {
+            for s2 in 0..m {
+                let s: u64 = sel_pos[s2]
+                let start_k: u64 = (s + 1) % d
+                if edge_key(vi64, fan[start_k].1) == ekf {
+                    start_s = s2
+                }
+            }
+        }
+        let sector_records: Vec<(u64, u64, u64)> = Vec.new()
+        for off in 0..m {
+            let s_idx: u64 = (start_s + off) % m
+            let s: u64 = sel_pos[s_idx]
+            let start_k: u64 = (s + 1) % d
+            let end_k: u64 = sel_pos[(s_idx + 1) % m]
+            let sec_indices: Vec<u64> = Vec.new()
+            let k: u64 = start_k
+            let done: bool = false
+            while !(done) {
+                sec_indices.push(k)
+                if k == end_k {
+                    done = true
+                }
+                k = (k + 1) % d
+            }
+            let first_rec: (u64, u64, u64) = fan[start_k]
+            let last_rec: (u64, u64, u64) = fan[end_k]
+            let w_in: u64 = first_rec.1
+            let w_out: u64 = last_rec.2
+            let ek_in: (u64, u64) = edge_key(vi64, w_in)
+            let ek_out: (u64, u64) = edge_key(vi64, w_out)
+            let r_in_o: Option<f64> = std.Map.lookup(edge_rate, ek_in)
+            let r_in: f64 = r_in_o.unwrap_or(0.0)
+            let r_out_o: Option<f64> = std.Map.lookup(edge_rate, ek_out)
+            let r_out: f64 = r_out_o.unwrap_or(0.0)
+            let v_in: Vec3 = Vec3.sub(mesh.verts[w_in], p)
+            let v_out: Vec3 = Vec3.sub(mesh.verts[w_out], p)
+            let l_in: f64 = v_in.len().max(1e-12)
+            let l_out: f64 = v_out.len().max(1e-12)
+            let u_in: Vec3 = Vec3.div(v_in, l_in)
+            let u_out: Vec3 = Vec3.div(v_out, l_out)
+            let n_first: Vec3 = face_normals[first_rec.0]
+            let n_last: Vec3 = face_normals[last_rec.0]
+            let n_sum: Vec3 = V3_ZERO
+            for idx in sec_indices {
+                n_sum = Vec3.add(n_sum, face_normals[fan[idx].0])
+            }
+            let sec_nrm: Vec3 = if n_sum.len_sq() > 1e-12 { n_sum.normalized() } else { n_first }
+            let all_coplanar: bool = true
+            for idx in sec_indices {
+                if !(face_normals[fan[idx].0].dot(n_first) > 0.995) {
+                    all_coplanar = false
+                }
+            }
+            let rate_vec: Vec3 = if all_coplanar {
+                let n_s: Vec3 = sec_nrm
+                let m_in: Vec3 = Vec3.cross(u_in, n_s).normalized()
+                let m_out: Vec3 = Vec3.cross(n_s, u_out).normalized()
+                let d_in: f64 = if measure == BevelMeasure.Percent { r_in * l_out } else { r_in }
+                let d_out: f64 = if measure == BevelMeasure.Percent { r_out * l_in } else { r_out }
+                let c: f64 = Vec3.dot(m_in, m_out)
+                let det: f64 = 1.0 - c * c
+                if det.abs() > 1e-6 {
+                    let a_coef: f64 = (d_in - c * d_out) / det
+                    let b_coef: f64 = (d_out - c * d_in) / det
+                    Vec3.add(Vec3.scale(m_in, a_coef), Vec3.scale(m_out, b_coef))
+                } else {
+                    Vec3.scale(m_in, 0.5 * (d_in + d_out))
+                }
+            } else {
+                let m_in2: Vec3 = Vec3.cross(u_in, n_first).normalized()
+                let m_out2: Vec3 = Vec3.cross(n_last, u_out).normalized()
+                let crease: Vec3 = Vec3.cross(n_first, n_last)
+                if crease.len_sq() > 1e-10 {
+                    crease = crease.normalized()
+                    if Vec3.dot(crease, Vec3.add(m_in2, m_out2)) < 0.0 {
+                        crease = Vec3.scale(crease, -1.0)
+                    }
+                    let sin_in: f64 = Vec3.cross(crease, u_in).len().max(0.25)
+                    let sin_out: f64 = Vec3.cross(crease, u_out).len().max(0.25)
+                    let avg: f64 = 0.5 * (r_in / sin_in + r_out / sin_out)
+                    Vec3.scale(crease, avg)
+                } else {
+                    Vec3.scale(Vec3.add(m_in2, m_out2).normalized(), 0.5 * (r_in + r_out))
+                }
+            }
+            let cid: u64 = corner_orig.len()
+            corner_orig.push(p)
+            corner_rate.push(rate_vec)
+            corner_nrm.push(sec_nrm)
+            sector_records.push((first_rec.0, cid, w_in))
+            for idx in sec_indices {
+                std.Map.insert(mut face_corner_map, (fan[idx].0, vi64), [cid])
+            }
+        }
+        if m >= 3 {
+            junctions.push(BvpJunctionSpec { orig_v: vi64, sectors: sector_records })
+        }
+    }
+
+    let contact: Option<f64> = .None
+    for fi in 0..mesh.faces.len() {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let nf_v: u64 = fv.len()
+        for i in 0..nf_v {
+            let u: u64 = fv[i]
+            let v: u64 = fv[(i + 1) % nf_v]
+            let cu_o: Option<Vec<u64>> = std.Map.lookup(face_corner_map, (fi, u))
+            if cu_o is .None {
+                continue
+            }
+            let cv_o: Option<Vec<u64>> = std.Map.lookup(face_corner_map, (fi, v))
+            if cv_o is .None {
+                continue
+            }
+            let cu_list: Vec<u64> = cu_o.unwrap_or(Vec.new())
+            let cv_list: Vec<u64> = cv_o.unwrap_or(Vec.new())
+            let cu: u64 = if cu_list.len() > 0 { cu_list[cu_list.len() - 1] } else { 0 }
+            let cv: u64 = if cv_list.len() > 0 { cv_list[0] } else { 0 }
+            let edge_vec: Vec3 = Vec3.sub(mesh.verts[v], mesh.verts[u])
+            let len: f64 = edge_vec.len()
+            if len <= 1e-12 {
+                continue
+            }
+            let e_dir: Vec3 = Vec3.div(edge_vec, len)
+            let approach: f64 = Vec3.dot(corner_rate[cu], e_dir) - Vec3.dot(corner_rate[cv], e_dir)
+            if approach > 1e-12 {
+                let t: f64 = len / approach
+                if t.is_finite() && t > 1e-12 {
+                    contact = if contact is .Some(cur) {
+                        if t < cur { .Some(t) } else { .Some(cur) }
+                    } else {
+                        .Some(t)
+                    }
+                }
+            }
+        }
+    }
+
+    let applied: f64 = amount
+    if clamp_margin is .Some(margin) {
+        if contact is .Some(c) {
+            let safe: f64 = c * (1.0 - margin)
+            applied = if amount > safe { safe } else { amount }
+        }
+    } else {
+        if contact is .Some(c) {
+            if amount >= c * (1.0 - 1e-9) {
+                fail MeshErr { msg: "bevel_edge_pairs_profiled: requested $amount exceeds contact limit $c" }
+            }
+        }
+    }
+    if !(applied.is_finite()) || applied <= 1e-12 {
+        fail MeshErr { msg: "bevel_edge_pairs_profiled: applied offset collapsed to zero" }
+    }
+
+    let out: PolyMesh = PolyMesh.new()
+    out.materials = mesh.materials.clone()
+    out.smooth_angle_deg = mesh.smooth_angle_deg
+    out.weighted_normals = mesh.weighted_normals.clone()
+    out.pivot = mesh.pivot.clone()
+    out.render_meta = mesh.render_meta.clone()
+    for i in 0..corner_orig.len() {
+        let (_vid, out2): (u64, PolyMesh) = PolyMesh.add_vert(out, Vec3.add(corner_orig[i], Vec3.scale(corner_rate[i], applied)))
+        out = out2
+    }
+
+    for fi in 0..mesh.faces.len() {
+        let n_orig: Vec3 = face_normals[fi]
+        if n_orig.len_sq() < 0.5 {
+            continue
+        }
+        let tris: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh.clone(), fi)
+        for ti in 0..tris.len() {
+            let t3: [u64; 3] = tris[ti]
+            let ia: u64 = t3[0]
+            let ib: u64 = t3[1]
+            let ic: u64 = t3[2]
+            let mas_o: Option<Vec<u64>> = std.Map.lookup(face_corner_map, (fi, ia))
+            if mas_o is .None {
+                continue
+            }
+            let mbs_o: Option<Vec<u64>> = std.Map.lookup(face_corner_map, (fi, ib))
+            if mbs_o is .None {
+                continue
+            }
+            let mcs_o: Option<Vec<u64>> = std.Map.lookup(face_corner_map, (fi, ic))
+            if mcs_o is .None {
+                continue
+            }
+            let mas: Vec<u64> = mas_o.unwrap_or(Vec.new())
+            let mbs: Vec<u64> = mbs_o.unwrap_or(Vec.new())
+            let mcs: Vec<u64> = mcs_o.unwrap_or(Vec.new())
+            let orig_2a: f64 = Vec3.dot(Vec3.cross(Vec3.sub(mesh.verts[ib], mesh.verts[ia]), Vec3.sub(mesh.verts[ic], mesh.verts[ia])), n_orig)
+            if orig_2a <= 1e-12 {
+                continue
+            }
+            for mai in mas {
+                for mbi in mbs {
+                    for mci in mcs {
+                        let a2: f64 = Vec3.dot(Vec3.cross(Vec3.sub(out.verts[mbi], out.verts[mai]), Vec3.sub(out.verts[mci], out.verts[mai])), n_orig)
+                        if a2 <= 1e-12 {
+                            fail MeshErr { msg: "bevel_edge_pairs_profiled: face $fi inverted or collapsed at offset $applied" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let profile_2d: Vec<[f64; 2]> = sample_superellipse_2d(segments, shape)
+    let rail_cache: Map<(u64, u64), Vec<u64>> = Map.new()
+
+    for fi in 0..mesh.faces.len() {
+        let f: Face = mesh.faces[fi].clone()
+        let new_fv: Vec<u64> = Vec.new()
+        for v in f.verts {
+            let nvs_o: Option<Vec<u64>> = std.Map.lookup(face_corner_map, (fi, v))
+            if nvs_o is .Some(nvs0) {
+                let nvs: Vec<u64> = nvs0
+                if segments > 1 && nvs.len() == 2 && nvs[0] != nvs[1] {
+                    let chain: Vec<u64> = bvp_get_rail(nvs[0], nvs[1], mut out.verts, mut rail_cache, corner_orig.clone(), corner_nrm.clone(), linear_rails.clone(), profile_2d.clone(), segments)
+                    for nvi in chain {
+                        let last_eq: bool = new_fv.len() > 0 && new_fv[new_fv.len() - 1] == nvi
+                        if !(last_eq) {
+                            new_fv.push(nvi)
+                        }
+                    }
+                } else {
+                    for nvi in nvs {
+                        let last_eq2: bool = new_fv.len() > 0 && new_fv[new_fv.len() - 1] == nvi
+                        if !(last_eq2) {
+                            new_fv.push(nvi)
+                        }
+                    }
+                }
+            }
+        }
+        if new_fv.len() > 1 && new_fv[0] == new_fv[new_fv.len() - 1] {
+            let trimmed: Vec<u64> = Vec.new()
+            for i in 0..new_fv.len() - 1 {
+                trimmed.push(new_fv[i])
+            }
+            new_fv = trimmed
+        }
+        if new_fv.len() < 3 {
+            fail MeshErr { msg: "bevel_edge_pairs_profiled: face $fi collapsed" }
+        }
+        let (out_fi, out2): (u64, PolyMesh) = PolyMesh.add_face_with_tags(out, new_fv, f.op_id, .Some(f.lineage), f.tags.clone())
+        out = out2
+        let mf: Face = out.faces[out_fi].clone()
+        let mf2: Face = Face { verts: mf.verts, lineage: mf.lineage, tags: mf.tags, op_id: mf.op_id, mat_id: f.mat_id, uvs: mf.uvs, colors: mf.colors, surface: mf.surface }
+        out.faces[out_fi] = mf2
+    }
+
+    for e in sel_order {
+        let (u, v): (u64, u64) = e
+        let inc_o: Option<Vec<u64>> = std.Map.lookup(adj.edge_faces, (u, v))
+        let inc: Vec<u64> = inc_o.unwrap_or(Vec.new())
+        let f0: u64 = inc[0]
+        let f1: u64 = inc[1]
+        let fv0: Vec<u64> = mesh.faces[f0].verts
+        let forward: bool = false
+        for i in 0..fv0.len() {
+            if fv0[i] == u && fv0[(i + 1) % fv0.len()] == v {
+                forward = true
+            }
+        }
+        let a: u64 = if forward { u } else { v }
+        let b: u64 = if forward { v } else { u }
+        let a0o: Option<Vec<u64>> = std.Map.lookup(face_corner_map, (f0, a))
+        let a0: u64 = 0
+        if a0o is .Some(la) {
+            if la.len() > 0 {
+                a0 = la[la.len() - 1]
+            }
+        }
+        let b0o: Option<Vec<u64>> = std.Map.lookup(face_corner_map, (f0, b))
+        let b0: u64 = 0
+        if b0o is .Some(lb) {
+            if lb.len() > 0 {
+                b0 = lb[0]
+            }
+        }
+        let b1o: Option<Vec<u64>> = std.Map.lookup(face_corner_map, (f1, b))
+        let b1: u64 = 0
+        if b1o is .Some(lb1) {
+            if lb1.len() > 0 {
+                b1 = lb1[lb1.len() - 1]
+            }
+        }
+        let a1o: Option<Vec<u64>> = std.Map.lookup(face_corner_map, (f1, a))
+        let a1: u64 = 0
+        if a1o is .Some(la1) {
+            if la1.len() > 0 {
+                a1 = la1[0]
+            }
+        }
+        let rail_a: Vec<u64> = bvp_get_rail(a0, a1, mut out.verts, mut rail_cache, corner_orig.clone(), corner_nrm.clone(), linear_rails.clone(), profile_2d.clone(), segments)
+        let rail_b: Vec<u64> = bvp_get_rail(b0, b1, mut out.verts, mut rail_cache, corner_orig.clone(), corner_nrm.clone(), linear_rails.clone(), profile_2d.clone(), segments)
+        let mid_face: u64 = if f0 < f1 { f0 } else { f1 }
+        for s in 0..segments {
+            let donor_face: u64 = if s < segments / 2 {
+                f0
+            } else {
+                if s >= (segments + 1) / 2 { f1 } else { mid_face }
+            }
+            let quad: Vec<u64> = [rail_a[s], rail_a[s + 1], rail_b[s + 1], rail_b[s]]
+            let (bfi, out2): (u64, PolyMesh) = PolyMesh.add_face(out, quad, op_id, .Some("bevel"))
+            out = out2
+            let bf: Face = out.faces[bfi].clone()
+            let bf2: Face = Face { verts: bf.verts, lineage: bf.lineage, tags: bf.tags, op_id: bf.op_id, mat_id: mesh.faces[donor_face].mat_id, uvs: bf.uvs, colors: bf.colors, surface: bf.surface }
+            out.faces[bfi] = bf2
+        }
+    }
+
+    for cp in cap_corner_polys {
+        let (poly, mat_id): (Vec<u64>, u16) = cp
+        let (cfi, out2): (u64, PolyMesh) = PolyMesh.add_face(out, poly, op_id, .Some("bevel_corner"))
+        out = out2
+        let cf: Face = out.faces[cfi].clone()
+        let cf2: Face = Face { verts: cf.verts, lineage: cf.lineage, tags: cf.tags, op_id: cf.op_id, mat_id, uvs: cf.uvs, colors: cf.colors, surface: cf.surface }
+        out.faces[cfi] = cf2
+    }
+
+    let charts: Option<VertexCapCharts> = bvp_vertex_cap_charts_new(mesh.clone())
+    for junc in junctions {
+        let m: u64 = junc.sectors.len()
+        let sector_faces: Vec<u64> = Vec.new()
+        let sector_cids: Vec<u64> = Vec.new()
+        for sec in junc.sectors {
+            let (fi, cid, _w): (u64, u64, u64) = sec
+            sector_faces.push(fi)
+            sector_cids.push(cid)
+        }
+        let n_ref: Vec3 = V3_ZERO
+        for fi in sector_faces {
+            n_ref = Vec3.add(n_ref, face_normals[fi])
+        }
+        if n_ref.len_sq() > 1e-12 {
+            n_ref = n_ref.normalized()
+        }
+        let donor_min: u64 = sector_faces[0]
+        for fi in sector_faces {
+            if fi < donor_min {
+                donor_min = fi
+            }
+        }
+        let donor: u64 = donor_min
+        if charts is .Some(c) {
+            if bvp_vertex_is_uv_continuous(c.clone(), junc.orig_v, sector_faces.clone()) {
+                donor = donor_min
+            } else {
+                donor = bvp_pick_representative_face(c.clone(), sector_faces.clone())
+            }
+        }
+        if segments == 1 {
+            let poly: Vec<u64> = Vec.new()
+            for i in 0..sector_cids.len() {
+                poly.push(sector_cids[sector_cids.len() - 1 - i])
+            }
+            bvp_orient_poly_outward(mut poly, out.verts.clone(), n_ref)
+            let (cfi, out2): (u64, PolyMesh) = PolyMesh.add_face(out, poly, op_id, .Some("bevel_corner"))
+            out = out2
+            let cf: Face = out.faces[cfi].clone()
+            let cf2: Face = Face { verts: cf.verts, lineage: cf.lineage, tags: cf.tags, op_id: cf.op_id, mat_id: mesh.faces[donor].mat_id, uvs: cf.uvs, colors: cf.colors, surface: cf.surface }
+            out.faces[cfi] = cf2
+            continue
+        }
+        let rails: Vec<Vec<u64>> = Vec.new()
+        for k in 0..m {
+            let c0: u64 = sector_cids[k]
+            let c1: u64 = sector_cids[(k + 1) % m]
+            let r: Vec<u64> = bvp_get_rail(c0, c1, mut out.verts, mut rail_cache, corner_orig.clone(), corner_nrm.clone(), linear_rails.clone(), profile_2d.clone(), segments)
+            rails.push(r)
+        }
+        let patch_j: CornerPatch = CornerPatch { kind: PatchKind.EdgeJunction, rails, sector_faces, center_donor: donor, outward: n_ref, shape }
+        let (_donors_j, out2): (Vec<u64>, PolyMesh) = bvp_corner_patch_emit(patch_j, mut out, mesh.clone(), .None, op_id)?
+        out = out2
+    }
+
+    let weld_eps: f64 = (mesh.aabb().size().len() * 1e-9).clamp(1e-12, 1e-8)
+    let (outw, _welded): (PolyMesh, bool) = PolyMesh.weld_and_clean(out, weld_eps)
+    out = outw
+    bvp_finish_bevel(mut out, mesh.clone(), "bevel_edge_pairs_profiled")?
+    return (out, BevelAmounts { requested: amount, contact, applied })
 }

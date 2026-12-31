@@ -281,3 +281,37 @@ test "bevel_pro B2b: corner patch segments + layout on a closed 3-rail loop" {
     let open_is_none: bool = if open_o is .None { true } else { false }
     assert open_is_none
 }
+
+test "bevel_pro B3: profiled engine bevels one box edge" {
+    let bx: PolyMesh = make_box(1.0, 1.0, 1.0, 0)
+    let f0: Face = bx.faces[0].clone()
+    let a: u64 = f0.verts[0]
+    let b: u64 = f0.verts[1]
+    let (out, amounts): (PolyMesh, BevelAmounts) = bvp_bevel_edge_pairs_profiled(bx, [(a, b)], 0.1, BevelMeasure.Offset, 2, 0.5, .Some(1e-4), 1)?
+    assert out.faces.len() > 6
+    assert amounts.applied <= 0.1 + 1e-12
+    let inv: MeshInvariants = MeshInvariants.compute(out)
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.signed_volume > 0.0
+}
+
+test "bevel_pro B3: profiled engine validation errors" {
+    let bx: PolyMesh = make_box(1.0, 1.0, 1.0, 0)
+    let r1: Result<(PolyMesh, BevelAmounts), MeshErr> = try bvp_bevel_edge_pairs_profiled(bx.clone(), Vec.new(), 0.1, BevelMeasure.Offset, 2, 0.5, .Some(1e-4), 1)
+    let m1: str = match r1 {
+        .Ok(_) => ""
+        .Err(be) => be.msg
+    }
+    assert m1 == "bevel_edge_pairs_profiled: empty edge list"
+    let r2: Result<(PolyMesh, BevelAmounts), MeshErr> = try bvp_bevel_edge_pairs_profiled(bx.clone(), [(0, 1)], 0.0, BevelMeasure.Offset, 2, 0.5, .Some(1e-4), 1)
+    let m2: str = match r2 {
+        .Ok(_) => ""
+        .Err(be) => be.msg
+    }
+    assert m2 == "bevel_edge_pairs_profiled: amount must be positive and finite"
+    let r3: Result<(PolyMesh, BevelAmounts), MeshErr> = try bvp_bevel_edge_pairs_profiled(bx, [(0, 1), (0, 1)], 0.1, BevelMeasure.Offset, 2, 0.5, .Some(1e-4), 1)
+    let m3: str = match r3 {
+        .Ok(_) => ""
+        .Err(be) => be.msg
+    }
+    assert m3 == "bevel_edge_pairs_profiled: duplicate edge (0, 1)"
+}

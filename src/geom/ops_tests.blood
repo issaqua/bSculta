@@ -317,3 +317,10 @@ test "bevel: sphere all-edge bevel runs the general path, stays valid" {
     assert inv.signed_volume > 0.0
     assert inv.signed_volume < 4.2
 }
+
+test "bevel: custom shape on sphere runs the profiled engine, stays valid" {
+    let sp: PolyMesh = make_sphere(1.0, 12, 8, 1)
+    let (out, _warn): (PolyMesh, Option<str>) = bevel_edges_with_shape(sp, EdgeSelector.All, 0.02, 2, 0.25, 1)?
+    let inv: MeshInvariants = MeshInvariants.compute(out)
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.signed_volume > 0.0 && inv.signed_volume < 4.2
+}
