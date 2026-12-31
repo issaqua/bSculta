@@ -86,3 +86,60 @@ test "curves fillet square chamfer and open passthrough" {
     let out2: Vec<(f64, f64)> = fillet_2d_per_corner(open2, 4, false)?
     assert out2.len() == 2
 }
+
+test "curves tube tapered dedup and closed genus" {
+    let a: Vec3 = Vec3.new(0.0, 0.0, 0.5)
+    let b: Vec3 = Vec3.new(3.0, 0.0, 0.5)
+    let c: Vec3 = Vec3.new(3.0, 4.0, 0.5)
+    let near: Vec3 = Vec3.new(1.5e-7, 0.0, 0.5)
+    let path3: Vec<Vec3> = Vec.new()
+    path3.push(a)
+    path3.push(b)
+    path3.push(c)
+    let bends: PolyMesh = make_tube_tapered(path3, 0.2, 8, false, 1.0, .None, SweepCap.Flat, 1)?
+    let dup: Vec<Vec3> = Vec.new()
+    dup.push(a)
+    dup.push(near)
+    dup.push(a)
+    dup.push(b)
+    dup.push(b)
+    dup.push(c)
+    dup.push(c)
+    let bent: PolyMesh = make_tube_tapered(dup, 0.2, 8, false, 1.0, .None, SweepCap.Flat, 1)?
+    assert bent.verts.len() == bends.verts.len()
+    for i in 0..bends.verts.len() {
+        let p: Vec3 = bends.verts[i]
+        let q: Vec3 = bent.verts[i]
+        assert (p.x - q.x).abs() < 1e-12 && (p.y - q.y).abs() < 1e-12 && (p.z - q.z).abs() < 1e-12
+    }
+    let ring: PolyMesh = make_tube_tapered(path3, 0.2, 8, true, 1.0, .None, SweepCap.Flat, 1)?
+    let inv: MeshInvariants = MeshInvariants.compute(ring)
+    assert inv.genus == 1 && inv.watertight
+    let creep: Vec<Vec3> = Vec.new()
+    creep.push(a)
+    creep.push(near)
+    creep.push(Vec3.new(3e-7, 0.0, 0.5))
+    let (dp, dc): (Vec<Vec3>, bool) = distinct_tube_path(creep, 0.2, false)?
+    assert dp.len() == 2 && !dc
+    assert (dp[1].x - 3e-7).abs() < 1e-15
+}
+
+test "curves sweep advanced twisted round cap and apex watertight" {
+    let prof: Vec<(f64, f64)> = tube_ring(1.0, 8)
+    let path: Vec<Vec3> = Vec.new()
+    path.push(Vec3.new(0.0, 0.0, 0.0))
+    path.push(Vec3.new(5.0, 0.0, 0.0))
+    path.push(Vec3.new(5.0, 5.0, 0.0))
+    let sw: PolyMesh = make_sweep_advanced(prof, path, 1.0, 0.0, false, 1)?
+    let inv: MeshInvariants = MeshInvariants.compute(sw)
+    assert inv.watertight && inv.non_manifold_edges == 0
+    let swt: PolyMesh = make_sweep_advanced_with_up(prof, path, 1.0, 45.0, false, .Some(V3_Z), 2)?
+    let invt: MeshInvariants = MeshInvariants.compute(swt)
+    assert invt.watertight && invt.non_manifold_edges == 0
+    let swr: PolyMesh = make_sweep_advanced_ex(prof, path, 0.5, .None, 0.0, false, .None, SweepCap.Round, 3)?
+    let invr: MeshInvariants = MeshInvariants.compute(swr)
+    assert invr.watertight && invr.non_manifold_edges == 0
+    let swa: PolyMesh = make_sweep_advanced(prof, path, 0.0, 0.0, false, 4)?
+    let inva: MeshInvariants = MeshInvariants.compute(swa)
+    assert inva.watertight && inva.non_manifold_edges == 0
+}
