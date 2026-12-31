@@ -1,0 +1,191 @@
+// src/lang/pipe_helpers_tests.blood — parity tests for the pipeline.rs
+// :1684-2193 helper region. Error texts asserted verbatim against the Rust
+// source (WP-06).
+
+namespace bsculpta
+
+priv fn assert_u64s(got: Vec<u64>, want: Vec<u64>) {
+    assert(got.len() == want.len())
+    let i: u64 = 0
+    while i < got.len() {
+        assert(got[i] == want[i])
+        i += 1
+    }
+}
+
+test "pipe_helpers: slice_indices forward and reverse with clamping" {
+    assert_u64s(slice_indices(5, .None, .None, 1), [0, 1, 2, 3, 4])
+    assert_u64s(slice_indices(5, .None, .Some(3), 1), [0, 1, 2])
+    assert_u64s(slice_indices(5, .Some(1), .None, 2), [1, 3])
+    // negative stop clamps to -1 => empty
+    assert_u64s(slice_indices(5, .None, .Some(-10), 1), [])
+    // negative indices count from the end
+    assert_u64s(slice_indices(5, .Some(-2), .None, 1), [3, 4])
+    // step < 0 walks backwards
+    assert_u64s(slice_indices(5, .None, .None, -1), [4, 3, 2, 1, 0])
+}
+
+test "pipe_helpers: apply_slice list, num3 and string arms" {
+    let xs: Val = Val.List([Val.Num(1.0), Val.Num(2.0), Val.Num(3.0), Val.Num(4.0)])
+    let r: Val = apply_slice(xs, .Some(1), .Some(3), 1, 1)?
+    assert(r is .List(out) && out.len() == 2)
+    let n3: Val = Val.Num3([1.0, 2.0, 3.0])
+    let r2: Val = apply_slice(n3, .Some(0), .Some(2), 1, 1)?
+    assert(r2 is .List(out2) && out2.len() == 2)
+    let s: Val = Val.Str("abc")
+    let r3: Val = apply_slice(s, .Some(1), .None, 1, 1)?
+    assert(r3 is .Str(t) && t == "bc")
+}
+
+test "pipe_helpers: apply_slice rejects non-sliceable values" {
+    let e: str = try { let _v = apply_slice(Val.Num(1.0), .None, .Some(1), 1, 7)?; "" } catch { LangErr { msg: mm } => mm }
+    assert(e == "line 7: slicing with [start:stop:step] requires a list or string")
+}
+
+test "pipe_helpers: parse_curve_points 2d and 3d uniform lists" {
+    let r: (Vec<Vec3>, bool) = parse_curve_points(
+        Val.List([Val.List([Val.Num(0.0), Val.Num(1.0)]), Val.List([Val.Num(2.0), Val.Num(3.0)])]),
+        "curve",
+    )?
+    assert(r.1 && r.0.len() == 2 && r.0[0].z == 0.0)
+    let r2: (Vec<Vec3>, bool) = parse_curve_points(
+        Val.List([Val.Num3([0.0, 1.0, 2.0]), Val.Num3([3.0, 4.0, 5.0])]),
+        "curve",
+    )?
+    assert(!r2.1 && r2.0[1].y == 4.0)
+}
+
+test "pipe_helpers: parse_curve_points mixed-shape error text" {
+    let e: str = try {
+        let _r = parse_curve_points(
+            Val.List([Val.List([Val.Num(0.0), Val.Num(1.0)]), Val.Num3([0.0, 1.0, 2.0])]),
+            "curve",
+        )?
+        ""
+    } catch { LangErr { msg: mm } => mm }
+    assert(e == "curve: expected uniform list of (x, y) points")
+}
+
+test "pipe_helpers: parse_revolve_profile rejects out-of-plane z" {
+    let e: str = try { let _r = parse_revolve_profile(Val.List([Val.Num3([1.0, 0.0, 0.5])]), "revolve")?; "" } catch { LangErr { msg: mm } => mm }
+    assert(e == "revolve: 3D revolve profile points must lie in the z=0 plane (got z=0.5)")
+    // in-plane z=0 3D points are accepted
+    let ok: Vec<(f64, f64)> = parse_revolve_profile(Val.List([Val.Num3([2.0, 3.0, 0.0])]), "revolve")?
+    assert(ok.len() == 1 && ok[0].0 == 2.0 && ok[0].1 == 3.0)
+}
+
+test "pipe_helpers: collect_merge_meshes flattens nested lists" {
+    let a: PolyMesh = make_box(1.0, 1.0, 1.0, 1)
+    let b: PolyMesh = make_box(1.0, 1.0, 1.0, 1)
+    let meshes: Vec<PolyMesh> = collect_merge_meshes(
+        Val.List([Val.Mesh(a), Val.List([Val.Mesh(b)])]),
+        "merge",
+    )?
+    assert(meshes.len() == 2)
+    let e: str = try { let _m = collect_merge_meshes(Val.Num(1.0), "merge")?; "" } catch { LangErr { msg: mm } => mm }
+    assert(e == "merge: merge() expects meshes or lists of meshes")
+}
+
+test "pipe_helpers: merge_mesh_list joins two meshes and rejects empty" {
+    let a: PolyMesh = make_box(1.0, 1.0, 1.0, 1)
+    let b: PolyMesh = make_box(1.0, 1.0, 1.0, 1)
+    let merged: PolyMesh = merge_mesh_list([a.clone(), b], "merge")?
+    assert(merged.verts.len() == 16)
+    let e: str = try { let _m = merge_mesh_list([], "merge")?; "" } catch { LangErr { msg: mm } => mm }
+    assert(e == "merge: merge() requires at least one mesh")
+}
+
+test "pipe_helpers: collect_hull_points accepts mesh, 3-tuple and nested lists" {
+    let m: PolyMesh = make_box(1.0, 1.0, 1.0, 1)
+    let pts: Vec<Vec3> = collect_hull_points(Val.Mesh(m), "hull")?
+    assert(pts.len() == 8)
+    let one: Vec<Vec3> = collect_hull_points(Val.List([Val.Num(0.0), Val.Num(1.0), Val.Num(2.0)]), "hull")?
+    assert(one.len() == 1 && one[0].z == 2.0)
+    let nested: Vec<Vec3> = collect_hull_points(
+        Val.List([Val.Num3([0.0, 0.0, 0.0]), Val.List([Val.Num(1.0), Val.Num(2.0), Val.Num(3.0)])]),
+        "hull",
+    )?
+    assert(nested.len() == 2)
+}
+
+test "pipe_helpers: format_first_operand_label reads the leading identifier" {
+    let toks: Vec<(Tok, u64)> = [
+        (Tok.Ident("cube".clone()), 1),
+        (Tok.LParen, 1),
+        (Tok.Num(2.0), 1),
+        (Tok.Comma, 1),
+        (Tok.Num(3.0), 1),
+        (Tok.RParen, 1),
+    ]
+    let label: Option<str> = format_first_operand_label(toks, 0, 6)
+    // Ident then a depth-0 LParen: Rust pushes the ident, then "(...)" (:1944-1949)
+    assert(label is .Some(s) && s == "cube(...)")
+    // start past the end -> None
+    assert(format_first_operand_label(toks, 9, 9) is .None)
+}
+
+test "pipe_helpers: eval_comparison numeric tolerance and detail text" {
+    let r: (bool, str) = eval_comparison(Tok.EqEq, Val.Num(1.0), Val.Num(1.0 + 1e-10), "cmp")?
+    assert(r.0)
+    let r2: (bool, str) = eval_comparison(Tok.Lt, Val.Num(1.0), Val.Num(2.0), "cmp")?
+    assert(r2.0 && r2.1 == "expected 1.000000 < 2.000000 (delta=-1.000000)")
+}
+
+test "pipe_helpers: eval_comparison rejects non-finite numbers" {
+    let e: str = try { let _r = eval_comparison(Tok.EqEq, Val.Num(0.0 / 0.0), Val.Num(1.0), "cmp")?; "" } catch { LangErr { msg: mm } => mm }
+    assert(e == "cmp: non-finite number in comparison (NaN == 1)")
+}
+
+test "pipe_helpers: eval_comparison boolean and string arms" {
+    let r: (bool, str) = eval_comparison(Tok.BangEq, Val.Bool(true), Val.Bool(false), "cmp")?
+    assert(r.0 && r.1 == "expected true != false")
+    let e: str = try { let _r = eval_comparison(Tok.Lt, Val.Bool(true), Val.Bool(true), "cmp")?; "" } catch { LangErr { msg: mm } => mm }
+    assert(e == "cmp: operator '<' is not valid for booleans (use '==' or '!=')")
+    let r2: (bool, str) = eval_comparison(Tok.EqEq, Val.Str("x".clone()), Val.BareAxis("x".clone()), "cmp")?
+    assert(r2.0 && r2.1 == "expected \"x\" == \"x\"")
+}
+
+test "pipe_helpers: eval_comparison list length mismatch detail" {
+    let r: (bool, str) = eval_comparison(
+        Tok.EqEq,
+        Val.List([Val.Num(1.0), Val.Num(2.0)]),
+        Val.List([Val.Num(1.0), Val.Num(2.0), Val.Num(3.0)]),
+        "cmp",
+    )?
+    assert(!r.0 && r.1 == "expected list (len 2) == list (len 3)")
+}
+
+test "pipe_helpers: eval_comparison bare-axis-vs-number guidance text" {
+    let e: str = try { let _r = eval_comparison(Tok.EqEq, Val.Num(1.0), Val.BareAxis("x".clone()), "cmp")?; "" } catch { LangErr { msg: mm } => mm }
+    assert(e == "cmp: expected number, got axis name 'x' (assign a number to 'x' before use)")
+}
+
+test "pipe_helpers: is_remembered_call gates on costly ops and lambda-free args" {
+    let none: KwArgs = KwArgs.new()
+    assert(is_remembered_call("bevel", [], none))
+    assert(!is_remembered_call("box", [], none))
+    let lam: Val = Val.Lambda(LambdaDef { params: [], toks: [], body_start: 0, body_end: 0 })
+    assert(!is_remembered_call("bevel", [lam], none))
+    let kw: KwArgs = KwArgs.new()
+    KwArgs.insert(mut kw, "fn".clone(), Val.Num(1.0))
+    assert(!is_remembered_call("bevel", [], kw))
+}
+
+test "pipe_helpers: table membership predicates" {
+    assert(is_cmp_tok(Tok.EqEq) && is_cmp_tok(Tok.Ge))
+    assert(!is_cmp_tok(Tok.Plus))
+    assert(is_inplace_refinement_op("mat") && is_inplace_refinement_op("bisect"))
+    assert(!is_inplace_refinement_op("box"))
+    assert(is_costly_op("decimate") && !is_costly_op("box"))
+    assert(is_smooth_boolean_op("sadd") && !is_smooth_boolean_op("add"))
+    assert(is_sketch_pipe_op("fillet2d") && !is_sketch_pipe_op("fillet"))
+}
+
+test "pipe_helpers: val_is_truthy matches Rust semantics" {
+    assert(!val_is_truthy(Val.Bool(false)))
+    assert(!val_is_truthy(Val.Num(0.0)))
+    assert(!val_is_truthy(Val.Str("".clone())))
+    assert(!val_is_truthy(Val.List([])))
+    assert(val_is_truthy(Val.Num3([0.0, 0.0, 0.0])))
+    assert(val_is_truthy(Val.BareAxis("x".clone())))
+}

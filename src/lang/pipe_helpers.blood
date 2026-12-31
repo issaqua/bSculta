@@ -1,0 +1,640 @@
+// src/lang/pipe_helpers.blood — pipeline.rs :1684-2193 evaluation helpers.
+//
+// Ported from sculta-lang/src/pipeline.rs (WP-06, parser-support slice):
+//   :1722-1724  is_boolean_op
+//   :1726-1734  val_is_truthy
+//   :1736-1761  slice_indices        (+ ph_clamp_idx for the Rust clamp closure)
+//   :1763-1788  apply_slice
+//   :1790-1823  parse_curve_points
+//   :1825-1837  curve_points_to_val
+//   :1839-1870  parse_revolve_profile
+//   :1872-1886  collect_merge_meshes
+//   :1888-1897  merge_mesh_list
+//   :1899-1927  collect_hull_points
+//   :1931-1983  format_first_operand_label
+//   :1986-1991  is_smooth_boolean_op
+//   :1994-1997  COSTLY_OPS           (as is_costly_op, D4)
+//   :2001-2005  is_remembered_call
+//   :2008-2019  describe_args
+//   :2022-2027  is_sketch_pipe_op
+//   :2029-2035  loop_2d_to_val
+//   :2037-2043  region_2d_to_val
+//   :2045-2050  is_cmp_tok
+//   :2052-2164  eval_comparison
+//   :2167-2191  is_inplace_refinement_op
+// The Parser struct and its methods (:1685-1719, :2193+) land with the
+// parser slice; NameOnlyMaterial (:1676-1681) and MAX_INCLUDE_DEPTH (:1683)
+// travel with it too.
+//
+// Deviations from Rust:
+//   D1  usize -> u64 (lex.blood D2 / val.blood D3 precedent; bounds unchanged).
+//   D2  out-parameters `out: &mut Vec<...>` (collect_merge_meshes,
+//       collect_hull_points) -> owned Vec returned (blood has no out-params).
+//   D3  Result<T, String> -> fails { LangErr }; LangErr.msg carries the exact
+//       text (val.blood D4).
+//   D4  COSTLY_OPS const table -> is_costly_op membership function; the set is
+//       identical, the data table is not ported as a const.
+//   D5  f64 Display in error texts: `{a}` -> std.text.push_f64_shortest_compact,
+//       `{a:.6}`/`{:+.6}` -> std.text.push_f64_ties_even with an explicit sign
+//       (the sign branch keeps Rust's -0.0 -> "-0.000000" behaviour).
+//   D6  format_first_operand_label truncation: Rust String::truncate panics on
+//       a non-char boundary; blood floors to the boundary first (graceful).
+//       Identical output for ASCII labels, which is every token kind's payload
+//       except Str/Ident content.
+//   D7  describe_args sorts a cloned pair copy by name with sort_by + a
+//       name-only comparator (Rust sort_unstable_by on (&String, &Val); a tuple
+//       comparator would need std.Eq/Ord on Val, which Val does not have).
+//       Keys are unique in practice, so ordering matches.
+//   D8  pattern bindings borrow; items pushed into results are cloned
+//       (val.blood D8 precedent).
+//   D9  slice_indices' `clamp_idx` closure -> priv ph_clamp_idx.
+
+namespace bsculpta
+
+// ---- pipeline.rs :1722 ----
+
+pub fn is_boolean_op(name: str) -> bool {
+    return name == "add" || name == "union" || name == "cut" || name == "sub"
+        || name == "diff" || name == "intersect"
+}
+
+// ---- pipeline.rs :1726 ----
+
+pub fn val_is_truthy(v: Val) -> bool {
+    if v is .Bool(b) {
+        return b
+    }
+    if v is .Num(n) {
+        return n != 0.0
+    }
+    if v is .Str(s) {
+        return s.len() > 0
+    }
+    if v is .List(xs) {
+        return xs.len() > 0
+    }
+    // Num3, BareAxis, Mesh, Lambda are always truthy.
+    return true
+}
+
+// ---- pipeline.rs :1736 (D9: clamp closure -> ph_clamp_idx) ----
+
+priv fn ph_clamp_idx(v: i64, lo: i64, hi: i64, n: i64) -> i64 {
+    let r: i64 = if v < 0 { n + v } else { v }
+    if r < lo {
+        return lo
+    }
+    if r > hi {
+        return hi
+    }
+    return r
+}
+
+pub fn slice_indices(len: u64, start: Option<i64>, stop: Option<i64>, step: i64) -> Vec<u64> {
+    let n: i64 = len.to_i64()
+    let out: Vec<u64> = Vec.new()
+    if step > 0 {
+        let s: i64 = if start is .Some(v) { ph_clamp_idx(v, 0, n, n) } else { 0 }
+        let e: i64 = if stop is .Some(v) { ph_clamp_idx(v, 0, n, n) } else { n }
+        let i: i64 = s
+        while i < e {
+            out.push(i.to_u64())
+            i += step
+        }
+    } else {
+        let s: i64 = if start is .Some(v) { ph_clamp_idx(v, -1, n - 1, n) } else { n - 1 }
+        let e: i64 = if stop is .Some(v) { ph_clamp_idx(v, -1, n - 1, n) } else { -1 }
+        let i: i64 = s
+        while i > e {
+            out.push(i.to_u64())
+            i += step
+        }
+    }
+    return out
+}
+
+// ---- pipeline.rs :1763 ----
+
+pub fn apply_slice(v: Val, start: Option<i64>, stop: Option<i64>, step: i64, line: u64) -> Val fails { LangErr } {
+    if v is .List(items) {
+        let idxs: Vec<u64> = slice_indices(items.len(), start, stop, step)
+        let out: Vec<Val> = Vec.with_capacity(idxs.len())
+        for i in idxs {
+            out.push(items[i].clone())
+        }
+        return Val.List(out)
+    }
+    if v is .Num3(arr) {
+        let idxs: Vec<u64> = slice_indices(3, start, stop, step)
+        let out: Vec<Val> = Vec.with_capacity(idxs.len())
+        for i in idxs {
+            out.push(Val.Num(arr[i]))
+        }
+        return Val.List(out)
+    }
+    if v is .Str(s) {
+        let chars: Vec<std.text.Char> = Vec.new()
+        let at: u64 = 0
+        while at < s.len() {
+            let d: std.text.Decoded = std.text.decode_char(s, at)
+            chars.push(d.c)
+            at += d.len
+        }
+        let idxs: Vec<u64> = slice_indices(chars.len(), start, stop, step)
+        let b: std.text.Builder = std.text.Builder.with_capacity(idxs.len())
+        for i in idxs {
+            std.text.Builder.push_char(mut b, chars[i].clone())
+        }
+        return Val.Str(std.text.Builder.to_str(b))
+    }
+    fail LangErr { msg: "line ${line}: slicing with [start:stop:step] requires a list or string" }
+}
+
+// ---- pipeline.rs :1790 ----
+
+pub fn parse_curve_points(v: Val, ctx: str) -> (Vec<Vec3>, bool) fails { LangErr } {
+    if v is .List(items) {
+        if items.len() == 0 {
+            fail LangErr { msg: "${ctx}: curve requires at least 2 control points" }
+        }
+        let is_2d: bool = items[0] is .List(p) && p.len() == 2
+        let out: Vec<Vec3> = Vec.with_capacity(items.len())
+        for it in items {
+            if it is .List(p) && is_2d && p.len() == 2 {
+                out.push(Vec3.new(Val.as_num(p[0], ctx)?, Val.as_num(p[1], ctx)?, 0.0))
+            } else if it is .List(p) && !is_2d && p.len() == 3 {
+                out.push(Vec3.new(Val.as_num(p[0], ctx)?, Val.as_num(p[1], ctx)?, Val.as_num(p[2], ctx)?))
+            } else if it is .Num3(arr) && !is_2d {
+                out.push(Vec3.new(arr[0], arr[1], arr[2]))
+            } else {
+                let kind: str = if is_2d { "(x, y)" } else { "(x, y, z)" }
+                fail LangErr { msg: "${ctx}: expected uniform list of ${kind} points" }
+            }
+        }
+        return (out, is_2d)
+    }
+    fail LangErr { msg: "${ctx}: expected list of 2D or 3D points" }
+}
+
+// ---- pipeline.rs :1825 ----
+
+pub fn curve_points_to_val(pts: Vec<Vec3>, is_2d: bool) -> Val {
+    let out: Vec<Val> = Vec.with_capacity(pts.len())
+    for p in pts {
+        if is_2d {
+            out.push(Val.List([Val.Num(p.x), Val.Num(p.y)]))
+        } else {
+            out.push(Val.List([Val.Num(p.x), Val.Num(p.y), Val.Num(p.z)]))
+        }
+    }
+    return Val.List(out)
+}
+
+// ---- pipeline.rs :1839 ----
+
+pub fn parse_revolve_profile(v: Val, ctx: str) -> Vec<(f64, f64)> fails { LangErr } {
+    if v is .List(items) {
+        let out: Vec<(f64, f64)> = Vec.with_capacity(items.len())
+        for it in items {
+            if it is .List(p) && p.len() == 2 {
+                out.push((Val.as_num(p[0], ctx)?, Val.as_num(p[1], ctx)?))
+            } else if it is .List(p) && p.len() == 3 {
+                let z_extra: f64 = Val.as_num(p[2], ctx)?
+                if z_extra.abs() > 1e-6 {
+                    let zs: str = ""
+                    std.text.push_f64_shortest_compact(mut zs, z_extra)
+                    fail LangErr { msg: "${ctx}: 3D revolve profile points must lie in the z=0 plane (got z=${zs})" }
+                }
+                out.push((Val.as_num(p[0], ctx)?, Val.as_num(p[1], ctx)?))
+            } else if it is .Num3(arr) {
+                if arr[2].abs() > 1e-6 {
+                    let zs: str = ""
+                    std.text.push_f64_shortest_compact(mut zs, arr[2])
+                    fail LangErr { msg: "${ctx}: 3D revolve profile points must lie in the z=0 plane (got z=${zs})" }
+                }
+                out.push((arr[0], arr[1]))
+            } else {
+                fail LangErr { msg: "${ctx}: expected list of (r, z) pairs" }
+            }
+        }
+        return out
+    }
+    fail LangErr { msg: "${ctx}: expected list of (r, z) pairs" }
+}
+
+// ---- pipeline.rs :1872 (D2: out-param -> owned return) ----
+
+pub fn collect_merge_meshes(v: Val, ctx: str) -> Vec<PolyMesh> fails { LangErr } {
+    if v is .Mesh(m) {
+        return [m.clone()]
+    }
+    if v is .List(items) {
+        let out: Vec<PolyMesh> = Vec.new()
+        for item in items {
+            let sub: Vec<PolyMesh> = collect_merge_meshes(item, ctx)?
+            for sm in sub {
+                out.push(sm.clone())
+            }
+        }
+        return out
+    }
+    fail LangErr { msg: "${ctx}: merge() expects meshes or lists of meshes" }
+}
+
+// ---- pipeline.rs :1888 ----
+
+pub fn merge_mesh_list(meshes: Vec<PolyMesh>, ctx: str) -> PolyMesh fails { LangErr } {
+    if meshes.len() == 0 {
+        fail LangErr { msg: "${ctx}: merge() requires at least one mesh" }
+    }
+    let combined: PolyMesh = meshes[0].clone()
+    let i: u64 = 1
+    while i < meshes.len() {
+        combined = PolyMesh.append_mesh(mut combined, meshes[i].clone())
+        i += 1
+    }
+    return combined
+}
+
+// ---- pipeline.rs :1899 (D2: out-param -> owned return) ----
+
+pub fn collect_hull_points(v: Val, ctx: str) -> Vec<Vec3> fails { LangErr } {
+    if v is .Mesh(m) {
+        let out: Vec<Vec3> = Vec.with_capacity(m.verts.len())
+        for vtx in m.verts {
+            out.push(vtx.clone())
+        }
+        return out
+    }
+    if v is .Num3(arr) {
+        return [Vec3.new(arr[0], arr[1], arr[2])]
+    }
+    if v is .List(items) {
+        if items.len() == 3 {
+            let all_num: bool = items[0] is .Num(_) && items[1] is .Num(_) && items[2] is .Num(_)
+            if all_num {
+                return [Vec3.new(Val.as_num(items[0], ctx)?, Val.as_num(items[1], ctx)?, Val.as_num(items[2], ctx)?)]
+            }
+        }
+        let out: Vec<Vec3> = Vec.new()
+        for item in items {
+            let sub: Vec<Vec3> = collect_hull_points(item, ctx)?
+            for pt in sub {
+                out.push(pt.clone())
+            }
+        }
+        return out
+    }
+    fail LangErr { msg: "${ctx}: hull() expects meshes, 3D points (x, y, z), or lists of them" }
+}
+
+// ---- pipeline.rs :1931 (D6: truncate floors to a char boundary) ----
+
+pub fn format_first_operand_label(toks: Vec<(Tok, u64)>, start: u64, end: u64) -> Option<str> {
+    let hi: u64 = if end < toks.len() { end } else { toks.len() }
+    if start >= hi {
+        return .None
+    }
+    let slice: Vec<(Tok, u64)> = toks[start..hi].to_vec()
+    let i: u64 = 0
+    if i < slice.len() && slice[0].0 is .LParen {
+        i += 1
+    }
+    let out: str = ""
+    let depth: u64 = 0
+    while i < slice.len() {
+        let tok: Tok = slice[i].0.clone()
+        if tok is .Comma && depth == 0 {
+            break
+        }
+        if tok is .RParen && depth == 0 {
+            break
+        }
+        if tok is .LParen {
+            if depth == 0 {
+                out.push("(...)")
+            }
+            depth += 1
+        } else if tok is .RParen {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if tok is .LBracket {
+            if depth == 0 {
+                out.push("[...]")
+            }
+            depth += 1
+        } else if tok is .RBracket {
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth > 0 {
+            // nested token: skipped
+        } else if tok is .Ident(s) {
+            out.push(s.clone())
+        } else if tok is .Pipe {
+            out.push(" | ")
+        } else if tok is .Eq {
+            out.push("=")
+        } else if tok is .Num(n) {
+            let ns: str = ""
+            std.text.push_f64_shortest_compact(mut ns, n)
+            out.push(ns)
+        } else if tok is .Str(s) {
+            out.push("\"${s}\"")
+        } else if tok is .Plus {
+            out.push("+")
+        } else if tok is .Minus {
+            out.push("-")
+        } else if tok is .Star {
+            out.push("*")
+        } else if tok is .Slash {
+            out.push("/")
+        }
+        if out.len() >= 48 {
+            let cut: u64 = std.text.floor_char_boundary(out, 45)
+            out = out[0..cut].clone()
+            out.push("...")
+            break
+        }
+        i += 1
+    }
+    let trimmed: str = out.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    return .Some(trimmed)
+}
+
+// ---- pipeline.rs :1986 ----
+
+pub fn is_smooth_boolean_op(name: str) -> bool {
+    return name == "smooth_add" || name == "sadd" || name == "smooth_cut"
+        || name == "scut" || name == "smooth_intersect" || name == "sintersect"
+}
+
+// ---- pipeline.rs :1994 (D4: table -> membership fn) ----
+
+pub fn is_costly_op(name: str) -> bool {
+    return name == "bevel" || name == "bisect" || name == "decimate" || name == "deform"
+        || name == "extrude" || name == "imprint" || name == "inset" || name == "lod"
+        || name == "remesh" || name == "repair" || name == "shell" || name == "solidify"
+        || name == "subdiv" || name == "subsurf" || name == "unwrap" || name == "uv"
+}
+
+// ---- pipeline.rs :2001 ----
+
+pub fn is_remembered_call(op_name: str, pos: Vec<Val>, kw: KwArgs) -> bool {
+    let costly: bool = is_costly_op(op_name) || is_boolean_op(op_name) || is_smooth_boolean_op(op_name)
+    if !costly {
+        return false
+    }
+    if KwArgs.contains_key(kw, "fn") {
+        return false
+    }
+    for v in pos {
+        if v is .Lambda(_) {
+            return false
+        }
+    }
+    let kvals: Vec<Val> = KwArgs.values(kw)
+    for v in kvals {
+        if v is .Lambda(_) {
+            return false
+        }
+    }
+    return true
+}
+
+// ---- pipeline.rs :2008 (D7: name-only comparator; tuple Ord would need Val:Eq) ----
+
+priv fn ph_pair_name_ord(a: (str, Val), b: (str, Val)) -> std.Ordering {
+    return std.Ord.cmp(a.0, b.0)
+}
+
+pub fn describe_args(mut b: OpKeyBuilder, pos: Vec<Val>, kw: KwArgs) {
+    OpKeyBuilder.word(mut b, pos.len())
+    for v in pos {
+        Val.describe_to(v, mut b)
+    }
+    let named: Vec<(str, Val)> = kw.pairs.clone()
+    named.sort_by(ph_pair_name_ord)
+    for pair in named {
+        OpKeyBuilder.text(mut b, pair.0.clone())
+        Val.describe_to(pair.1, mut b)
+    }
+}
+
+// ---- pipeline.rs :2022 ----
+
+pub fn is_sketch_pipe_op(name: str) -> bool {
+    return name == "fillet2d" || name == "chamfer2d" || name == "offset2d"
+        || name == "union2d" || name == "cut2d" || name == "intersect2d" || name == "extrude2d"
+}
+
+// ---- pipeline.rs :2029 ----
+
+pub fn loop_2d_to_val(pts: Vec<(f64, f64)>) -> Val {
+    let out: Vec<Val> = Vec.with_capacity(pts.len())
+    for p in pts {
+        out.push(Val.List([Val.Num(p.0), Val.Num(p.1)]))
+    }
+    return Val.List(out)
+}
+
+// ---- pipeline.rs :2037 ----
+
+pub fn region_2d_to_val(loops: Vec<Vec<(f64, f64)>>) -> Val {
+    if loops.len() == 1 {
+        return loop_2d_to_val(loops[0].clone())
+    }
+    let out: Vec<Val> = Vec.with_capacity(loops.len())
+    for lp in loops {
+        out.push(loop_2d_to_val(lp.clone()))
+    }
+    return Val.List(out)
+}
+
+// ---- pipeline.rs :2045 ----
+
+pub fn is_cmp_tok(t: Tok) -> bool {
+    return t is .EqEq || t is .BangEq || t is .Lt || t is .Le || t is .Gt || t is .Ge
+}
+
+// ---- pipeline.rs :2052 (D5: fixed-precision texts via push_f64_ties_even) ----
+
+pub fn eval_comparison(op: Tok, lhs: Val, rhs: Val, ctx: str) -> (bool, str) fails { LangErr } {
+    let sym: str = ""
+    if op is .EqEq {
+        sym = "=="
+    } else if op is .BangEq {
+        sym = "!="
+    } else if op is .Lt {
+        sym = "<"
+    } else if op is .Le {
+        sym = "<="
+    } else if op is .Gt {
+        sym = ">"
+    } else if op is .Ge {
+        sym = ">="
+    } else {
+        fail LangErr { msg: "${ctx}: expected comparison operator" }
+    }
+    if lhs is .Num(a) && rhs is .Num(b) {
+        if !a.is_finite() || !b.is_finite() {
+            let sa: str = ""
+            std.text.push_f64_shortest_compact(mut sa, a)
+            let sb: str = ""
+            std.text.push_f64_shortest_compact(mut sb, b)
+            fail LangErr { msg: "${ctx}: non-finite number in comparison (${sa} ${sym} ${sb})" }
+        }
+        let am: f64 = a.abs()
+        let bm: f64 = b.abs()
+        let amax: f64 = if am > bm { am } else { bm }
+        let tol: f64 = 1e-9 * (1.0 + amax)
+        let ok: bool = false
+        if op is .EqEq {
+            ok = (a - b).abs() <= tol
+        } else if op is .BangEq {
+            ok = (a - b).abs() > tol
+        } else if op is .Lt {
+            ok = a < b
+        } else if op is .Le {
+            ok = a <= b + 1e-12
+        } else if op is .Gt {
+            ok = a > b
+        } else if op is .Ge {
+            ok = a >= b - 1e-12
+        }
+        let sa: str = ""
+        std.text.push_f64_ties_even(mut sa, a, 6)
+        let sb: str = ""
+        std.text.push_f64_ties_even(mut sb, b, 6)
+        let d: f64 = a - b
+        let dsign: str = if d < 0.0 || (d == 0.0 && d.to_bits() >> 63 == 1) { "-" } else { "+" }
+        let dabs: str = ""
+        std.text.push_f64_ties_even(mut dabs, d.abs(), 6)
+        let detail: str = "expected ${sa} ${sym} ${sb} (delta=${dsign}${dabs})"
+        return (ok, detail)
+    }
+    if lhs is .Bool(a) && rhs is .Bool(b) {
+        let ok: bool = false
+        if op is .EqEq {
+            ok = a == b
+        } else if op is .BangEq {
+            ok = a != b
+        } else {
+            fail LangErr { msg: "${ctx}: operator '${sym}' is not valid for booleans (use '==' or '!=')" }
+        }
+        let sa: str = ""
+        std.text.push_bool(mut sa, a)
+        let sb: str = ""
+        std.text.push_bool(mut sb, b)
+        let detail: str = "expected ${sa} ${sym} ${sb}"
+        return (ok, detail)
+    }
+    if lhs is .Num3(a) && rhs is .Num3(b) {
+        let eq: bool = true
+        let i: u64 = 0
+        while i < 3 {
+            let r: (bool, str) = eval_comparison(Tok.EqEq, Val.Num(a[i]), Val.Num(b[i]), ctx)?
+            if !r.0 {
+                eq = false
+                break
+            }
+            i += 1
+        }
+        let ok: bool = false
+        if op is .EqEq {
+            ok = eq
+        } else if op is .BangEq {
+            ok = !eq
+        } else {
+            fail LangErr { msg: "${ctx}: operator '${sym}' is not valid for lists (use '==' or '!=')" }
+        }
+        let detail: str = "expected list (len 3) ${sym} list (len 3)"
+        return (ok, detail)
+    }
+    if lhs is .Num3(a) && rhs is .List(b) {
+        let av: Vec<Val> = [Val.Num(a[0]), Val.Num(a[1]), Val.Num(a[2])]
+        return eval_comparison(op, Val.List(av), Val.List(b.clone()), ctx)?
+    }
+    if lhs is .List(a) && rhs is .Num3(b) {
+        let bv: Vec<Val> = [Val.Num(b[0]), Val.Num(b[1]), Val.Num(b[2])]
+        return eval_comparison(op, Val.List(a.clone()), Val.List(bv), ctx)?
+    }
+    if lhs is .List(a) && rhs is .List(b) {
+        let eq: bool = false
+        if a.len() != b.len() {
+            eq = false
+        } else {
+            let all_eq: bool = true
+            let i: u64 = 0
+            while i < a.len() {
+                let r: (bool, str) = eval_comparison(Tok.EqEq, a[i].clone(), b[i].clone(), ctx)?
+                if !r.0 {
+                    all_eq = false
+                    break
+                }
+                i += 1
+            }
+            eq = all_eq
+        }
+        let ok: bool = false
+        if op is .EqEq {
+            ok = eq
+        } else if op is .BangEq {
+            ok = !eq
+        } else {
+            fail LangErr { msg: "${ctx}: operator '${sym}' is not valid for lists (use '==' or '!=')" }
+        }
+        let detail: str = "expected list (len ${a.len()}) ${sym} list (len ${b.len()})"
+        return (ok, detail)
+    }
+    // Str | BareAxis on both sides (D: || disjunct bindings hoisted to Options).
+    let la: Option<str> = .None
+    if lhs is .Str(a) {
+        la = .Some(a.clone())
+    } else if lhs is .BareAxis(a) {
+        la = .Some(a.clone())
+    }
+    let rb: Option<str> = .None
+    if rhs is .Str(b) {
+        rb = .Some(b.clone())
+    } else if rhs is .BareAxis(b) {
+        rb = .Some(b.clone())
+    }
+    if la is .Some(a) && rb is .Some(b) {
+        let ok: bool = false
+        if op is .EqEq {
+            ok = a == b
+        } else if op is .BangEq {
+            ok = a != b
+        } else {
+            fail LangErr { msg: "${ctx}: operator '${sym}' is not valid for strings (use '==' or '!=')" }
+        }
+        let detail: str = "expected \"${a}\" ${sym} \"${b}\""
+        return (ok, detail)
+    }
+    let axis_name: Option<str> = .None
+    if lhs is .Num(_) && rhs is .BareAxis(s) {
+        axis_name = .Some(s.clone())
+    }
+    if lhs is .BareAxis(s) && rhs is .Num(_) {
+        axis_name = .Some(s.clone())
+    }
+    if axis_name is .Some(s) {
+        fail LangErr { msg: "${ctx}: expected number, got axis name '${s}' (assign a number to '${s}' before use)" }
+    }
+    fail LangErr { msg: "${ctx}: cannot compare incompatible values with '${sym}'" }
+}
+
+// ---- pipeline.rs :2167 ----
+
+pub fn is_inplace_refinement_op(name: str) -> bool {
+    return name == "bevel" || name == "shell" || name == "extrude" || name == "inset"
+        || name == "subsurf" || name == "subdiv" || name == "mat" || name == "material"
+        || name == "color" || name == "decimate" || name == "lod" || name == "smooth"
+        || name == "flat" || name == "solidify" || name == "deform" || name == "unwrap"
+        || name == "uv" || name == "remesh" || name == "repair" || name == "bisect"
+}
