@@ -190,10 +190,16 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   + tokenize, :654-684 limit constants; deviations D1-D7 in header) + `src/lang/lex_tests.blood`
   (12 parity tests incl. newline-suppression/continuation/colon-error semantics verified against
   the Rust control flow) + `Tok.describe` and `@derive(std.Eq)` on Tok in val.blood. Commit
-  8e0fdbc; container gate: check ok, native 414/414. The plan's `expr.blood` is satisfied by
-  val.blood (pipe_expr+bare_expr live there with the Val foundation). Remaining: pipeline.rs
-  parser/dispatch/runner (:645-9459 minus the lexed parts), compact.rs (609), repair.rs (894),
-  lib.rs spec (663).
+  8e0fdbc; container gate: check ok, native 414/414. Helper/name-table slice landed —
+  `src/lang/argcheck.blood` (pipeline.rs :645-1683: argument checks, positional limits,
+  warning/clamp helpers, ~103-name call table, pipe-op table, kwargs tables, macro/parse
+  data; deviations D1-D9 in header; `unknown_name_hint`/`attach_topic_usage_hint` deferred
+  within WP-06 with TODO(WP-06) — they consume repair.rs/lib.rs spec) +
+  `src/lang/argcheck_tests.blood` (18 parity tests; found + fixed a dropped `ii += 1` in
+  edit_distance). Commit ef8effe; container gate: check ok, native 432/432. The plan's
+  `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
+  foundation). Remaining: pipeline.rs parser/dispatch/runner (:1684-9459 minus the lexed
+  parts), compact.rs (609), repair.rs (894), lib.rs spec (663).
 - **Acceptance criteria**:
   1. Spec parity: `spec` output (pipe, compact, 8 topics, usage hints) byte-identical to
      sculta golden; `--gbnf` byte-identical to asset. BH-LANG-11.
