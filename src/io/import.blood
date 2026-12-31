@@ -655,3 +655,441 @@ pub fn read_obj_bytes_with_opts(
 pub fn read_obj_bytes(bytes: str, lim: imp_limits) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
     return read_obj_bytes_with_opts(bytes, .None, lim)?
 }
+// ── STL (slice I2: import.rs OpenFacet + read_stl_bytes) ──
+// Deviations from Rust:
+// - parse error texts use imp_parse_f64_msg ("STL x: invalid float literal")
+//   because blood Malformed carries no message (same deviation as OBJ).
+// - SmallVec::into_inner(len != 3) becomes an explicit len check.
+// - add_vert closure becomes value-threaded imp_weld_get_or_add (OBJ precedent).
+// - binary f32-key hash multiplies in u64 with 32-bit masking (== u32 wrapping_mul).
+// - UTF-8 guard via from_utf8_slice + Malformed catch.
+
+priv fn stl_u32_le(b: Vec<u8>, o: u64) -> u32 {
+    let v: u64 = b[o].to_u64() | (b[o + 1].to_u64() << 8) | (b[o + 2].to_u64() << 16) | (b[o + 3].to_u64() << 24)
+    return v.to_u32()
+}
+
+priv fn stl_f32_canon_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        return 0
+    }
+    return v.to_bits()
+}
+
+priv fn stl_hash_f32_key(k: [u32; 3]) -> u64 {
+    let h: u64 = ((k[0].to_u64() * 2654435761) & 4294967295) ^ ((k[1].to_u64() * 2246822519) & 4294967295) ^ ((k[2].to_u64() * 3266489981) & 4294967295)
+    return (h ^ (h >> 16)) & 4095
+}
+
+priv fn stl_hash_f64_key(k: [u64; 3]) -> u64 {
+    let h: u64 = std.u64.wrapping_mul(k[0], 11400714819323198485) ^ std.u64.wrapping_mul(k[1], 13787848793156543929) ^ std.u64.wrapping_mul(k[2], 10723151780598845931)
+    return (h ^ (h >> 32)) & 4095
+}
+
+priv fn stl_hash_bytes(s: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() {
+        h = std.u64.wrapping_mul(h ^ s[i].to_u64(), 1099511628211)
+    }
+    return (h ^ (h >> 32)) & 4095
+}
+
+priv fn stl_range_eq(tb: [u8], a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
+    if a1 - a0 != b1 - b0 {
+        return false
+    }
+    for i in 0..(a1 - a0) {
+        if tb[a0 + i] != tb[b0 + i] {
+            return false
+        }
+    }
+    return true
+}
+
+priv fn stl_ascii_space_or_tab(b: u8) -> bool {
+    return b == 32 || b == 9
+}
+
+priv fn stl_starts_with_kw(line: [u8], kw: str) -> Option<u64> {
+    if line.len() < kw.len() {
+        return .None
+    }
+    for i in 0..kw.len() {
+        if std.text.ascii_lower(line[i]) != std.text.byte(kw, i) {
+            return .None
+        }
+    }
+    if line.len() == kw.len() || stl_ascii_space_or_tab(line[kw.len()]) {
+        return .Some(kw.len())
+    }
+    return .None
+}
+
+priv fn stl_next_tok(tb: [u8], i0: u64, e: u64) -> (Option<str>, u64) {
+    let i: u64 = i0
+    while i < e && stl_ascii_space_or_tab(tb[i]) {
+        i = i + 1
+    }
+    if i >= e {
+        return (.None, i)
+    }
+    let s: u64 = i
+    while i < e && !stl_ascii_space_or_tab(tb[i]) {
+        i = i + 1
+    }
+    let tok: str = try { std.text.from_utf8_slice(tb[s..i])? } catch { std.Malformed { .. } => "" }
+    return (.Some(tok), i)
+}
+
+// None = fast path ineligible (caller falls back to split_whitespace grammar);
+// Some((Some(pt), None)) = parsed; Some((None, Some(err))) = Rust error text.
+priv fn stl_ascii_coords(tb: [u8], s0: u64, e0: u64) -> Option<(Option<bsculpta.Vec3>, Option<str>)> {
+    for k in s0..e0 {
+        let b: u8 = tb[k]
+        if b >= 128 || (b < 32 && b != 9) {
+            return .None
+        }
+    }
+    let i: u64 = s0
+    let (tx, ni): (Option<str>, u64) = stl_next_tok(tb, i, e0)
+    i = ni
+    let xv: f64 = 0.0
+    if tx is .Some(t) {
+        let pv: Option<f64> = try { .Some(std.num.parse_f64(t)?) } catch { _ => .None }
+        if pv is .Some(v) {
+            xv = v
+        } else {
+            return .Some((.None, .Some("STL x: invalid float literal")))
+        }
+    } else {
+        return .Some((.None, .Some("ASCII STL vertex x")))
+    }
+    let (ty, ni2): (Option<str>, u64) = stl_next_tok(tb, i, e0)
+    i = ni2
+    let yv: f64 = 0.0
+    if ty is .Some(t) {
+        let pv: Option<f64> = try { .Some(std.num.parse_f64(t)?) } catch { _ => .None }
+        if pv is .Some(v) {
+            yv = v
+        } else {
+            return .Some((.None, .Some("STL y: invalid float literal")))
+        }
+    } else {
+        return .Some((.None, .Some("ASCII STL vertex y")))
+    }
+    let (tz, _ni3): (Option<str>, u64) = stl_next_tok(tb, i, e0)
+    let zv: f64 = 0.0
+    if tz is .Some(t) {
+        let pv: Option<f64> = try { .Some(std.num.parse_f64(t)?) } catch { _ => .None }
+        if pv is .Some(v) {
+            zv = v
+        } else {
+            return .Some((.None, .Some("STL z: invalid float literal")))
+        }
+    } else {
+        return .Some((.None, .Some("ASCII STL vertex z")))
+    }
+    if !xv.is_finite() || !yv.is_finite() || !zv.is_finite() {
+        return .Some((.None, .Some("ASCII STL contains non-finite vertex")))
+    }
+    return .Some((.Some(bsculpta.Vec3.new(xv, yv, zv)), .None))
+}
+
+priv fn stl_facet_expect_closed(f: Option<Vec<bsculpta.Vec3>>) fails { bsculpta.MeshErr } {
+    if f.is_some() {
+        fail bsculpta.MeshErr { msg: "ASCII STL facet is missing endfacet" }
+    }
+}
+
+priv fn stl_facet_room(f: Option<Vec<bsculpta.Vec3>>) fails { bsculpta.MeshErr } {
+    match f {
+        .None => fail bsculpta.MeshErr { msg: "ASCII STL vertex outside facet" },
+        .Some(v) => {
+            if v.len() >= 3 {
+                fail bsculpta.MeshErr { msg: "ASCII STL facet must contain three vertices" }
+            }
+        }
+    }
+}
+
+priv fn stl_facet_push(move f: Option<Vec<bsculpta.Vec3>>, p: bsculpta.Vec3) -> Option<Vec<bsculpta.Vec3>> fails { bsculpta.MeshErr } {
+    stl_facet_room(f.clone())?
+    let v: Vec<bsculpta.Vec3> = match f {
+        .Some(x) => x,
+        .None => fail bsculpta.MeshErr { msg: "ASCII STL vertex outside facet" },
+    }
+    let vv: Vec<bsculpta.Vec3> = v
+    vv.push(p)
+    return .Some(vv)
+}
+
+priv fn stl_facet_finish(move f: Option<Vec<bsculpta.Vec3>>) -> [bsculpta.Vec3; 3] fails { bsculpta.MeshErr } {
+    let v: Vec<bsculpta.Vec3> = match f {
+        .None => fail bsculpta.MeshErr { msg: "ASCII STL endfacet without facet" },
+        .Some(x) => x,
+    }
+    if v.len() != 3 {
+        fail bsculpta.MeshErr { msg: "ASCII STL facet must contain three vertices" }
+    }
+    return [v[0].clone(), v[1].clone(), v[2].clone()]
+}
+
+priv fn stl_add_tri(
+    move mesh: bsculpta.PolyMesh,
+    weld: ImpWeld,
+    wcache: Vec<([u64; 3], u32)>,
+    face_count: u64,
+    max_faces: u64,
+    corners: [bsculpta.Vec3; 3],
+    move tag: bsculpta.Tag,
+) -> (bsculpta.PolyMesh, ImpWeld, Vec<([u64; 3], u32)>, u64) fails { bsculpta.MeshErr } {
+    if face_count >= max_faces {
+        let mb: u64 = max_faces
+        fail bsculpta.MeshErr { msg: "STL exceeds max face budget ($mb)" }
+    }
+    let fc: u64 = face_count + 1
+    let m: bsculpta.PolyMesh = mesh
+    let w: ImpWeld = weld.clone()
+    let wc: Vec<([u64; 3], u32)> = wcache.clone()
+    let tri: [u64; 3] = [0, 0, 0]
+    for ki in 0..3 {
+        let p: bsculpta.Vec3 = corners[ki].clone()
+        let key: [u64; 3] = exact_position_key(p)
+        let ci: u64 = stl_hash_f64_key(key)
+        let recent: ([u64; 3], u32) = wc[ci].clone()
+        if recent.1 == 4294967295u32 || recent.0 != key {
+            let r = imp_weld_get_or_add(m, w, key, p)?
+            m = r.1
+            w = r.2
+            wc[ci] = (key, r.0)
+            tri[ki] = r.0.to_u64()
+        } else {
+            tri[ki] = recent.1.to_u64()
+        }
+    }
+    if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+        let (_fid, m2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_face_with_tag(m, [tri[0], tri[1], tri[2]], 0, .Some(tag.clone()))
+        m = m2
+    }
+    return (m, w, wc, fc)
+}
+
+pub fn read_stl_bytes(bytes: Vec<u8>, lim: imp_limits) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    let mb: u64 = lim.max_bytes
+    if bytes.len() > mb {
+        fail bsculpta.MeshErr { msg: "STL exceeds max size ($mb bytes)" }
+    }
+    let tag: bsculpta.Tag = bsculpta.Tag.from("imported")
+    // Binary STL exact-length fast path (#826).
+    if bytes.len() >= 84 {
+        let n_tris: u64 = stl_u32_le(bytes, 80).to_u64()
+        if n_tris > 0 && 84 + n_tris * 50 == bytes.len() {
+            let nt: u64 = n_tris
+            if n_tris > lim.max_faces {
+                let mfb: u64 = lim.max_faces
+                fail bsculpta.MeshErr { msg: "STL exceeds max face budget ($mfb). Got $nt triangles" }
+            }
+            let mesh: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+            let weld: ImpWeld = imp_weld_new(n_tris / 2 + 16)
+            let cache: Vec<([u32; 3], u32)> = Vec.new()
+            for _i in 0..4096 {
+                cache.push(([0, 0, 0], 4294967295u32))
+            }
+            let pos: u64 = 84
+            let blen: u64 = bytes.len()
+            while pos + 50 <= blen {
+                let tri: [u64; 3] = [0, 0, 0]
+                for k in 0..3 {
+                    let off: u64 = pos + 12 + k * 12
+                    let xf: f32 = std.f32.from_bits(stl_u32_le(bytes, off))
+                    let yf: f32 = std.f32.from_bits(stl_u32_le(bytes, off + 4))
+                    let zf: f32 = std.f32.from_bits(stl_u32_le(bytes, off + 8))
+                    if !xf.is_finite() || !yf.is_finite() || !zf.is_finite() {
+                        fail bsculpta.MeshErr { msg: "STL contains non-finite vertex" }
+                    }
+                    let key: [u32; 3] = [stl_f32_canon_bits(xf), stl_f32_canon_bits(yf), stl_f32_canon_bits(zf)]
+                    let ci: u64 = stl_hash_f32_key(key)
+                    let ent: ([u32; 3], u32) = cache[ci].clone()
+                    if ent.1 != 4294967295u32 && ent.0 == key {
+                        tri[k] = ent.1.to_u64()
+                    } else {
+                        let wk: [u64; 3] = [key[0].to_u64(), key[1].to_u64(), key[2].to_u64()]
+                        let r = imp_weld_get_or_add(mesh, weld, wk, bsculpta.Vec3.new(xf.to_f64(), yf.to_f64(), zf.to_f64()))?
+                        mesh = r.1
+                        weld = r.2
+                        cache[ci] = (key, r.0)
+                        tri[k] = r.0.to_u64()
+                    }
+                }
+                if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+                    let (_fid, m2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_face_with_tag(mesh, [tri[0], tri[1], tri[2]], 0, .Some(tag.clone()))
+                    mesh = m2
+                }
+                pos = pos + 50
+            }
+            if mesh.faces.is_empty() {
+                fail bsculpta.MeshErr { msg: "binary STL contained no valid triangles" }
+            }
+            mesh = ensure_outward_winding_if_closed(mesh)?
+            return mesh
+        }
+    }
+    // ASCII fallback (#827): byte-level record fast path + vertex/line caches.
+    let text: str = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail bsculpta.MeshErr { msg: "STL is neither valid binary nor UTF-8 ASCII" } }
+    let tb: [u8] = text
+    let mesh: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    let weld: ImpWeld = imp_weld_new(64)
+    let wcache: Vec<([u64; 3], u32)> = Vec.new()
+    for _i in 0..4096 {
+        wcache.push(([0, 0, 0], 4294967295u32))
+    }
+    let lcache: Vec<(u64, u64, bsculpta.Vec3)> = Vec.new()
+    for _i in 0..4096 {
+        lcache.push((0, 0, bsculpta.V3_ZERO))
+    }
+    let facet: Option<Vec<bsculpta.Vec3>> = .None
+    let face_count: u64 = 0
+    let pos: u64 = 0
+    let tlen: u64 = tb.len()
+    while pos < tlen {
+        let line_start: u64 = pos
+        let j: u64 = line_start
+        while j < tlen && tb[j] != 10 {
+            j = j + 1
+        }
+        let line_end: u64 = if j < tlen {
+            pos = j + 1
+            if j > line_start && tb[j - 1] == 13 {
+                j - 1
+            } else {
+                j
+            }
+        } else {
+            pos = tlen
+            tlen
+        }
+        let s: u64 = line_start
+        while s < line_end && stl_ascii_space_or_tab(tb[s]) {
+            s = s + 1
+        }
+        if s == line_end {
+            continue
+        }
+        let trimmed: [u8] = tb[s..line_end]
+        let b0: u8 = trimmed[0]
+        let handled: bool = false
+        if b0 == 118 || b0 == 86 {
+            let kw: Option<u64> = stl_starts_with_kw(trimmed, "vertex")
+            if kw is .Some(ke) {
+                let cs: u64 = s + ke
+                let ce: u64 = line_end
+                while cs < ce && stl_ascii_space_or_tab(tb[cs]) {
+                    cs = cs + 1
+                }
+                while ce > cs && stl_ascii_space_or_tab(tb[ce - 1]) {
+                    ce = ce - 1
+                }
+                let h: u64 = stl_hash_bytes(tb[cs..ce])
+                let ent: (u64, u64, bsculpta.Vec3) = lcache[h].clone()
+                let hit: bool = ent.1 > ent.0 && stl_range_eq(tb, ent.0, ent.1, cs, ce)
+                let pt_outer: Option<(Option<bsculpta.Vec3>, Option<str>)> = if hit { .Some((.Some(ent.2.clone()), .None)) } else { stl_ascii_coords(tb, cs, ce) }
+                if pt_outer is .Some(inner) {
+                    stl_facet_room(facet.clone())?
+                    let ptv: Option<bsculpta.Vec3> = inner.0
+                    if ptv is .Some(pt) {
+                        facet = stl_facet_push(facet, pt.clone())?
+                        if ce > cs {
+                            lcache[h] = (cs, ce, pt)
+                        }
+                        handled = true
+                    } else {
+                        let etv: Option<str> = inner.1
+                        let et: str = if etv is .Some(e) { e } else { "ASCII STL vertex" }
+                        fail bsculpta.MeshErr { msg: et }
+                    }
+                }
+            }
+        } else if b0 == 102 || b0 == 70 {
+            if stl_starts_with_kw(trimmed, "facet").is_some() {
+                stl_facet_expect_closed(facet)?
+                facet = .Some(Vec.new())
+                handled = true
+            }
+        } else if b0 == 101 || b0 == 69 {
+            if stl_starts_with_kw(trimmed, "endfacet").is_some() {
+                let corners: [bsculpta.Vec3; 3] = stl_facet_finish(facet)?
+                facet = .None
+                let r = stl_add_tri(mesh, weld, wcache, face_count, lim.max_faces, corners, tag.clone())?
+                mesh = r.0
+                weld = r.1
+                wcache = r.2
+                face_count = r.3
+                handled = true
+            } else if stl_starts_with_kw(trimmed, "endloop").is_some() {
+                handled = true
+            } else if stl_starts_with_kw(trimmed, "endsolid").is_some() {
+                stl_facet_expect_closed(facet)?
+                handled = true
+            }
+        } else if b0 == 111 || b0 == 79 {
+            handled = stl_starts_with_kw(trimmed, "outer").is_some()
+        } else if b0 == 115 || b0 == 83 {
+            if stl_starts_with_kw(trimmed, "solid").is_some() {
+                stl_facet_expect_closed(facet)?
+                handled = true
+            }
+        }
+        if handled {
+            continue
+        }
+        // Exact fallback grammar for non-ASCII whitespace or unusual lines.
+        let line: str = text[line_start..line_end]
+        let words: Vec<str> = std.text.split_whitespace(line)
+        if words.len() == 0 {
+            continue
+        }
+        let kwl: str = std.text.ascii_lower_str(words[0])
+        let wi: u64 = 1
+        if kwl == "facet" {
+            stl_facet_expect_closed(facet)?
+            facet = .Some(Vec.new())
+        } else if kwl == "endfacet" {
+            let corners: [bsculpta.Vec3; 3] = stl_facet_finish(facet)?
+            facet = .None
+            let r = stl_add_tri(mesh, weld, wcache, face_count, lim.max_faces, corners, tag.clone())?
+            mesh = r.0
+            weld = r.1
+            wcache = r.2
+            face_count = r.3
+        } else if kwl == "solid" || kwl == "endsolid" {
+            stl_facet_expect_closed(facet)?
+        } else if kwl == "vertex" {
+            stl_facet_room(facet.clone())?
+            if wi >= words.len() {
+                fail bsculpta.MeshErr { msg: "ASCII STL vertex x" }
+            }
+            let xv: f64 = imp_parse_f64_msg(words[wi], "STL x")?
+            wi = wi + 1
+            if wi >= words.len() {
+                fail bsculpta.MeshErr { msg: "ASCII STL vertex y" }
+            }
+            let yv: f64 = imp_parse_f64_msg(words[wi], "STL y")?
+            wi = wi + 1
+            if wi >= words.len() {
+                fail bsculpta.MeshErr { msg: "ASCII STL vertex z" }
+            }
+            let zv: f64 = imp_parse_f64_msg(words[wi], "STL z")?
+            let point: bsculpta.Vec3 = bsculpta.Vec3.new(xv, yv, zv)
+            if !point.is_finite() {
+                fail bsculpta.MeshErr { msg: "ASCII STL contains non-finite vertex" }
+            }
+            facet = stl_facet_push(facet, point)?
+        }
+    }
+    stl_facet_expect_closed(facet)?
+    if mesh.faces.is_empty() {
+        fail bsculpta.MeshErr { msg: "STL contained no valid triangles" }
+    }
+    mesh = ensure_outward_winding_if_closed(mesh)?
+    return mesh
+}

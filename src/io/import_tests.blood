@@ -105,3 +105,133 @@ test "import I1: slash and negative face indices resolve" {
     let mesh2: bsculpta.PolyMesh = read_obj_bytes(obj2, imp_default_limits())?
     assert mesh2.faces.len() == 1
 }
+// ── STL (slice I2) ──
+
+priv fn stlf_push_u32(move bs: Vec<u8>, v: u32) -> Vec<u8> {
+    let o: Vec<u8> = bs
+    let r: Vec<u8> = o
+    r.push(v.to_u8())
+    r.push((v >> 8).to_u8())
+    r.push((v >> 16).to_u8())
+    r.push((v >> 24).to_u8())
+    return r
+}
+
+priv fn stlf_push_f32(move bs: Vec<u8>, v: f32) -> Vec<u8> {
+    return stlf_push_u32(bs, v.to_bits())
+}
+
+priv fn stlf_bin(n: u32, tris: Vec<[f32; 9]>) -> Vec<u8> {
+    let o: Vec<u8> = Vec.new()
+    let cur: Vec<u8> = o
+    let bs: Vec<u8> = cur
+    for i in 0..80 {
+        bs.push(0)
+    }
+    bs = stlf_push_u32(bs, n)
+    for ti in 0..tris.len() {
+        bs = stlf_record_helper(bs, tris[ti])
+    }
+    return bs
+}
+
+priv fn stlf_record_helper(move bs: Vec<u8>, t: [f32; 9]) -> Vec<u8> {
+    let cur: Vec<u8> = bs
+    let o: Vec<u8> = cur
+    for i in 0..12 {
+        o.push(0)
+    }
+    for k in 0..9 {
+        o = stlf_push_f32(o, t[k])
+    }
+    o.push(0)
+    o.push(0)
+    return o
+}
+
+priv fn stlf_from_str(s: str) -> Vec<u8> {
+    let o: Vec<u8> = Vec.new()
+    let cur: Vec<u8> = o
+    let bs: Vec<u8> = cur
+    for i in 0..s.len() {
+        bs.push(std.text.byte(s, i))
+    }
+    return bs
+}
+
+test "import STL binary quad welds shared verts and canonicalizes negative zero" {
+    let q: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let q2: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]
+    let nz: [f32; 9] = [-0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let bs: Vec<u8> = stlf_bin(3, [q, q2, nz])
+    let mesh: bsculpta.PolyMesh = read_stl_bytes(bs, imp_default_limits())?
+    assert mesh.verts.len() == 4
+    assert mesh.faces.len() == 3
+}
+
+test "import STL binary error texts" {
+    let q: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let q2: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]
+    let nf: [f32; 9] = [0.0, 0.0, 0.0, std.f32.from_bits(2139095040), 0.0, 0.0, 0.0, 1.0, 0.0]
+    let m1: str = try { let _b: bsculpta.PolyMesh = read_stl_bytes(stlf_bin(1, [nf]), imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m1 == "STL contains non-finite vertex"
+    let lim1: imp_limits = imp_with_overrides(imp_default_limits(), .Some(1000), .Some(1))
+    let m2: str = try { let _b: bsculpta.PolyMesh = read_stl_bytes(stlf_bin(2, [q, q2]), lim1)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m2 == "STL exceeds max face budget (1). Got 2 triangles"
+    let lim2: imp_limits = imp_with_overrides(imp_default_limits(), .Some(10), .Some(100))
+    let m3: str = try { let _b: bsculpta.PolyMesh = read_stl_bytes(stlf_bin(1, [q]), lim2)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m3 == "STL exceeds max size (10 bytes)"
+    let trunc: Vec<u8> = stlf_bin(2, [q])
+    let t2: Vec<u8> = trunc
+    t2.push(255)
+    let m4: str = try { let _b: bsculpta.PolyMesh = read_stl_bytes(t2, imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m4 == "STL is neither valid binary nor UTF-8 ASCII"
+}
+
+test "import STL ASCII parses solid with facet state machine" {
+    let txt: str = "solid s\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid s\n"
+    let mesh: bsculpta.PolyMesh = read_stl_bytes(stlf_from_str(txt), imp_default_limits())?
+    assert mesh.verts.len() == 3
+    assert mesh.faces.len() == 1
+}
+
+test "import STL ASCII error texts" {
+    let e1: str = try { let _b: bsculpta.PolyMesh = read_stl_bytes(stlf_from_str("vertex 0 0 0\n"), imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert e1 == "ASCII STL vertex outside facet"
+    let e2: str = try { let _b: bsculpta.PolyMesh = read_stl_bytes(stlf_from_str("solid s\nfacet\nvertex 0 0 0\nvertex 1 0 0\nendfacet\n"), imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert e2 == "ASCII STL facet must contain three vertices"
+    let e3: str = try { let _b: bsculpta.PolyMesh = read_stl_bytes(stlf_from_str("solid s\nfacet\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendsolid s\n"), imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert e3 == "ASCII STL facet is missing endfacet"
+    let e4: str = try { let _b: bsculpta.PolyMesh = read_stl_bytes(stlf_from_str("endfacet\n"), imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert e4 == "ASCII STL endfacet without facet"
+    let e5: str = try { let _b: bsculpta.PolyMesh = read_stl_bytes(stlf_from_str("facet\nvertex a 0 0\nendfacet\n"), imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert e5 == "STL x: invalid float literal"
+    let e6: str = try { let _b: bsculpta.PolyMesh = read_stl_bytes(stlf_from_str("facet\nvertex 1 2\nendfacet\n"), imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert e6 == "ASCII STL vertex z"
+    let e7: str = try { let _b: bsculpta.PolyMesh = read_stl_bytes(stlf_from_str("solid x\nendsolid x\n"), imp_default_limits())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert e7 == "STL contained no valid triangles"
+}
+
+test "import STL ASCII welds repeated verts across facets" {
+    let txt: str = "facet\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendfacet\nfacet\nvertex 0 0 0\nvertex 1 0 0\nvertex 1 1 0\nendfacet\n"
+    let mesh: bsculpta.PolyMesh = read_stl_bytes(stlf_from_str(txt), imp_default_limits())?
+    assert mesh.verts.len() == 4
+    assert mesh.faces.len() == 2
+}
+
+test "import STL binary flips inverted closed tetra" {
+    let a: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0]
+    let b: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let c: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]
+    let d: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let mesh: bsculpta.PolyMesh = read_stl_bytes(stlf_bin(4, [a, b, c, d]), imp_default_limits())?
+    let inv: bsculpta.MeshInvariants = bsculpta.MeshInvariants.compute(mesh)
+    assert inv.signed_volume > 0.0
+    let a2: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let b2: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+    let c2: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    let d2: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]
+    let mesh2: bsculpta.PolyMesh = read_stl_bytes(stlf_bin(4, [a2, b2, c2, d2]), imp_default_limits())?
+    let inv2: bsculpta.MeshInvariants = bsculpta.MeshInvariants.compute(mesh2)
+    assert inv2.signed_volume > 0.0
+}
