@@ -1,0 +1,1046 @@
+// developer@task/t_d5b1e45e — bSculta WP-05 E2: scene GLB writer
+// (sculta export.rs write_scene_glb_bytes family :1854-2901).
+// Deviations: (1) no SceneGlbCache — every export packs fresh (identical bytes;
+// the cache is a performance-only concurrent-export optimisation);
+// (2) the non-deduplicate path groups prototypes by structural signature
+// instead of Arc pointer identity (same observable grouping for identical
+// meshes; blood has no stable mesh identity — see instancing.blood header);
+// (3) the `frames` group-frame parameter of write_grouped_scene_glb is not
+// wired here (public entries pass empty frames, matching Rust); the
+// scene.blood-integrated grouped writer lands with the WP-07 wiring slice.
+
+priv struct s_glb_view {
+    pub byte_offset: u64,
+    pub byte_length: u64,
+    pub target: Option<u64>,
+}
+
+priv struct s_glb_acc {
+    pub buffer_view: u64,
+    pub component_type: u64,
+    pub count: u64,
+    pub ty: str,
+    pub min_max: Option<([f32; 3], [f32; 3])>,
+    pub normalized: bool,
+}
+
+priv struct s_glb_prim {
+    pub pos_acc: u64,
+    pub nrm_acc: u64,
+    pub uv_acc: Option<u64>,
+    pub tan_acc: Option<u64>,
+    pub col_acc: Option<u64>,
+    pub indices_acc: u64,
+    pub material: Option<u64>,
+    pub extras: Option<std.json.Value>,
+}
+
+priv struct s_glb_mesh {
+    pub name: str,
+    pub primitives: Vec<s_glb_prim>,
+    pub extras: Option<std.json.Value>,
+}
+
+priv struct s_glb_gpu_ext {
+    pub trans_acc: u64,
+    pub rot_acc: Option<u64>,
+    pub scale_acc: Option<u64>,
+}
+
+priv struct s_glb_node {
+    pub name: str,
+    pub mesh: Option<u64>,
+    pub children: Vec<u64>,
+    pub translation: Option<[f32; 3]>,
+    pub rotation: Option<[f32; 4]>,
+    pub scale: Option<[f32; 3]>,
+    pub gpu_ext: Option<s_glb_gpu_ext>,
+}
+
+priv fn s_obj_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    return match obj {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            let out: Option<std.json.Value> = .None
+            while i < keys.len() {
+                if keys[i] == key {
+                    out = .Some(values[i].clone())
+                }
+                i += 1
+            }
+            out
+        }
+        _ => .None
+    }
+}
+
+priv fn s_obj_get_path(obj: std.json.Value, path: Vec<str>) -> Option<std.json.Value> {
+    let cur: std.json.Value = obj.clone()
+    for key in path {
+        let nxt: Option<std.json.Value> = s_obj_get(cur, key)
+        if nxt is .None {
+            return .None
+        }
+        cur = nxt.unwrap_or(std.json.Value.Null)
+    }
+    return .Some(cur)
+}
+
+/// Internal dedup key for material slots (Rust gltf_material_dedup_key +
+/// variant Debug; key never reaches output bytes, so any deterministic text
+/// preserves the slot-grouping contract).
+priv fn s_mat_dedup_key(mat: bsculpta.Material, obj: std.json.Value) -> str {
+    let s: str = mat.name.clone()
+    s.push(":")
+    s.push(ex_jtext(ex_arr4f(mat.color)))
+    s.push(":")
+    s.push(ex_dec(mat.metallic.to_bits().to_u64()))
+    s.push(":")
+    s.push(ex_dec(mat.roughness.to_bits().to_u64()))
+    s.push(":")
+    s.push(ex_jtext(ex_arr3f(mat.emissive)))
+    s.push(":")
+    s.push(ex_dec(mat.emissive_strength.to_bits().to_u64()))
+    s.push(":")
+    s.push(ex_dec(mat.transmission.to_bits().to_u64()))
+    s.push(":")
+    s.push(ex_dec(mat.ior.to_bits().to_u64()))
+    s.push(":")
+    s.push(ex_dec(if mat.double_sided { 1 } else { 0 }))
+    s.push(" ")
+    let variant: Vec<str> = Vec.new()
+    let paths: Vec<Vec<str>> = Vec.new()
+    paths.push(["alphaMode"])
+    paths.push(["pbrMetallicRoughness", "baseColorTexture"])
+    paths.push(["emissiveTexture"])
+    for path in paths {
+        let found: Option<std.json.Value> = s_obj_get_path(obj, path)
+        if found is .None {
+            variant.push("None")
+        } else {
+            variant.push(ex_jtext(found.unwrap_or(std.json.Value.Null)))
+        }
+    }
+    let vtext: str = std.text.join(variant, ",")
+    s.push(vtext)
+    return s
+}
+
+/// Export a multi-object named scene authored in `unit` to binary glTF 2.0.
+pub fn write_scene_glb_bytes(nodes: Vec<(str, bsculpta.PolyMesh, [f64; 3])>, yup: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
+    return write_scene_glb_bytes_with_unit(nodes, yup, bsculpta.Unit.Meter)?
+}
+
+pub fn write_scene_glb_bytes_with_unit(nodes: Vec<(str, bsculpta.PolyMesh, [f64; 3])>, yup: bool, unit: bsculpta.Unit) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let wrapped: Vec<SceneExportNode> = Vec.new()
+    for (name, mesh, trans) in nodes {
+        wrapped.push(SceneExportNode {
+            name: name.clone(),
+            group: .None,
+            mesh: mesh.clone(),
+            trs: Trs.from_translation(bsculpta.Vec3.new(trans[0], trans[1], trans[2])),
+        })
+    }
+    let opts: GlbSceneOptions = GlbSceneOptions { yup: yup, deduplicate: true, gpu_instancing: false, preserve_node_names: false, by_corner: false }
+    return write_scene_glb_bytes_with_options(wrapped, unit, opts)?
+}
+
+/// Hierarchical multi-node glTF 2.0 export with deduplication and the int4
+/// packaging policy. Public entry: empty group frames (Rust parity).
+pub fn write_scene_glb_bytes_with_options(nodes: Vec<SceneExportNode>, unit: bsculpta.Unit, opts: GlbSceneOptions) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let k: f64 = bsculpta.Unit.meters_per_unit(unit)
+    if nodes.len() == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty scene to GLB" }
+    }
+    let prototypes: Vec<bsculpta.PolyMesh> = Vec.new()
+    let instances: Vec<DedupInstance> = Vec.new()
+    if opts.deduplicate {
+        let dedup: DeduplicatedScene = inst_deduplicate_scene_nodes(nodes)
+        prototypes = dedup.prototypes
+        instances = dedup.instances
+    } else {
+        // Signature grouping (deviation 2: no Arc pointer identity in blood).
+        let sigs: Vec<MeshSignature> = Vec.new()
+        for node in nodes {
+            if node.mesh.faces.len() == 0 || node.mesh.verts.len() == 0 {
+                continue
+            }
+            let sig: MeshSignature = inst_compute_mesh_signature(node.mesh)
+            let proto_idx: Option<u64> = .None
+            let pi: u64 = 0
+            while pi < prototypes.len() {
+                if inst_sig_eq(sigs[pi], sig) && inst_materials_eq(prototypes[pi].materials, node.mesh.materials) {
+                    proto_idx = .Some(pi)
+                    break
+                }
+                pi += 1
+            }
+            if proto_idx is .None {
+                proto_idx = .Some(prototypes.len())
+                prototypes.push(node.mesh.clone())
+                sigs.push(sig)
+            }
+            instances.push(DedupInstance { name: node.name.clone(), group: node.group.clone(), proto_idx: proto_idx.unwrap_or(0), trs: node.trs })
+        }
+    }
+    if prototypes.len() == 0 || instances.len() == 0 {
+        fail bsculpta.MeshErr { msg: "scene had no non-empty meshes to export" }
+    }
+    let bin: Vec<u8> = Vec.new()
+    let bviews: Vec<s_glb_view> = Vec.new()
+    let accessors: Vec<s_glb_acc> = Vec.new()
+    let gltf_materials: Vec<std.json.Value> = Vec.new()
+    let mat_dedup: Vec<(str, u64)> = Vec.new()
+    let textures: ex_TextureTable = ex_texture_table_new()
+    let used_extensions: Vec<str> = Vec.new()
+    let gltf_meshes: Vec<s_glb_mesh> = Vec.new()
+    let proto_to_gltf_mesh: Vec<Option<u64>> = Vec.new()
+    let pi: u64 = 0
+    while pi < prototypes.len() {
+        proto_to_gltf_mesh.push(.None)
+        pi += 1
+    }
+    let proto_clusters: Vec<Vec<u64>> = Vec.new()
+    pi = 0
+    while pi < prototypes.len() {
+        proto_clusters.push(Vec.new())
+        pi += 1
+    }
+    let ii: u64 = 0
+    while ii < instances.len() {
+        proto_clusters[instances[ii].proto_idx].push(ii)
+        ii += 1
+    }
+    pi = 0
+    while pi < prototypes.len() {
+        let mesh: bsculpta.PolyMesh = prototypes[pi]
+        let has_mats: bool = mesh.materials.len() > 0
+        let packed: Vec<ex_PackedGlbPrim> = ex_pack_glb_primitives_with_mode(mesh, opts.yup, k, opts.by_corner)
+        if packed.len() == 0 {
+            pi += 1
+            continue
+        }
+        let (mesh_extras, prim_extras): (Option<std.json.Value>, Vec<Option<std.json.Value>>) = ex_build_glb_topology_extras(mesh, packed, opts.yup, k)
+        let prims: Vec<s_glb_prim> = Vec.new()
+        let p_idx: u64 = 0
+        while p_idx < packed.len() {
+            let p: ex_PackedGlbPrim = packed[p_idx]
+            bin = ex_pad4(bin)
+            let pos_off: u64 = bin.len()
+            bin = ex_extend_f32x3(bin, p.positions)
+            let pos_bv: u64 = bviews.len()
+            bviews.push(s_glb_view { byte_offset: pos_off, byte_length: (p.positions.len() * 12), target: .Some(34962) })
+            let pos_acc: u64 = accessors.len()
+            accessors.push(s_glb_acc { buffer_view: pos_bv, component_type: 5126, count: p.positions.len(), ty: "VEC3", min_max: .Some((p.bmin, p.bmax)), normalized: false })
+            let nrm_off: u64 = bin.len()
+            bin = ex_extend_f32x3(bin, p.normals)
+            let nrm_bv: u64 = bviews.len()
+            bviews.push(s_glb_view { byte_offset: nrm_off, byte_length: (p.normals.len() * 12), target: .Some(34962) })
+            let nrm_acc: u64 = accessors.len()
+            accessors.push(s_glb_acc { buffer_view: nrm_bv, component_type: 5126, count: p.normals.len(), ty: "VEC3", min_max: .None, normalized: false })
+            let uv_acc: Option<u64> = .None
+            if p.uvs.len() > 0 {
+                let uv_off: u64 = bin.len()
+                bin = ex_extend_f32x2(bin, p.uvs)
+                let uv_bv: u64 = bviews.len()
+                bviews.push(s_glb_view { byte_offset: uv_off, byte_length: (p.uvs.len() * 8), target: .Some(34962) })
+                uv_acc = .Some(accessors.len())
+                accessors.push(s_glb_acc { buffer_view: uv_bv, component_type: 5126, count: p.uvs.len(), ty: "VEC2", min_max: .None, normalized: false })
+            }
+            let tan_acc: Option<u64> = .None
+            if p.tangents.len() > 0 {
+                let tan_off: u64 = bin.len()
+                bin = ex_extend_f32x4(bin, p.tangents)
+                let tan_bv: u64 = bviews.len()
+                bviews.push(s_glb_view { byte_offset: tan_off, byte_length: (p.tangents.len() * 16), target: .Some(34962) })
+                tan_acc = .Some(accessors.len())
+                accessors.push(s_glb_acc { buffer_view: tan_bv, component_type: 5126, count: p.tangents.len(), ty: "VEC4", min_max: .None, normalized: false })
+            }
+            let col_acc: Option<u64> = .None
+            if p.colors.len() > 0 {
+                let col_off: u64 = bin.len()
+                bin = ex_extend_u16x4(bin, p.colors)
+                let col_bv: u64 = bviews.len()
+                bviews.push(s_glb_view { byte_offset: col_off, byte_length: (p.colors.len() * 8), target: .Some(34962) })
+                col_acc = .Some(accessors.len())
+                accessors.push(s_glb_acc { buffer_view: col_bv, component_type: 5123, count: p.colors.len(), ty: "VEC4", min_max: .None, normalized: true })
+            }
+            let ioff: u64 = bin.len()
+            let ictype: u64 = 5123
+            if ex_prim_fits_u16(p) {
+                bin = ex_extend_u16_from_u32(bin, p.indices)
+                ictype = 5123
+            } else {
+                bin = ex_extend_u32_slice(bin, p.indices)
+                ictype = 5125
+            }
+            let iblen: u64 = bin.len() - ioff
+            bin = ex_pad4(bin)
+            let ibv: u64 = bviews.len()
+            bviews.push(s_glb_view { byte_offset: ioff, byte_length: iblen, target: .Some(34963) })
+            let iacc: u64 = accessors.len()
+            accessors.push(s_glb_acc { buffer_view: ibv, component_type: ictype, count: p.indices.len(), ty: "SCALAR", min_max: .None, normalized: false })
+            let vcolor_blend: bool = ex_prim_has_translucent_vcolor(p)
+            let material: Option<u64> = .None
+            if has_mats {
+                let mat: bsculpta.Material = mesh.materials[p.gid]
+                let used2: Vec<str> = used_extensions
+                let tex2: ex_TextureTable = textures
+                let obj: std.json.Value = ex_material_for_primitives(mat, vcolor_blend, p.uvs.len() > 0, mut used2, mut tex2)
+                used_extensions = used2
+                textures = tex2
+                let key: str = s_mat_dedup_key(mat, obj)
+                let mslot: Option<u64> = .None
+                for (k2, v2) in mat_dedup {
+                    if k2 == key {
+                        mslot = .Some(v2)
+                        break
+                    }
+                }
+                if mslot is .None {
+                    mslot = .Some(gltf_materials.len())
+                    gltf_materials.push(obj)
+                    mat_dedup.push((key, mslot.unwrap_or(0)))
+                }
+                material = mslot
+            } else if vcolor_blend {
+                let mslot: Option<u64> = .None
+                for (k2, v2) in mat_dedup {
+                    if k2 == "__sculta_vcolor_blend__" {
+                        mslot = .Some(v2)
+                        break
+                    }
+                }
+                if mslot is .None {
+                    mslot = .Some(gltf_materials.len())
+                    gltf_materials.push(ex_build_vcolor_blend_material())
+                    mat_dedup.push(("__sculta_vcolor_blend__".clone(), mslot.unwrap_or(0)))
+                }
+                material = mslot
+            }
+            let extras: Option<std.json.Value> = if p_idx < prim_extras.len() { prim_extras[p_idx].clone() } else { .None }
+            prims.push(s_glb_prim { pos_acc: pos_acc, nrm_acc: nrm_acc, uv_acc: uv_acc, tan_acc: tan_acc, col_acc: col_acc, indices_acc: iacc, material: material, extras: extras })
+            p_idx += 1
+        }
+        let mesh_name: str = "mesh"
+        if proto_clusters[pi].len() > 0 {
+            mesh_name = instances[proto_clusters[pi][0]].name.clone()
+        }
+        let mid: u64 = gltf_meshes.len()
+        gltf_meshes.push(s_glb_mesh { name: mesh_name, primitives: prims, extras: mesh_extras })
+        proto_to_gltf_mesh[pi] = .Some(mid)
+        pi += 1
+    }
+    return s_scene_nodes_and_json(bin, bviews, accessors, gltf_materials, used_extensions, textures, gltf_meshes, proto_to_gltf_mesh, proto_clusters, prototypes, instances, opts, k)?
+}
+
+priv struct s_node_tree {
+    pub nodes: Vec<s_glb_node>,
+    pub roots: Vec<u64>,
+    pub group_map: Vec<(str, u64)>,
+    pub children: Vec<(u64, Vec<u64>)>,
+}
+
+fn s_tree_children_add(t0: s_node_tree, pidx: u64, child: u64) -> s_node_tree {
+    let t: s_node_tree = t0.clone()
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < t.children.len() {
+        if t.children[i].0 == pidx {
+            found = .Some(i)
+            break
+        }
+        i += 1
+    }
+    if found is .None {
+        t.children.push((pidx, Vec.new()))
+        found = .Some(t.children.len() - 1)
+    }
+    t.children[found.unwrap_or(0)].1.push(child)
+    return t
+}
+
+fn s_ensure_group(t0: s_node_tree, group_path: str, opts: GlbSceneOptions, k: f64) -> (s_node_tree, Option<u64>) {
+    let t: s_node_tree = t0.clone()
+    let cur_path: str = ""
+    let parent_idx: Option<u64> = .None
+    for seg in std.text.split(group_path, "/") {
+        let seg2: str = seg.trim()
+        if seg2.len() == 0 {
+            continue
+        }
+        if cur_path.len() > 0 {
+            cur_path.push("/")
+        }
+        cur_path.push(seg2)
+        let idx: Option<u64> = .None
+        for (gp, gi) in t.group_map {
+            if gp == cur_path {
+                idx = .Some(gi)
+                break
+            }
+        }
+        if idx is .None {
+            let id: u64 = t.nodes.len()
+            t.nodes.push(s_glb_node { name: seg2.clone(), mesh: .None, children: Vec.new(), translation: .None, rotation: .None, scale: .None, gpu_ext: .None })
+            t.group_map.push((cur_path.clone(), id))
+            if parent_idx is .Some(pidx) {
+                t = s_tree_children_add(t, pidx, id)
+            } else {
+                t.roots.push(id)
+            }
+            idx = .Some(id)
+        }
+        parent_idx = idx
+    }
+    return (t, parent_idx)
+}
+
+fn s_push_child_node(t0: s_node_tree, move node_obj: s_glb_node, group: Option<str>, opts: GlbSceneOptions, k: f64) -> s_node_tree {
+    let t: s_node_tree = t0.clone()
+    let parent: Option<u64> = .None
+    if group is .Some(g) {
+        let (t2, p): (s_node_tree, Option<u64>) = s_ensure_group(t, g.clone(), opts, k)
+        t = t2
+        parent = p
+    }
+    let node_idx: u64 = t.nodes.len()
+    t.nodes.push(node_obj)
+    if parent is .Some(pidx) {
+        t = s_tree_children_add(t, pidx, node_idx)
+    } else {
+        t.roots.push(node_idx)
+    }
+    return t
+}
+
+fn s_emit_trs_node(name: str, mesh_idx: u64, trs: Trs) -> s_glb_node {
+    let translation: Option<[f32; 3]> = .None
+    if trs.has_translation() {
+        translation = .Some([trs.translation[0].to_f32(), trs.translation[1].to_f32(), trs.translation[2].to_f32()])
+    }
+    let rotation: Option<[f32; 4]> = .None
+    if trs.has_rotation() {
+        rotation = .Some([trs.rotation[0].to_f32(), trs.rotation[1].to_f32(), trs.rotation[2].to_f32(), trs.rotation[3].to_f32()])
+    }
+    let scale: Option<[f32; 3]> = .None
+    if trs.has_scale() {
+        scale = .Some([trs.scale[0].to_f32(), trs.scale[1].to_f32(), trs.scale[2].to_f32()])
+    }
+    return s_glb_node { name: name.clone(), mesh: .Some(mesh_idx), children: Vec.new(), translation: translation, rotation: rotation, scale: scale, gpu_ext: .None }
+}
+
+fn s_jf32(v: f32) -> str {
+    let f: f64 = v.to_f64()
+    if f.is_finite() {
+        return ex_jtext(ex_jf64(f))
+    }
+    return "null"
+}
+
+priv fn s_scene_nodes_and_json(
+    bin0: Vec<u8>,
+    bviews0: Vec<s_glb_view>,
+    accessors0: Vec<s_glb_acc>,
+    gltf_materials: Vec<std.json.Value>,
+    used_extensions0: Vec<str>,
+    textures0: ex_TextureTable,
+    gltf_meshes: Vec<s_glb_mesh>,
+    proto_to_gltf_mesh: Vec<Option<u64>>,
+    proto_clusters: Vec<Vec<u64>>,
+    prototypes: Vec<bsculpta.PolyMesh>,
+    instances: Vec<DedupInstance>,
+    opts: GlbSceneOptions,
+    k: f64,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let bin: Vec<u8> = bin0.clone()
+    let bviews: Vec<s_glb_view> = bviews0.clone()
+    let accessors: Vec<s_glb_acc> = accessors0.clone()
+    let used_extensions: Vec<str> = used_extensions0.clone()
+    let t0: s_node_tree = s_node_tree { nodes: Vec.new(), roots: Vec.new(), group_map: Vec.new(), children: Vec.new() }
+    let tree: s_node_tree = t0
+    let used_gpu_instancing: bool = false
+    let emitted_gpu_proto: Vec<bool> = Vec.new()
+    let pi: u64 = 0
+    while pi < prototypes.len() {
+        emitted_gpu_proto.push(false)
+        pi += 1
+    }
+    // Per-prototype packaging strategy (sculta :2387-2439).
+    let proto_strategies: Vec<ScenePackStrategy> = Vec.new()
+    pi = 0
+    while pi < prototypes.len() {
+        if proto_to_gltf_mesh[pi] is .None {
+            proto_strategies.push(ScenePackStrategy.Standalone)
+            pi += 1
+            continue
+        }
+        let proto: bsculpta.PolyMesh = prototypes[pi]
+        let idxs: Vec<u64> = proto_clusters[pi]
+        let proto_bb: bsculpta.Aabb = bsculpta.PolyMesh.aabb(proto)
+        let proto_diag: f64 = bsculpta.Aabb.size(proto_bb).len().max(1e-6)
+        let proto_center: bsculpta.Vec3 = bsculpta.Aabb.center(proto_bb)
+        let cmin: [f64; 3] = [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY]
+        let cmax: [f64; 3] = [0.0 - std.f64.INFINITY, 0.0 - std.f64.INFINITY, 0.0 - std.f64.INFINITY]
+        let has_rot: bool = false
+        let has_nonunif: bool = false
+        let group_counts: Vec<(Option<str>, u64)> = Vec.new()
+        for ii in idxs {
+            let inst: DedupInstance = instances[ii]
+            let c: bsculpta.Vec3 = inst.trs.apply_point(proto_center)
+            cmin[0] = cmin[0].min(c.x)
+            cmin[1] = cmin[1].min(c.y)
+            cmin[2] = cmin[2].min(c.z)
+            cmax[0] = cmax[0].max(c.x)
+            cmax[1] = cmax[1].max(c.y)
+            cmax[2] = cmax[2].max(c.z)
+            if inst.trs.has_rotation() {
+                has_rot = true
+            }
+            if inst.trs.is_nonuniform_scale() {
+                has_nonunif = true
+            }
+            let found: Option<u64> = .None
+            let gi: u64 = 0
+            while gi < group_counts.len() {
+                let (gk, _) = group_counts[gi]
+                if (gk is .None && inst.group is .None) || (gk is .Some(a) && inst.group is .Some(b) && a == b) {
+                    found = .Some(gi)
+                    break
+                }
+                gi += 1
+            }
+            if found is .None {
+                group_counts.push((inst.group.clone(), 1))
+            } else {
+                let fi: u64 = found.unwrap_or(0)
+                let (gk, gc) = group_counts[fi]
+                group_counts[fi] = (gk.clone(), gc + 1)
+            }
+        }
+        let spread_diag: f64 = ((cmax[0] - cmin[0]) * (cmax[0] - cmin[0]) + (cmax[1] - cmin[1]) * (cmax[1] - cmin[1]) + (cmax[2] - cmin[2]) * (cmax[2] - cmin[2])).sqrt()
+        let max_grp: u64 = 0
+        for (_, gc) in group_counts {
+            if gc > max_grp {
+                max_grp = gc
+            }
+        }
+        let has_uvs: bool = false
+        for f in proto.faces {
+            if f.uvs.len() > 0 {
+                has_uvs = true
+            }
+        }
+        let feats: ClusterPackFeatures = ClusterPackFeatures {
+            instance_count: idxs.len(),
+            faces_per_instance: proto.faces.len(),
+            verts_per_instance: proto.verts.len(),
+            material_count: if proto.materials.len() < 1 { 1 } else { proto.materials.len() },
+            has_uvs: has_uvs,
+            has_rotation: has_rot,
+            has_nonuniform_scale: has_nonunif,
+            spatial_spread_ratio: spread_diag / proto_diag,
+            same_group_fraction: if idxs.len() == 0 { 0.0 } else { max_grp.to_f64() / idxs.len().to_f64() },
+            allow_gpu_instancing: opts.gpu_instancing,
+            preserve_node_names: opts.preserve_node_names,
+        }
+        proto_strategies.push(inst_choose_scene_pack_strategy(feats))
+        pi += 1
+    }
+    // Node emission (sculta :2442-2617).
+    for inst in instances {
+        if proto_to_gltf_mesh[inst.proto_idx] is .None {
+            continue
+        }
+        let mesh_idx: u64 = proto_to_gltf_mesh[inst.proto_idx].unwrap_or(0)
+        let strat: ScenePackStrategy = proto_strategies[inst.proto_idx]
+        if strat is .Standalone || strat is .DataInstance {
+            let gtrs: Trs = inst.trs.to_gltf_space(opts.yup, k)
+            tree = s_push_child_node(tree, s_emit_trs_node(inst.name.clone(), mesh_idx, gtrs), inst.group.clone(), opts, k)
+        } else {
+            if emitted_gpu_proto[inst.proto_idx] {
+                continue
+            }
+            emitted_gpu_proto[inst.proto_idx] = true
+            let cluster: Vec<u64> = proto_clusters[inst.proto_idx]
+            let proto: bsculpta.PolyMesh = prototypes[inst.proto_idx]
+            let proto_center: bsculpta.Vec3 = bsculpta.Aabb.center(bsculpta.PolyMesh.aabb(proto))
+            let by_group: Vec<(Option<str>, Vec<u64>)> = Vec.new()
+            for ii in cluster {
+                let g: Option<str> = instances[ii].group.clone()
+                let found: Option<u64> = .None
+                let gi: u64 = 0
+                while gi < by_group.len() {
+                    let (gk, _) = by_group[gi]
+                    if (gk is .None && g is .None) || (gk is .Some(a) && g is .Some(b) && a == b) {
+                        found = .Some(gi)
+                        break
+                    }
+                    gi += 1
+                }
+                if found is .None {
+                    by_group.push((g, Vec.new()))
+                    by_group[by_group.len() - 1].1.push(ii)
+                } else {
+                    let fi: u64 = found.unwrap_or(0)
+                    let (gk, gv) = by_group[fi]
+                    let gv2: Vec<u64> = gv.clone()
+                    gv2.push(ii)
+                    by_group[fi] = (gk.clone(), gv2)
+                }
+            }
+            by_group.sort_by(|a: (Option<str>, Vec<u64>), b: (Option<str>, Vec<u64>)| -> std.Ordering {
+                let ra: u64 = if a.0 is .None { 0 } else { 1 }
+                let rb: u64 = if b.0 is .None { 0 } else { 1 }
+                if ra != rb {
+                    return std.Ord.cmp(ra, rb)
+                }
+                if a.0 is .None {
+                    return .Equal
+                }
+                return std.Ord.cmp(a.0.clone().unwrap_or(""), b.0.clone().unwrap_or(""))
+            })
+            let world_centers: Vec<[f64; 3]> = Vec.new()
+            for it in instances {
+                let c: bsculpta.Vec3 = it.trs.apply_point(proto_center)
+                world_centers.push([c.x, c.y, c.z])
+            }
+            for (grp_opt, grp_idxs) in by_group {
+                let batches: Vec<Vec<u64>> = if strat is .GpuInstanceSpatialCells {
+                    inst_partition_spatial_cells(world_centers, grp_idxs.clone())
+                } else {
+                    let one: Vec<Vec<u64>> = Vec.new()
+                    one.push(grp_idxs.clone())
+                    one
+                }
+                let multi_cell: bool = batches.len() > 1
+                let cell_i: u64 = 0
+                for batch in batches {
+                    if batch.len() == 1 {
+                        let one: DedupInstance = instances[batch[0]]
+                        let gtrs: Trs = one.trs.to_gltf_space(opts.yup, k)
+                        tree = s_push_child_node(tree, s_emit_trs_node(one.name.clone(), mesh_idx, gtrs), grp_opt.clone(), opts, k)
+                        cell_i += 1
+                        continue
+                    }
+                    let gtrs_list: Vec<Trs> = Vec.new()
+                    let any_rot: bool = false
+                    let any_scale: bool = false
+                    for ii in batch {
+                        let it: DedupInstance = instances[ii]
+                        let g: Trs = it.trs.to_gltf_space(opts.yup, k)
+                        if g.has_rotation() {
+                            any_rot = true
+                        }
+                        if g.has_scale() {
+                            any_scale = true
+                        }
+                        gtrs_list.push(g)
+                    }
+                    bin = ex_pad4(bin)
+                    let t_off: u64 = bin.len()
+                    for t in gtrs_list {
+                        for c in t.translation {
+                            bin = ex_push_f32_le(bin, c.to_f32())
+                        }
+                    }
+                    let t_bv: u64 = bviews.len()
+                    bviews.push(s_glb_view { byte_offset: t_off, byte_length: (gtrs_list.len() * 12), target: .None })
+                    let t_acc: u64 = accessors.len()
+                    accessors.push(s_glb_acc { buffer_view: t_bv, component_type: 5126, count: gtrs_list.len(), ty: "VEC3", min_max: .None, normalized: false })
+                    let rot_acc: Option<u64> = .None
+                    if any_rot {
+                        let r_off: u64 = bin.len()
+                        for t in gtrs_list {
+                            for c in t.rotation {
+                                bin = ex_push_f32_le(bin, c.to_f32())
+                            }
+                        }
+                        let r_bv: u64 = bviews.len()
+                        bviews.push(s_glb_view { byte_offset: r_off, byte_length: (gtrs_list.len() * 16), target: .None })
+                        rot_acc = .Some(accessors.len())
+                        accessors.push(s_glb_acc { buffer_view: r_bv, component_type: 5126, count: gtrs_list.len(), ty: "VEC4", min_max: .None, normalized: false })
+                    }
+                    let scale_acc: Option<u64> = .None
+                    if any_scale {
+                        let s_off: u64 = bin.len()
+                        for t in gtrs_list {
+                            for c in t.scale {
+                                bin = ex_push_f32_le(bin, c.to_f32())
+                            }
+                        }
+                        let s_bv: u64 = bviews.len()
+                        bviews.push(s_glb_view { byte_offset: s_off, byte_length: (gtrs_list.len() * 12), target: .None })
+                        scale_acc = .Some(accessors.len())
+                        accessors.push(s_glb_acc { buffer_view: s_bv, component_type: 5126, count: gtrs_list.len(), ty: "VEC3", min_max: .None, normalized: false })
+                    }
+                    let base_name: str = instances[batch[0]].name
+                    let node_name: str = if multi_cell {
+                        let s: str = base_name.clone()
+                        s.push("_cell")
+                        s.push(ex_dec(cell_i))
+                        s
+                    } else {
+                        let s: str = base_name.clone()
+                        s.push("_instances")
+                        s
+                    }
+                    tree = s_push_child_node(tree, s_glb_node {
+                        name: node_name,
+                        mesh: .Some(mesh_idx),
+                        children: Vec.new(),
+                        translation: .None,
+                        rotation: .None,
+                        scale: .None,
+                        gpu_ext: .Some(s_glb_gpu_ext { trans_acc: t_acc, rot_acc: rot_acc, scale_acc: scale_acc }),
+                    }, grp_opt.clone(), opts, k)
+                    used_gpu_instancing = true
+                    cell_i += 1
+                }
+            }
+        }
+    }
+    // Apply group children (sculta :2619-2623).
+    for (pidx, children) in tree.children {
+        if children.len() > 0 && pidx < tree.nodes.len() {
+            tree.nodes[pidx].children = children.clone()
+        }
+    }
+    if tree.nodes.len() == 0 || tree.roots.len() == 0 {
+        fail bsculpta.MeshErr { msg: "scene had no non-empty meshes to export" }
+    }
+    // Textures (sculta :2628-2634).
+    let extra_bviews: Vec<std.json.Value> = Vec.new()
+    let texture_json: Option<(std.json.Value, std.json.Value, std.json.Value)> = .None
+    if textures0.images.len() > 0 {
+        let (bin2, views, images, samplers, texs): (Vec<u8>, std.json.Value, std.json.Value, std.json.Value, std.json.Value) = ex_tex_write(textures0, bin, bviews.len())
+        bin = bin2
+        extra_bviews = s_list_items(views)
+        texture_json = .Some((images, samplers, texs))
+    }
+    bin = ex_pad4(bin)
+    if used_gpu_instancing {
+        ex_sorted_insert(mut used_extensions, "EXT_mesh_gpu_instancing")
+    }
+    let used_final: Vec<str> = ex_sorted_final(mut used_extensions)
+    return s_scene_json(bin, bviews, extra_bviews, accessors, gltf_materials.clone(), used_final, texture_json, gltf_meshes.clone(), tree, opts.clone())?
+}
+
+priv fn s_list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    return match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.new()
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(items[i].clone())
+                i += 1
+            }
+            out
+        }
+        _ => Vec.new()
+    }
+}
+
+priv fn s_scene_json(
+    bin: Vec<u8>,
+    bviews: Vec<s_glb_view>,
+    extra_bviews: Vec<std.json.Value>,
+    accessors: Vec<s_glb_acc>,
+    gltf_materials: Vec<std.json.Value>,
+    used_final: Vec<str>,
+    texture_json: Option<(std.json.Value, std.json.Value, std.json.Value)>,
+    gltf_meshes: Vec<s_glb_mesh>,
+    tree: s_node_tree,
+    opts: GlbSceneOptions,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let jb: str = "{".clone()
+    jb.push("\"accessors\":[")
+    let i: u64 = 0
+    while i < accessors.len() {
+        let a: s_glb_acc = accessors[i]
+        if i > 0 {
+            jb.push(",")
+        }
+        jb.push("{\"bufferView\":")
+        jb.push(ex_dec(a.buffer_view))
+        jb.push(",\"componentType\":")
+        jb.push(ex_dec(a.component_type))
+        jb.push(",\"count\":")
+        jb.push(ex_dec(a.count))
+        if a.min_max is .Some((bmin, bmax)) {
+            jb.push(",\"max\":")
+            jb.push(ex_jtext(ex_arr3f(bmax)))
+            jb.push(",\"min\":")
+            jb.push(ex_jtext(ex_arr3f(bmin)))
+        }
+        if a.normalized {
+            jb.push(",\"normalized\":true")
+        }
+        jb.push(",\"type\":\"")
+        jb.push(a.ty)
+        jb.push("\"}")
+        i += 1
+    }
+    jb.push("]")
+    jb.push(",\"asset\":{\"extras\":{\"sculta_yup\":")
+    if opts.yup {
+        jb.push("true")
+    } else {
+        jb.push("false")
+    }
+    jb.push("},\"generator\":\"sculta-core 0.4\",\"version\":\"2.0\"}")
+    jb.push(",\"bufferViews\":[")
+    i = 0
+    while i < bviews.len() {
+        let bv: s_glb_view = bviews[i]
+        if i > 0 {
+            jb.push(",")
+        }
+        jb.push("{\"buffer\":0,\"byteLength\":")
+        jb.push(ex_dec(bv.byte_length))
+        jb.push(",\"byteOffset\":")
+        jb.push(ex_dec(bv.byte_offset))
+        if bv.target is .Some(t) {
+            jb.push(",\"target\":")
+            jb.push(ex_dec(t))
+        }
+        jb.push("}")
+        i += 1
+    }
+    i = 0
+    while i < extra_bviews.len() {
+        if i > 0 || bviews.len() > 0 {
+            jb.push(",")
+        }
+        jb.push(ex_jtext(extra_bviews[i]))
+        i += 1
+    }
+    jb.push("]")
+    jb.push(",\"buffers\":[{\"byteLength\":")
+    jb.push(ex_dec(bin.len()))
+    jb.push("}]")
+    let has_gpu_ext: bool = false
+    for ext in used_final {
+        if ext == "EXT_mesh_gpu_instancing" {
+            has_gpu_ext = true
+        }
+    }
+    if has_gpu_ext {
+        jb.push(",\"extensionsRequired\":[\"EXT_mesh_gpu_instancing\"]")
+    }
+    if used_final.len() > 0 {
+        jb.push(",\"extensionsUsed\":[")
+        i = 0
+        while i < used_final.len() {
+            if i > 0 {
+                jb.push(",")
+            }
+            jb.push(ex_jtext(ex_jstr(used_final[i])))
+            i += 1
+        }
+        jb.push("]")
+    }
+    if texture_json is .Some((images, _, _)) {
+        jb.push(",\"images\":")
+        jb.push(ex_jtext(images))
+    }
+    if gltf_materials.len() > 0 {
+        jb.push(",\"materials\":")
+        jb.push(ex_jtext(ex_jlist(gltf_materials)))
+    }
+    jb.push(",\"meshes\":[")
+    i = 0
+    while i < gltf_meshes.len() {
+        let m: s_glb_mesh = gltf_meshes[i]
+        if i > 0 {
+            jb.push(",")
+        }
+        jb.push("{")
+        if m.extras is .Some(me) {
+            jb.push("\"extras\":")
+            jb.push(ex_jtext(me))
+            jb.push(",")
+        }
+        jb.push("\"name\":")
+        jb.push(ex_jtext(ex_jstr(m.name)))
+        jb.push(",\"primitives\":[")
+        let pi: u64 = 0
+        while pi < m.primitives.len() {
+            let p: s_glb_prim = m.primitives[pi]
+            if pi > 0 {
+                jb.push(",")
+            }
+            jb.push("{\"attributes\":{")
+            if p.col_acc is .Some(c) {
+                jb.push("\"COLOR_0\":")
+                jb.push(ex_dec(c))
+                jb.push(",")
+            }
+            jb.push("\"NORMAL\":")
+            jb.push(ex_dec(p.nrm_acc))
+            jb.push(",\"POSITION\":")
+            jb.push(ex_dec(p.pos_acc))
+            if p.tan_acc is .Some(t) {
+                jb.push(",\"TANGENT\":")
+                jb.push(ex_dec(t))
+            }
+            if p.uv_acc is .Some(u) {
+                jb.push(",\"TEXCOORD_0\":")
+                jb.push(ex_dec(u))
+            }
+            jb.push("}")
+            if p.extras is .Some(pe) {
+                jb.push(",\"extras\":")
+                jb.push(ex_jtext(pe))
+            }
+            jb.push(",\"indices\":")
+            jb.push(ex_dec(p.indices_acc))
+            if p.material is .Some(mat) {
+                jb.push(",\"material\":")
+                jb.push(ex_dec(mat))
+            }
+            jb.push(",\"mode\":4}")
+            pi += 1
+        }
+        jb.push("]}")
+        i += 1
+    }
+    jb.push("]")
+    return s_scene_json_tail(jb, bin, bviews, accessors, gltf_materials, used_final, texture_json, gltf_meshes, tree, opts)?
+}
+
+priv fn s_scene_json_tail(
+    jb0: str,
+    bin: Vec<u8>,
+    bviews: Vec<s_glb_view>,
+    accessors: Vec<s_glb_acc>,
+    gltf_materials: Vec<std.json.Value>,
+    used_final: Vec<str>,
+    texture_json: Option<(std.json.Value, std.json.Value, std.json.Value)>,
+    gltf_meshes: Vec<s_glb_mesh>,
+    tree: s_node_tree,
+    opts: GlbSceneOptions,
+) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let jb: str = jb0.clone()
+    jb.push(",\"nodes\":[")
+    let i: u64 = 0
+    while i < tree.nodes.len() {
+        let n: s_glb_node = tree.nodes[i]
+        if i > 0 {
+            jb.push(",")
+        }
+        jb.push("{")
+        let first_field: bool = true
+        if n.children.len() > 0 {
+            jb.push("\"children\":[")
+            let ci: u64 = 0
+            while ci < n.children.len() {
+                if ci > 0 {
+                    jb.push(",")
+                }
+                jb.push(ex_dec(n.children[ci]))
+                ci += 1
+            }
+            jb.push("]")
+            first_field = false
+        }
+        if n.gpu_ext is .Some(ext) {
+            if !first_field {
+                jb.push(",")
+            }
+            jb.push("\"extensions\":{\"EXT_mesh_gpu_instancing\":{\"attributes\":{")
+            let ea_first: bool = true
+            if ext.rot_acc is .Some(r) {
+                jb.push("\"ROTATION\":")
+                jb.push(ex_dec(r))
+                ea_first = false
+            }
+            let extv: s_glb_gpu_ext = ext
+            if extv.scale_acc is .Some(s) {
+                if !ea_first {
+                    jb.push(",")
+                }
+                jb.push("\"SCALE\":")
+                jb.push(ex_dec(s))
+                ea_first = false
+            }
+            if !ea_first {
+                jb.push(",")
+            }
+            jb.push("\"TRANSLATION\":")
+            jb.push(ex_dec(extv.trans_acc))
+            jb.push("}}}")
+            first_field = false
+        }
+        if n.mesh is .Some(mid) {
+            if !first_field {
+                jb.push(",")
+            }
+            jb.push("\"mesh\":")
+            jb.push(ex_dec(mid))
+            first_field = false
+        }
+        if !first_field {
+            jb.push(",")
+        }
+        jb.push("\"name\":")
+        jb.push(ex_jtext(ex_jstr(n.name)))
+        if n.rotation is .Some(rot) {
+            jb.push(",\"rotation\":")
+            jb.push(ex_jtext(ex_arr4f(rot)))
+        }
+        if n.scale is .Some(sc) {
+            jb.push(",\"scale\":")
+            jb.push(ex_jtext(ex_arr3f(sc)))
+        }
+        if n.translation is .Some(tr) {
+            jb.push(",\"translation\":")
+            jb.push(ex_jtext(ex_arr3f(tr)))
+        }
+        jb.push("}")
+        i += 1
+    }
+    jb.push("]")
+    if texture_json is .Some((_, samplers, _)) {
+        let sv_items: Vec<std.json.Value> = s_list_items(samplers)
+        if sv_items.len() > 0 {
+            jb.push(",\"samplers\":")
+            jb.push(ex_jtext(samplers))
+        }
+    }
+    jb.push(",\"scene\":0,\"scenes\":[{\"nodes\":[")
+    i = 0
+    while i < tree.roots.len() {
+        if i > 0 {
+            jb.push(",")
+        }
+        jb.push(ex_dec(tree.roots[i]))
+        i += 1
+    }
+    jb.push("]}]")
+    if texture_json is .Some((_, _, texs)) {
+        jb.push(",\"textures\":")
+        jb.push(ex_jtext(texs))
+    }
+    jb.push("}")
+    while jb.len() % 4 != 0 {
+        jb.push(" ")
+    }
+    let total_len: u64 = 12 + 8 + jb.len() + 8 + bin.len()
+    let out: Vec<u8> = Vec.new()
+    out = ex_push_u32_le(out, 0x46546C67)
+    out = ex_push_u32_le(out, 2)
+    out = ex_push_u32_le(out, total_len)
+    let jb_bytes: Vec<u8> = std.text.into_bytes(jb).into_vec()
+    out = ex_push_u32_le(out, jb_bytes.len())
+    out = ex_push_u32_le(out, 0x4E4F534A)
+    for b in jb_bytes {
+        out.push(b)
+    }
+    out = ex_push_u32_le(out, bin.len())
+    out = ex_push_u32_le(out, 0x004E4942)
+    for b in bin {
+        out.push(b)
+    }
+    return out
+}

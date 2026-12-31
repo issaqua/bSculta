@@ -1,0 +1,38 @@
+// developer@task/t_d5b1e45e — bSculta WP-05 E2 scene-writer smoke tests.
+
+priv fn s_t_u32(glb: Vec<u8>, off: u64) -> u64 {
+    return glb[off].to_u64() | (glb[off + 1].to_u64() << 8) | (glb[off + 2].to_u64() << 16) | (glb[off + 3].to_u64() << 24)
+}
+
+test "scene export E2: two translated boxes produce a valid GLB scene" {
+    let box: bsculpta.PolyMesh = bsculpta.make_box(1.0, 1.0, 1.0, 1)
+    let nodes: Vec<(str, bsculpta.PolyMesh, [f64; 3])> = Vec.new()
+    nodes.push(("a".clone(), box.clone(), [0.0, 0.0, 0.0]))
+    nodes.push(("b".clone(), box.clone(), [5.0, 0.0, 0.0]))
+    let glb: Vec<u8> = write_scene_glb_bytes(nodes, true)?
+    assert glb.len() > 20
+    assert s_t_u32(glb, 0) == 0x46546C67
+    assert s_t_u32(glb, 4) == 2
+    let total: u64 = s_t_u32(glb, 8)
+    assert total == glb.len()
+    let json_len: u64 = s_t_u32(glb, 12)
+    assert s_t_u32(glb, 16) == 0x4E4F534A
+    let json_bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < json_len {
+        json_bytes.push(glb[20 + i])
+        i += 1
+    }
+    let doc: std.json.Value = try { std.json.Value.parse_bytes(json_bytes)? } catch { _ => ? }
+    assert doc is .Object
+    let bin_off: u64 = 20 + json_len
+    assert s_t_u32(glb, bin_off + 4) == 0x004E4942
+    let bin_len: u64 = s_t_u32(glb, bin_off)
+    assert bin_off + 8 + bin_len == glb.len()
+}
+
+test "scene export E2: empty scene fails with the sculta error text" {
+    let nodes: Vec<(str, bsculpta.PolyMesh, [f64; 3])> = Vec.new()
+    let m: str = try { let _b: Vec<u8> = write_scene_glb_bytes(nodes, true)?; "".clone() } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m == "cannot export empty scene to GLB"
+}
