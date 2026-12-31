@@ -1,0 +1,54 @@
+/// Stamp: developer@task/t_d5b1e45e
+///
+/// curves_tests.blood — invariants for the curves.rs eval slice (WP-04).
+/// Mirrors sculta curves.rs unit-test expectations (endpoint interpolation,
+/// clamp behaviour, superellipse/lens profile shapes).
+namespace bsculpta
+
+test "curves eval bezier straight line and clamp" {
+    let ctrl: Vec<Vec3> = Vec.new()
+    ctrl.push(Vec3.new(0.0, 0.0, 0.0))
+    ctrl.push(Vec3.new(2.0, 0.0, 0.0))
+    let pts: Vec<Vec3> = eval_bezier_3d(ctrl, 4)?
+    assert pts.len() == 5
+    assert (pts[0].x - 0.0).abs() < 1e-12 && (pts[4].x - 2.0).abs() < 1e-12
+    assert (pts[2].x - 1.0).abs() < 1e-12 && pts[2].y.abs() < 1e-12
+    let clamped_lo: Vec<Vec3> = eval_bezier_3d(ctrl, 1)?
+    assert clamped_lo.len() == 5
+    let clamped_hi: Vec<Vec3> = eval_bezier_3d(ctrl, 200)?
+    assert clamped_hi.len() == 129
+}
+
+test "curves eval catmull-rom collinear and knot blend" {
+    let pts_in: Vec<Vec3> = Vec.new()
+    pts_in.push(Vec3.new(0.0, 0.0, 0.0))
+    pts_in.push(Vec3.new(1.0, 0.0, 0.0))
+    pts_in.push(Vec3.new(2.0, 0.0, 0.0))
+    let out: Vec<Vec3> = eval_catmull_rom_3d(pts_in, 4, false)?
+    assert out.len() == 9
+    for p in out {
+        assert p.y.abs() < 1e-12 && p.z.abs() < 1e-12
+    }
+    // first sample collapses to p1 = first control point (b1 = p1, b2 term = 0)
+    assert (out[0].x - 0.0).abs() < 1e-12
+    // last span includes u=1 and lands on the final control point
+    assert (out[8].x - 2.0).abs() < 1e-9
+}
+
+test "curves superellipse n=2 is a circle" {
+    let ring: Vec<(f64, f64)> = make_superellipse_2d(2.0, 2.0, 2.0, 16)?
+    assert ring.len() == 16
+    assert (ring[0].0 - 2.0).abs() < 1e-12 && ring[0].1.abs() < 1e-12
+    for p in ring {
+        let d: f64 = p.0 * p.0 + p.1 * p.1
+        assert (d - 4.0).abs() < 1e-9
+    }
+}
+
+test "curves lens profile arc endpoints" {
+    let lens: Vec<(f64, f64)> = make_lens_2d(2.0, 2.0, 16)?
+    assert lens.len() == 16
+    // bottom arc starts at (-half_l, 0); top arc starts at (+half_l, 0)
+    assert (lens[0].0 + 1.0).abs() < 1e-12 && lens[0].1.abs() < 1e-12
+    assert (lens[8].0 - 1.0).abs() < 1e-12 && lens[8].1.abs() < 1e-12
+}
