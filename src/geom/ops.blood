@@ -3221,3 +3221,198 @@ pub fn convex_hull_points(points: Vec<Vec3>, op_id: u32) -> PolyMesh fails { Mes
     }
     return PolyMesh.add_certificates(mesh, true, true)
 }
+
+// ============================================================================
+// ops.rs slice: offset_mesh + conform_profile_onto_mesh (sculta #779)
+// ============================================================================
+
+/// sculta ops.rs:6775 offset_mesh — shift every vertex along its area-weighted
+/// outward vertex normal by `distance` (#779). op_id is unused in sculta.
+pub fn offset_mesh(mesh: PolyMesh, distance: f64, op_id: u32) -> PolyMesh fails { MeshErr } {
+    if !distance.is_finite() {
+        fail MeshErr { msg: "offset: distance must be finite (got $distance)" }
+    }
+    if mesh.verts.len() == 0 || mesh.faces.len() == 0 {
+        fail MeshErr { msg: "offset: empty mesh" }
+    }
+    let vnorms: Vec<Vec3> = Vec.filled(mesh.verts.len(), V3_ZERO)
+    for fi in 0..mesh.faces.len() {
+        let fn_vec: Vec3 = PolyMesh.face_normal(mesh.clone(), fi)
+        if fn_vec.len_sq() < 1e-18 {
+            continue
+        }
+        let area: f64 = PolyMesh.face_area(mesh.clone(), fi).max(1e-12)
+        for vi in mesh.faces[fi].verts {
+            vnorms[vi] = Vec3.add(vnorms[vi], Vec3.scale(fn_vec, area))
+        }
+    }
+    let out: PolyMesh = mesh.clone()
+    out.surfaces.clear()
+    for fi in 0..out.faces.len() {
+        let fcur: Face = out.faces[fi].clone()
+        fcur.surface = .None
+        out.faces[fi] = fcur
+    }
+    for v in 0..out.verts.len() {
+        let n: Vec3 = vnorms[v]
+        let l: f64 = Vec3.len(n)
+        if l > 1e-12 {
+            out.verts[v] = Vec3.add(out.verts[v], Vec3.scale(n, distance / l))
+        }
+    }
+    return out
+}
+
+/// Rust `{:.3}` Display for the conform miss-message (boolean.blood f3fmt pattern).
+priv fn conform_f3(mut s: str, x: f64) {
+    std.text.push_f64_ties_even(mut s, x, 3)
+}
+
+/// sculta `ray_hit` closure (ops.rs:6857): closest positive hit along `dir`
+/// against precomputed target triangles; returns (point, outward normal).
+priv fn conform_ray_hit(orig: Vec3, dir: Vec3, tris: Vec<(Vec3, Vec3, Vec3, Vec3)>) -> Option<(Vec3, Vec3)> {
+    let best_t: f64 = std.f64.INFINITY
+    let best_n: Vec3 = Vec3.neg(dir)
+    for t in tris {
+        let (a, b, c, n): (Vec3, Vec3, Vec3, Vec3) = t
+        let e1: Vec3 = Vec3.sub(b, a)
+        let e2: Vec3 = Vec3.sub(c, a)
+        let h: Vec3 = Vec3.cross(dir, e2)
+        let det: f64 = Vec3.dot(e1, h)
+        if det.abs() < 1e-12 {
+            continue
+        }
+        let inv_det: f64 = 1.0 / det
+        let s: Vec3 = Vec3.sub(orig, a)
+        let u: f64 = inv_det * Vec3.dot(s, h)
+        if u < -1e-6 || u > 1.0 + 1e-6 {
+            continue
+        }
+        let q: Vec3 = Vec3.cross(s, e1)
+        let v: f64 = inv_det * Vec3.dot(dir, q)
+        if v < -1e-6 || u + v > 1.0 + 1e-6 {
+            continue
+        }
+        let t_hit: f64 = inv_det * Vec3.dot(e2, q)
+        if t_hit > 0.0 && t_hit < best_t {
+            best_t = t_hit
+            if Vec3.dot(n, Vec3.neg(dir)) >= 0.0 {
+                best_n = n
+            } else {
+                best_n = Vec3.neg(n)
+            }
+        }
+    }
+    if best_t.is_finite() {
+        return .Some((Vec3.add(orig, Vec3.scale(dir, best_t)), best_n))
+    }
+    return .None
+}
+
+/// sculta ops.rs:6809 conform_profile_onto_mesh — project a 2D outline along
+/// `ray_dir` onto `target`'s surface and thicken it along the hit surface
+/// normals into a watertight surface-conformed patch (#779).
+pub fn conform_profile_onto_mesh(
+    profile2d: Vec<(f64, f64)>,
+    target: PolyMesh,
+    ray_dir: Vec3,
+    thickness: f64,
+    offset: f64,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr } {
+    if profile2d.len() < 3 {
+        fail MeshErr { msg: "conform: 2D profile requires at least 3 points" }
+    }
+    if !thickness.is_finite() || thickness <= 1e-6 {
+        fail MeshErr { msg: "conform: thickness must be finite and > 0 (got $thickness)" }
+    }
+    if !offset.is_finite() {
+        fail MeshErr { msg: "conform: offset must be finite (got $offset)" }
+    }
+    let dir: Vec3 = Vec3.normalized(ray_dir)
+    if Vec3.len_sq(dir) < 1e-12 {
+        fail MeshErr { msg: "conform: projection direction cannot be zero" }
+    }
+    let bb: Aabb = PolyMesh.aabb(target)
+    if !Aabb.is_valid(bb) {
+        fail MeshErr { msg: "conform: target mesh is empty" }
+    }
+
+    // Build orthonormal plane frame (u_ax, v_ax) perpendicular to `dir`.
+    let up: Vec3 = if dir.z.abs() < 0.9 { V3_Z } else { V3_X }
+    let u_ax: Vec3 = Vec3.cross(up, dir).normalized()
+    let v_ax: Vec3 = Vec3.cross(dir, u_ax).normalized()
+    let start_dist: f64 = Vec3.len(Aabb.size(bb)).max(1.0) * 2.0
+    let plane_origin: Vec3 = Vec3.sub(Aabb.center(bb), Vec3.scale(dir, start_dist))
+
+    // Collect target triangles once.
+    let target_tris: Vec<(Vec3, Vec3, Vec3, Vec3)> = Vec.new()
+    for fi in 0..target.faces.len() {
+        for tri in PolyMesh.triangulate_face(target.clone(), fi) {
+            let a: Vec3 = target.verts[tri[0]]
+            let b: Vec3 = target.verts[tri[1]]
+            let c: Vec3 = target.verts[tri[2]]
+            let n: Vec3 = Vec3.cross(Vec3.sub(b, a), Vec3.sub(c, a))
+            let nl: f64 = Vec3.len(n)
+            if nl > 1e-12 {
+                target_tris.push((a, b, c, Vec3.scale(n, 1.0 / nl)))
+            }
+        }
+    }
+    if target_tris.len() == 0 {
+        fail MeshErr { msg: "conform: target mesh has no triangles" }
+    }
+
+    // Ensure CCW 2D outline and triangulate it.
+    let poly: Vec<(f64, f64)> = profile2d.clone()
+    if poly_area_2d(poly.clone()) < 0.0 {
+        poly.reverse()
+    }
+    let idx_list: Vec<u64> = Vec.new()
+    for i in 0..poly.len() {
+        idx_list.push(i)
+    }
+    let tris: Vec<[u64; 3]> = triangulate_polygon_with_holes_2d(poly.clone(), idx_list, Vec.new(), Vec.new())
+    if tris.len() == 0 {
+        fail MeshErr { msg: "conform: failed to triangulate 2D profile" }
+    }
+
+    let out: PolyMesh = PolyMesh.new()
+    let bot_ids: Vec<u64> = Vec.new()
+    let top_ids: Vec<u64> = Vec.new()
+    for pt in poly {
+        let ro: Vec3 = Vec3.add(Vec3.add(plane_origin, Vec3.scale(u_ax, pt.0)), Vec3.scale(v_ax, pt.1))
+        let hit: Option<(Vec3, Vec3)> = conform_ray_hit(ro, dir, target_tris.clone())
+        if hit is .Some(hv) {
+            let (hit_p, hit_n): (Vec3, Vec3) = hv
+            let (bid, w1): (u64, PolyMesh) = PolyMesh.add_vert(out, Vec3.add(hit_p, Vec3.scale(hit_n, offset)))
+            out = w1
+            let (tid, w2): (u64, PolyMesh) = PolyMesh.add_vert(out, Vec3.add(hit_p, Vec3.scale(hit_n, offset + thickness)))
+            out = w2
+            bot_ids.push(bid)
+            top_ids.push(tid)
+        } else {
+            let msg: str = "conform: profile point ("
+            conform_f3(mut msg, pt.0)
+            msg.push(", ")
+            conform_f3(mut msg, pt.1)
+            msg.push(") missed target surface along projection ray")
+            fail MeshErr { msg: msg }
+        }
+    }
+
+    for t in tris {
+        let (_, w1): (u64, PolyMesh) = PolyMesh.add_face(out, [bot_ids[t[0]], bot_ids[t[2]], bot_ids[t[1]]], op_id, .Some("bottom"))
+        out = w1
+        let (_, w2): (u64, PolyMesh) = PolyMesh.add_face(out, [top_ids[t[0]], top_ids[t[1]], top_ids[t[2]]], op_id, .Some("top"))
+        out = w2
+    }
+    let np: u64 = poly.len()
+    for i in 0..np {
+        let ni: u64 = (i + 1) % np
+        let (_, w): (u64, PolyMesh) = PolyMesh.add_face(out, [bot_ids[i], bot_ids[ni], top_ids[ni], top_ids[i]], op_id, .Some("side"))
+        out = w
+    }
+    let (_, w_out): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut out)
+    return w_out
+}

@@ -129,3 +129,66 @@ test "ops convex hull tetrahedron watertight" {
     assert inv.watertight && inv.non_manifold_edges == 0 && inv.signed_volume > 0.0
     assert hull.faces.len() == 4
 }
+
+/// sculta offset_mesh (#779): outward vertex-normal shift grows a box and
+/// keeps it watertight; analytic surfaces are cleared.
+test "ops offset_mesh box grows watertight" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 1.0, 3)
+    let inv0: MeshInvariants = MeshInvariants.compute(bx)
+    let off: PolyMesh = offset_mesh(bx, 0.1, 7)?
+    assert off.surfaces.len() == 0
+    let inv1: MeshInvariants = MeshInvariants.compute(off)
+    assert inv1.watertight && inv1.non_manifold_edges == 0
+    assert inv1.signed_volume > inv0.signed_volume
+    let bb: Aabb = PolyMesh.aabb(off)
+    let sz: Vec3 = Aabb.size(bb)
+    assert sz.x > 2.0 && sz.y > 2.0 && sz.z > 1.0
+}
+
+/// sculta offset_mesh validation: empty-mesh error text.
+test "ops offset_mesh empty mesh error" {
+    let e: PolyMesh = PolyMesh.new()
+    let m: str = try { offset_mesh(e, 0.1, 0)?; "" } catch { MeshErr { msg: m } => m }
+    assert m == "offset: empty mesh"
+}
+
+/// sculta conform_profile_onto_mesh (#779): square profile projected down onto
+/// a box top face thickens into a watertight conformed patch (2 tris -> 8 faces).
+test "ops conform_profile square patch on box top" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 1.0, 3)
+    let prof: Vec<(f64, f64)> = Vec.new()
+    prof.push((0.0, 0.0))
+    prof.push((1.0, 0.0))
+    prof.push((1.0, 1.0))
+    prof.push((0.0, 1.0))
+    let patch: PolyMesh = conform_profile_onto_mesh(prof, bx, Vec3.new(0.0, 0.0, -1.0), 0.2, 0.0, 9)?
+    let inv: MeshInvariants = MeshInvariants.compute(patch)
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.signed_volume > 0.0
+    assert patch.faces.len() == 8
+    let bb: Aabb = PolyMesh.aabb(patch)
+    let sz: Vec3 = Aabb.size(bb)
+    assert (sz.z - 0.2).abs() < 1e-9
+}
+
+/// sculta conform validation: point-count, zero-direction and miss error texts
+/// (miss uses Rust {:.3} coordinate formatting).
+test "ops conform validation error texts" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 1.0, 3)
+    let p2: Vec<(f64, f64)> = Vec.new()
+    p2.push((0.0, 0.0))
+    p2.push((1.0, 0.0))
+    let m1: str = try { conform_profile_onto_mesh(p2, bx, Vec3.new(0.0, 0.0, -1.0), 0.2, 0.0, 0)?; "" } catch { MeshErr { msg: m } => m }
+    assert m1 == "conform: 2D profile requires at least 3 points"
+    let p3: Vec<(f64, f64)> = Vec.new()
+    p3.push((0.0, 0.0))
+    p3.push((1.0, 0.0))
+    p3.push((1.0, 1.0))
+    let m2: str = try { conform_profile_onto_mesh(p3, bx, Vec3.new(0.0, 0.0, 0.0), 0.2, 0.0, 0)?; "" } catch { MeshErr { msg: m } => m }
+    assert m2 == "conform: projection direction cannot be zero"
+    let pmiss: Vec<(f64, f64)> = Vec.new()
+    pmiss.push((5.0, 5.0))
+    pmiss.push((6.0, 5.0))
+    pmiss.push((6.0, 6.0))
+    let m3: str = try { conform_profile_onto_mesh(pmiss, bx, Vec3.new(0.0, 0.0, -1.0), 0.2, 0.0, 0)?; "" } catch { MeshErr { msg: m } => m }
+    assert m3 == "conform: profile point (5.000, 5.000) missed target surface along projection ray"
+}
