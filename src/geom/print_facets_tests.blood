@@ -1,0 +1,39 @@
+// print_facets_tests.blood — tests for print_facets.blood (developer@task/t_d5b1e45e).
+
+namespace bsculpta
+
+test "print_facets: sphere is refined and stays a valid solid" {
+    let sp: PolyMesh = make_sphere(1.0, 16, 8, 1)
+    let inv0: MeshInvariants = MeshInvariants.compute(sp.clone())
+    let vol0: f64 = inv0.signed_volume
+    let rf: PolyMesh = refine_curved_facets(sp, 1.0)
+    assert rf.faces.len() > sp.faces.len()
+    let inv: MeshInvariants = MeshInvariants.compute(rf.clone())
+    assert inv.watertight
+    assert inv.consistent_winding
+    assert inv.non_manifold_edges == 0
+    assert inv.signed_volume > vol0
+    assert inv.signed_volume <= 4.19
+    assert inv.signed_volume > 3.0
+}
+
+test "print_facets: planar box is unchanged" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let rf: PolyMesh = refine_curved_facets(bx, 1.0)
+    assert rf.faces.len() == 6
+    assert rf.verts.len() == 8
+}
+
+test "print_facets: cylinder is refined and stays valid" {
+    let cy: PolyMesh = make_cylinder(1.0, 2.0, 16, 1)
+    let inv0: MeshInvariants = MeshInvariants.compute(cy.clone())
+    let rf: PolyMesh = refine_curved_facets(cy, 1.0)
+    assert rf.faces.len() > cy.faces.len()
+    let inv: MeshInvariants = MeshInvariants.compute(rf.clone())
+    assert inv.watertight
+    assert inv.consistent_winding
+    assert inv.non_manifold_edges == 0
+    assert inv.signed_volume > inv0.signed_volume
+    assert inv.signed_volume <= 6.29
+}
+

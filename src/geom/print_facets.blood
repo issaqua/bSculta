@@ -1,0 +1,647 @@
+// print_facets.blood — port of sculta-core `print_facets.rs` (finer facets for
+// .3mf export; developer@task/t_d5b1e45e).
+//
+// Dependencies: analytic.blood (project_point / project_2_surfaces /
+// snap_3_surfaces / oriented_normal / is_valid / signed_distance), boolean.blood
+// (check_self_intersections, SELF_INTERSECTION_BUDGET), mesh.blood (triangulate_face,
+// aabb, Face).
+//
+// The three step_brep.rs helpers (surface_validation_tol, in_surface_band,
+// tri_normal_aligned) come from step_brep.rs — unported (4145 lines, later WP).
+// They are faithful local copies with a `pf_` prefix here (precedent:
+// repair.blood's local boundary copy). When step_brep lands, these should be
+// replaced by imports.
+//
+// Deviations from Rust:
+//   - Cow<'_, PolyMesh> return -> owned PolyMesh always; the no-op / worse-mesh
+//     paths return mesh.clone() (no Cow in blood).
+//   - Closures (off/on/at/gap) inlined or passed as explicit point vectors;
+//     FastMap/FastSet -> std.Map; SmallVec -> Vec.
+//   - Refiner<'a> borrows the mesh -> PfRefiner owns a clone.
+//   - Error paths: Rust returns Result<_, ScultaError> from validation; the
+//     refine entry is infallible here (invalid tolerances return the input).
+
+namespace bsculpta
+
+pub const PF_FACET_TOLERANCE_MM: f64 = 0.01
+pub const PF_FACET_TOLERANCE_RATIO: f64 = 0.0001
+pub const PF_MAX_TRIANGLES: u64 = 500000
+pub const PF_MAX_ROUNDS: u64 = 12
+
+priv fn pf_edge(a: u64, b: u64) -> (u64, u64) {
+    if a <= b {
+        return (a, b)
+    }
+    return (b, a)
+}
+
+priv fn pf_cross3(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    return Vec3.cross(Vec3.sub(b, a), Vec3.sub(c, a))
+}
+
+priv struct PfTri {
+    pub v: [u64; 3],
+    pub face: u64,
+    pub surface: Option<SurfaceRef>,
+}
+
+priv struct PfRefiner {
+    pub mesh: PolyMesh,
+    pub verts: Vec<Vec3>,
+    pub tris: Vec<PfTri>,
+    pub pinned: Map<(u64, u64), bool>,
+    pub on_surface: f64,
+    pub diagonal: f64,
+    pub tolerance: f64,
+}
+
+priv fn pf_is_curved(s: AnalyticSurface) -> bool {
+    // sculta: is_curved(s) = !matches!(s, Plane) — every non-planar surface.
+    match s {
+        AnalyticSurface.Plane { .. } => false,
+        AnalyticSurface.Cylinder { .. } => true,
+        AnalyticSurface.Sphere { .. } => true,
+        AnalyticSurface.Cone { .. } => true,
+        AnalyticSurface.Torus { .. } => true,
+    }
+}
+
+priv fn pf_doubly_curved(s: AnalyticSurface) -> bool {
+    match s {
+        AnalyticSurface.Plane { .. } => false,
+        AnalyticSurface.Cylinder { .. } => false,
+        AnalyticSurface.Sphere { .. } => true,
+        AnalyticSurface.Cone { .. } => false,
+        AnalyticSurface.Torus { .. } => true,
+    }
+}
+
+// ---- step_brep.rs helpers (faithful local copies; see header) ----
+
+priv fn pf_surface_validation_tol(s: AnalyticSurface, char_len: f64) -> (f64, f64) {
+    let base: f64 = 1e-4 * char_len
+    match s {
+        AnalyticSurface.Plane { .. } => (base, base),
+        AnalyticSurface.Cylinder { radius, .. } => (base.max(0.036 * radius), base),
+        AnalyticSurface.Sphere { radius, .. } => (base.max(0.036 * radius), base),
+        AnalyticSurface.Cone { base_radius, semi_angle, .. } => {
+            let eff_r: f64 = base_radius.max(char_len * 0.25 * semi_angle.sin())
+            (base.max(0.036 * eff_r), base)
+        }
+        AnalyticSurface.Torus { major_radius, minor_radius, .. } => (base.max(0.036 * (major_radius + minor_radius)), base),
+    }
+}
+
+priv fn pf_in_surface_band(s: AnalyticSurface, p: Vec3, in_tol: f64, out_tol: f64) -> bool {
+    match s {
+        AnalyticSurface.Plane { origin, normal, .. } => {
+            let d: f64 = Vec3.dot(Vec3.sub(p, origin), normal)
+            return d <= in_tol && -d <= out_tol
+        }
+        AnalyticSurface.Sphere { center, radius, .. } => {
+            let d: f64 = Vec3.len(Vec3.sub(p, center))
+            let err: f64 = d - radius
+            return err <= in_tol && -err <= out_tol
+        }
+        AnalyticSurface.Cylinder { origin, axis, radius, .. } => {
+            let off: Vec3 = Vec3.sub(p, origin)
+            let ax: f64 = Vec3.dot(off, axis)
+            let d: f64 = Vec3.len(Vec3.sub(off, Vec3.scale(axis, ax)))
+            let err: f64 = d - radius
+            return err <= in_tol && -err <= out_tol
+        }
+        AnalyticSurface.Cone { origin, axis, base_radius, semi_angle, .. } => {
+            // blood's Cone is the conical SURFACE radius(z) = base_radius + z*tan(semi_angle)
+            // about (origin, axis); step_brep's capped apex/height cone has no blood
+            // counterpart, so the cap band term is omitted (documented deviation).
+            let off: Vec3 = Vec3.sub(p, origin)
+            let z: f64 = Vec3.dot(off, axis)
+            let dr: f64 = Vec3.len(Vec3.sub(off, Vec3.scale(axis, z)))
+            let rad: f64 = base_radius + z * semi_angle.tan()
+            let err: f64 = dr - rad
+            return err <= in_tol && -err <= out_tol
+        }
+        AnalyticSurface.Torus { center, axis, major_radius, minor_radius, .. } => {
+            let off: Vec3 = Vec3.sub(p, center)
+            let ax: f64 = Vec3.dot(off, axis)
+            let rho: f64 = Vec3.len(Vec3.sub(off, Vec3.scale(axis, ax)))
+            let q: f64 = rho - major_radius
+            let err: f64 = (q * q + ax * ax).sqrt() - minor_radius
+            return err <= in_tol && -err <= out_tol
+        }
+    }
+}
+
+priv fn pf_tri_normal_aligned(s: AnalyticSurface, same_sense: bool, cross: Vec3, cl_sq: f64, pa: Vec3, pb: Vec3, pc: Vec3) -> bool {
+    match s {
+        AnalyticSurface.Plane { normal, .. } => {
+            let want: Vec3 = if same_sense { normal } else { Vec3.scale(normal, -1.0) }
+            return Vec3.dot(cross, want) > 0.0
+        }
+        AnalyticSurface.Sphere { center, radius, .. } => {
+            if cl_sq <= 0.0 {
+                return false
+            }
+            let n_tri: Vec3 = Vec3.scale(cross, 1.0 / cl_sq.sqrt())
+            let centre: Vec3 = Vec3.scale(Vec3.add(Vec3.add(pa, pb), pc), 1.0 / 3.0)
+            let n_surf: Vec3 = AnalyticSurface.oriented_normal(s, centre, same_sense)
+            return Vec3.dot(n_tri, n_surf) > 0.0
+        }
+        AnalyticSurface.Cylinder { origin, axis, ref_dir, radius, .. } => {
+            if cl_sq <= 0.0 {
+                return false
+            }
+            let n_tri: Vec3 = Vec3.scale(cross, 1.0 / cl_sq.sqrt())
+            let centre: Vec3 = Vec3.scale(Vec3.add(Vec3.add(pa, pb), pc), 1.0 / 3.0)
+            let off: Vec3 = Vec3.sub(centre, origin)
+            let ax: f64 = Vec3.dot(off, axis)
+            let radial: Vec3 = Vec3.sub(off, Vec3.scale(axis, ax))
+            if Vec3.len_sq(radial) <= 1e-20 {
+                return false
+            }
+            let rl: f64 = Vec3.len(radial)
+            let radial_unit: Vec3 = Vec3.scale(radial, 1.0 / rl)
+            let want: Vec3 = Vec3.scale(radial_unit, radius * (if same_sense { 1.0 } else { -1.0 }))
+            return Vec3.dot(n_tri, want) > 0.0
+        }
+        AnalyticSurface.Cone { .. } => {
+            let centroid: Vec3 = Vec3.scale(Vec3.add(Vec3.add(pa, pb), pc), 1.0 / 3.0)
+            let n_surf: Vec3 = AnalyticSurface.oriented_normal(s, centroid, same_sense)
+            return Vec3.dot(cross, n_surf) > 0.0
+        }
+        AnalyticSurface.Torus { .. } => {
+            let centroid: Vec3 = Vec3.scale(Vec3.add(Vec3.add(pa, pb), pc), 1.0 / 3.0)
+            let n_surf: Vec3 = AnalyticSurface.oriented_normal(s, centroid, same_sense)
+            return Vec3.dot(cross, n_surf) > 0.0
+        }
+    }
+}
+
+// ---- print_facets.rs ----
+
+priv fn pf_follows_surface(mesh: PolyMesh, sr: SurfaceRef, v: [u64; 3], diagonal: f64) -> bool {
+    let surf: AnalyticSurface = AnalyticSurface.plane(Vec3.new(0.0, 0.0, 0.0), V3_Z)
+    let have: bool = false
+    if sr.id < mesh.surfaces.len().to_u32() {
+        let cand: AnalyticSurface = mesh.surfaces[sr.id]
+        if AnalyticSurface.is_valid(cand) {
+            surf = cand
+            have = true
+        }
+    }
+    if !have {
+        return false
+    }
+    let (inside, outside): (f64, f64) = pf_surface_validation_tol(surf, diagonal)
+    let a: Vec3 = mesh.verts[v[0]]
+    let b: Vec3 = mesh.verts[v[1]]
+    let c: Vec3 = mesh.verts[v[2]]
+    let cross: Vec3 = pf_cross3(a, b, c)
+    let area_sq: f64 = cross.len_sq()
+    let all_in: bool = pf_in_surface_band(surf, a, inside, outside)
+        && pf_in_surface_band(surf, b, inside, outside)
+        && pf_in_surface_band(surf, c, inside, outside)
+    return all_in && area_sq > 0.0 && pf_tri_normal_aligned(surf, sr.same_sense, cross, area_sq, a, b, c)
+}
+
+priv fn pf_refiner_new(mesh: PolyMesh, diagonal: f64, tolerance: f64) -> PfRefiner {
+    let tris: Vec<PfTri> = Vec.new()
+    for face in 0..mesh.faces.len() {
+        let fsurf: Option<SurfaceRef> = mesh.faces[face].surface
+        let tvs: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh.clone(), face)
+        for v in tvs {
+            let surf2: Option<SurfaceRef> = .None
+            if fsurf is .Some(s) {
+                if pf_follows_surface(mesh.clone(), s, v, diagonal) {
+                    surf2 = .Some(s)
+                }
+            }
+            tris.push(PfTri { v: v, face: face, surface: surf2 })
+        }
+    }
+    let r: PfRefiner = PfRefiner {
+        mesh: mesh.clone(),
+        verts: mesh.verts.clone(),
+        tris: tris,
+        pinned: Map.new(),
+        on_surface: 1e-6 * diagonal,
+        diagonal: diagonal,
+        tolerance: tolerance,
+    }
+    return pf_snap_vertices(mut r)
+}
+
+priv fn pf_any_off(surfaces: Vec<AnalyticSurface>, p: Vec3, on_surface: f64) -> bool {
+    for s in surfaces {
+        let d: f64 = AnalyticSurface.signed_distance(s, p).abs()
+        if d.is_nan() || d > on_surface {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn pf_any_curved(surfaces: Vec<AnalyticSurface>) -> bool {
+    for s in surfaces {
+        if pf_is_curved(s) {
+            return true
+        }
+    }
+    return false
+}
+
+priv fn pf_snap_vertices(mut r: PfRefiner) -> PfRefiner {
+    let nv: u64 = r.verts.len()
+    let incident: Vec<Vec<u32>> = Vec.filled(nv, Vec.new())
+    let fixed: Vec<bool> = Vec.filled(nv, false)
+    for t in r.tris.clone() {
+        for k in 0..3 {
+            let v: u64 = t.v[k]
+            if t.surface is .Some(s) {
+                let inc: Vec<u32> = incident[v].clone()
+                if !inc.contains(s.id) {
+                    inc.push(s.id)
+                    incident[v] = inc
+                }
+            } else {
+                fixed[v] = true
+            }
+        }
+    }
+    let moved: Vec<bool> = Vec.filled(nv, false)
+    for v in 0..nv {
+        let ids: Vec<u32> = incident[v].clone()
+        let surfaces: Vec<AnalyticSurface> = Vec.new()
+        for id in ids {
+            surfaces.push(r.mesh.surfaces[id])
+        }
+        let seed: Vec3 = r.verts[v]
+        let off_seed: bool = pf_any_off(surfaces.clone(), seed, r.on_surface)
+        let any_curved: bool = pf_any_curved(surfaces.clone())
+        if fixed[v] || !any_curved || !off_seed {
+            continue
+        }
+        let reach: f64 = 0.03 * r.diagonal
+        let target: Option<Vec3> = .None
+        if surfaces.len() == 1 {
+            let a: AnalyticSurface = surfaces[0]
+            target = .Some(AnalyticSurface.project_point(a, seed))
+        } else if surfaces.len() == 2 {
+            let a: AnalyticSurface = surfaces[0]
+            let b: AnalyticSurface = surfaces[1]
+            target = .Some(project_2_surfaces(a, b, seed, reach))
+        } else if surfaces.len() == 3 {
+            let a: AnalyticSurface = surfaces[0]
+            let b: AnalyticSurface = surfaces[1]
+            let c: AnalyticSurface = surfaces[2]
+            target = snap_3_surfaces(a, b, c, seed, reach)
+        }
+        if target is .Some(p) {
+            let pp: Vec3 = p
+            if pp.is_finite() && Vec3.len(Vec3.sub(pp, seed)) <= reach && !pf_any_off(surfaces.clone(), pp, r.on_surface) {
+                r.verts[v] = pp
+                moved[v] = true
+            }
+        }
+    }
+    let cont: bool = true
+    while cont {
+        let reverted: bool = false
+        for t in r.tris.clone() {
+            let any_moved: bool = false
+            for k in 0..3 {
+                if moved[t.v[k]] {
+                    any_moved = true
+                }
+            }
+            if !any_moved {
+                continue
+            }
+            let tv: Vec<Vec3> = Vec.new()
+            for k in 0..3 {
+                tv.push(r.mesh.verts[t.v[k]])
+            }
+            let before: Vec3 = pf_cross3(tv[0], tv[1], tv[2])
+            let tv2: Vec<Vec3> = Vec.new()
+            for k in 0..3 {
+                tv2.push(r.verts[t.v[k]])
+            }
+            let after: Vec3 = pf_cross3(tv2[0], tv2[1], tv2[2])
+            if Vec3.dot(after, before) <= 0.0 {
+                for k in 0..3 {
+                    let v: u64 = t.v[k]
+                    if moved[v] {
+                        moved[v] = false
+                        r.verts[v] = r.mesh.verts[v]
+                        reverted = true
+                    }
+                }
+            }
+        }
+        if !reverted {
+            cont = false
+        }
+    }
+    return r.clone()
+}
+
+priv fn pf_split_point(s: AnalyticSurface, t: AnalyticSurface, pa: Vec3, pb: Vec3, on_surface: f64, tolerance: f64, same_id: bool) -> Option<Vec3> {
+    if !pf_is_curved(s) && !pf_is_curved(t) {
+        return .None
+    }
+    let on_pa: bool = AnalyticSurface.signed_distance(s, pa).abs() <= on_surface && AnalyticSurface.signed_distance(t, pa).abs() <= on_surface
+    let on_pb: bool = AnalyticSurface.signed_distance(s, pb).abs() <= on_surface && AnalyticSurface.signed_distance(t, pb).abs() <= on_surface
+    if !on_pa || !on_pb {
+        return .None
+    }
+    let middle: Vec3 = Vec3.scale(Vec3.add(pa, pb), 0.5)
+    let target: Vec3 = if same_id {
+        AnalyticSurface.project_point(s, middle)
+    } else {
+        project_2_surfaces(s, t, middle, Vec3.len(Vec3.sub(pb, pa)) * 0.5)
+    }
+    let limit: f64 = if pf_doubly_curved(s) || pf_doubly_curved(t) { 0.75 } else { 1.0 } * tolerance
+    if Vec3.len(Vec3.sub(target, middle)) > limit && target.is_finite() {
+        let on_t: bool = AnalyticSurface.signed_distance(s, target).abs() <= on_surface && AnalyticSurface.signed_distance(t, target).abs() <= on_surface
+        if on_t {
+            return .Some(target)
+        }
+    }
+    return .None
+}
+
+priv fn pf_children(t: PfTri, pts: Vec<Vec3>, split: Vec<bool>, mesh: PolyMesh, on_surface: f64) -> Vec<[u64; 3]> {
+    let count: u64 = 0
+    for s in split.clone() {
+        if s {
+            count = count + 1
+        }
+    }
+    let out: Vec<[u64; 3]> = Vec.new()
+    if count == 0 {
+        out.push([0, 1, 2])
+    } else if count == 3 {
+        out.push([0, 3, 5])
+        out.push([3, 1, 4])
+        out.push([5, 4, 2])
+        out.push([3, 4, 5])
+    } else if count == 1 {
+        let k: u64 = 0
+        for i in 0..3 {
+            if split[i] {
+                k = i
+                break
+            }
+        }
+        let a: u64 = k
+        let b: u64 = (k + 1) % 3
+        let c: u64 = (k + 2) % 3
+        out.push([a, 3 + k, c])
+        out.push([3 + k, b, c])
+    } else {
+        let k: u64 = 0
+        for i in 0..3 {
+            if !split[i] {
+                k = i
+                break
+            }
+        }
+        let b: u64 = k
+        let c: u64 = (k + 1) % 3
+        let a: u64 = (k + 2) % 3
+        let ca: u64 = 3 + (k + 1) % 3
+        let ab: u64 = 3 + (k + 2) % 3
+        out.push([a, ab, ca])
+        let p1: Vec3 = pts[ab]
+        let q1: Vec3 = pts[c]
+        let stray1: f64 = 0.0
+        if t.surface is .Some(s1) {
+            let su1: AnalyticSurface = mesh.surfaces[s1.id]
+            stray1 = AnalyticSurface.signed_distance(su1, Vec3.scale(Vec3.add(p1, q1), 0.5)).abs()
+        }
+        let len1_sq: f64 = Vec3.len_sq(Vec3.sub(p1, q1))
+        let p2: Vec3 = pts[b]
+        let q2: Vec3 = pts[ca]
+        let stray2: f64 = 0.0
+        if t.surface is .Some(s2) {
+            let su2: AnalyticSurface = mesh.surfaces[s2.id]
+            stray2 = AnalyticSurface.signed_distance(su2, Vec3.scale(Vec3.add(p2, q2), 0.5)).abs()
+        }
+        let len2_sq: f64 = Vec3.len_sq(Vec3.sub(p2, q2))
+        let equally_close: bool = (stray1 - stray2).abs() <= on_surface
+        let use_first: bool = if equally_close { len1_sq <= len2_sq } else { stray1 < stray2 }
+        if use_first {
+            out.push([ab, b, c])
+            out.push([ab, c, ca])
+        } else {
+            out.push([ab, b, ca])
+            out.push([b, c, ca])
+        }
+    }
+    return out
+}
+
+priv fn pf_split_round(mut r: PfRefiner) -> (PfRefiner, bool) {
+    let sides: Map<(u64, u64), Vec<Option<SurfaceRef>>> = Map.new()
+    for t in r.tris.clone() {
+        for k in 0..3 {
+            let e: (u64, u64) = pf_edge(t.v[k], t.v[(k + 1) % 3])
+            std.Map.push_entry(mut sides, e, t.surface)
+        }
+    }
+    let points: Map<(u64, u64), Vec3> = Map.new()
+    for se in std.Map.entries(sides) {
+        let (ek, ev): ((u64, u64), Vec<Option<SurfaceRef>>) = se
+        let e: (u64, u64) = ek
+        let both: Vec<Option<SurfaceRef>> = ev
+        if both.len() == 2 {
+            let s_o: Option<SurfaceRef> = both[0]
+            let t_o: Option<SurfaceRef> = both[1]
+            if s_o is .Some(s) && t_o is .Some(t) {
+                if !std.Map.contains(r.pinned.clone(), e) {
+                    let surf_s: AnalyticSurface = r.mesh.surfaces[s.id]
+                    let surf_t: AnalyticSurface = r.mesh.surfaces[t.id]
+                    let (ea, eb): (u64, u64) = e
+                    let pa: Vec3 = r.verts[ea]
+                    let pb: Vec3 = r.verts[eb]
+                    let sp: Option<Vec3> = pf_split_point(surf_s, surf_t, pa, pb, r.on_surface, r.tolerance, s.id == t.id)
+                    if sp is .Some(p) {
+                        std.Map.insert(mut points, e, p)
+                    }
+                }
+            }
+        }
+    }
+    let cont: bool = true
+    while cont {
+        let folded: Vec<(u64, u64)> = Vec.new()
+        for t in r.tris.clone() {
+            let edges: [(u64, u64); 3] = [pf_edge(t.v[0], t.v[1]), pf_edge(t.v[1], t.v[2]), pf_edge(t.v[2], t.v[0])]
+            let m0: Option<Vec3> = std.Map.lookup(points, edges[0])
+            let m1: Option<Vec3> = std.Map.lookup(points, edges[1])
+            let m2: Option<Vec3> = std.Map.lookup(points, edges[2])
+            let middles: [Option<Vec3>; 3] = [m0, m1, m2]
+            let any_split: bool = false
+            for m in middles {
+                if m is .Some(_) {
+                    any_split = true
+                }
+            }
+            if !any_split {
+                continue
+            }
+            let corners: Vec<Vec3> = [r.verts[t.v[0]], r.verts[t.v[1]], r.verts[t.v[2]]]
+            let pts: Vec<Vec3> = [corners[0], corners[1], corners[2], m0 ?? corners[0], m1 ?? corners[0], m2 ?? corners[0]]
+            let split: Vec<bool> = [m0 is .Some(_), m1 is .Some(_), m2 is .Some(_)]
+            let upright: bool = true
+            for c in pf_children(t, pts.clone(), split.clone(), r.mesh.clone(), r.on_surface) {
+                let p0: Vec3 = pts[c[0]]
+                let p1: Vec3 = pts[c[1]]
+                let p2: Vec3 = pts[c[2]]
+                let normal: Vec3 = pf_cross3(p0, p1, p2)
+                let ok: bool = false
+                if t.surface is .Some(s) {
+                    let centre: Vec3 = Vec3.scale(Vec3.add(Vec3.add(p0, p1), p2), 1.0 / 3.0)
+                    let su: AnalyticSurface = r.mesh.surfaces[s.id]
+                    ok = Vec3.dot(normal, AnalyticSurface.oriented_normal(su, centre, s.same_sense)) > 0.0
+                }
+                if !ok {
+                    upright = false
+                }
+            }
+            if !upright {
+                for e in edges {
+                    if std.Map.contains(points, e) {
+                        folded.push(e)
+                    }
+                }
+            }
+        }
+        if folded.len() == 0 {
+            cont = false
+        }
+        for e in folded {
+            std.Map.remove(mut points, e)
+            let pin: Map<(u64, u64), bool> = r.pinned.clone()
+            std.Map.insert(mut pin, e, true)
+            r.pinned = pin
+        }
+    }
+    if points.len() == 0 || r.tris.len() + 2 * points.len() > PF_MAX_TRIANGLES {
+        return (r.clone(), false)
+    }
+    let old: Vec<PfTri> = r.tris.clone()
+    r.tris = Vec.new()
+    let new_verts: Map<(u64, u64), u64> = Map.new()
+    let tris: Vec<PfTri> = Vec.new()
+    for t in old {
+        let mid_vids: Vec<Option<u64>> = Vec.new()
+        for k in 0..3 {
+            let e: (u64, u64) = pf_edge(t.v[k], t.v[(k + 1) % 3])
+            let po: Option<Vec3> = std.Map.lookup(points, e)
+            let mv: Option<u64> = .None
+            if po is .Some(p) {
+                let pp: Vec3 = p
+                let ex: Option<u64> = std.Map.lookup(new_verts, e)
+                if ex is .Some(v) {
+                    mv = .Some(v)
+                } else {
+                    let vv: Vec<Vec3> = r.verts.clone()
+                    vv.push(pp)
+                    let vid: u64 = vv.len() - 1
+                    r.verts = vv
+                    std.Map.insert(mut new_verts, e, vid)
+                    mv = .Some(vid)
+                }
+            }
+            mid_vids.push(mv)
+        }
+        let corners: Vec<Vec3> = [r.verts[t.v[0]], r.verts[t.v[1]], r.verts[t.v[2]]]
+        let pts: Vec<Vec3> = Vec.new()
+        for k in 0..3 {
+            pts.push(corners[k])
+        }
+        for j in 0..3 {
+            let idx: u64 = mid_vids[j] ?? t.v[0]
+            pts.push(r.verts[idx])
+        }
+        let split: Vec<bool> = Vec.new()
+        for j in 0..3 {
+            let so: Option<u64> = mid_vids[j]
+            split.push(so is .Some(_))
+        }
+        for c in pf_children(t, pts.clone(), split.clone(), r.mesh.clone(), r.on_surface) {
+            let v0: u64 = if c[0] < 3 { t.v[c[0]] } else { mid_vids[c[0] - 3] ?? t.v[0] }
+            let v1: u64 = if c[1] < 3 { t.v[c[1]] } else { mid_vids[c[1] - 3] ?? t.v[0] }
+            let v2: u64 = if c[2] < 3 { t.v[c[2]] } else { mid_vids[c[2] - 3] ?? t.v[0] }
+            tris.push(PfTri { v: [v0, v1, v2], face: t.face, surface: t.surface })
+        }
+    }
+    r.tris = tris
+    return (r.clone(), true)
+}
+
+priv fn pf_into_mesh(r: PfRefiner) -> PolyMesh {
+    let out: PolyMesh = r.mesh.clone()
+    out.verts = r.verts.clone()
+    let faces: Vec<Face> = Vec.new()
+    for t in r.tris {
+        let source: Face = out.faces[t.face]
+        let vv: Vec<u64> = [t.v[0], t.v[1], t.v[2]]
+        let nf: Face = Face.new(vv, source.lineage, source.op_id)
+        nf.tags = source.tags.clone()
+        nf.mat_id = source.mat_id
+        nf.surface = source.surface
+        nf.uvs = Vec.new()
+        nf.colors = Vec.new()
+        faces.push(nf)
+    }
+    out.faces = faces
+    return out
+}
+
+pub fn refine_curved_facets(mesh: PolyMesh, mm_per_unit: f64) -> PolyMesh {
+    let has_curves: bool = false
+    for fi in 0..mesh.faces.len() {
+        let so: Option<SurfaceRef> = mesh.faces[fi].surface
+        if so is .Some(s) {
+            if s.id < mesh.surfaces.len().to_u32() {
+                if pf_is_curved(mesh.surfaces[s.id]) {
+                    has_curves = true
+                }
+            }
+        }
+    }
+    let bounds: Aabb = PolyMesh.aabb(mesh.clone())
+    if !has_curves || !Aabb.is_valid(bounds) {
+        return mesh.clone()
+    }
+    let size: Vec3 = bounds.size()
+    let longest: f64 = size.x.max(size.y).max(size.z)
+    let tolerance: f64 = (PF_FACET_TOLERANCE_MM / mm_per_unit).max(longest * PF_FACET_TOLERANCE_RATIO)
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return mesh.clone()
+    }
+    let rr: PfRefiner = pf_refiner_new(mesh.clone(), size.len(), tolerance)
+    let changed: bool = false
+    for _ri in 0..PF_MAX_ROUNDS {
+        let (r2, ch): (PfRefiner, bool) = pf_split_round(mut rr)
+        rr = r2
+        if !ch {
+            break
+        }
+        changed = true
+    }
+    if !changed {
+        return mesh.clone()
+    }
+    let refined: PolyMesh = pf_into_mesh(rr)
+    let oc_r: OverlapCheck = check_self_intersections(refined.clone(), SELF_INTERSECTION_BUDGET)
+    if !(oc_r is OverlapCheck.Clear) {
+        let oc_m: OverlapCheck = check_self_intersections(mesh.clone(), SELF_INTERSECTION_BUDGET)
+        if oc_m is OverlapCheck.Clear {
+            return mesh.clone()
+        }
+    }
+    return refined
+}
