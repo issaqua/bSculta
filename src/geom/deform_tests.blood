@@ -198,3 +198,116 @@ test "deform D1: wave_heights crest tail repeat" {
     let m: str = try { wave_heights(pts, WaveMotion.X, V3_ZERO, 0.0, 0.0, 2.0, false)?; "" } catch { MeshErr { msg: mm } => mm }
     assert std.text.starts_with(m, "wave_heights: width must be finite and positive")
 }
+
+// ============================================================================
+// D2 tests: noise3/fbm3/deform_noise + map_surface
+// ============================================================================
+
+/// sculta deform.rs noise3/fbm3: deterministic, range-bounded Perlin noise (#463/#771).
+test "deform D2: noise3 fbm3 deterministic in range" {
+    let a: f64 = noise3(1.5, -2.25, 0.75, 42)
+    let b: f64 = noise3(1.5, -2.25, 0.75, 42)
+    assert a == b
+    assert a >= 0.0 && a <= 1.0
+    let c: f64 = noise3(1.5, -2.25, 0.75, 43)
+    assert c != a
+    let f: f64 = fbm3(Vec3.new(0.3, -1.2, 2.0), 5, 9)
+    assert f >= -1.0 && f <= 1.0
+    let f0: f64 = fbm3(Vec3.new(0.3, -1.2, 2.0), 0, 9)
+    let f1: f64 = fbm3(Vec3.new(0.3, -1.2, 2.0), 1, 9)
+    assert f0 == f1
+}
+
+/// sculta deform.rs deform_noise: displaces vertices along area-weighted normals, keeps the
+/// box watertight with consistent winding and the same vertex count.
+test "deform D2: deform_noise displaces watertight" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let out: PolyMesh = deform_noise(bx, 0.1, 1.0, 3, 7, 1)?
+    assert out.verts.len() == bx.verts.len()
+    let inv: MeshInvariants = MeshInvariants.compute(out)
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+    assert inv.consistent_winding && inv.signed_volume > 0.0
+    assert inv.signed_volume != 8.0
+}
+
+/// sculta deform.rs deform_noise validation: exact sculta error texts (f64-rendered numbers
+/// are the documented blood deviation — pinned by prefix).
+test "deform D2: deform_noise validation texts" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let m1: str = try { deform_noise(bx, 0.1, 0.0, 3, 7, 1)?; "" } catch { MeshErr { msg: m } => m }
+    assert std.text.starts_with(m1, "deform('noise'): scale must be finite and > 0")
+    let m2: str = try { deform_noise(bx, 0.1, 1.0, 0, 7, 1)?; "" } catch { MeshErr { msg: m } => m }
+    assert std.text.starts_with(m2, "deform('noise'): octaves must be in 1..=12")
+    let e: PolyMesh = PolyMesh.new()
+    let m3: str = try { deform_noise(e, 0.1, 1.0, 3, 7, 1)?; "" } catch { MeshErr { msg: m } => m }
+    assert m3 == "deform('noise'): empty mesh"
+}
+
+/// sculta deform.rs map_surface Project: a plate projects onto a sphere and stays watertight;
+/// forced subdivs=2 gives exactly 12 triangles * 4 * 4 = 192 faces.
+test "deform D2: map_surface project onto sphere" {
+    let plate: PolyMesh = make_box(4.0, 4.0, 0.5, 1)
+    let sph: PolyMesh = make_sphere(2.0, 24, 32, 2)
+    let p: MapSurfaceParams = dfrm_map_params_default()
+    let out: PolyMesh = map_surface(plate, sph, p, 5)?
+    assert out.verts.len() > plate.verts.len()
+    let inv: MeshInvariants = MeshInvariants.compute(out.clone())
+    assert inv.watertight && inv.consistent_winding && inv.signed_volume > 0.0
+    let p2: MapSurfaceParams = dfrm_map_params_default()
+    p2.subdivs = 2
+    let out2: PolyMesh = map_surface(plate, sph, p2, 5)?
+    assert out2.faces.len() == 192
+}
+
+/// sculta deform.rs map_surface Wrap: a plate wraps around a cylinder (axis z, center anchor).
+test "deform D2: map_surface wrap cylinder" {
+    let plate: PolyMesh = make_box(4.0, 4.0, 0.5, 1)
+    let cyl: PolyMesh = make_cylinder(2.0, 4.0, 32, 2)
+    let p: MapSurfaceParams = dfrm_map_params_default()
+    p.mode = SurfaceMapMode.Wrap
+    p.axis = "z"
+    p.anchor = SurfaceAnchor.Center
+    let out: PolyMesh = map_surface(plate, cyl, p, 5)?
+    let inv: MeshInvariants = MeshInvariants.compute(out)
+    assert inv.watertight && inv.consistent_winding && inv.signed_volume > 0.0
+}
+
+/// sculta deform.rs map_surface Radial: a plate maps radially onto a sphere dome.
+test "deform D2: map_surface radial sphere" {
+    let plate: PolyMesh = make_box(3.0, 3.0, 0.5, 1)
+    let sph: PolyMesh = make_sphere(2.0, 24, 32, 2)
+    let p: MapSurfaceParams = dfrm_map_params_default()
+    p.mode = SurfaceMapMode.Radial
+    let out: PolyMesh = map_surface(plate, sph, p, 5)?
+    let inv: MeshInvariants = MeshInvariants.compute(out)
+    assert inv.watertight && inv.consistent_winding && inv.signed_volume > 0.0
+}
+
+/// sculta deform.rs map_surface validation + mode/anchor parsing: exact sculta error texts.
+test "deform D2: map_surface validation and parsing" {
+    let plate: PolyMesh = make_box(4.0, 4.0, 0.5, 1)
+    let sph: PolyMesh = make_sphere(2.0, 16, 24, 2)
+    let p: MapSurfaceParams = dfrm_map_params_default()
+    let e: PolyMesh = PolyMesh.new()
+    let m1: str = try { map_surface(e, sph, p, 5)?; "" } catch { MeshErr { msg: m } => m }
+    assert m1 == "map_surface: detail mesh is empty"
+    let m2: str = try { map_surface(plate, e, p, 5)?; "" } catch { MeshErr { msg: m } => m }
+    assert m2 == "map_surface: target mesh is empty"
+    let p3: MapSurfaceParams = dfrm_map_params_default()
+    p3.span_deg = -1.0
+    let m3: str = try { map_surface(plate, sph, p3, 5)?; "" } catch { MeshErr { msg: m } => m }
+    assert std.text.starts_with(m3, "map_surface: span must be >= 0")
+    let pw: MapSurfaceParams = dfrm_map_params_default()
+    pw.mode = SurfaceMapMode.Wrap
+    pw.axis = "q"
+    let m4: str = try { map_surface(plate, sph, pw, 5)?; "" } catch { MeshErr { msg: m } => m }
+    assert m4 == "invalid deform axis 'q' (use x, y, z)"
+    assert dfrm_map_mode_parse("PLANAR")? == SurfaceMapMode.Project
+    assert dfrm_map_mode_parse("cyl")? == SurfaceMapMode.Wrap
+    assert dfrm_map_mode_parse("Spherical")? == SurfaceMapMode.Radial
+    let m5: str = try { dfrm_map_mode_parse("flat")?; "" } catch { MeshErr { msg: m } => m }
+    assert m5 == "map_surface: unknown mode 'flat' (expected \"project\", \"wrap\", or \"radial\")"
+    assert dfrm_map_anchor_parse(" MID ")? == SurfaceAnchor.Center
+    let m6: str = try { dfrm_map_anchor_parse("side")?; "" } catch { MeshErr { msg: m } => m }
+    assert m6 == "map_surface: unknown anchor 'side' (expected \"base\", \"center\", or \"top\")"
+}

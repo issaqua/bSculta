@@ -2081,3 +2081,759 @@ pub fn wave_heights(
     }
     return out
 }
+
+// ============================================================================
+// D2: noise3/fbm3/deform_noise + map_surface (sculta deform.rs:1700-2410).
+// D2 port deviations:
+// - SurfaceQuery BVH raycast/closest -> brute force over triangles (blood has no
+//   callback traversal; nearest-hit semantics identical except exact-distance ties).
+// - `len_sq()` -> `dot(v)`; `hypot` -> sqrt(x*x + y*y); `f64::INFINITY` -> std.f64.INFINITY.
+// - splitmix64 re-implemented locally (ops.blood sh_splitmix is priv; same constants).
+// - `char` axis -> str with dfrm_axis_ok (D1 convention).
+// - `f64::to_radians` (math.blood to_radians is priv) -> dfrm_to_radians, same folded constant.
+// - SurfaceQuery closures -> priv fns with `mut` write-through args.
+// ============================================================================
+
+priv const DFRM_GOLDEN: u64 = 11400714819323198485
+priv const DFRM_K2: u64 = 13787848793156543929
+priv const DFRM_K3: u64 = 10723151780598845931
+priv const DFRM_H0: u64 = 2611923443488327891
+
+/// splitmix64 finalizer (sculta deform.rs:1690; identical to ops.rs:6556).
+priv fn dfrm_splitmix(z_in: u64) -> u64 {
+    let z1: u64 = std.u64.wrapping_add(z_in, DFRM_GOLDEN)
+    let z2: u64 = std.u64.wrapping_mul(z1 ^ (z1 >> 30), DFRM_K2)
+    let z3: u64 = std.u64.wrapping_mul(z2 ^ (z2 >> 27), DFRM_K3)
+    return z3 ^ (z3 >> 31)
+}
+
+/// sculta deform.rs:1701 — SplitMix64 lattice hash into Ken Perlin's 12 improved
+/// 3D cube-edge gradients. Pure integer ops, so native and WASM agree bit-for-bit.
+priv fn dfrm_noise_grad3(ix: i64, iy: i64, iz: i64, seed: u64, dx: f64, dy: f64, dz: f64) -> f64 {
+    let h0: u64 = seed ^ DFRM_H0
+    let h1: u64 = dfrm_splitmix(h0 ^ ix.to_u64())
+    let h2: u64 = dfrm_splitmix(h1 ^ std.u64.wrapping_mul(iy.to_u64(), DFRM_GOLDEN))
+    let h3: u64 = dfrm_splitmix(h2 ^ std.u64.wrapping_mul(iz.to_u64(), DFRM_K2))
+    let g: u64 = h3 & 15
+    if g == 0|| g == 12 {
+        return dx + dy
+    }
+    if g == 1|| g == 13 {
+        return -dx + dy
+    }
+    if g == 2 {
+        return dx - dy
+    }
+    if g == 3 {
+        return -dx - dy
+    }
+    if g == 4 {
+        return dx + dz
+    }
+    if g == 5 {
+        return -dx + dz
+    }
+    if g == 6 {
+        return dx - dz
+    }
+    if g == 7 {
+        return -dx - dz
+    }
+    if g == 8 {
+        return dy + dz
+    }
+    if g == 9|| g == 14 {
+        return -dy + dz
+    }
+    if g == 10 {
+        return dy - dz
+    }
+    return -dy - dz
+}
+
+/// sculta deform.rs:1727 — quintic fade.
+priv fn dfrm_perlin_fade(t: f64) -> f64 {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// sculta deform.rs:1734 — deterministic improved Perlin 3D gradient noise in [0, 1].
+/// Only +, -, * and floor, so native and WASM return identical bits; the fixed
+/// irrational offsets keep whole-number grid coordinates off the zero-crossing lattice.
+pub fn noise3(x: f64, y: f64, z: f64, seed: u64) -> f64 {
+    let px: f64 = x + 0.3141592653589793
+    let py: f64 = y + 0.2718281828459045
+    let pz: f64 = z + 0.1618033988749895
+    let xi: i64 = px.floor().to_i64()
+    let yi: i64 = py.floor().to_i64()
+    let zi: i64 = pz.floor().to_i64()
+    let xf: f64 = px - xi.to_f64()
+    let yf: f64 = py - yi.to_f64()
+    let zf: f64 = pz - zi.to_f64()
+    let u: f64 = dfrm_perlin_fade(xf)
+    let v: f64 = dfrm_perlin_fade(yf)
+    let w: f64 = dfrm_perlin_fade(zf)
+    let n000: f64 = dfrm_noise_grad3(xi, yi, zi, seed, xf, yf, zf)
+    let n100: f64 = dfrm_noise_grad3(xi + 1, yi, zi, seed, xf - 1.0, yf, zf)
+    let n010: f64 = dfrm_noise_grad3(xi, yi + 1, zi, seed, xf, yf - 1.0, zf)
+    let n110: f64 = dfrm_noise_grad3(xi + 1, yi + 1, zi, seed, xf - 1.0, yf - 1.0, zf)
+    let n001: f64 = dfrm_noise_grad3(xi, yi, zi + 1, seed, xf, yf, zf - 1.0)
+    let n101: f64 = dfrm_noise_grad3(xi + 1, yi, zi + 1, seed, xf - 1.0, yf, zf - 1.0)
+    let n011: f64 = dfrm_noise_grad3(xi, yi + 1, zi + 1, seed, xf, yf - 1.0, zf - 1.0)
+    let n111: f64 = dfrm_noise_grad3(xi + 1, yi + 1, zi + 1, seed, xf - 1.0, yf - 1.0, zf - 1.0)
+    let x00: f64 = n000 + u * (n100 - n000)
+    let x10: f64 = n010 + u * (n110 - n010)
+    let x01: f64 = n001 + u * (n101 - n001)
+    let x11: f64 = n011 + u * (n111 - n011)
+    let y0: f64 = x00 + v * (x10 - x00)
+    let y1: f64 = x01 + v * (x11 - x01)
+    let val: f64 = y0 + w * (y1 - y0)
+    return (0.5 + 0.5 * val).clamp(0.0, 1.0)
+}
+
+/// sculta deform.rs:1771 — zero-centered multi-octave fractal Brownian motion in [-1, 1].
+pub fn fbm3(p: Vec3, octaves: u64, seed: u64) -> f64 {
+    let octs: u64 = dfrm_clamp_u64(octaves, 1, 12)
+    let sum: f64 = 0.0
+    let amp: f64 = 1.0
+    let freq: f64 = 1.0
+    let norm: f64 = 0.0
+    for oct in 0..octs {
+        let s: u64 = dfrm_splitmix(std.u64.wrapping_add(seed, std.u64.wrapping_mul(oct, DFRM_GOLDEN)))
+        let n: f64 = 2.0 * noise3(p.x * freq, p.y * freq, p.z * freq, s) - 1.0
+        sum += amp * n
+        norm += amp
+        amp *= 0.5
+        freq *= 2.0
+    }
+    if norm > 0.0 {
+        return (sum / norm).clamp(-1.0, 1.0)
+    }
+    return 0.0
+}
+
+/// sculta mesh.rs:3054 face_area — fan area vector length halved.
+priv fn dfrm_face_area(mesh: PolyMesh, fi: u64) -> f64 {
+    let fv: Vec<u64> = mesh.faces[fi].verts.clone()
+    if fv.len() < 3 {
+        return 0.0
+    }
+    let area_vec: Vec3 = V3_ZERO
+    let v0: Vec3 = mesh.verts[fv[0]]
+    for i in 1..(fv.len() - 1) {
+        let e1: Vec3 = Vec3.sub(mesh.verts[fv[i]], v0)
+        let e2: Vec3 = Vec3.sub(mesh.verts[fv[i + 1]], v0)
+        area_vec = Vec3.add(area_vec, Vec3.cross(e1, e2))
+    }
+    return 0.5 * Vec3.len(area_vec)
+}
+
+/// sculta deform.rs:1794 — displace every shared vertex along its area-weighted outward
+/// normal by amount * fbm3(p * scale, octaves, seed).
+pub fn deform_noise(mesh: PolyMesh, amount: f64, scale: f64, octaves: u64, seed: u64, op_id: u32) -> PolyMesh fails { MeshErr } {
+    if !amount.is_finite() {
+        fail MeshErr { msg: "deform('noise'): amount must be finite (got $amount)" }
+    }
+    if !scale.is_finite()|| scale <= 0.0 {
+        fail MeshErr { msg: "deform('noise'): scale must be finite and > 0 (got $scale)" }
+    }
+    if octaves < 1|| octaves > 12 {
+        fail MeshErr { msg: "deform('noise'): octaves must be in 1..=12 (got $octaves)" }
+    }
+    if mesh.verts.len() == 0|| mesh.faces.len() == 0 {
+        fail MeshErr { msg: "deform('noise'): empty mesh" }
+    }
+    let acc: Vec<Vec3> = Vec.filled(mesh.verts.len(), V3_ZERO)
+    for fi in 0..mesh.faces.len() {
+        let f: Face = mesh.faces[fi].clone()
+        let n: Vec3 = mesh.face_normal(fi)
+        let a: f64 = dfrm_face_area(mesh, fi)
+        if n.dot(n) <= 1e-24|| !a.is_finite()|| a <= 0.0 {
+            continue
+        }
+        let w: Vec3 = Vec3.scale(n.normalized(), a)
+        for vi in f.verts {
+            if vi < acc.len() {
+                acc[vi] = Vec3.add(acc[vi], w)
+            }
+        }
+    }
+    let shells: Vec<(Vec<u64>, f64)> = dfrm_capture_shell_signs(mesh.clone())
+    let out: PolyMesh = mesh.clone()
+    out = PolyMesh.clear_surfaces(out)
+    for vi in 0..out.verts.len() {
+        let v: Vec3 = out.verts[vi]
+        let n_len: f64 = Vec3.len(acc[vi])
+        if n_len > 1e-12 {
+            let nrm: Vec3 = Vec3.div(acc[vi], n_len)
+            let disp: f64 = amount * fbm3(Vec3.scale(v, scale), octaves, seed)
+            out.verts[vi] = Vec3.add(v, Vec3.scale(nrm, disp))
+        }
+    }
+    out = dfrm_restore_winding(mut out, shells)
+    out = PolyMesh.clear_certs(out)
+    return out
+}
+
+/// sculta deform.rs:1846 — how a detail mesh is mapped onto a target surface.
+@derive(Eq)
+pub enum SurfaceMapMode {
+    /// Orthographic ray projection onto the target from the outward direction.
+    Project,
+    /// Cylindrical radial-inward wrap around an axis (X->angle, Y->axial, Z->height).
+    Wrap,
+    /// Spherical radial projection toward the target bounding-box center.
+    Radial,
+}
+
+/// sculta deform.rs:1880 — which height plane of the detail sits at surface + normal * offset.
+@derive(Eq)
+pub enum SurfaceAnchor {
+    /// Minimum height sits on the surface (protrudes outward).
+    Base,
+    /// Mid-height straddles the surface.
+    Center,
+    /// Maximum height sits flush with the surface (recesses inward).
+    Top,
+}
+
+/// sculta deform.rs SurfaceMapMode::parse — case-insensitive; exact sculta error text.
+pub fn dfrm_map_mode_parse(s: str) -> SurfaceMapMode fails { MeshErr } {
+    let k: str = std.text.ascii_lower_str(s.trim())
+    if k == "project" || k == "planar" || k == "ortho" {
+        return SurfaceMapMode.Project
+    }
+    if k == "wrap" || k == "cyl" || k == "cylindrical" {
+        return SurfaceMapMode.Wrap
+    }
+    if k == "radial" || k == "sphere" || k == "spherical" {
+        return SurfaceMapMode.Radial
+    }
+    fail MeshErr { msg: "map_surface: unknown mode '$k' (expected \"project\", \"wrap\", or \"radial\")" }
+}
+
+/// sculta deform.rs SurfaceAnchor::parse — case-insensitive; exact sculta error text.
+pub fn dfrm_map_anchor_parse(s: str) -> SurfaceAnchor fails { MeshErr } {
+    let k: str = std.text.ascii_lower_str(s.trim())
+    if k == "base" || k == "min" || k == "bottom" {
+        return SurfaceAnchor.Base
+    }
+    if k == "center" || k == "mid" || k == "middle" {
+        return SurfaceAnchor.Center
+    }
+    if k == "top" || k == "max" {
+        return SurfaceAnchor.Top
+    }
+    fail MeshErr { msg: "map_surface: unknown anchor '$k' (expected \"base\", \"center\", or \"top\")" }
+}
+
+/// sculta deform.rs MapSurfaceParams — surface-map knobs (axis is str per the D1 deviation).
+pub struct MapSurfaceParams {
+    pub mode: SurfaceMapMode,
+    pub dir: Vec3,
+    pub axis: str,
+    pub offset: f64,
+    pub anchor: SurfaceAnchor,
+    pub angle_deg: f64,
+    pub span_deg: f64,
+    pub subdivs: u64,
+}
+
+/// sculta deform.rs MapSurfaceParams::default.
+pub fn dfrm_map_params_default() -> MapSurfaceParams {
+    return .{
+        mode: SurfaceMapMode.Project,
+        dir: V3_Z,
+        axis: "z",
+        offset: 0.0,
+        anchor: SurfaceAnchor.Base,
+        angle_deg: 0.0,
+        span_deg: 0.0,
+        subdivs: 0,
+    }
+}
+
+/// sculta deform.rs SurfTri — one target triangle with crease-aware smooth vertex normals.
+pub struct SurfTri {
+    pub v: [Vec3; 3],
+    pub vn: Vec<Vec3>,
+    pub fnrm: Vec3,
+    pub aabb: Aabb,
+}
+
+/// sculta deform.rs:26 to_radians (math.blood's is priv) — constant folded, same value.
+priv fn dfrm_to_radians(x: f64) -> f64 {
+    return x * (std.f64.PI / 180.0)
+}
+
+/// sculta deform.rs SurfaceQuery::build — triangulate the target, drop degenerate faces,
+/// then crease-aware area-weighted vertex normals (faces > 60 deg away excluded so flat
+/// caps never tilt smooth side normals). DEVIATION: the BVH is skipped (brute force).
+priv fn dfrm_surf_build(mesh: PolyMesh) -> Vec<SurfTri> fails { MeshErr } {
+    let raw_vidx: Vec<[u64; 3]> = Vec.new()
+    let raw_fnrm: Vec<Vec3> = Vec.new()
+    let raw_area: Vec<f64> = Vec.new()
+    let vert_tris: Vec<Vec<u64>> = Vec.new()
+    for vi in 0..mesh.verts.len() {
+        vert_tris.push(Vec.new())
+    }
+    for fi in 0..mesh.faces.len() {
+        let ftris: Vec<[u64; 3]> = mesh.triangulate_face(fi)
+        for tri in ftris {
+            let a: Vec3 = mesh.verts[tri[0]]
+            let b: Vec3 = mesh.verts[tri[1]]
+            let c: Vec3 = mesh.verts[tri[2]]
+            let cr: Vec3 = Vec3.cross(Vec3.sub(b, a), Vec3.sub(c, a))
+            let area2: f64 = Vec3.len(cr)
+            if area2 <= 1e-18 {
+                continue
+            }
+            let ti: u64 = raw_vidx.len()
+            raw_vidx.push([tri[0], tri[1], tri[2]])
+            raw_fnrm.push(Vec3.div(cr, area2))
+            raw_area.push(area2)
+            for k in 0..3 {
+                vert_tris[tri[k]].push(ti)
+            }
+        }
+    }
+    if raw_vidx.len() == 0 {
+        fail MeshErr { msg: "map_surface: target mesh has no valid triangles" }
+    }
+    let tris: Vec<SurfTri> = Vec.new()
+    for idx in 0..raw_vidx.len() {
+        let vidx: [u64; 3] = raw_vidx[idx]
+        let fnrm: Vec3 = raw_fnrm[idx]
+        let vn: Vec<Vec3> = Vec.new()
+        for k in 0..3 {
+            vn.push(fnrm)
+        }
+        for k in 0..3 {
+            let vi_k: u64 = vidx[k]
+            let acc: Vec3 = V3_ZERO
+            for tj in vert_tris[vi_k] {
+                let n2: Vec3 = raw_fnrm[tj]
+                if tj == idx || n2.dot(fnrm) > 0.5 {
+                    acc = Vec3.add(acc, Vec3.scale(n2, raw_area[tj]))
+                }
+            }
+            if acc.dot(acc) > 1e-18 {
+                vn[k] = acc.normalized()
+            }
+        }
+        let vv: [Vec3; 3] = [mesh.verts[vidx[0]], mesh.verts[vidx[1]], mesh.verts[vidx[2]]]
+        let bb: Aabb = Aabb.empty()
+        Aabb.include(mut bb, mesh.verts[vidx[0]])
+        Aabb.include(mut bb, mesh.verts[vidx[1]])
+        Aabb.include(mut bb, mesh.verts[vidx[2]])
+        tris.push(.{ v: vv, vn: vn, fnrm: fnrm, aabb: bb })
+    }
+    return tris
+}
+
+/// sculta deform.rs:2065 ray_tri_mt — Möller–Trumbore; exact edge/backstop guards.
+priv fn dfrm_ray_tri_mt(origin: Vec3, dir: Vec3, v: [Vec3; 3]) -> Option<(f64, f64, f64)> {
+    let edge_eps: f64 = 1e-7
+    let e1: Vec3 = Vec3.sub(v[1], v[0])
+    let e2: Vec3 = Vec3.sub(v[2], v[0])
+    let pvec: Vec3 = Vec3.cross(dir, e2)
+    let det: f64 = e1.dot(pvec)
+    if det.abs() <= 1e-14 {
+        return .None
+    }
+    let inv_det: f64 = 1.0 / det
+    let tvec: Vec3 = Vec3.sub(origin, v[0])
+    let u: f64 = tvec.dot(pvec) * inv_det
+    if u < -edge_eps || u > 1.0 + edge_eps {
+        return .None
+    }
+    let qvec: Vec3 = Vec3.cross(tvec, e1)
+    let bv: f64 = dir.dot(qvec) * inv_det
+    if bv < -edge_eps || u + bv > 1.0 + edge_eps {
+        return .None
+    }
+    let t: f64 = e2.dot(qvec) * inv_det
+    if t >= -1e-9 {
+        return .Some((t.max(0.0), u, bv))
+    }
+    return .None
+}
+
+/// sculta deform.rs:2095 closest_pt_on_tri_bary — closest point + barycentric weights.
+priv fn dfrm_closest_pt_tri_bary(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f64; 3]) {
+    let ab: Vec3 = Vec3.sub(b, a)
+    let ac: Vec3 = Vec3.sub(c, a)
+    let ap: Vec3 = Vec3.sub(p, a)
+    let d1: f64 = ab.dot(ap)
+    let d2: f64 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return (a, [1.0, 0.0, 0.0])
+    }
+    let bp: Vec3 = Vec3.sub(p, b)
+    let d3: f64 = ab.dot(bp)
+    let d4: f64 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 {
+        return (b, [0.0, 1.0, 0.0])
+    }
+    let vc: f64 = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let vv: f64 = d1 / (d1 - d3)
+        return (Vec3.add(a, Vec3.scale(ab, vv)), [1.0 - vv, vv, 0.0])
+    }
+    let cp: Vec3 = Vec3.sub(p, c)
+    let d5: f64 = ab.dot(cp)
+    let d6: f64 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 {
+        return (c, [0.0, 0.0, 1.0])
+    }
+    let vb: f64 = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let ww: f64 = d2 / (d2 - d6)
+        return (Vec3.add(a, Vec3.scale(ac, ww)), [1.0 - ww, 0.0, ww])
+    }
+    let va: f64 = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let ww: f64 = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return (Vec3.add(b, Vec3.scale(Vec3.sub(c, b), ww)), [0.0, 1.0 - ww, ww])
+    }
+    let denom: f64 = 1.0 / (va + vb + vc)
+    let vv: f64 = vb * denom
+    let ww: f64 = vc * denom
+    let uu: f64 = 1.0 - vv - ww
+    return (Vec3.add(Vec3.add(a, Vec3.scale(ab, vv)), Vec3.scale(ac, ww)), [uu, vv, ww])
+}
+
+/// sculta deform.rs SurfaceQuery::raycast — nearest hit (t >= 0) as (t, point, smooth normal).
+/// DEVIATION: brute force over triangles instead of BVH ordered traversal (same nearest hit).
+priv fn dfrm_surf_raycast(tris: Vec<SurfTri>, origin: Vec3, dir: Vec3) -> Option<(f64, Vec3, Vec3)> {
+    let bh: Option<(Vec3, Vec3)> = .None
+    let bt: f64 = std.f64.INFINITY
+    for ti in 0..tris.len() {
+        let hit: Option<(f64, f64, f64)> = dfrm_ray_tri_mt(origin, dir, tris[ti].v)
+        if hit is .Some(h) {
+            let t: f64 = h.0
+            let uu: f64 = h.1
+            let vv: f64 = h.2
+            if t >= 0.0 && t < bt {
+                bt = t
+                let w: f64 = (1.0 - uu - vv).clamp(0.0, 1.0)
+                let u_c: f64 = uu.clamp(0.0, 1.0)
+                let v_c: f64 = vv.clamp(0.0, 1.0)
+                let vn: Vec<Vec3> = tris[ti].vn
+                let n_raw: Vec3 = Vec3.add(Vec3.add(Vec3.scale(vn[0], w), Vec3.scale(vn[1], u_c)), Vec3.scale(vn[2], v_c))
+                let n: Vec3 = if n_raw.dot(n_raw) > 1e-18 { n_raw.normalized() } else { tris[ti].fnrm }
+                bh = .Some((Vec3.add(origin, Vec3.scale(dir, t)), n))
+            }
+        }
+    }
+    if bh is .Some(pn) {
+        return .Some((bt, pn.0, pn.1))
+    }
+    return .None
+}
+
+/// sculta deform.rs SurfaceQuery::closest_point — closest surface point + smooth outward normal.
+/// DEVIATION: brute force (same nearest point; early-out on an exact hit kept).
+priv fn dfrm_surf_closest(tris: Vec<SurfTri>, p: Vec3) -> (Vec3, Vec3) {
+    let bp: Vec3 = tris[0].v[0]
+    let bn: Vec3 = tris[0].fnrm
+    let bd2: f64 = std.f64.INFINITY
+    for ti in 0..tris.len() {
+        let (q, ws): (Vec3, [f64; 3]) = dfrm_closest_pt_tri_bary(p, tris[ti].v[0], tris[ti].v[1], tris[ti].v[2])
+        let dp: Vec3 = Vec3.sub(p, q)
+        let d2: f64 = dp.dot(dp)
+        if d2 < bd2 {
+            bd2 = d2
+            let vn: Vec<Vec3> = tris[ti].vn
+            let n_raw: Vec3 = Vec3.add(Vec3.add(Vec3.scale(vn[0], ws[0]), Vec3.scale(vn[1], ws[1])), Vec3.scale(vn[2], ws[2]))
+            bn = if n_raw.dot(n_raw) > 1e-18 { n_raw.normalized() } else { tris[ti].fnrm }
+            bp = q
+            if d2 == 0.0 {
+                break
+            }
+        }
+    }
+    return (bp, bn)
+}
+
+/// sculta deform.rs:2136 subdivide_for_surface_map — T-junction-free 1-to-4 refinement until
+/// the longest edge fits target_len (or forced passes), capped at 40,000 triangles.
+priv fn dfrm_subdivide_for_surface_map(mesh: PolyMesh, target_len: f64, forced_passes: u64, op_id: u32) -> PolyMesh {
+    let cur: PolyMesh = dfrm_triangulate_for_deform(mesh, op_id)
+    let max_passes: u64 = if forced_passes > 0 { dfrm_clamp_u64(forced_passes, 1, 4) } else { 3 }
+    for _p in 0..max_passes {
+        if cur.faces.len() * 4 > 40000 {
+            break
+        }
+        if forced_passes == 0 {
+            let max_e: f64 = 0.0
+            for fi in 0..cur.faces.len() {
+                let fv: Vec<u64> = cur.faces[fi].verts.clone()
+                if fv.len() != 3 {
+                    continue
+                }
+                let es: [[u64; 2]; 3] = [[fv[0], fv[1]], [fv[1], fv[2]], [fv[2], fv[0]]]
+                for ei in 0..3 {
+                    let e: [u64; 2] = es[ei]
+                    let d: f64 = Vec3.len(Vec3.sub(cur.verts[e[0]], cur.verts[e[1]]))
+                    if d > max_e {
+                        max_e = d
+                    }
+                }
+            }
+            if max_e <= target_len * 1.15 {
+                break
+            }
+        }
+        let next: PolyMesh = PolyMesh.new()
+        next.verts = cur.verts.clone()
+        next.materials = cur.materials.clone()
+        next.smooth_angle_deg = cur.smooth_angle_deg
+        next.weighted_normals = cur.weighted_normals.clone()
+        next.pivot = cur.pivot.clone()
+        let mid_cache: std.Map<str, u64> = std.Map.new()
+        for fi in 0..cur.faces.len() {
+            let f: Face = cur.faces[fi].clone()
+            let fv: Vec<u64> = f.verts.clone()
+            if fv.len() != 3 {
+                continue
+            }
+            let a: u64 = fv[0]
+            let b: u64 = fv[1]
+            let c: u64 = fv[2]
+            let ab: u64 = dfrm_get_mid(mut mid_cache, a, b, mut next.verts)
+            let bc: u64 = dfrm_get_mid(mut mid_cache, b, c, mut next.verts)
+            let ca: u64 = dfrm_get_mid(mut mid_cache, c, a, mut next.verts)
+            let tris4: [[u64; 3]; 4] = [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]
+            for ti in 0..4 {
+                let t: [u64; 3] = tris4[ti]
+                let (nfi, w2): (u64, PolyMesh) = PolyMesh.add_face(next, [t[0], t[1], t[2]], op_id, .None)
+                next = w2
+                next.faces[nfi].mat_id = f.mat_id
+                next.faces[nfi].tags = f.tags.clone()
+            }
+        }
+        cur = next
+    }
+    return cur
+}
+
+/// sculta deform.rs:2212 map_surface — conformally wrap or project a detail mesh onto a
+/// curved target surface along smooth outward normals, preserving watertight topology.
+pub fn map_surface(detail: PolyMesh, target: PolyMesh, params: MapSurfaceParams, op_id: u32) -> PolyMesh fails { MeshErr } {
+    if detail.faces.len() == 0 {
+        fail MeshErr { msg: "map_surface: detail mesh is empty" }
+    }
+    if target.faces.len() == 0 {
+        fail MeshErr { msg: "map_surface: target mesh is empty" }
+    }
+    if !params.offset.is_finite() || !params.angle_deg.is_finite() || !params.span_deg.is_finite() {
+        fail MeshErr { msg: "map_surface: offset, angle, and span must be finite numbers" }
+    }
+    let sp: f64 = params.span_deg
+    if sp < 0.0 {
+        fail MeshErr { msg: "map_surface: span must be >= 0 (got $sp)" }
+    }
+    let ax: str = params.axis
+    if params.mode == SurfaceMapMode.Wrap && !dfrm_axis_ok(ax) {
+        fail MeshErr { msg: "invalid deform axis '$ax' (use x, y, z)" }
+    }
+    let tris: Vec<SurfTri> = dfrm_surf_build(target)?
+    let tbb: Aabb = target.aabb()
+    let tdiag: f64 = Vec3.len(tbb.size()).max(1e-6)
+    let k: str = std.text.ascii_lower_str(ax)
+    let u_ax: Vec3 = if k == "x" { V3_Y } else { if k == "y" { V3_Z } else { V3_X } }
+    let v_ax: Vec3 = if k == "x" { V3_Z } else { if k == "y" { V3_X } else { V3_Y } }
+    let a_ax: Vec3 = if k == "x" { V3_X } else { if k == "y" { V3_Y } else { V3_Z } }
+    let tc: Vec3 = tbb.center()
+    let tc_a: f64 = tc.dot(a_ax)
+    let tc_uv: Vec3 = Vec3.sub(tc, Vec3.scale(a_ax, tc_a))
+    let dbb_init: Aabb = detail.aabb()
+    let y_mid_init: f64 = 0.5 * (dbb_init.min.y + dbb_init.max.y)
+    let r_ref: f64 = if params.mode == SurfaceMapMode.Wrap {
+        // Probe 16 inward rays around the detail's mid-height plane for the wrap radius.
+        let radii: Vec<f64> = Vec.new()
+        let probe_a: f64 = tc_a + y_mid_init
+        let axis_pt: Vec3 = Vec3.add(tc_uv, Vec3.scale(a_ax, probe_a))
+        let probe_r: f64 = tdiag + 1.0
+        for kk in 0..16 {
+            let th: f64 = kk.to_f64() * (2.0 * std.f64.PI / 16.0)
+            let (st, ct): (f64, f64) = th.sin_cos()
+            let r_dir: Vec3 = Vec3.add(Vec3.scale(u_ax, ct), Vec3.scale(v_ax, st))
+            let origin: Vec3 = Vec3.add(axis_pt, Vec3.scale(r_dir, probe_r))
+            let hit: Option<(f64, Vec3, Vec3)> = dfrm_surf_raycast(tris, origin, Vec3.scale(r_dir, -1.0))
+            if hit is .Some(h) {
+                let hr: f64 = Vec3.len(Vec3.sub(h.1, axis_pt))
+                if hr > 1e-6 {
+                    radii.push(hr)
+                }
+            }
+        }
+        if radii.len() > 0 {
+            // Median by total order (insertion sort on the order-preserving u64 keys).
+            let rr: Vec<f64> = radii.clone()
+            for i in 1..rr.len() {
+                let key: f64 = rr[i]
+                let j: u64 = i
+                while j > 0 {
+                    let prev: f64 = rr[j - 1]
+                    if f64_ord_u64(prev) <= f64_ord_u64(key) {
+                        break
+                    }
+                    rr[j] = prev
+                    j = j - 1
+                }
+                rr[j] = key
+            }
+            rr[rr.len() / 2]
+        } else {
+            let ru: f64 = tbb.size().dot(u_ax).abs() * 0.5
+            let rv: f64 = tbb.size().dot(v_ax).abs() * 0.5
+            (0.5 * (ru + rv)).max(1e-4)
+        }
+    } else {
+        tdiag * 0.5
+    }
+    let auto_len: f64 = if params.mode == SurfaceMapMode.Wrap || params.mode == SurfaceMapMode.Radial {
+        (tdiag / 20.0).min(r_ref * (std.f64.PI / 16.0)).max(1e-4)
+    } else {
+        (tdiag / 20.0).max(1e-4)
+    }
+    let out: PolyMesh = dfrm_subdivide_for_surface_map(detail, auto_len, params.subdivs, op_id)
+    let out: PolyMesh = PolyMesh.clear_surfaces(out)
+    if params.mode == SurfaceMapMode.Project {
+        if params.dir.dot(params.dir) <= 1e-18 {
+            fail MeshErr { msg: "map_surface: projection dir must be non-zero" }
+        }
+        let d: Vec3 = params.dir.normalized()
+        let h_min: f64 = std.f64.INFINITY
+        let h_max: f64 = std.f64.NEG_INFINITY
+        for vi in 0..out.verts.len() {
+            let h: f64 = out.verts[vi].dot(d)
+            h_min = h_min.min(h)
+            h_max = h_max.max(h)
+        }
+        let h_ref: f64 = if params.anchor == SurfaceAnchor.Base {
+            h_min
+        } else {
+            if params.anchor == SurfaceAnchor.Center {
+                0.5 * (h_min + h_max)
+            } else {
+                h_max
+            }
+        }
+        let t_max: f64 = tbb.min.dot(d).max(tbb.max.dot(d)) + tdiag + 1.0
+        for vi in 0..out.verts.len() {
+            let v: Vec3 = out.verts[vi]
+            let proj: f64 = v.dot(d)
+            let h: f64 = proj - h_ref
+            let origin: Vec3 = Vec3.add(v, Vec3.scale(d, t_max - proj))
+            let hit: Option<(f64, Vec3, Vec3)> = dfrm_surf_raycast(tris, origin, Vec3.scale(d, -1.0))
+            if hit is .Some(hh) {
+                let hit_n: Vec3 = hh.2
+                let n: Vec3 = if hit_n.dot(d) > 0.05 { hit_n } else { d }
+                out.verts[vi] = Vec3.add(hh.1, Vec3.scale(n, h + params.offset))
+            } else {
+                let (cp, cn): (Vec3, Vec3) = dfrm_surf_closest(tris, v)
+                // Preserve tangential overhang at the nearest boundary depth so oversized
+                // cutters never collapse.
+                let p_extrap: Vec3 = Vec3.add(v, Vec3.scale(d, Vec3.sub(cp, v).dot(d)))
+                let n: Vec3 = if cn.dot(d) > 0.05 { cn } else { d }
+                out.verts[vi] = Vec3.add(p_extrap, Vec3.scale(n, h + params.offset))
+            }
+        }
+    } else if params.mode == SurfaceMapMode.Wrap {
+        let dbb: Aabb = out.aabb()
+        let x_mid: f64 = 0.5 * (dbb.min.x + dbb.max.x)
+        let x_span: f64 = (dbb.max.x - dbb.min.x).max(1e-6)
+        let h_ref: f64 = if params.anchor == SurfaceAnchor.Base {
+            dbb.min.z
+        } else {
+            if params.anchor == SurfaceAnchor.Center {
+                0.5 * (dbb.min.z + dbb.max.z)
+            } else {
+                dbb.max.z
+            }
+        }
+        let angle_rad: f64 = dfrm_to_radians(params.angle_deg)
+        let span_rad: f64 = dfrm_to_radians(params.span_deg)
+        let max_r: f64 = tdiag + 1.0
+        for vi in 0..out.verts.len() {
+            let v: Vec3 = out.verts[vi]
+            let theta: f64 = if params.span_deg > 0.0 {
+                angle_rad + ((v.x - x_mid) / x_span) * span_rad
+            } else {
+                angle_rad + v.x / r_ref
+            }
+            let axial: f64 = tc_a + v.y
+            let h: f64 = v.z - h_ref
+            let (st, ct): (f64, f64) = theta.sin_cos()
+            let r_dir: Vec3 = Vec3.add(Vec3.scale(u_ax, ct), Vec3.scale(v_ax, st))
+            let axis_pt: Vec3 = Vec3.add(tc_uv, Vec3.scale(a_ax, axial))
+            let origin: Vec3 = Vec3.add(axis_pt, Vec3.scale(r_dir, max_r))
+            let hit: Option<(f64, Vec3, Vec3)> = dfrm_surf_raycast(tris, origin, Vec3.scale(r_dir, -1.0))
+            if hit is .Some(hh) {
+                let hit_n: Vec3 = hh.2
+                let n: Vec3 = if hit_n.dot(r_dir) > 0.05 { hit_n } else { r_dir }
+                out.verts[vi] = Vec3.add(hh.1, Vec3.scale(n, h + params.offset))
+            } else {
+                let (cp, cn): (Vec3, Vec3) = dfrm_surf_closest(tris, Vec3.add(axis_pt, Vec3.scale(r_dir, r_ref)))
+                let r_c: f64 = Vec3.len(Vec3.sub(cp, Vec3.add(tc_uv, Vec3.scale(a_ax, cp.dot(a_ax))))).max(1e-4)
+                let n: Vec3 = if cn.dot(r_dir) > 0.05 { cn } else { r_dir }
+                out.verts[vi] = Vec3.add(Vec3.add(axis_pt, Vec3.scale(r_dir, r_c)), Vec3.scale(n, h + params.offset))
+            }
+        }
+    } else {
+        if params.dir.dot(params.dir) <= 1e-18 {
+            fail MeshErr { msg: "map_surface: radial pole dir must be non-zero" }
+        }
+        let pole: Vec3 = params.dir.normalized()
+        // Right-handed tangent basis (u_tan, v_tan, pole) at the pole.
+        let ref_up: Vec3 = if pole.z.abs() < 0.9 { V3_Z } else { V3_Y }
+        let u_tan: Vec3 = Vec3.cross(ref_up, pole).normalized()
+        let v_tan: Vec3 = Vec3.cross(pole, u_tan).normalized()
+        let dbb: Aabb = out.aabb()
+        let h_ref: f64 = if params.anchor == SurfaceAnchor.Base {
+            dbb.min.z
+        } else {
+            if params.anchor == SurfaceAnchor.Center {
+                0.5 * (dbb.min.z + dbb.max.z)
+            } else {
+                dbb.max.z
+            }
+        }
+        // Reference dome radius along the pole (falling back to bbox half-diagonal).
+        let max_r: f64 = tdiag + 1.0
+        let dome_hit: Option<(f64, Vec3, Vec3)> = dfrm_surf_raycast(tris, Vec3.add(tc, Vec3.scale(pole, max_r)), Vec3.scale(pole, -1.0))
+        let dome_r: f64 = if dome_hit is .Some(h) {
+            let r: f64 = Vec3.len(Vec3.sub(h.1, tc))
+            if r > 1e-6 { r } else { r_ref }
+        } else {
+            r_ref
+        }
+        let dome_r: f64 = dome_r.max(1e-4)
+        let angle_rad: f64 = dfrm_to_radians(params.angle_deg)
+        for vi in 0..out.verts.len() {
+            let v: Vec3 = out.verts[vi]
+            let rho: f64 = (v.x * v.x + v.y * v.y).sqrt()
+            let phi: f64 = (rho / dome_r).min(std.f64.PI * 0.99)
+            let theta: f64 = v.y.atan2(v.x) + angle_rad
+            let (sp, cp): (f64, f64) = phi.sin_cos()
+            let (st, ct): (f64, f64) = theta.sin_cos()
+            let r_dir: Vec3 = Vec3.add(Vec3.scale(pole, cp), Vec3.scale(Vec3.add(Vec3.scale(u_tan, ct), Vec3.scale(v_tan, st)), sp))
+            let h: f64 = v.z - h_ref
+            let origin: Vec3 = Vec3.add(tc, Vec3.scale(r_dir, max_r))
+            let hit: Option<(f64, Vec3, Vec3)> = dfrm_surf_raycast(tris, origin, Vec3.scale(r_dir, -1.0))
+            if hit is .Some(hh) {
+                let hit_n: Vec3 = hh.2
+                let n: Vec3 = if hit_n.dot(r_dir) > 0.05 { hit_n } else { r_dir }
+                out.verts[vi] = Vec3.add(hh.1, Vec3.scale(n, h + params.offset))
+            } else {
+                let (cp_pt, cn): (Vec3, Vec3) = dfrm_surf_closest(tris, Vec3.add(tc, Vec3.scale(r_dir, dome_r)))
+                let n: Vec3 = if cn.dot(r_dir) > 0.05 { cn } else { r_dir }
+                out.verts[vi] = Vec3.add(cp_pt, Vec3.scale(n, h + params.offset))
+            }
+        }
+    }
+    let (_, out2): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut out)
+    return out2
+}
