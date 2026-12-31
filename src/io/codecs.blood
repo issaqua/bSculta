@@ -1,0 +1,788 @@
+// developer@task/t_d5b1e45e — bSculta port of sculta-core codecs.rs (WP-05 slice 1).
+// Pure binary codecs: RFC 4648 Base64, CRC-32, Adler-32, RFC 1951 raw DEFLATE inflate,
+// RFC 1950 zlib inflate, minimal ZIP reader (Stored + DEFLATE, bomb caps) and the
+// USDZ-style aligned stored ZIP writer.
+//
+// DOCUMENTED DEVIATIONS from sculta codecs.rs:
+// - Rust `Result<_, String>` errors -> `fails { bsculpta.MeshErr }` with the identical message text
+//   (module error-channel convention; ttf.blood precedent). The ZIP-filename UTF-8 error
+//   drops Rust's `{e}` detail (blood `std.Malformed` carries no text).
+// - Rust u32/u16/i32/usize widths -> u64/i64 (values identical; masks keep 32-bit semantics).
+// - `&[u8]`/`&str` borrows -> owned `Vec<u8>`/`str` (blood ownership convention).
+// - `checked_add` overflow errors (stored-block length, ZIP data offset) are unreachable
+//   in practice; the bounds/truncation errors that follow them are kept verbatim.
+// - `String` building via `std.text.with_capacity` + `push_byte` (ASCII table chars).
+
+/// sculta codecs.rs BASE64_TABLE.
+const CDC_B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const CDC_HEX: str = "0123456789ABCDEF"
+const CDC_ZIP_LOCAL_SIG: u64 = 0x04034B50
+const CDC_ZIP_CENTRAL_SIG: u64 = 0x02014B50
+const CDC_ZIP_EOCD_SIG: u64 = 0x06054B50
+
+/// sculta codecs.rs base64_encode — RFC 4648 standard alphabet with `=` padding.
+pub fn base64_encode(input: Vec<u8>) -> str {
+    let cap: u64 = ((input.len() + 2) / 3) * 4
+    let out: str = std.text.with_capacity(cap)
+    let full: u64 = (input.len() / 3) * 3
+    let chunks: u64 = input.len() / 3
+    for ci in 0..chunks {
+        let i: u64 = ci * 3
+        let n: u64 = (input[i].to_u64() << 16) | (input[i + 1].to_u64() << 8) | input[i + 2].to_u64()
+        std.text.push_byte(mut out, std.text.byte(CDC_B64, (n >> 18) & 0x3F))
+        std.text.push_byte(mut out, std.text.byte(CDC_B64, (n >> 12) & 0x3F))
+        std.text.push_byte(mut out, std.text.byte(CDC_B64, (n >> 6) & 0x3F))
+        std.text.push_byte(mut out, std.text.byte(CDC_B64, n & 0x3F))
+    }
+    let rem: u64 = input.len() - full
+    if rem == 1 {
+        let n: u64 = input[full].to_u64() << 16
+        std.text.push_byte(mut out, std.text.byte(CDC_B64, (n >> 18) & 0x3F))
+        std.text.push_byte(mut out, std.text.byte(CDC_B64, (n >> 12) & 0x3F))
+        std.text.push_byte(mut out, 61u8)
+        std.text.push_byte(mut out, 61u8)
+    } else if rem == 2 {
+        let n: u64 = (input[full].to_u64() << 16) | (input[full + 1].to_u64() << 8)
+        std.text.push_byte(mut out, std.text.byte(CDC_B64, (n >> 18) & 0x3F))
+        std.text.push_byte(mut out, std.text.byte(CDC_B64, (n >> 12) & 0x3F))
+        std.text.push_byte(mut out, std.text.byte(CDC_B64, (n >> 6) & 0x3F))
+        std.text.push_byte(mut out, 61u8)
+    }
+    return out
+}
+
+/// sculta codecs.rs emit_base64_quad — one quantum out, `=`-sentinel aware, budget-capped.
+priv fn cdc_emit_quad(quad: [u64; 4], mut out: Vec<u8>, max_output: u64) fails { bsculpta.MeshErr } {
+    if quad[0] == 0xFF || quad[1] == 0xFF {
+        fail bsculpta.MeshErr { msg: "invalid base64: unexpected padding" }
+    }
+    let add: u64 = 3
+    if quad[2] == 0xFF {
+        if quad[3] != 0xFF {
+            fail bsculpta.MeshErr { msg: "invalid base64: malformed padding" }
+        }
+        add = 1
+    } else if quad[3] == 0xFF {
+        add = 2
+    }
+    if out.len() + add > max_output {
+        fail bsculpta.MeshErr { msg: "base64 payload exceeds max size ($max_output bytes)" }
+    }
+    out.push(((quad[0] << 2) | (quad[1] >> 4)).to_u8())
+    if add >= 2 {
+        out.push(((quad[1] << 4) | (quad[2] >> 2)).to_u8())
+    }
+    if add == 3 {
+        out.push(((quad[2] << 6) | quad[3]).to_u8())
+    }
+}
+
+/// sculta codecs.rs base64_decode — standard/URL-safe alphabet, ASCII whitespace skipped,
+/// `max_output` budget enforced per quantum; unpadded 2/3-char tails accepted.
+pub fn base64_decode(input: str, max_output: u64) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let out: Vec<u8> = Vec.new()
+    let n: u64 = std.text.len(input)
+    let i: u64 = 0
+    let ql: u64 = 0
+    let sp: bool = false
+    let q: [u64; 4] = [0, 0, 0, 0]
+    while i < n {
+        let b: u8 = std.text.byte(input, i)
+        i = i + 1
+        if b == 32 || (b >= 9 && b <= 13) {
+            continue
+        }
+        if b == 61 {
+            sp = true
+            q[ql] = 0xFF
+            ql = ql + 1
+        } else {
+            if sp {
+                fail bsculpta.MeshErr { msg: "invalid base64: data after padding" }
+            }
+            let val: u64 = if b >= 65 && b <= 90 {
+                (b - 65).to_u64()
+            } else if b >= 97 && b <= 122 {
+                (b - 97).to_u64() + 26
+            } else if b >= 48 && b <= 57 {
+                (b - 48).to_u64() + 52
+            } else if b == 43 || b == 45 {
+                62
+            } else if b == 47 || b == 95 {
+                63
+            } else {
+                let hx: str = cdc_hex2(b.to_u64())
+                fail bsculpta.MeshErr { msg: "invalid base64 byte 0x$hx" }
+            }
+            q[ql] = val
+            ql = ql + 1
+        }
+        if ql == 4 {
+            cdc_emit_quad(q, mut out, max_output)?
+            ql = 0
+        }
+    }
+    if ql == 0 {
+        return out
+    }
+    if ql == 2 && !sp {
+        cdc_emit_quad([q[0], q[1], 0xFF, 0xFF], mut out, max_output)?
+        return out
+    }
+    if ql == 3 && !sp {
+        cdc_emit_quad([q[0], q[1], q[2], 0xFF], mut out, max_output)?
+        return out
+    }
+    fail bsculpta.MeshErr { msg: "invalid base64: truncated final quantum" }
+}
+
+/// sculta codecs.rs crc32 — IEEE 802.3 CRC-32 (ZIP and PNG). Reflected poly 0xEDB88320.
+pub fn crc32(data: Vec<u8>) -> u64 {
+    let c: u64 = 0xFFFFFFFF
+    for i in 0..data.len() {
+        c = c ^ data[i].to_u64()
+        for _ in 0..8 {
+            let mask: u64 = if (c & 1) == 1 { 0xFFFFFFFF } else { 0 }
+            c = (c >> 1) ^ (0xEDB88320 & mask)
+        }
+    }
+    return c ^ 0xFFFFFFFF
+}
+
+/// sculta codecs.rs adler32 — zlib Adler-32 checksum.
+pub fn adler32(data: Vec<u8>) -> u64 {
+    let a: u64 = 1
+    let b: u64 = 0
+    for i in 0..data.len() {
+        a = (a + data[i].to_u64()) % 65521
+        b = (b + a) % 65521
+    }
+    return (b << 16) | a
+}
+
+/// sculta codecs.rs format!("0x{b:02X}") — two uppercase hex digits.
+priv fn cdc_hex2(v: u64) -> str {
+    let s: str = std.text.with_capacity(2)
+    std.text.push_byte(mut s, std.text.byte(CDC_HEX, (v >> 4) & 0xF))
+    std.text.push_byte(mut s, std.text.byte(CDC_HEX, v & 0xF))
+    return s
+}
+
+/// sculta codecs.rs format!("0x{v:08X}") — eight uppercase hex digits, zero-padded.
+priv fn cdc_hex8(v: u64) -> str {
+    let s: str = std.text.with_capacity(8)
+    for k in 0..8 {
+        std.text.push_byte(mut s, std.text.byte(CDC_HEX, (v >> ((7 - k) * 4)) & 0xF))
+    }
+    return s
+}
+
+/// Little-endian byte push helpers for the ZIP writer (Rust `to_le_bytes` + extend).
+priv fn cdc_push_u16_le(mut v: Vec<u8>, x: u64) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+}
+
+priv fn cdc_push_u32_le(mut v: Vec<u8>, x: u64) {
+    v.push((x & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+    v.push(((x >> 16) & 0xFF).to_u8())
+    v.push(((x >> 24) & 0xFF).to_u8())
+}
+// ---------------------------------------------------------------------------
+// RFC 1951 raw DEFLATE decompressor (bounded memory, zip-bomb caps)
+// ---------------------------------------------------------------------------
+
+/// sculta codecs.rs BitReader — MSB-first bit source over a byte slice.
+priv struct CdcBitReader {
+    pub data: Vec<u8>,
+    pub byte_pos: u64,
+    pub bit_buf: u64,
+    pub bit_count: u64,
+}
+
+priv fn cdc_br_new(data: Vec<u8>) -> CdcBitReader {
+    return .{ data: data.clone(), byte_pos: 0, bit_buf: 0, bit_count: 0 }
+}
+
+/// Refill the 64-bit window while it holds <= 56 bits and bytes remain.
+priv fn cdc_br_refill(mut br: CdcBitReader) {
+    while br.bit_count <= 56 && br.byte_pos < br.data.len() {
+        br.bit_buf = br.bit_buf | (br.data[br.byte_pos].to_u64() << br.bit_count)
+        br.byte_pos = br.byte_pos + 1
+        br.bit_count = br.bit_count + 8
+    }
+}
+
+/// Read n bits (n <= 56); errors past the stream end exactly as sculta.
+priv fn cdc_br_read_bits(mut br: CdcBitReader, n: u64) -> u64 fails { bsculpta.MeshErr } {
+    if n == 0 {
+        return 0
+    }
+    if br.bit_count < n {
+        cdc_br_refill(mut br)
+    }
+    if br.bit_count < n {
+        fail bsculpta.MeshErr { msg: "unexpected end of DEFLATE stream" }
+    }
+    let val: u64 = br.bit_buf & ((1u64 << n) - 1)
+    br.bit_buf = br.bit_buf >> n
+    br.bit_count = br.bit_count - n
+    return val
+}
+
+/// Drop the partial byte at the head of the buffer.
+priv fn cdc_br_align(mut br: CdcBitReader) {
+    let discard: u64 = br.bit_count % 8
+    br.bit_buf = br.bit_buf >> discard
+    br.bit_count = br.bit_count - discard
+}
+
+/// Stored-block bytes: drain the bit window first, then take whole bytes.
+priv fn cdc_br_read_exact(mut br: CdcBitReader, len: u64) -> Vec<u8> fails { bsculpta.MeshErr } {
+    cdc_br_align(mut br)
+    let out: Vec<u8> = Vec.new()
+    while out.len() < len && br.bit_count >= 8 {
+        out.push((br.bit_buf & 0xFF).to_u8())
+        br.bit_buf = br.bit_buf >> 8
+        br.bit_count = br.bit_count - 8
+    }
+    let rem: u64 = len - out.len()
+    let end: u64 = br.byte_pos + rem
+    if end > br.data.len() {
+        fail bsculpta.MeshErr { msg: "truncated DEFLATE stored block" }
+    }
+    for i in br.byte_pos..end {
+        out.push(br.data[i])
+    }
+    br.byte_pos = end
+    return out
+}
+
+/// sculta codecs.rs HuffmanTree — canonical counts/symbols built from code lengths.
+priv struct CdcHuff {
+    pub counts: [u64; 16],
+    pub symbols: Vec<u64>,
+    pub max_bits: u64,
+}
+
+/// sculta codecs.rs HuffmanTree::from_lengths — RFC 1951 §3.2.2 over-subscription check.
+priv fn cdc_huff_from_lengths(lengths: Vec<u8>) -> CdcHuff fails { bsculpta.MeshErr } {
+    let counts: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let maxb: u64 = 0
+    for i in 0..lengths.len() {
+        let l: u64 = lengths[i].to_u64()
+        if l > 15 {
+            fail bsculpta.MeshErr { msg: "DEFLATE Huffman code length exceeds 15 bits" }
+        }
+        if l > 0 {
+            counts[l] = counts[l] + 1
+            if l > maxb {
+                maxb = l
+            }
+        }
+    }
+    if maxb == 0 {
+        return .{ counts: counts, symbols: Vec.new(), max_bits: 0 }
+    }
+    let left: i64 = 1
+    for bits in 1..(maxb + 1) {
+        left = (left << 1) - counts[bits].to_i64()
+        if left < 0 {
+            fail bsculpta.MeshErr { msg: "over-subscribed DEFLATE Huffman tree" }
+        }
+    }
+    let offs: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let total: u64 = 0
+    for bits in 1..(maxb + 1) {
+        offs[bits] = total
+        total = total + counts[bits]
+    }
+    let symbols: Vec<u64> = Vec.new()
+    for _ in 0..total {
+        symbols.push(0)
+    }
+    for sym in 0..lengths.len() {
+        let l: u64 = lengths[sym].to_u64()
+        if l > 0 {
+            symbols[offs[l]] = sym
+            offs[l] = offs[l] + 1
+        }
+    }
+    return .{ counts: counts, symbols: symbols, max_bits: maxb }
+}
+
+/// sculta codecs.rs HuffmanTree::decode — incremental canonical-code walk.
+priv fn cdc_huff_decode(mut br: CdcBitReader, tree: CdcHuff) -> u64 fails { bsculpta.MeshErr } {
+    if tree.max_bits == 0 {
+        fail bsculpta.MeshErr { msg: "empty DEFLATE Huffman tree" }
+    }
+    let c: i64 = 0
+    let first: i64 = 0
+    let index: u64 = 0
+    for len in 1..(tree.max_bits + 1) {
+        let bit: u64 = cdc_br_read_bits(mut br, 1)?
+        c = c | bit.to_i64()
+        let count: i64 = tree.counts[len].to_i64()
+        if c - count < first {
+            let at: u64 = index + (c - first).to_u64()
+            if at >= tree.symbols.len() {
+                fail bsculpta.MeshErr { msg: "DEFLATE Huffman symbol out of bounds" }
+            }
+            return tree.symbols[at]
+        }
+        index = index + count.to_u64()
+        first = (first + count) << 1
+        c = c << 1
+    }
+    fail bsculpta.MeshErr { msg: "invalid DEFLATE Huffman code" }
+}
+
+/// sculta codecs.rs fixed_trees — RFC 1951 §3.2.6 fixed literal/distance trees.
+priv fn cdc_fixed_trees() -> (CdcHuff, CdcHuff) fails { bsculpta.MeshErr } {
+    let lit: Vec<u8> = Vec.new()
+    for _ in 0..288 {
+        lit.push(0)
+    }
+    for i in 0..144 {
+        lit[i] = 8
+    }
+    for i in 144..256 {
+        lit[i] = 9
+    }
+    for i in 256..280 {
+        lit[i] = 7
+    }
+    for i in 280..288 {
+        lit[i] = 8
+    }
+    let dist: Vec<u8> = Vec.new()
+    for _ in 0..32 {
+        dist.push(5)
+    }
+    return (cdc_huff_from_lengths(lit)?, cdc_huff_from_lengths(dist)?)
+}
+
+/// sculta codecs.rs read_dynamic_trees — BTYPE=2 header: code-length tree + run-length
+/// encoded literal/distance lengths.
+priv fn cdc_read_dynamic_trees(mut br: CdcBitReader) -> (CdcHuff, CdcHuff) fails { bsculpta.MeshErr } {
+    let cl_order: [u64; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let b5a: u64 = cdc_br_read_bits(mut br, 5)?
+    let hlit: u64 = b5a + 257
+    let b5b: u64 = cdc_br_read_bits(mut br, 5)?
+    let hdist: u64 = b5b + 1
+    let b4: u64 = cdc_br_read_bits(mut br, 4)?
+    let hclen: u64 = b4 + 4
+    if hlit > 286 || hdist > 30 {
+        fail bsculpta.MeshErr { msg: "DEFLATE dynamic Huffman header out of range" }
+    }
+    let cl: Vec<u8> = Vec.new()
+    for _ in 0..19 {
+        cl.push(0)
+    }
+    for i in 0..hclen {
+        let idx: u64 = cl_order[i]
+        let b3: u64 = cdc_br_read_bits(mut br, 3)?
+        cl[idx] = b3.to_u8()
+    }
+    let cl_tree: CdcHuff = cdc_huff_from_lengths(cl)?
+    let total: u64 = hlit + hdist
+    let lengths: Vec<u8> = Vec.new()
+    while lengths.len() < total {
+        let sym: u64 = cdc_huff_decode(mut br, cl_tree)?
+        if sym <= 15 {
+            lengths.push(sym.to_u8())
+        } else if sym == 16 {
+            if lengths.len() == 0 {
+                fail bsculpta.MeshErr { msg: "DEFLATE repeat code 16 with no previous length" }
+            }
+            let prev: u8 = lengths[lengths.len() - 1]
+            let b2: u64 = cdc_br_read_bits(mut br, 2)?
+            let repeat: u64 = b2 + 3
+            if lengths.len() + repeat > total {
+                fail bsculpta.MeshErr { msg: "DEFLATE code length repeat overflow" }
+            }
+            for _ in 0..repeat {
+                lengths.push(prev)
+            }
+        } else if sym == 17 {
+            let b3: u64 = cdc_br_read_bits(mut br, 3)?
+            let repeat: u64 = b3 + 3
+            if lengths.len() + repeat > total {
+                fail bsculpta.MeshErr { msg: "DEFLATE zero length repeat overflow" }
+            }
+            for _ in 0..repeat {
+                lengths.push(0)
+            }
+        } else if sym == 18 {
+            let b7: u64 = cdc_br_read_bits(mut br, 7)?
+            let repeat: u64 = b7 + 11
+            if lengths.len() + repeat > total {
+                fail bsculpta.MeshErr { msg: "DEFLATE long zero length repeat overflow" }
+            }
+            for _ in 0..repeat {
+                lengths.push(0)
+            }
+        } else {
+            fail bsculpta.MeshErr { msg: "invalid DEFLATE code-length symbol" }
+        }
+    }
+    let lit_lengths: Vec<u8> = Vec.new()
+    for i in 0..hlit {
+        lit_lengths.push(lengths[i])
+    }
+    let dist_lengths: Vec<u8> = Vec.new()
+    for i in hlit..total {
+        dist_lengths.push(lengths[i])
+    }
+    return (cdc_huff_from_lengths(lit_lengths)?, cdc_huff_from_lengths(dist_lengths)?)
+}
+
+/// The BTYPE=1/2 symbol loop shared by both Huffman block flavors.
+priv fn cdc_inflate_huffman_block(mut br: CdcBitReader, lit_tree: CdcHuff, dist_tree: CdcHuff, out: Vec<u8>, max_output: u64) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let len_base: Vec<u64> = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    let len_extra: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    let dist_base: Vec<u64> = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+    let dist_extra: Vec<u64> = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+    let dn: bool = false
+    let o: Vec<u8> = out.clone()
+    while !dn {
+        let sym: u64 = cdc_huff_decode(mut br, lit_tree)?
+        if sym < 256 {
+            if o.len() >= max_output {
+                fail bsculpta.MeshErr { msg: "DEFLATE output exceeds max size ($max_output bytes)" }
+            }
+            o.push(sym.to_u8())
+        } else if sym == 256 {
+            dn = true
+        } else {
+            let len_idx: u64 = sym - 257
+            if len_idx >= len_base.len() {
+                fail bsculpta.MeshErr { msg: "invalid DEFLATE length symbol $sym" }
+            }
+            let le: u64 = cdc_br_read_bits(mut br, len_extra[len_idx])?
+            let length: u64 = len_base[len_idx] + le
+            let ds: u64 = cdc_huff_decode(mut br, dist_tree)?
+            if ds >= dist_base.len() {
+                fail bsculpta.MeshErr { msg: "invalid DEFLATE distance symbol $ds" }
+            }
+            let de: u64 = cdc_br_read_bits(mut br, dist_extra[ds])?
+            let dist: u64 = dist_base[ds] + de
+            if dist > o.len() {
+                fail bsculpta.MeshErr { msg: "DEFLATE back-reference before start of output" }
+            }
+            if o.len() + length > max_output {
+                fail bsculpta.MeshErr { msg: "DEFLATE output exceeds max size ($max_output bytes)" }
+            }
+            for _ in 0..length {
+                let b: u8 = o[o.len() - dist]
+                o.push(b)
+            }
+        }
+    }
+    return o
+}
+
+/// sculta codecs.rs inflate_raw — raw RFC 1951 DEFLATE (ZIP method 8) with `max_output`.
+pub fn inflate_raw(data: Vec<u8>, max_output: u64) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let brr: CdcBitReader = cdc_br_new(data)
+    let o: Vec<u8> = Vec.new()
+    let done: bool = false
+    let dn: bool = false
+    while !dn {
+        let bfinal: u64 = cdc_br_read_bits(mut brr, 1)?
+        let btype: u64 = cdc_br_read_bits(mut brr, 2)?
+        if btype == 0 {
+            let hdr: Vec<u8> = cdc_br_read_exact(mut brr, 4)?
+            let len: u64 = hdr[0].to_u64() | (hdr[1].to_u64() << 8)
+            let nlen: u64 = hdr[2].to_u64() | (hdr[3].to_u64() << 8)
+            if len != (65535 - nlen) {
+                fail bsculpta.MeshErr { msg: "DEFLATE stored block length complement mismatch" }
+            }
+            if o.len() + len > max_output {
+                fail bsculpta.MeshErr { msg: "DEFLATE output exceeds max size ($max_output bytes)" }
+            }
+            let raw: Vec<u8> = cdc_br_read_exact(mut brr, len)?
+            for i in 0..raw.len() {
+                o.push(raw[i])
+            }
+        } else if btype == 1 {
+            let t: (CdcHuff, CdcHuff) = cdc_fixed_trees()?
+            o = cdc_inflate_huffman_block(mut brr, t.0, t.1, o, max_output)?
+        } else if btype == 2 {
+            let t: (CdcHuff, CdcHuff) = cdc_read_dynamic_trees(mut brr)?
+            o = cdc_inflate_huffman_block(mut brr, t.0, t.1, o, max_output)?
+        } else {
+            fail bsculpta.MeshErr { msg: "invalid DEFLATE block type 3" }
+        }
+        dn = bfinal != 0
+    }
+    return o
+}
+
+// ---------------------------------------------------------------------------
+// RFC 1950 zlib inflate
+// ---------------------------------------------------------------------------
+
+/// sculta codecs.rs inflate_zlib — 2-byte header (+ optional dict skip), raw body,
+/// big-endian Adler-32 trailer verified.
+pub fn inflate_zlib(data: Vec<u8>, max_output: u64) -> Vec<u8> fails { bsculpta.MeshErr } {
+    if data.len() < 6 {
+        fail bsculpta.MeshErr { msg: "zlib stream too short" }
+    }
+    let cmf: u64 = data[0].to_u64()
+    let flg: u64 = data[1].to_u64()
+    let cmf_low: u64 = cmf & 0x0F
+    if cmf_low != 8 {
+        fail bsculpta.MeshErr { msg: "unsupported zlib compression method $cmf_low" }
+    }
+    let hdr16: u64 = (cmf << 8) | flg
+    if hdr16 % 31 != 0 {
+        fail bsculpta.MeshErr { msg: "invalid zlib header checksum" }
+    }
+    let has_dict: bool = (flg & 0x20) != 0
+    let start: u64 = if has_dict { 6 } else { 2 }
+    if data.len() < start + 4 {
+        fail bsculpta.MeshErr { msg: "truncated zlib stream" }
+    }
+    let body_end: u64 = data.len() - 4
+    let raw: Vec<u8> = Vec.new()
+    for i in start..body_end {
+        raw.push(data[i])
+    }
+    let out: Vec<u8> = inflate_raw(raw, max_output)?
+    let expected: u64 = (data[body_end].to_u64() << 24) | (data[body_end + 1].to_u64() << 16)
+        | (data[body_end + 2].to_u64() << 8) | data[body_end + 3].to_u64()
+    let actual: u64 = adler32(out)
+    if actual != expected {
+        let he: str = cdc_hex8(expected)
+        let ha: str = cdc_hex8(actual)
+        fail bsculpta.MeshErr { msg: "zlib Adler-32 mismatch (expected 0x$he, got 0x$ha)" }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Minimal ZIP reader (Stored + DEFLATE entries, directory entries skipped,
+// per-entry decompressed-size budget for zip-bomb protection, CRC-32 verified)
+// ---------------------------------------------------------------------------
+
+/// Little-endian u16 read with sculta's bounds error.
+priv fn cdc_read_u16_le(bytes: Vec<u8>, off: u64) -> u64 fails { bsculpta.MeshErr } {
+    if off + 2 > bytes.len() {
+        fail bsculpta.MeshErr { msg: "truncated ZIP header" }
+    }
+    return bytes[off].to_u64() | (bytes[off + 1].to_u64() << 8)
+}
+
+/// Little-endian u32 read with sculta's bounds error.
+priv fn cdc_read_u32_le(bytes: Vec<u8>, off: u64) -> u64 fails { bsculpta.MeshErr } {
+    if off + 4 > bytes.len() {
+        fail bsculpta.MeshErr { msg: "truncated ZIP header" }
+    }
+    return bytes[off].to_u64() | (bytes[off + 1].to_u64() << 8)
+        | (bytes[off + 2].to_u64() << 16) | (bytes[off + 3].to_u64() << 24)
+}
+
+/// sculta codecs.rs read_zip_entries — EOCD scan, central-directory walk, bomb-budget
+/// and CRC verification. Returns (name, data) for every non-directory entry.
+pub fn read_zip_entries(bytes: Vec<u8>, max_total_bytes: u64) -> Vec<(str, Vec<u8>)> fails { bsculpta.MeshErr } {
+    if bytes.len() < 22 {
+        fail bsculpta.MeshErr { msg: "ZIP archive too short" }
+    }
+    let min_eocd: u64 = if bytes.len() >= 65557 { bytes.len() - 65557 } else { 0 }
+    let eo: Option<u64> = .None
+    let pos: u64 = bytes.len() - 22
+    let scanning: bool = true
+    while scanning {
+        if cdc_read_u32_le(bytes, pos)? == CDC_ZIP_EOCD_SIG {
+            let comment_len: u64 = cdc_read_u16_le(bytes, pos + 20)?
+            if pos + 22 + comment_len == bytes.len() {
+                eo = .Some(pos)
+                scanning = false
+            }
+        }
+        if pos == min_eocd {
+            scanning = false
+        }
+        if scanning {
+            pos = pos - 1
+        }
+    }
+    let eocd: u64 = 0
+    let found_eo: bool = false
+    if eo is .Some(x) {
+        eocd = x
+        found_eo = true
+    }
+    if !found_eo {
+        fail bsculpta.MeshErr { msg: "ZIP missing End of Central Directory record" }
+    }
+    let entry_count: u64 = cdc_read_u16_le(bytes, eocd + 10)?
+    let cd_size: u64 = cdc_read_u32_le(bytes, eocd + 12)?
+    let cd_off: u64 = cdc_read_u32_le(bytes, eocd + 16)?
+    let cd_end: u64 = cd_off + cd_size
+    if cd_end > bytes.len() {
+        fail bsculpta.MeshErr { msg: "ZIP central directory out of bounds" }
+    }
+    let entries: Vec<(str, Vec<u8>)> = Vec.new()
+    let total_uncompressed: u64 = 0
+    let cur: u64 = cd_off
+    let cu: u64 = 0
+    for _ in 0..entry_count {
+        cu = cur
+        if cu + 46 > cd_end || cdc_read_u32_le(bytes, cu)? != CDC_ZIP_CENTRAL_SIG {
+            fail bsculpta.MeshErr { msg: "ZIP corrupt central directory entry" }
+        }
+        let method: u64 = cdc_read_u16_le(bytes, cu + 10)?
+        let expected_crc: u64 = cdc_read_u32_le(bytes, cu + 16)?
+        let comp_size: u64 = cdc_read_u32_le(bytes, cu + 20)?
+        let uncomp_size: u64 = cdc_read_u32_le(bytes, cu + 24)?
+        let name_len: u64 = cdc_read_u16_le(bytes, cu + 28)?
+        let extra_len: u64 = cdc_read_u16_le(bytes, cu + 30)?
+        let comment_len: u64 = cdc_read_u16_le(bytes, cu + 32)?
+        let local_off: u64 = cdc_read_u32_le(bytes, cu + 42)?
+        let name_end: u64 = cu + 46 + name_len
+        if name_end > cd_end {
+            fail bsculpta.MeshErr { msg: "ZIP entry filename out of bounds" }
+        }
+        let nbs: Vec<u8> = Vec.new()
+        for i in (cu + 46)..name_end {
+            nbs.push(bytes[i])
+        }
+        let name: str = try { std.text.from_utf8(nbs)? } catch { std.Malformed { .. } => fail bsculpta.MeshErr { msg: "ZIP filename invalid UTF-8" } }
+        cu = name_end + extra_len + comment_len
+        cur = cu
+        if std.text.len(name) > 0 && std.text.byte(name, std.text.len(name) - 1) == 47 {
+            continue
+        }
+        let rb: u64 = if total_uncompressed >= max_total_bytes { 0 } else { max_total_bytes - total_uncompressed }
+        if uncomp_size > rb {
+            fail bsculpta.MeshErr { msg: "ZIP entry '$name' exceeds decompressed size budget ($max_total_bytes bytes)" }
+        }
+        if local_off + 30 > bytes.len() || cdc_read_u32_le(bytes, local_off)? != CDC_ZIP_LOCAL_SIG {
+            fail bsculpta.MeshErr { msg: "ZIP corrupt local header for '$name'" }
+        }
+        let local_name_len: u64 = cdc_read_u16_le(bytes, local_off + 26)?
+        let local_extra_len: u64 = cdc_read_u16_le(bytes, local_off + 28)?
+        let data_start: u64 = local_off + 30 + local_name_len + local_extra_len
+        let data_end: u64 = data_start + comp_size
+        if data_end > bytes.len() {
+            fail bsculpta.MeshErr { msg: "ZIP data slice out of bounds for '$name'" }
+        }
+        let comp_data: Vec<u8> = Vec.new()
+        for i in data_start..data_end {
+            comp_data.push(bytes[i])
+        }
+        let data: Vec<u8> = if method == 0 {
+            comp_data.clone()
+        } else if method == 8 {
+            inflate_raw(comp_data, rb)?
+        } else {
+            fail bsculpta.MeshErr { msg: "ZIP entry '$name' uses unsupported compression method $method (supported: Store=0, Deflate=8)" }
+        }
+        let dlen: u64 = data.len()
+        if dlen != uncomp_size {
+            fail bsculpta.MeshErr { msg: "ZIP entry '$name' size mismatch: expected $uncomp_size, got $dlen" }
+        }
+        let actual_crc: u64 = crc32(data)
+        if actual_crc != expected_crc {
+            let he: str = cdc_hex8(expected_crc)
+            let ha: str = cdc_hex8(actual_crc)
+            fail bsculpta.MeshErr { msg: "ZIP entry '$name' CRC-32 mismatch (expected 0x$he, got 0x$ha)" }
+        }
+        total_uncompressed = total_uncompressed + dlen
+        entries.push((name, data))
+    }
+    return entries
+}
+
+// ---------------------------------------------------------------------------
+// Minimal aligned stored ZIP writer (USDZ shape: 0x1986 extra field, data aligned)
+// ---------------------------------------------------------------------------
+
+/// sculta codecs.rs write_zip_aligned_stored — every entry Stored, data aligned to
+/// `align` (USDZ uses 64) via a zero-filled 0x1986 extra field.
+pub fn write_zip_aligned_stored(entries: Vec<(str, Vec<u8>)>, align: u64) -> Vec<u8> {
+    let zip: Vec<u8> = Vec.new()
+    let central: Vec<u8> = Vec.new()
+    for ei in 0..entries.len() {
+        let name: str = entries[ei].0
+        let data: Vec<u8> = entries[ei].1.clone()
+        let off: u64 = zip.len()
+        let crc: u64 = crc32(data)
+        let len: u64 = data.len()
+        let nb: u64 = std.text.len(name)
+        let extra_len: u64 = 0
+        if align > 1 {
+            let unaligned: u64 = zip.len() + 30 + nb
+            let rem: u64 = unaligned % align
+            if rem != 0 {
+                let needed: u64 = align - rem
+                if needed >= 4 {
+                    extra_len = needed
+                } else {
+                    extra_len = needed + align
+                }
+            }
+        }
+        cdc_push_u32_le(mut zip, CDC_ZIP_LOCAL_SIG)
+        cdc_push_u16_le(mut zip, 20)
+        cdc_push_u16_le(mut zip, 0)
+        cdc_push_u16_le(mut zip, 0)
+        cdc_push_u16_le(mut zip, 0)
+        cdc_push_u16_le(mut zip, 0)
+        cdc_push_u32_le(mut zip, crc)
+        cdc_push_u32_le(mut zip, len)
+        cdc_push_u32_le(mut zip, len)
+        cdc_push_u16_le(mut zip, nb)
+        cdc_push_u16_le(mut zip, extra_len)
+        for i in 0..nb {
+            zip.push(std.text.byte(name, i))
+        }
+        if extra_len >= 4 {
+            cdc_push_u16_le(mut zip, 0x1986)
+            cdc_push_u16_le(mut zip, extra_len - 4)
+            for _ in 0..(extra_len - 4) {
+                zip.push(0)
+            }
+        }
+        for i in 0..data.len() {
+            zip.push(data[i])
+        }
+        cdc_push_u32_le(mut central, CDC_ZIP_CENTRAL_SIG)
+        cdc_push_u16_le(mut central, 20)
+        cdc_push_u16_le(mut central, 20)
+        cdc_push_u16_le(mut central, 0)
+        cdc_push_u16_le(mut central, 0)
+        cdc_push_u16_le(mut central, 0)
+        cdc_push_u16_le(mut central, 0)
+        cdc_push_u32_le(mut central, crc)
+        cdc_push_u32_le(mut central, len)
+        cdc_push_u32_le(mut central, len)
+        cdc_push_u16_le(mut central, nb)
+        cdc_push_u16_le(mut central, 0)
+        cdc_push_u16_le(mut central, 0)
+        cdc_push_u16_le(mut central, 0)
+        cdc_push_u16_le(mut central, 0)
+        cdc_push_u32_le(mut central, 0)
+        cdc_push_u32_le(mut central, off)
+        for i in 0..nb {
+            central.push(std.text.byte(name, i))
+        }
+    }
+    let cd_off: u64 = zip.len()
+    let cd_len: u64 = central.len()
+    for i in 0..central.len() {
+        zip.push(central[i])
+    }
+    cdc_push_u32_le(mut zip, CDC_ZIP_EOCD_SIG)
+    cdc_push_u16_le(mut zip, 0)
+    cdc_push_u16_le(mut zip, 0)
+    cdc_push_u16_le(mut zip, entries.len())
+    cdc_push_u16_le(mut zip, entries.len())
+    cdc_push_u32_le(mut zip, cd_len)
+    cdc_push_u32_le(mut zip, cd_off)
+    cdc_push_u16_le(mut zip, 0)
+    return zip
+}
