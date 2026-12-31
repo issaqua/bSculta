@@ -1,0 +1,102 @@
+// developer@task/t_d5b1e45e — formats/usd slice tests (WP-05): USDA/USDZ
+// round-trips, xformOp translation, and exact error-text parity with usd.rs.
+// Harness mirrors formats_mod_tests.blood (error capture via the
+// glb_tests.blood:76 try/catch pattern).
+
+priv fn usd_t_tri() -> bsculpta.PolyMesh {
+    let m: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    m.verts.push(bsculpta.Vec3.new(0.0, 0.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(1.0, 0.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(0.0, 1.0, 0.0))
+    m.materials.push(bsculpta.Material.default())
+    let fv: Vec<u64> = Vec.new()
+    fv.push(0)
+    fv.push(1)
+    fv.push(2)
+    m.faces.push(bsculpta.Face.new(fv, 1, 0))
+    return m
+}
+
+test "formats/usd USDA round-trip preserves topology (Z-up)" {
+    let mesh: bsculpta.PolyMesh = usd_t_tri()
+    let one: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    one.push(("mesh", mesh))
+    let bytes: Vec<u8> = write_scene_usda_bytes_with_unit(one, bsculpta.Unit.Meter, false)?
+    let text: str = std.text.from_utf8(bytes)?
+    assert text.starts_with("#usda 1.0\n")
+    assert text.contains("upAxis = \"Z\"")
+    assert text.contains("def Mesh \"mesh\"")
+    let res: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = read_usda_parts(bytes)?
+    assert res.1 == false
+    assert res.2.len() == 1
+    assert res.2[0].0 == "mesh"
+    assert res.2[0].1.verts.len() == 3
+    assert res.2[0].1.faces.len() == 1
+    assert res.2[0].1.faces[0].verts.len() == 3
+}
+
+test "formats/usd USDA round-trip preserves topology (Y-up flip)" {
+    let mesh: bsculpta.PolyMesh = usd_t_tri()
+    let one: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    one.push(("mesh", mesh))
+    let bytes: Vec<u8> = write_scene_usda_bytes_with_unit(one, bsculpta.Unit.Meter, true)?
+    let text: str = std.text.from_utf8(bytes)?
+    assert text.contains("upAxis = \"Y\"")
+    let res: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = read_usda_parts(bytes)?
+    assert res.1 == true
+    assert res.2.len() == 1
+    assert res.2[0].1.verts.len() == 3
+    assert res.2[0].1.faces.len() == 1
+}
+
+test "formats/usd USDZ round-trip preserves topology" {
+    let mesh: bsculpta.PolyMesh = usd_t_tri()
+    let one: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    one.push(("mesh", mesh))
+    let bytes: Vec<u8> = write_scene_usdz_bytes_with_unit(one, bsculpta.Unit.Centimeter, false)?
+    let res: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = read_usdz_parts(bytes)?
+    assert res.2.len() == 1
+    assert res.2[0].1.verts.len() == 3
+    assert res.2[0].1.faces.len() == 1
+}
+
+test "formats/usd xformOp translate + metadata parse" {
+    let doc: str = "#usda 1.0\n(\n    metersPerUnit = 0.01\n    upAxis = \"Z\"\n)\n\ndef Xform \"Root\"\n{\n    def Mesh \"Tri\"\n    {\n        color3f[] primvars:displayColor = [(0.5, 0.5, 0.5)]\n        int[] faceVertexCounts = [3]\n        int[] faceVertexIndices = [0, 1, 2]\n        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n        float xformOp:translate = (10, 0, 0)\n        token[] xformOpOrder = [\"xformOp:translate\"]\n    }\n}\n"
+    let res: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = read_usda_parts(std.text.into_bytes(doc).into_vec())?
+    assert res.1 == false
+    assert res.2.len() == 1
+    assert res.2[0].0 == "Tri"
+    let mesh: bsculpta.PolyMesh = res.2[0].1
+    assert mesh.verts.len() == 3
+    assert mesh.faces.len() == 1
+    let max_x: f64 = 0.0
+    let vi: u64 = 0
+    while vi < mesh.verts.len() {
+        if mesh.verts[vi].x > max_x {
+            max_x = mesh.verts[vi].x
+        }
+        vi += 1
+    }
+    assert max_x > 9.0
+    assert mesh.materials.len() == 1
+}
+
+test "formats/usd error parity: texts match Rust usd.rs" {
+    let empty: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    let m1: str = try { let _b: Vec<u8> = write_scene_usda_bytes_with_unit(empty, bsculpta.Unit.Meter, false)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m1 == "cannot export empty scene to USDA"
+    let m2: str = try { let _r: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = read_usda_parts(std.text.into_bytes("hello").into_vec())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m2 == "USDA file must start with '#usda'"
+    let m3: str = try { let _r: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = read_usda_parts(std.text.into_bytes("#usda 1.0\n").into_vec())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m3 == "USDA contained no valid Mesh prims"
+    let zip_e1: Vec<(str, Vec<u8>)> = Vec.new()
+    zip_e1.push(("other.txt", [120u8].to_vec()))
+    let zip_other: Vec<u8> = write_zip_aligned_stored(zip_e1, 64)
+    let m4: str = try { let _r: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = read_usdz_parts(zip_other)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m4 == "USDZ archive does not contain a .usda layer"
+    let zip_e2: Vec<(str, Vec<u8>)> = Vec.new()
+    zip_e2.push(("model.usdc", [1u8, 2u8, 3u8].to_vec()))
+    let zip_crate: Vec<u8> = write_zip_aligned_stored(zip_e2, 64)
+    let m5: str = try { let _r: (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) = read_usdz_parts(zip_crate)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m5 == "USDZ contains a binary Crate (.usdc) layer; convert it to ASCII first with `usdcat in.usdz -o out.usda`"
+}

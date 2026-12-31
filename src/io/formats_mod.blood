@@ -111,7 +111,7 @@ priv fn fm_f64(d: Vec<u8>, off: u64, le: bool) -> f64 {
 
 // ---- PositionWelder (D3) ----
 
-priv fn fm_weld_vertex(move mesh: bsculpta.PolyMesh, move map: std.Map<str, u64>, p: bsculpta.Vec3) -> (u64, bsculpta.PolyMesh, std.Map<str, u64>) {
+pub fn fm_weld_vertex(move mesh: bsculpta.PolyMesh, move map: std.Map<str, u64>, p: bsculpta.Vec3) -> (u64, bsculpta.PolyMesh, std.Map<str, u64>) {
     let negz: u64 = 9223372036854775808
     let bx: u64 = p.x.to_bits()
     let by: u64 = p.y.to_bits()

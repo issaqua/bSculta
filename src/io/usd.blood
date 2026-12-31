@@ -1,0 +1,979 @@
+// developer@io/usd — port of sculta crates/sculta-core/src/formats/usd.rs
+// (WP-05 formats/usd slice, 755 ln). OpenUSD ASCII (.usda) + Apple USDZ (.usdz)
+// importer/exporter: USDA scene writer (UsdPreviewSurface materials scope,
+// Mesh prims with points/counts/indices), USDA prim-walker reader (xformOp
+// evaluation, displayColor materials, PositionWelder, nesting depth cap),
+// USDZ via stored-zip codecs.
+//
+// Deviations from the Rust source:
+//  D1. usize -> u64; Result<T, String> -> fails { MeshErr } with identical text.
+//  D2. Writers take owned Vec<(str, PolyMesh)> (Rust: &[(&str, &PolyMesh)]).
+//  D3. Rust "{:.5}" fixed-decimal f32 formatting approximated by usd_fmt5
+//      (round-half-away via f64 scaling; no USDA golden fixture exists in
+//      tests/parity/fixtures — error-text parity is the binding contract).
+//      metersPerUnit uses std.text.push_f64_shortest (Rust Display parity).
+//  D4. fm_weld_vertex reused from formats_mod.blood (made pub in this slice);
+//      ensure_outward_winding_if_closed / fmt_coord / fc_mat4_* / fc_find_sub_from
+//      / fc_push_unique_name / fc_unit_from_meters from formats_common.blood;
+//      read_zip_entries / write_zip_aligned_stored from codecs.blood;
+//      srgb_to_linear / linear_rgba_to_srgb from export.blood;
+//      representative_color re-implemented as usd_rep_color (mod.rs:199-208,
+//      formats_mod's copy stays private to that file).
+//  D5. USDA_MAX_* mirror mod.rs MAX_IMPORT_* (same values; formats_mod keeps
+//      its own private copies per its D-note).
+//  D6. from_utf8 failure -> "USDA invalid UTF-8: invalid UTF-8 sequence"
+//      (formats_mod D5 convention for the Rust format!("USDA invalid UTF-8: {e}")).
+//  D7. env!("CARGO_PKG_VERSION") -> PROVENANCE_VERSION "0.6.0" (sculta 0.6.0).
+//  D8. usd_sanitize walks bytes; multi-byte UTF-8 chars collapse to ONE '_'
+//      (Rust iterates chars — same output, ASCII-safe).
+
+const USDA_MAX_BYTES: u64 = 33554432
+const USDA_MAX_FACES: u64 = 200000
+const USDA_MAX_VERTS: u64 = 600000
+const USDA_MAX_DEPTH: u64 = 64
+
+// usd.rs:16-32 — identifier sanitiser (uniqueness handled by callers via
+// fc_push_unique_name, matching the formats_mod convention).
+priv fn usd_ascii_lower(s: str) -> str fails { bsculpta.MeshErr } {
+    let ob: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65 && b <= 90 {
+            ob.push(b + 32)
+        } else {
+            ob.push(b)
+        }
+        i += 1
+    }
+    let out: str = try { std.text.from_utf8(ob)? } catch { std.Malformed { .. } => fail bsculpta.MeshErr { msg: "USDA invalid UTF-8: invalid UTF-8 sequence" } }
+    return out
+}
+
+priv fn usd_sanitize(raw: str) -> str fails { bsculpta.MeshErr } {
+    let ob: Vec<u8> = Vec.new()
+    let ci: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let ch: u8 = raw.byte(i)
+        if ch >= 128 {
+            ob.push(95)
+            i += 1
+            while i < raw.len() {
+                let nb: u8 = raw.byte(i)
+                if nb >= 128 && nb <= 191 {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            ci += 1
+            continue
+        }
+        let keep: bool = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+        if keep {
+            if ci == 0 && ch >= 48 && ch <= 57 {
+                ob.push(95)
+            }
+            ob.push(ch)
+        } else {
+            ob.push(95)
+        }
+        ci += 1
+        i += 1
+    }
+    if ob.len() == 0 {
+        return "Mesh"
+    }
+    let out: str = try { std.text.from_utf8(ob)? } catch { std.Malformed { .. } => fail bsculpta.MeshErr { msg: "USDA invalid UTF-8: invalid UTF-8 sequence" } }
+    return out
+}
+
+// mod.rs:199-208 representative_color.
+priv fn usd_rep_color(mesh: bsculpta.PolyMesh) -> [f32; 4] {
+    if mesh.materials.len() > 0 {
+        return mesh.materials[0].color
+    }
+    if mesh.faces.len() > 0 {
+        if mesh.faces[0].colors.len() > 0 {
+            return mesh.faces[0].colors[0]
+        }
+    }
+    return bsculpta.Material.default().color
+}
+
+// Rust "{:.5}" approximation (D3): fixed 5 decimal digits.
+priv fn usd_fmt5(v: f64) -> str {
+    let scaled: f64 = v * 100000.0
+    let r: f64 = scaled.round()
+    let neg: bool = r < 0.0
+    let a: u64 = r.abs().to_u64()
+    let ip: u64 = a / 100000
+    let fp: u64 = a - ip * 100000
+    let out: str = std.text.with_capacity(24)
+    if neg {
+        out.push("-")
+    }
+    out.push("${ip}")
+    out.push(".")
+    out.push("${100000 + fp}"[1..])
+    return out
+}
+
+priv fn usd_ltrim(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    return s[i..]
+}
+
+priv fn usd_deg2rad(x: f64) -> f64 {
+    return x * (std.f64.PI / 180.0)
+}
+
+// usd.rs:227-261 — comment/string stripper (byte-exact).
+priv fn strip_usda_comments(src: str) -> str fails { bsculpta.MeshErr } {
+    let ob: Vec<u8> = Vec.new()
+    let in_str: bool = false
+    let escaped: bool = false
+    let in_comment: bool = false
+    let i: u64 = 0
+    while i < src.len() {
+        let b: u8 = src.byte(i)
+        if in_comment {
+            if b == 10 {
+                in_comment = false
+                ob.push(10)
+            }
+        } else if in_str {
+            ob.push(b)
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_str = false
+            }
+        } else if b == 34 {
+            in_str = true
+            ob.push(b)
+        } else if b == 35 {
+            in_comment = true
+        } else {
+            ob.push(b)
+        }
+        i += 1
+    }
+    let out: str = try { std.text.from_utf8(ob)? } catch { std.Malformed { .. } => fail bsculpta.MeshErr { msg: "USDA invalid UTF-8: invalid UTF-8 sequence" } }
+    return out
+}
+
+// usd.rs:263-292 — find_matching_delim (string/escape aware).
+priv fn find_matching_delim(s: str, open_idx: u64, open: u8, close: u8) -> Option<u64> {
+    if open_idx >= s.len() {
+        return .None
+    }
+    let depth: u64 = 0
+    let in_str: bool = false
+    let escaped: bool = false
+    let i: u64 = open_idx
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_str = false
+            }
+        } else if b == 34 {
+            in_str = true
+        } else if b == open {
+            depth += 1
+        } else if b == close {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    return .None
+}
+
+// usd.rs:294-300 — parse_numbers: runs of [0-9.+eE-], finite parses only.
+priv fn parse_numbers(s: str) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    let cur: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i <= s.len() {
+        let at_end: bool = i == s.len()
+        let ch: u8 = if at_end { 0 } else { s.byte(i) }
+        let allowed: bool = !at_end && ((ch >= 48 && ch <= 57) || ch == 46 || ch == 43 || ch == 45 || ch == 101 || ch == 69)
+        if allowed {
+            cur.push(ch)
+        } else {
+            if cur.len() > 0 {
+                let cs: str = try { std.text.from_utf8(cur)? } catch { std.Malformed { .. } => "" }
+                let pf: Option<f64> = try { .Some(std.num.parse_f64(cs)?) } catch { _ => .None }
+                if pf is .Some(v) {
+                    if v.is_finite() {
+                        out.push(v)
+                    }
+                }
+                cur = Vec.new()
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+// before_ok: pos == 0 || prev byte is ASCII whitespace | ':' | ';'.
+priv fn usd_before_ok(body: str, pos: u64) -> bool {
+    if pos == 0 {
+        return true
+    }
+    let pb: u8 = body.byte(pos - 1)
+    return pb == 32 || pb == 9 || pb == 10 || pb == 13 || pb == 58 || pb == 59
+}
+
+// usd.rs:302-327 — extract_bracket_attr: `key = [...]`, scans ALL matches.
+priv fn extract_bracket_attr(body: str, key: str) -> Option<str> {
+    let search_from: u64 = 0
+    while search_from <= body.len() {
+        let rel: Option<u64> = fc_find_sub_from(body, key, search_from)
+        if rel is .None {
+            return .None
+        }
+        let pos: u64 = rel ?? 0
+        let after: u64 = pos + key.len()
+        if usd_before_ok(body, pos) {
+            let rest: str = body[after..]
+            let trimmed: str = usd_ltrim(rest)
+            if trimmed.len() > 0 && trimmed.byte(0) == 61 {
+                let eq_abs: u64 = body.len() - trimmed.len()
+                let after_eq_trim: str = usd_ltrim(body[eq_abs + 1..])
+                if after_eq_trim.len() > 0 && after_eq_trim.byte(0) == 91 {
+                    let lb: u64 = body.len() - after_eq_trim.len()
+                    let rb: Option<u64> = find_matching_delim(body, lb, 91, 93)
+                    if rb is .Some(rbv) {
+                        return .Some(body[lb + 1..rbv].clone())
+                    }
+                }
+            }
+        }
+        search_from = after
+    }
+    return .None
+}
+
+// usd.rs:329-352 — extract_paren_attr: `key = (...)`, scans ALL matches.
+priv fn extract_paren_attr(body: str, key: str) -> Option<str> {
+    let search_from: u64 = 0
+    while search_from <= body.len() {
+        let rel: Option<u64> = fc_find_sub_from(body, key, search_from)
+        if rel is .None {
+            return .None
+        }
+        let pos: u64 = rel ?? 0
+        let after: u64 = pos + key.len()
+        if usd_before_ok(body, pos) {
+            let rest: str = usd_ltrim(body[after..])
+            if rest.len() > 0 && rest.byte(0) == 61 {
+                let val: str = usd_ltrim(rest[1..])
+                if val.len() > 0 && val.byte(0) == 40 {
+                    let lp: u64 = body.len() - val.len()
+                    let rp: Option<u64> = find_matching_delim(body, lp, 40, 41)
+                    if rp is .Some(rpv) {
+                        return .Some(body[lp + 1..rpv].clone())
+                    }
+                }
+            }
+        }
+        search_from = after
+    }
+    return .None
+}
+
+// usd.rs:354-380 — extract_scalar_attr: `key = <first token>`, finite only.
+priv fn extract_scalar_attr(body: str, key: str) -> Option<f64> {
+    let search_from: u64 = 0
+    while search_from <= body.len() {
+        let rel: Option<u64> = fc_find_sub_from(body, key, search_from)
+        if rel is .None {
+            return .None
+        }
+        let pos: u64 = rel ?? 0
+        let after: u64 = pos + key.len()
+        if usd_before_ok(body, pos) {
+            let rest: str = usd_ltrim(body[after..])
+            if rest.len() > 0 && rest.byte(0) == 61 {
+                let val: str = usd_ltrim(rest[1..])
+                let j: u64 = 0
+                while j < val.len() {
+                    let b: u8 = val.byte(j)
+                    let delim: bool = b == 32 || b == 9 || b == 10 || b == 13 || b == 59 || b == 44 || b == 41
+                    if delim {
+                        break
+                    }
+                    j += 1
+                }
+                let tok: str = val[..j]
+                if tok.len() > 0 {
+                    let pf: Option<f64> = try { .Some(std.num.parse_f64(tok)?) } catch { _ => .None }
+                    if pf is .Some(v) {
+                        if v.is_finite() {
+                            return .Some(v)
+                        }
+                    }
+                }
+            }
+        }
+        search_from = after
+    }
+    return .None
+}
+
+// usd.rs:382-435 — eval_usd_xform_op (attrs read from the prim's own body).
+priv fn eval_usd_xform_op(own_body: str, op: str) -> Option<[[f64; 4]; 4]> {
+    if op == "xformOp:transform" || op.starts_with("xformOp:transform:") {
+        let tx: Option<str> = extract_paren_attr(own_body, op)
+        if tx is .Some(txv) {
+            let nums: Vec<f64> = parse_numbers(txv)
+            if nums.len() == 16 {
+                let mat: [[f64; 4]; 4] = fc_mat4_identity()
+                let c: u64 = 0
+                while c < 4 {
+                    let r: u64 = 0
+                    while r < 4 {
+                        mat[c][r] = nums[r * 4 + c]
+                        r += 1
+                    }
+                    c += 1
+                }
+                return .Some(mat)
+            }
+        }
+        return .None
+    }
+    if op == "xformOp:translate" || op.starts_with("xformOp:translate:") {
+        let tx: Option<str> = extract_paren_attr(own_body, op)
+        if tx is .Some(txv) {
+            let nums: Vec<f64> = parse_numbers(txv)
+            if nums.len() >= 3 {
+                let tr: [[f64; 4]; 4] = fc_mat4_identity()
+                tr[0][3] = nums[0]
+                tr[1][3] = nums[1]
+                tr[2][3] = nums[2]
+                return .Some(tr)
+            }
+        }
+        return .None
+    }
+    if op == "xformOp:rotateXYZ" || op.starts_with("xformOp:rotateXYZ:") {
+        let rx_s: Option<str> = extract_paren_attr(own_body, op)
+        if rx_s is .Some(rxv) {
+            let nums: Vec<f64> = parse_numbers(rxv)
+            if nums.len() >= 3 {
+                let rx: [[f64; 4]; 4] = fc_mat4_from_axis_angle(bsculpta.Vec3.new(1.0, 0.0, 0.0), usd_deg2rad(nums[0]))
+                let ry: [[f64; 4]; 4] = fc_mat4_from_axis_angle(bsculpta.Vec3.new(0.0, 1.0, 0.0), usd_deg2rad(nums[1]))
+                let rz: [[f64; 4]; 4] = fc_mat4_from_axis_angle(bsculpta.Vec3.new(0.0, 0.0, 1.0), usd_deg2rad(nums[2]))
+                return .Some(fc_mat4_mul(rz, fc_mat4_mul(ry, rx)))
+            }
+        }
+        return .None
+    }
+    if op == "xformOp:rotateX" || op.starts_with("xformOp:rotateX:") {
+        let deg: Option<f64> = extract_scalar_attr(own_body, op)
+        if deg is .Some(dv) {
+            return .Some(fc_mat4_from_axis_angle(bsculpta.Vec3.new(1.0, 0.0, 0.0), usd_deg2rad(dv)))
+        }
+        return .None
+    }
+    if op == "xformOp:rotateY" || op.starts_with("xformOp:rotateY:") {
+        let deg: Option<f64> = extract_scalar_attr(own_body, op)
+        if deg is .Some(dv) {
+            return .Some(fc_mat4_from_axis_angle(bsculpta.Vec3.new(0.0, 1.0, 0.0), usd_deg2rad(dv)))
+        }
+        return .None
+    }
+    if op == "xformOp:rotateZ" || op.starts_with("xformOp:rotateZ:") {
+        let deg: Option<f64> = extract_scalar_attr(own_body, op)
+        if deg is .Some(dv) {
+            return .Some(fc_mat4_from_axis_angle(bsculpta.Vec3.new(0.0, 0.0, 1.0), usd_deg2rad(dv)))
+        }
+        return .None
+    }
+    if op == "xformOp:scale" || op.starts_with("xformOp:scale:") {
+        let sx: Option<str> = extract_paren_attr(own_body, op)
+        if sx is .Some(sxv) {
+            let nums: Vec<f64> = parse_numbers(sxv)
+            if nums.len() >= 3 {
+                let sc: [[f64; 4]; 4] = fc_mat4_identity()
+                sc[0][0] = nums[0]
+                sc[1][1] = nums[1]
+                sc[2][2] = nums[2]
+                return .Some(sc)
+            }
+        }
+        return .None
+    }
+    return .None
+}
+
+// usd.rs:437-470 — parse_prim_local_xform.
+priv fn parse_prim_local_xform(own_body: str) -> [[f64; 4]; 4] {
+    let order_o: Option<str> = extract_bracket_attr(own_body, "xformOpOrder")
+    if order_o is .Some(order_str) {
+        let m: [[f64; 4]; 4] = fc_mat4_identity()
+        let cursor: str = order_str
+        while cursor.len() > 0 {
+            let q1: Option<u64> = fc_find_sub_from(cursor, "\"", 0)
+            if q1 is .None {
+                return m
+            }
+            let rest: str = cursor[(q1 ?? 0) + 1..].clone()
+            let q2: Option<u64> = fc_find_sub_from(rest, "\"", 0)
+            if q2 is .None {
+                return m
+            }
+            let op: str = rest[..(q2 ?? 0)].trim()
+            let op_mat: Option<[[f64; 4]; 4]> = eval_usd_xform_op(own_body, op)
+            if op_mat is .Some(omv) {
+                m = fc_mat4_mul(m, omv)
+            }
+            cursor = rest[(q2 ?? 0) + 1..].clone()
+        }
+        return m
+    }
+    let tm: Option<[[f64; 4]; 4]> = eval_usd_xform_op(own_body, "xformOp:transform")
+    if tm is .Some(tmv) {
+        return tmv
+    }
+    let m: [[f64; 4]; 4] = fc_mat4_identity()
+    let fixed: Vec<str> = Vec.new()
+    fixed.push("xformOp:translate")
+    fixed.push("xformOp:rotateXYZ")
+    fixed.push("xformOp:rotateZ")
+    fixed.push("xformOp:rotateY")
+    fixed.push("xformOp:rotateX")
+    fixed.push("xformOp:scale")
+    let fi: u64 = 0
+    while fi < fixed.len() {
+        let op_mat: Option<[[f64; 4]; 4]> = eval_usd_xform_op(own_body, fixed[fi])
+        if op_mat is .Some(omv) {
+            m = fc_mat4_mul(m, omv)
+        }
+        fi += 1
+    }
+    return m
+}
+
+// usd.rs:472-511 — split_own_and_children (own text + child prim blocks).
+priv fn split_usda_prim(body: str) -> (str, Vec<(str, str, str)>) fails { bsculpta.MeshErr } {
+    let own: Vec<u8> = Vec.new()
+    let children: Vec<(str, str, str)> = Vec.new()
+    let i: u64 = 0
+    while i < body.len() {
+        let is_kw: bool = (body[i..].starts_with("def ") || body[i..].starts_with("over "))
+            && (i == 0 || {
+                let pb: u8 = body.byte(i - 1)
+                pb == 32 || pb == 9 || pb == 10 || pb == 13 || pb == 59
+            })
+        if is_kw {
+            let brace_rel: Option<u64> = fc_find_sub_from(body, "{", i)
+            if brace_rel is .Some(br) {
+                let brace_pos: u64 = br
+                let close_pos: Option<u64> = find_matching_delim(body, brace_pos, 123, 125)
+                if close_pos is .Some(cp) {
+                    let cpv: u64 = cp
+                    let header: str = body[i..brace_pos].trim()
+                    let child_body: str = body[brace_pos + 1..cpv]
+                    let kind: str = ""
+                    let name: str = ""
+                    let q1: Option<u64> = fc_find_sub_from(header, "\"", 0)
+                    if q1 is .Some(q1v) {
+                        let q1f: u64 = q1v
+                        let after_q: str = header[q1f + 1..]
+                        let q2: Option<u64> = fc_find_sub_from(after_q, "\"", 0)
+                        if q2 is .Some(q2v) {
+                            name = after_q[..q2v].clone()
+                        }
+                        let before_q: str = header[..q1f].trim()
+                        let toks: Vec<str> = std.text.split_whitespace(before_q)
+                        if toks.len() > 1 {
+                            kind = toks[1].clone()
+                        }
+                    }
+                    children.push((kind, name, child_body.clone()))
+                    i = cpv + 1
+                    continue
+                }
+            }
+        }
+        own.push(body.byte(i))
+        i += 1
+    }
+    let own_text: str = try { std.text.from_utf8(own)? } catch { std.Malformed { .. } => fail bsculpta.MeshErr { msg: "USDA invalid UTF-8: invalid UTF-8 sequence" } }
+    return (own_text, children)
+}
+
+struct UsdParseCtx {
+    is_yup: bool,
+    parts: Vec<(str, bsculpta.PolyMesh)>,
+    used_names: Vec<str>,
+    total_faces: u64,
+}
+
+// usd.rs:520-651 — parse_usda_block (recursive prim walker).
+priv fn parse_usda_block(body: str, parent_xf: [[f64; 4]; 4], depth: u64, move ctx: UsdParseCtx) -> UsdParseCtx fails { bsculpta.MeshErr } {
+    if depth > USDA_MAX_DEPTH {
+        fail bsculpta.MeshErr { msg: "USDA prim hierarchy exceeds max nesting depth" }
+    }
+    let split: (str, Vec<(str, str, str)>) = split_usda_prim(body)?
+    let own: str = split.0
+    let children: Vec<(str, str, str)> = split.1
+    let local_xf: [[f64; 4]; 4] = parse_prim_local_xform(own)
+    let world_xf: [[f64; 4]; 4] = fc_mat4_mul(parent_xf, local_xf)
+    let ctx2: UsdParseCtx = ctx
+    let ci: u64 = 0
+    while ci < children.len() {
+        let child: (str, str, str) = children[ci]
+        let kind: str = child.0
+        let name: str = child.1
+        let cbody: str = child.2
+        if kind == "Mesh" {
+            let (mesh_own, _mc): (str, Vec<(str, str, str)>) = split_usda_prim(cbody)?
+            let child_xf: [[f64; 4]; 4] = fc_mat4_mul(world_xf, parse_prim_local_xform(mesh_own))
+            let pts_str: Option<str> = extract_bracket_attr(mesh_own, "points")
+            let counts_str: Option<str> = extract_bracket_attr(mesh_own, "faceVertexCounts")
+            let indices_str: Option<str> = extract_bracket_attr(mesh_own, "faceVertexIndices")
+            if pts_str is .Some(ps) && counts_str is .Some(cs) && indices_str is .Some(isv) {
+                let pnums: Vec<f64> = parse_numbers(ps)
+                let cnums: Vec<f64> = parse_numbers(cs)
+                let inums: Vec<f64> = parse_numbers(isv)
+                if pnums.len() / 3 > USDA_MAX_VERTS {
+                    fail bsculpta.MeshErr { msg: "USDA exceeds max vertex budget (600000)" }
+                }
+                let flip: bool = fc_mat4_det3(child_xf) < 0.0
+                let np3: u64 = pnums.len() / 3
+                let raw_pts: Vec<bsculpta.Vec3> = Vec.new()
+                let pi: u64 = 0
+                while pi < np3 {
+                    let wp: bsculpta.Vec3 = fc_mat4_apply(child_xf, bsculpta.Vec3.new(pnums[pi * 3], pnums[pi * 3 + 1], pnums[pi * 3 + 2]))
+                    if ctx2.is_yup {
+                        raw_pts.push(bsculpta.Vec3.new(wp.x, 0.0 - wp.z, wp.y))
+                    } else {
+                        raw_pts.push(wp)
+                    }
+                    pi += 1
+                }
+                let mesh: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+                let dcol: Option<str> = extract_bracket_attr(mesh_own, "primvars:displayColor")
+                if dcol is .Some(dcv) {
+                    let cvals: Vec<f64> = parse_numbers(dcv)
+                    if cvals.len() >= 3 {
+                        let alpha: f32 = 1.0
+                        let dop: Option<str> = extract_bracket_attr(mesh_own, "primvars:displayOpacity")
+                        if dop is .Some(dpv) {
+                            let dnums: Vec<f64> = parse_numbers(dpv)
+                            if dnums.len() > 0 {
+                                alpha = dnums[0].to_f32().clamp(0.0, 1.0)
+                            }
+                        }
+                        let colr: [f32; 4] = linear_rgba_to_srgb([cvals[0].to_f32(), cvals[1].to_f32(), cvals[2].to_f32(), alpha])
+                        let mat: bsculpta.Material = bsculpta.Material.default()
+                        if name.len() == 0 {
+                            mat.name = "usd_mat"
+                        } else {
+                            mat.name = name.clone()
+                        }
+                        mat.color = colr
+                        mesh.materials.push(mat)
+                    }
+                }
+                let weld: std.Map<str, u64> = std.Map.new()
+                let imported_tag: Vec<bsculpta.Tag> = [bsculpta.Tag.from("imported")]
+                let cursor: u64 = 0
+                let fi: u64 = 0
+                while fi < cnums.len() {
+                    let cf: f64 = cnums[fi]
+                    if cf < 3.0 {
+                        let step: f64 = if cf > 0.0 { cf } else { 0.0 }
+                        cursor += step.to_u64()
+                    } else {
+                        let cnt: u64 = cf.to_u64()
+                        if cursor + cnt > inums.len() {
+                            fail bsculpta.MeshErr { msg: "USDA faceVertexIndices truncated" }
+                        }
+                        if ctx2.total_faces >= USDA_MAX_FACES {
+                            fail bsculpta.MeshErr { msg: "USDA exceeds max face budget (200000)" }
+                        }
+                        let ring: Vec<u64> = Vec.new()
+                        let ri: u64 = 0
+                        while ri < cnt {
+                            let idx_f: f64 = inums[cursor + ri]
+                            if idx_f < 0.0 {
+                                fail bsculpta.MeshErr { msg: "USDA negative face vertex index" }
+                            }
+                            let raw_vi: u64 = idx_f.to_u64()
+                            if raw_vi >= raw_pts.len() {
+                                fail bsculpta.MeshErr { msg: "USDA face vertex index out of bounds" }
+                            }
+                            let p: bsculpta.Vec3 = raw_pts[raw_vi]
+                            let (vi, mesh2, weld2): (u64, bsculpta.PolyMesh, std.Map<str, u64>) = fm_weld_vertex(mesh, weld, p)
+                            mesh = mesh2
+                            weld = weld2
+                            if ring.len() == 0 || ring[ring.len() - 1] != vi {
+                                ring.push(vi)
+                            }
+                            ri += 1
+                        }
+                        cursor += cnt
+                        if ring.len() >= 3 && ring[0] == ring[ring.len() - 1] {
+                            let _last: u64 = ring.pop() ?? 0
+                        }
+                        if flip {
+                            let rev: Vec<u64> = Vec.new()
+                            let k: u64 = ring.len()
+                            while k > 0 {
+                                rev.push(ring[k - 1])
+                                k -= 1
+                            }
+                            ring = rev
+                        }
+                        if ring.len() >= 3 {
+                            let (fid, mesh3): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_face_with_tags(mesh, ring.clone(), 0, .None, imported_tag.clone())
+                            mesh = mesh3
+                            ctx2.total_faces += 1
+                        }
+                    }
+                    fi += 1
+                }
+                if mesh.faces.len() > 0 {
+                    mesh = ensure_outward_winding_if_closed(mesh)?
+                    let unique: str = fc_push_unique_name(name, ctx2.used_names)
+                    ctx2.used_names.push(unique.clone())
+                    ctx2.parts.push((unique, mesh))
+                }
+            }
+            // Nested child prims inherit this Mesh's transform (usd.rs:634-645).
+            let (_, mesh_children): (str, Vec<(str, str, str)>) = split_usda_prim(cbody)?
+            let mi: u64 = 0
+            while mi < mesh_children.len() {
+                let mc: (str, str, str) = mesh_children[mi]
+                let ckind: str = mc.0
+                let cname: str = mc.1
+                let cbody2: str = mc.2
+                if ckind != "Material" && ckind != "Shader" {
+                    if ckind == "Mesh" {
+                        let wrapped: str = "def Mesh \"${cname}\" { ${cbody2} }"
+                        ctx2 = parse_usda_block(wrapped, child_xf, depth + 1, ctx2)?
+                    } else {
+                        ctx2 = parse_usda_block(cbody2, child_xf, depth + 1, ctx2)?
+                    }
+                }
+                mi += 1
+            }
+        } else if kind != "Material" && kind != "Shader" {
+            ctx2 = parse_usda_block(cbody, world_xf, depth + 1, ctx2)?
+        }
+        ci += 1
+    }
+    return ctx2
+}
+
+// usd.rs:656-706 — read_usda_parts.
+pub fn read_usda_parts(bytes: Vec<u8>) -> (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) fails { bsculpta.MeshErr } {
+    if bytes.len() > USDA_MAX_BYTES {
+        fail bsculpta.MeshErr { msg: "USDA exceeds max size (33554432 bytes)" }
+    }
+    let body: Vec<u8> = if bytes.len() >= 3 && bytes[0] == 239 && bytes[1] == 187 && bytes[2] == 191 {
+        bytes[3..].to_vec()
+    } else {
+        bytes
+    }
+    let raw: str = try { std.text.from_utf8(body)? } catch { std.Malformed { .. } => fail bsculpta.MeshErr { msg: "USDA invalid UTF-8: invalid UTF-8 sequence" } }
+    let trimmed: str = usd_ltrim(raw)
+    if !trimmed.starts_with("#usda") {
+        fail bsculpta.MeshErr { msg: "USDA file must start with '#usda'" }
+    }
+    let clean: str = strip_usda_comments(trimmed)?
+    let unit: bsculpta.Unit = bsculpta.Unit.Centimeter
+    let is_yup: bool = true
+    let first_def: u64 = fc_find_sub_from(clean, "def ", 0) ?? clean.len()
+    let head: str = clean[..first_def]
+    let lp: Option<u64> = fc_find_sub_from(head, "(", 0)
+    if lp is .Some(lpv) {
+        let lpv2: u64 = lpv
+        let rp: Option<u64> = find_matching_delim(clean, lpv2, 40, 41)
+        if rp is .Some(rpv) {
+            let meta: str = clean[lpv2 + 1..rpv]
+            let mpos: Option<u64> = fc_find_sub_from(meta, "metersPerUnit", 0)
+            if mpos is .Some(mpv) {
+                let mpv2: u64 = mpv
+                let eq: Option<u64> = fc_find_sub_from(meta[mpv2..], "=", 0)
+                if eq is .Some(ev) {
+                    let nums: Vec<f64> = parse_numbers(meta[mpv2 + ev + 1..])
+                    if nums.len() > 0 {
+                        if nums[0] > 0.0 {
+                            unit = fc_unit_from_meters(nums[0])
+                        }
+                    }
+                }
+            }
+            let apos: Option<u64> = fc_find_sub_from(meta, "upAxis", 0)
+            if apos is .Some(apv) {
+                let apv2: u64 = apv
+                let q1: Option<u64> = fc_find_sub_from(meta[apv2..], "\"", 0)
+                if q1 is .Some(q1v) {
+                    let rest: str = meta[apv2 + q1v + 1..]
+                    let q2: Option<u64> = fc_find_sub_from(rest, "\"", 0)
+                    if q2 is .Some(q2v) {
+                        is_yup = usd_ascii_lower(rest[..q2v])? != "z"
+                    }
+                }
+            }
+        }
+    }
+    let ctx: UsdParseCtx = UsdParseCtx { is_yup: is_yup, parts: Vec.new(), used_names: Vec.new(), total_faces: 0 }
+    let ctx2: UsdParseCtx = parse_usda_block(clean, fc_mat4_identity(), 0, ctx)?
+    if ctx2.parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "USDA contained no valid Mesh prims" }
+    }
+    return (unit, is_yup, ctx2.parts)
+}
+
+// usd.rs:709-719 — read_usda_bytes (merge).
+pub fn read_usda_bytes(bytes: Vec<u8>) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    let named: Vec<(str, bsculpta.PolyMesh)> = read_usda_parts(bytes)?.2
+    if named.len() == 0 {
+        fail bsculpta.MeshErr { msg: "USDA contained no valid Mesh prims" }
+    }
+    let merged: bsculpta.PolyMesh = named[0].1.clone()
+    let i: u64 = 1
+    while i < named.len() {
+        merged = bsculpta.PolyMesh.append_mesh(mut merged, named[i].1.clone())
+        i += 1
+    }
+    return merged
+}
+
+// usd.rs:722-742 — read_usdz_parts.
+pub fn read_usdz_parts(bytes: Vec<u8>) -> (bsculpta.Unit, bool, Vec<(str, bsculpta.PolyMesh)>) fails { bsculpta.MeshErr } {
+    if bytes.len() > USDA_MAX_BYTES {
+        fail bsculpta.MeshErr { msg: "USDZ exceeds max size (33554432 bytes)" }
+    }
+    let entries: Vec<(str, Vec<u8>)> = read_zip_entries(bytes, USDA_MAX_BYTES * 2)?
+    let usda_data: Option<Vec<u8>> = .None
+    let has_crate: bool = false
+    let ei: u64 = 0
+    while ei < entries.len() {
+        let lname: str = usd_ascii_lower(entries[ei].0)?
+        if usda_data is .None && lname.ends_with(".usda") {
+            usda_data = .Some(entries[ei].1.clone())
+        }
+        if lname.ends_with(".usdc") || lname.ends_with(".usd") {
+            has_crate = true
+        }
+        ei += 1
+    }
+    if usda_data is .Some(dv) {
+        return read_usda_parts(dv)?
+    }
+    if has_crate {
+        fail bsculpta.MeshErr { msg: "USDZ contains a binary Crate (.usdc) layer; convert it to ASCII first with `usdcat in.usdz -o out.usda`" }
+    }
+    fail bsculpta.MeshErr { msg: "USDZ archive does not contain a .usda layer" }
+}
+
+// usd.rs:745-755 — read_usdz_bytes (merge).
+pub fn read_usdz_bytes(bytes: Vec<u8>) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    let named: Vec<(str, bsculpta.PolyMesh)> = read_usdz_parts(bytes)?.2
+    if named.len() == 0 {
+        fail bsculpta.MeshErr { msg: "USDZ contained no valid Mesh prims" }
+    }
+    let merged: bsculpta.PolyMesh = named[0].1.clone()
+    let i: u64 = 1
+    while i < named.len() {
+        merged = bsculpta.PolyMesh.append_mesh(mut merged, named[i].1.clone())
+        i += 1
+    }
+    return merged
+}
+
+// usd.rs:37-193 — write_scene_usda_bytes_with_unit (D2: owned parts).
+pub fn write_scene_usda_bytes_with_unit(parts: Vec<(str, bsculpta.PolyMesh)>, unit: bsculpta.Unit, yup: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let non_empty: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    let i: u64 = 0
+    while i < parts.len() {
+        let np: (str, bsculpta.PolyMesh) = parts[i].clone()
+        if np.1.verts.len() > 0 && np.1.faces.len() > 0 {
+            non_empty.push(np)
+        }
+        i += 1
+    }
+    if non_empty.len() == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty scene to USDA" }
+    }
+    let up_axis: str = if yup { "Y" } else { "Z" }
+    let mpu: f64 = bsculpta.Unit.meters_per_unit(unit)
+    let mpu_s: str = ""
+    std.text.push_f64_shortest(mut mpu_s, mpu)
+    let out: str = std.text.with_capacity(4096)
+    out.push("#usda 1.0\n")
+    out.push("(\n")
+    out.push("    defaultPrim = \"ScultaScene\"\n")
+    out.push("    doc = \"Exported by sculta-core ${PROVENANCE_VERSION}\"\n")
+    out.push("    metersPerUnit = ${mpu_s}\n")
+    out.push("    upAxis = \"${up_axis}\"\n")
+    out.push(")\n")
+    out.push("\n")
+    out.push("def Xform \"ScultaScene\"\n")
+    out.push("{\n")
+    let used_names: Vec<str> = Vec.new()
+    let part_idents: Vec<str> = Vec.new()
+    let pi: u64 = 0
+    while pi < non_empty.len() {
+        let ident: str = usd_sanitize(non_empty[pi].0.clone())?
+        let unique: str = fc_push_unique_name(ident, used_names)
+        used_names.push(unique.clone())
+        part_idents.push(unique)
+        pi += 1
+    }
+    out.push("    def Scope \"Materials\"\n")
+    out.push("    {\n")
+    let mi: u64 = 0
+    while mi < non_empty.len() {
+        let mesh: bsculpta.PolyMesh = non_empty[mi].1.clone()
+        let mat: bsculpta.Material = bsculpta.Material.default()
+        if mesh.materials.len() > 0 {
+            mat = mesh.materials[0].clone()
+        } else {
+            mat.color = usd_rep_color(mesh)
+        }
+        let r: str = usd_fmt5(srgb_to_linear(mat.color[0]).to_f64())
+        let g: str = usd_fmt5(srgb_to_linear(mat.color[1]).to_f64())
+        let b: str = usd_fmt5(srgb_to_linear(mat.color[2]).to_f64())
+        let a: str = usd_fmt5(mat.color[3].clamp(0.0, 1.0).to_f64())
+        let er: str = usd_fmt5(srgb_to_linear(mat.emissive[0]).to_f64())
+        let eg: str = usd_fmt5(srgb_to_linear(mat.emissive[1]).to_f64())
+        let eb: str = usd_fmt5(srgb_to_linear(mat.emissive[2]).to_f64())
+        let metallic: str = usd_fmt5(mat.metallic.clamp(0.0, 1.0).to_f64())
+        let roughness: str = usd_fmt5(mat.roughness.clamp(0.0, 1.0).to_f64())
+        let ior: str = usd_fmt5(mat.ior.to_f64())
+        let mat_name: str = "Mat_${mi}"
+        out.push("        def Material \"${mat_name}\"\n")
+        out.push("        {\n")
+        out.push("            token outputs:surface.connect = </ScultaScene/Materials/${mat_name}/Shader.outputs:surface>\n")
+        out.push("            def Shader \"Shader\"\n")
+        out.push("            {\n")
+        out.push("                uniform token info:id = \"UsdPreviewSurface\"\n")
+        out.push("                color3f inputs:diffuseColor = (${r}, ${g}, ${b})\n")
+        out.push("                color3f inputs:emissiveColor = (${er}, ${eg}, ${eb})\n")
+        out.push("                float inputs:metallic = ${metallic}\n")
+        out.push("                float inputs:roughness = ${roughness}\n")
+        out.push("                float inputs:opacity = ${a}\n")
+        out.push("                float inputs:ior = ${ior}\n")
+        out.push("                token outputs:surface\n")
+        out.push("            }\n")
+        out.push("        }\n")
+        mi += 1
+    }
+    out.push("    }\n")
+    let qi: u64 = 0
+    while qi < non_empty.len() {
+        let mesh: bsculpta.PolyMesh = non_empty[qi].1.clone()
+        let ident: str = part_idents[qi].clone()
+        let col: [f32; 4] = usd_rep_color(mesh)
+        out.push("    def Mesh \"${ident}\" (\n")
+        out.push("        prepend apiSchemas = [\"MaterialBindingAPI\"]\n")
+        out.push("    )\n")
+        out.push("    {\n")
+        out.push("        uniform token subdivisionScheme = \"none\"\n")
+        out.push("        rel material:binding = </ScultaScene/Materials/Mat_${qi}>\n")
+        let c0: str = usd_fmt5(srgb_to_linear(col[0]).to_f64())
+        let c1: str = usd_fmt5(srgb_to_linear(col[1]).to_f64())
+        let c2: str = usd_fmt5(srgb_to_linear(col[2]).to_f64())
+        out.push("        color3f[] primvars:displayColor = [(${c0}, ${c1}, ${c2})]\n")
+        out.push("        int[] faceVertexCounts = [")
+        let fi: u64 = 0
+        while fi < mesh.faces.len() {
+            if fi > 0 {
+                out.push(", ")
+            }
+            let n: u64 = mesh.faces[fi].verts.len()
+            out.push("${n}")
+            fi += 1
+        }
+        out.push("]\n")
+        out.push("        int[] faceVertexIndices = [")
+        let first: bool = true
+        let fi2: u64 = 0
+        while fi2 < mesh.faces.len() {
+            let vi_i: u64 = 0
+            while vi_i < mesh.faces[fi2].verts.len() {
+                if !first {
+                    out.push(", ")
+                }
+                first = false
+                let vvi: u64 = mesh.faces[fi2].verts[vi_i]
+                out.push("${vvi}")
+                vi_i += 1
+            }
+            fi2 += 1
+        }
+        out.push("]\n")
+        out.push("        point3f[] points = [")
+        let vi: u64 = 0
+        while vi < mesh.verts.len() {
+            if vi > 0 {
+                out.push(", ")
+            }
+            let v: bsculpta.Vec3 = mesh.verts[vi]
+            let px: f64 = v.x
+            let py: f64 = if yup { v.z } else { v.y }
+            let pz: f64 = if yup { 0.0 - v.y } else { v.z }
+            let pxs: str = fmt_coord(px)
+            let pys: str = fmt_coord(py)
+            let pzs: str = fmt_coord(pz)
+            out.push("(${pxs}, ${pys}, ${pzs})")
+            vi += 1
+        }
+        out.push("]\n")
+        out.push("    }\n")
+        qi += 1
+    }
+    out.push("}\n")
+    return std.text.into_bytes(out).into_vec()
+}
+
+// usd.rs:196-202.
+pub fn write_usda_bytes_with_unit(mesh: bsculpta.PolyMesh, unit: bsculpta.Unit, yup: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let one: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    one.push(("mesh", mesh.clone()))
+    return write_scene_usda_bytes_with_unit(one, unit, yup)?
+}
+
+// usd.rs:205-212 — stored zip, 64-byte alignment.
+pub fn write_scene_usdz_bytes_with_unit(parts: Vec<(str, bsculpta.PolyMesh)>, unit: bsculpta.Unit, yup: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let usda: Vec<u8> = write_scene_usda_bytes_with_unit(parts, unit, yup)?
+    let entries: Vec<(str, Vec<u8>)> = Vec.new()
+    entries.push(("scene.usda", usda))
+    return write_zip_aligned_stored(entries, 64)
+}
+
+// usd.rs:215-221.
+pub fn write_usdz_bytes_with_unit(mesh: bsculpta.PolyMesh, unit: bsculpta.Unit, yup: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let one: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    one.push(("mesh", mesh.clone()))
+    return write_scene_usdz_bytes_with_unit(one, unit, yup)?
+}
