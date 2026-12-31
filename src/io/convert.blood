@@ -9,7 +9,8 @@
 // Provenance: sculta/crates/sculta-core/src/convert.rs (anchors in comments).
 // Deviations (recorded per port-plan standing rules):
 //  D1. Unported format readers/writers fail loudly with TODO(WP-05 formats)
-//      (cad2d DONE via cad2d.blood; fbx/mod/usd/vox/wrl/xml_formats +
+//      (cad2d DONE via cad2d.blood; fbx DONE via fbx.blood; 3mf/ply/off +
+//      glb_to_gltf DONE via formats_mod.blood; usd/vox/wrl/xml_formats +
 //      step_brep slices pending) or
 //      TODO(G-13) for the Blender-bridge blend/fbx paths.
 //  D2. GLB/glTF import warnings are not threaded: the blood readers
@@ -796,8 +797,35 @@ pub fn cv_load_scene_internal(input: Vec<u8>, format: Format, base_dir: Option<s
         }
         parts = cv_apply_axis_override(fbx_items, fbx_res.1, opts.from_up);
         intrinsic_unit = .Some(fbx_res.0);
+    } else if format == .ThreeMf {
+        // convert.rs:724-732: read_3mf_parts + apply_axis_override_if_needed(false, from_up).
+        let tmf: (bsculpta.Unit, Vec<(str, bsculpta.PolyMesh)>) = try { read_3mf_parts(input)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Import { msg: m },
+        };
+        let tmf_items: Vec<(str, str, bsculpta.PolyMesh)> = Vec.new();
+        let ti: u64 = 0;
+        while ti < tmf.1.len() {
+            let np: (str, bsculpta.PolyMesh) = tmf.1[ti].clone();
+            tmf_items.push((np.0.clone(), "", np.1.clone()));
+            ti += 1;
+        }
+        parts = cv_apply_axis_override(tmf_items, false, opts.from_up);
+        intrinsic_unit = .Some(tmf.0);
+    } else if format == .Ply || format == .Off {
+        // convert.rs:855-874: single part, yup_to_zup when from_up == YUp.
+        let mesh: bsculpta.PolyMesh = if format == .Ply {
+            try { read_ply_bytes(input)? } catch {
+                bsculpta.MeshErr { msg: m } => fail ConvertError.Import { msg: m },
+            }
+        } else {
+            try { read_off_bytes(input)? } catch {
+                bsculpta.MeshErr { msg: m } => fail ConvertError.Import { msg: m },
+            }
+        };
+        let mesh2: bsculpta.PolyMesh = if opts.from_up == .YUp { cv_transform_verts(mesh, false) } else { mesh };
+        parts.push((default_part_name.clone(), "", mesh2));
     } else {
-        // D1: 3mf/usda/usdz/dae/amf/x3d/wrl/vox/ply/off readers pending.
+        // D1: usda/usdz/dae/amf/x3d/wrl/vox readers pending.
         fail ConvertError.Import { msg: "TODO(WP-05 formats) ${Format.extension(format)} reader not ported (convert.rs load_scene_internal)" };
     }
     if parts.len() == 0 {
@@ -974,9 +1002,32 @@ pub fn cv_export_loaded_bytes(scene: bsculpta.Scene, format: Format, opts: Conve
             msg: ".${Format.extension(format)} export requires an output file path via local Blender bridge (use convert_file or export_loaded_to_file)",
         };
     }
-    if format == .Stl || format == .Ply || format == .Vox {
+    if format == .Ply {
+        // convert.rs:1125-1139: merged scene mesh + write_ply_bytes /
+        // write_ply_ascii_bytes (formats_mod.blood, WP-05 formats/mod slice).
+        let target: bsculpta.Scene = if export_yup {
+            try { bsculpta.Scene.map_world_vertices(scene)? } catch {
+                e => fail ConvertError.Export { msg: bsculpta.SceneError.message(e) },
+            };
+        } else {
+            scene
+        };
+        let merged: bsculpta.PolyMesh = try { bsculpta.Scene.merged_scene_mesh(target)? } catch {
+            e => fail ConvertError.Export { msg: bsculpta.SceneError.message(e) },
+        };
+        let enc_ascii: bool = match opts.encoding { .Ascii => true, _ => false };
+        if enc_ascii {
+            return try { write_ply_ascii_bytes(merged)? } catch {
+                bsculpta.MeshErr { msg: m } => fail ConvertError.Export { msg: m },
+            };
+        }
+        return try { write_ply_bytes(merged)? } catch {
+            bsculpta.MeshErr { msg: m } => fail ConvertError.Export { msg: m },
+        };
+    }
+    if format == .Stl || format == .Vox {
         // map_world_vertices is a loud TODO(WP-06) stub; the merged-mesh step is
-        // real, the STL/PLY/VOX writers are unported (export.rs:3591+).
+        // real, the STL/VOX writers are unported (export.rs:3591+).
         if export_yup {
             try { bsculpta.Scene.map_world_vertices(scene)? } catch {
                 e => fail ConvertError.Export { msg: bsculpta.SceneError.message(e) },

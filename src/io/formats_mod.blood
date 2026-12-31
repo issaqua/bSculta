@@ -1,0 +1,2362 @@
+//! blood port of sculta `formats/mod.rs` (2209 ln) — WP-05 formats slice 3.
+//!
+//! Covers: `glb_to_gltf_bytes` (mod.rs:215-262), the multi-object OBJ parts
+//! reader (`read_obj_parts` / `read_obj_parts_with_opts`, mod.rs:276-441), the
+//! 3MF importer (ThreeMf* structs, `parse_3mf_model_xml`, `ThreeMfEmitter`,
+//! `find_3mf_primary_model_path`, `read_3mf_parts` / `read_3mf_bytes`,
+//! mod.rs:676-1275), the Stanford PLY importer/exporter (`read_ply_bytes`,
+//! `write_ply_bytes`, `write_ply_ascii_bytes`, mod.rs:1277-1994), and the
+//! Geomview OFF importer/exporter (`read_off_bytes`, `write_off_bytes`,
+//! mod.rs:1996-2209).
+//!
+//! Already-landed pieces reused instead of re-ported: XML tag/event scanning
+//! and `xml_unescape` (formats_common.blood), `fc_mat4_*` / `fc_push_unique_name`
+//! / `fc_unit_from_meters` (formats_common.blood round 2), `fmt_coord`
+//! (formats_common.blood), `base64_encode` / `read_zip_entries` (codecs.blood),
+//! `obj_records` / `detect_obj_yup_header` / `ensure_outward_winding_if_closed`
+//! (import.blood), `ex_obj_set` (export.blood:1686), `PROVENANCE_VERSION`
+//! (export_opts.blood:23).
+//!
+//! Deviations:
+//! - D1: `usize` -> `u64` (standing port rule).
+//! - D2: `env!("CARGO_PKG_VERSION")` -> `export_opts.PROVENANCE_VERSION`
+//!   ("0.6.0"), the same fixed-const deviation as the export_opts slice.
+//! - D3: `PositionWelder`'s `HashMap<[u64; 3], usize>` -> `std.Map<str, u64>`
+//!   keyed by "|"-joined `to_bits` strings with -0.0 normalised to 0
+//!   (mod.rs:62-79). Exact-match semantics identical; vertex indices follow
+//!   welder call order (mesh append order), not map order.
+//! - D4: `ThreeMfModel.materials` / `.objects` `HashMap<u32, _>` ->
+//!   `std.Map<u64, _>` (u64 keys proven at glb.blood:1009); `ThreeMfEmitter`
+//!   `mat_slots` `HashMap<(String, u32, usize), u16>` -> `std.Map<str, u16>`
+//!   keyed "model|pid|idx". Insertion-ordered lookups replace hash order;
+//!   3MF object emission order comes from `object_order` / `build_items`, so
+//!   output is unchanged.
+//! - D5: serde_json error text: blood's `std.json.Bad` carries no Display
+//!   payload — "glTF JSON parse: {e}" becomes "glTF JSON parse: invalid"
+//!   (same note as export_opts.blood). UTF-8 texts follow the cad2d D4
+//!   convention: "{FMT} invalid UTF-8: invalid UTF-8 sequence".
+//! - D6: `SmallVec<[usize; 4]>` / `SmallVec<[u32; 4]>` -> `Vec<u64>`; PLY face
+//!   rings are written back as u8/i32 at emit time (Rust casts there too).
+//! - D7: `writeln!`/`write!` -> `std.text.with_capacity` push builder +
+//!   `into_bytes().into_vec()` (cad2d idiom).
+//! - D8: OBJ face indices parse as `isize` in Rust -> `std.num.parse_i64`
+//!   (blood i32 unverified; i64 range is a superset for OBJ indices).
+//! - D9: Rust `obj_records` takes a line-strip closure
+//!   (`obj_line_strip_comment`); `import.obj_records` has comment stripping +
+//!   backslash-continuation joining built in (`imp_obj_record_text`) — reused
+//!   as-is (import.blood:453).
+//! - D10: PLY binary I32/U32 values are assembled as u64 and converted to f64
+//!   directly (`read_bin` returns f64 in Rust too); no i32/u32 types needed.
+//! - D11: `finish()`'s `Vec::remove(0)` -> rebuild-without-index-0 loop
+//!   (Vec.remove unverified in blood).
+//! - D12: `glb_to_gltf_bytes` chunk-type check compares the four LE bytes
+//!   against decimal literals ('J','S','O','N' / 'B','I','N',0) instead of
+//!   hex u32 constants (blood rejects hex int literals).
+//! - D13: `mod.rs` helpers `xml_escape` (mod.rs:97) and `representative_color`
+//!   (mod.rs:199) are NOT ported here — nothing in mod.rs calls them; they
+//!   land with the xml_formats/step slices that consume them.
+
+priv const FM_MAX_BYTES: u64 = 33554432
+priv const FM_MAX_FACES: u64 = 200000
+priv const FM_MAX_VERTS: u64 = 600000
+priv const FM_MAX_3MF_DEPTH: u64 = 32
+
+// ---- byte helpers (D10/D12) ----
+
+priv fn fm_u32_le(d: Vec<u8>, off: u64) -> u64 {
+    return d[off].to_u64() + d[off + 1].to_u64() * 256 + d[off + 2].to_u64() * 65536 + d[off + 3].to_u64() * 16777216
+}
+
+priv fn fm_u32_be(d: Vec<u8>, off: u64) -> u64 {
+    return d[off].to_u64() * 16777216 + d[off + 1].to_u64() * 65536 + d[off + 2].to_u64() * 256 + d[off + 3].to_u64()
+}
+
+priv fn fm_i32_as_f64(u: u64) -> f64 {
+    if u >= 2147483648 {
+        return u.to_f64() - 4294967296.0
+    }
+    return u.to_f64()
+}
+
+priv fn fm_u16_le(d: Vec<u8>, off: u64) -> u64 {
+    return d[off].to_u64() + d[off + 1].to_u64() * 256
+}
+
+priv fn fm_u16_be(d: Vec<u8>, off: u64) -> u64 {
+    return d[off].to_u64() * 256 + d[off + 1].to_u64()
+}
+
+priv fn fm_i16_as_f64(u: u64) -> f64 {
+    if u >= 32768 {
+        return u.to_f64() - 65536.0
+    }
+    return u.to_f64()
+}
+
+priv fn fm_f32(d: Vec<u8>, off: u64, le: bool) -> f64 {
+    let bits: u32 = if le { fm_u32_le(d, off).to_u32() } else { fm_u32_be(d, off).to_u32() }
+    return std.f32.from_bits(bits).to_f64()
+}
+
+priv fn fm_f64(d: Vec<u8>, off: u64, le: bool) -> f64 {
+    let bits: u64 = 0
+    let k: u64 = 0
+    while k < 8 {
+        let sh: u64 = if le { k * 8 } else { (7 - k) * 8 }
+        bits += d[off + k].to_u64() * (1u64 << sh)
+        k += 1
+    }
+    return std.f64.from_bits(bits)
+}
+
+// ---- PositionWelder (D3) ----
+
+priv fn fm_weld_vertex(move mesh: bsculpta.PolyMesh, move map: std.Map<str, u64>, p: bsculpta.Vec3) -> (u64, bsculpta.PolyMesh, std.Map<str, u64>) {
+    let negz: u64 = 9223372036854775808
+    let bx: u64 = p.x.to_bits()
+    let by: u64 = p.y.to_bits()
+    let bz: u64 = p.z.to_bits()
+    let kx: u64 = if bx == negz { 0 } else { bx }
+    let ky: u64 = if by == negz { 0 } else { by }
+    let kz: u64 = if bz == negz { 0 } else { bz }
+    let key: str = "${kx}|${ky}|${kz}"
+    let hit: Option<u64> = std.Map.get_cloned(map, key)
+    if hit is .Some(vi) {
+        return (vi, mesh, map)
+    }
+    let (vi, mesh2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_vert(mesh, p)
+    std.Map.insert(mut map, key, vi)
+    return (vi, mesh2, map)
+}
+
+// ---- 1. glTF 2.0 JSON (.gltf) export from GLB bytes (mod.rs:215-262) ----
+
+/// Convert valid binary glTF 2.0 (`.glb`) bytes into a self-contained `.gltf`
+/// JSON document with the binary buffer embedded as a
+/// `data:application/octet-stream;base64,...` URI.
+pub fn glb_to_gltf_bytes(glb: Vec<u8>) -> Vec<u8> fails { bsculpta.MeshErr } {
+    if glb.len() < 20 || glb[0] != 103 || glb[1] != 108 || glb[2] != 84 || glb[3] != 70 {
+        fail bsculpta.MeshErr { msg: "invalid GLB header while building .gltf" }
+    }
+    let off: u64 = 12
+    let json_off: Option<u64> = .None
+    let json_len: u64 = 0
+    let bin_off: Option<u64> = .None
+    let bin_len: u64 = 0
+    loop {
+        if off + 8 > glb.len() {
+            break
+        }
+        let clen: u64 = fm_u32_le(glb, off)
+        let ctype_json: bool = glb[off + 4] == 74 && glb[off + 5] == 83 && glb[off + 6] == 79 && glb[off + 7] == 78
+        let ctype_bin: bool = glb[off + 4] == 66 && glb[off + 5] == 73 && glb[off + 6] == 78 && glb[off + 7] == 0
+        off += 8
+        let end: u64 = off + clen
+        if end > glb.len() {
+            fail bsculpta.MeshErr { msg: "truncated GLB chunk while building .gltf" }
+        }
+        if ctype_json {
+            json_off = .Some(off)
+            json_len = clen
+        } else if ctype_bin {
+            bin_off = .Some(off)
+            bin_len = clen
+        }
+        off = end
+    }
+    if json_off is .None {
+        fail bsculpta.MeshErr { msg: "GLB missing JSON chunk" }
+    }
+    let jbytes: Vec<u8> = Vec.with_capacity(json_len)
+    let ji: u64 = 0
+    while ji < json_len {
+        jbytes.push(glb[json_off.unwrap_or(0) + ji])
+        ji += 1
+    }
+    let json_text: str = try { std.text.from_utf8(jbytes)? } catch { std.Malformed { .. } => fail bsculpta.MeshErr { msg: "glTF JSON parse: invalid" } }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(json_text)?) } catch { _ => .None }
+    if parsed is .None {
+        fail bsculpta.MeshErr { msg: "glTF JSON parse: invalid" }
+    }
+    let root: std.json.Value = parsed.unwrap_or(std.json.Value.Null)
+    let root2: std.json.Value = if bin_off is .Some(_) && bin_len > 0 {
+        let bbytes: Vec<u8> = Vec.with_capacity(bin_len)
+        let bi: u64 = 0
+        while bi < bin_len {
+            bbytes.push(glb[bin_off.unwrap_or(0) + bi])
+            bi += 1
+        }
+        let uri: str = "data:application/octet-stream;base64,${base64_encode(bbytes)}"
+        let new_root: std.json.Value = match root {
+            .Object { keys, values } => {
+                let ks: Vec<str> = Vec.new()
+                let vs: Vec<std.json.Value> = Vec.new()
+                let i: u64 = 0
+                while i < keys.len() {
+                    ks.push(keys[i].clone())
+                    if keys[i] == "buffers" {
+                        let bval: std.json.Value = values[i].clone()
+                        let b0new: std.json.Value = match bval {
+                            .List { items } => {
+                                if items.len() > 0 {
+                                    let b0: std.json.Value = items[0]
+                                    let b0u: std.json.Value = ex_obj_set(b0, "uri", .Str { value: uri.clone() })
+                                    ex_obj_set(b0u, "byteLength", std.json.Value.from_u64(bin_len))
+                                } else {
+                                    bval
+                                }
+                            }
+                            _ => bval
+                        }
+                        vs.push(b0new)
+                    } else {
+                        vs.push(values[i].clone())
+                    }
+                    i += 1
+                }
+                let kb: buf<str> = std.buf.new<str>()
+                for k in ks {
+                    kb.push(k.clone())
+                }
+                let vb: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for v in vs {
+                    vb.push(v.clone())
+                }
+                .Object { keys: kb, values: vb }
+            }
+            _ => root.clone()
+        }
+        new_root
+    } else {
+        root.clone()
+    }
+    let text: str = std.json.Value.encode(root2)
+    return std.text.into_bytes(text).into_vec()
+}
+
+// ---- 2. Multi-object Wavefront OBJ (.obj) part reader (mod.rs:264-441) ----
+
+/// Import a Wavefront `.obj` file as separate named parts split by `o <name>`
+/// (or `g <name>`). Global vertex indices (including negative relative indices)
+/// are resolved across the entire file.
+pub fn read_obj_parts(bytes: Vec<u8>) -> Vec<(str, bsculpta.PolyMesh)> fails { bsculpta.MeshErr } {
+    return read_obj_parts_with_opts(bytes, .None)?
+}
+
+/// Import a Wavefront `.obj` file as separate named parts with an optional
+/// `yup` axis override.
+pub fn read_obj_parts_with_opts(bytes: Vec<u8>, yup: Option<bool>) -> Vec<(str, bsculpta.PolyMesh)> fails { bsculpta.MeshErr } {
+    if bytes.len() > FM_MAX_BYTES {
+        fail bsculpta.MeshErr { msg: "OBJ exceeds max size (${FM_MAX_BYTES} bytes)" }
+    }
+    let text: str = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => fail bsculpta.MeshErr { msg: "OBJ invalid UTF-8: invalid UTF-8 sequence" } }
+    let convert_yup: bool = if yup is .Some(v) { v } else { detect_obj_yup_header(text) ?? false }
+
+    let raw_verts: Vec<bsculpta.Vec3> = Vec.new()
+    let parts_raw: Vec<(str, Vec<Vec<u64>>)> = Vec.new()
+    let current_name: Option<str> = .None
+    let saw_o_tag: bool = false
+    let current_faces: Vec<Vec<u64>> = Vec.new()
+    let total_faces: u64 = 0
+
+    let records: Vec<str> = obj_records(text)?
+    for record in records {
+        let tokens: Vec<str> = std.text.split_whitespace(record)
+        if tokens.len() == 0 {
+            continue
+        }
+        let tag: str = tokens[0]
+        if tag == "v" {
+            if raw_verts.len() >= FM_MAX_VERTS {
+                fail bsculpta.MeshErr { msg: "OBJ exceeds max vertex budget (${FM_MAX_VERTS})" }
+            }
+            if tokens.len() < 4 {
+                fail bsculpta.MeshErr { msg: "OBJ v missing x" }
+            }
+            let xs: str = tokens[1]
+            let x: f64 = try { std.num.parse_f64(xs)? } catch { _ => fail bsculpta.MeshErr { msg: "OBJ v x: invalid" } }
+            let ys: str = tokens[2]
+            let y: f64 = try { std.num.parse_f64(ys)? } catch { _ => fail bsculpta.MeshErr { msg: "OBJ v y: invalid" } }
+            let zs: str = tokens[3]
+            let z: f64 = try { std.num.parse_f64(zs)? } catch { _ => fail bsculpta.MeshErr { msg: "OBJ v z: invalid" } }
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                fail bsculpta.MeshErr { msg: "OBJ contains non-finite vertex coordinate" }
+            }
+            let p: bsculpta.Vec3 = if convert_yup { bsculpta.Vec3.new(x, 0.0 - z, y) } else { bsculpta.Vec3.new(x, y, z) }
+            raw_verts.push(p)
+        } else if tag == "o" {
+            saw_o_tag = true
+            if current_faces.len() > 0 {
+                let prev_name: str = (current_name ?? "mesh").clone()
+                parts_raw.push((prev_name, current_faces))
+                current_faces = Vec.new()
+            }
+            let name: str = ""
+            let ti: u64 = 1
+            while ti < tokens.len() {
+                if ti > 1 {
+                    name.push("_")
+                }
+                name.push(tokens[ti].clone())
+                ti += 1
+            }
+            current_name = .Some(if name.len() == 0 { "mesh" } else { name })
+        } else if tag == "g" && !saw_o_tag {
+            if current_faces.len() > 0 {
+                let prev_name: str = (current_name ?? "mesh").clone()
+                parts_raw.push((prev_name, current_faces))
+                current_faces = Vec.new()
+            }
+            let name: str = ""
+            let ti: u64 = 1
+            while ti < tokens.len() {
+                if ti > 1 {
+                    name.push("_")
+                }
+                name.push(tokens[ti].clone())
+                ti += 1
+            }
+            if name.len() > 0 {
+                current_name = .Some(name)
+            }
+        } else if tag == "f" {
+            if total_faces >= FM_MAX_FACES {
+                fail bsculpta.MeshErr { msg: "OBJ exceeds max face budget (${FM_MAX_FACES})" }
+            }
+            let ring: Vec<u64> = Vec.new()
+            let ti: u64 = 1
+            while ti < tokens.len() {
+                let tok: str = tokens[ti]
+                let slash: Option<u64> = fc_find_sub_from(tok, "/", 0)
+                let idx_str: str = if slash is .Some(s) { tok[0..s] } else { tok }
+                if idx_str.len() == 0 {
+                    ti += 1
+                    continue
+                }
+                let raw_idx: i64 = try { std.num.parse_i64(idx_str)? } catch { _ => fail bsculpta.MeshErr { msg: "OBJ face index '${tok}': invalid" } }
+                let vi: u64 = if raw_idx > 0 {
+                    (raw_idx - 1).to_u64()
+                } else if raw_idx < 0 {
+                    let back: u64 = (0 - raw_idx).to_u64()
+                    if back > raw_verts.len() {
+                        fail bsculpta.MeshErr { msg: "OBJ negative vertex index out of range" }
+                    }
+                    raw_verts.len() - back
+                } else {
+                    fail bsculpta.MeshErr { msg: "OBJ 0 vertex index is invalid" }
+                }
+                if vi >= raw_verts.len() {
+                    fail bsculpta.MeshErr { msg: "OBJ vertex index ${raw_idx} out of bounds (${raw_verts.len()})" }
+                }
+                ring.push(vi)
+                ti += 1
+            }
+            if ring.len() >= 3 {
+                current_faces.push(ring)
+                total_faces += 1
+            }
+        }
+    }
+    if current_faces.len() > 0 {
+        let name: str = (current_name ?? "mesh").clone()
+        parts_raw.push((name, current_faces))
+    }
+    if parts_raw.len() == 0 {
+        fail bsculpta.MeshErr { msg: "OBJ contained no valid faces" }
+    }
+
+    let used_names: Vec<str> = Vec.new()
+    let parts: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    let imported_tag: Vec<bsculpta.Tag> = [bsculpta.Tag.from("imported")]
+    for pi in 0..parts_raw.len() {
+        let (pn0, pf0): (str, Vec<Vec<u64>>) = parts_raw[pi]
+        let raw_name: str = pn0.clone()
+        let faces: Vec<Vec<u64>> = pf0.clone()
+        let mesh: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+        let weld: std.Map<str, u64> = std.Map.new()
+        for ring in faces {
+            let mapped: Vec<u64> = Vec.new()
+            for raw_vi in ring {
+                let p: bsculpta.Vec3 = raw_verts[raw_vi]
+                let (vi, mesh2, weld2): (u64, bsculpta.PolyMesh, std.Map<str, u64>) = fm_weld_vertex(mesh, weld, p)
+                mesh = mesh2
+                weld = weld2
+                if mapped.len() == 0 || mapped[mapped.len() - 1] != vi {
+                    mapped.push(vi)
+                }
+            }
+            if mapped.len() >= 3 && mapped[0] == mapped[mapped.len() - 1] {
+                let _dp: u64 = mapped.pop() ?? 0
+            }
+            if mapped.len() >= 3 {
+                let (fi, mesh2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_face_with_tags(mesh, mapped.clone(), 0, .None, imported_tag.clone())
+                mesh = mesh2
+            }
+        }
+        if mesh.faces.len() > 0 {
+            mesh = ensure_outward_winding_if_closed(mesh)?
+            let unique: str = fc_push_unique_name(raw_name, used_names)
+            used_names.push(unique.clone())
+            parts.push((unique, mesh))
+        }
+    }
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "OBJ contained no valid faces" }
+    }
+    return parts
+}
+// ---- 3. 3D Manufacturing Format (.3mf) importer (mod.rs:676-1275) ----
+
+// ThreeMfTransform (mod.rs:676-742): row-vector 4x3 affine as 12 numbers
+// (D14: Rust [f64; 12] -> Vec<f64>).
+priv fn tm_identity() -> Vec<f64> {
+    return [1.0f64, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0].to_vec()
+}
+
+priv fn tm_parse(s: str) -> Vec<f64> fails { bsculpta.MeshErr } {
+    let m: Vec<f64> = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0].to_vec()
+    let count: u64 = 0
+    for tok in std.text.split_whitespace(s) {
+        if count >= 12 {
+            fail bsculpta.MeshErr { msg: "3MF transform has more than 12 numbers" }
+        }
+        let v: f64 = try { std.num.parse_f64(tok)? } catch { _ => fail bsculpta.MeshErr { msg: "invalid 3MF transform number '${tok}': invalid" } }
+        if !v.is_finite() {
+            fail bsculpta.MeshErr { msg: "3MF transform contains non-finite number" }
+        }
+        m[count] = v
+        count += 1
+    }
+    if count != 12 {
+        fail bsculpta.MeshErr { msg: "3MF transform expected 12 numbers, got ${count}" }
+    }
+    return m
+}
+
+/// Compose `a` (child) followed by `b` (parent): `(p * a) * b` (mod.rs:712).
+priv fn tm_then(a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0].to_vec()
+    let r: u64 = 0
+    while r < 3 {
+        let c: u64 = 0
+        while c < 3 {
+            out[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]
+            c += 1
+        }
+        r += 1
+    }
+    let c2: u64 = 0
+    while c2 < 3 {
+        out[9 + c2] = a[9] * b[c2] + a[10] * b[3 + c2] + a[11] * b[6 + c2] + b[9 + c2]
+        c2 += 1
+    }
+    return out
+}
+
+priv fn tm_apply(m: Vec<f64>, p: bsculpta.Vec3) -> bsculpta.Vec3 {
+    return bsculpta.Vec3.new(
+        p.x * m[0] + p.y * m[3] + p.z * m[6] + m[9],
+        p.x * m[1] + p.y * m[4] + p.z * m[7] + m[10],
+        p.x * m[2] + p.y * m[5] + p.z * m[8] + m[11],
+    )
+}
+
+priv fn tm_det3(m: Vec<f64>) -> f64 {
+    return m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6])
+}
+
+priv fn fm_hex_digit(c: u8) -> Option<u64> {
+    let v: u64 = c.to_u64()
+    if v >= 48 && v <= 57 {
+        return .Some(v - 48)
+    }
+    if v >= 65 && v <= 70 {
+        return .Some(v - 55)
+    }
+    if v >= 97 && v <= 102 {
+        return .Some(v - 87)
+    }
+    return .None
+}
+
+priv fn fm_hex2(s: str, i: u64) -> Option<u64> {
+    let b: [u8] = s
+    if i + 1 >= b.len() {
+        return .None
+    }
+    let hi: Option<u64> = fm_hex_digit(b[i])
+    let lo: Option<u64> = fm_hex_digit(b[i + 1])
+    if hi is .Some(h) && lo is .Some(l) {
+        return .Some(h * 16 + l)
+    }
+    return .None
+}
+
+/// mod.rs:744 — '#'-prefixed 6/8-digit hex -> [f32; 4] in 0..1.
+priv fn tm_hex_color(s: str) -> Option<[f32; 4]> {
+    let t: str = s.trim()
+    if !t.starts_with("#") {
+        return .None
+    }
+    let hex: str = t[1..].clone()
+    let hb: [u8] = hex
+    if hb.len() == 6 {
+        let r: Option<u64> = fm_hex2(hex, 0)
+        let g: Option<u64> = fm_hex2(hex, 2)
+        let b: Option<u64> = fm_hex2(hex, 4)
+        if r is .Some(rv) && g is .Some(gv) && b is .Some(bv) {
+            return .Some([rv.to_f32() / 255.0, gv.to_f32() / 255.0, bv.to_f32() / 255.0, 1.0f32])
+        }
+        return .None
+    }
+    if hb.len() == 8 {
+        let r: Option<u64> = fm_hex2(hex, 0)
+        let g: Option<u64> = fm_hex2(hex, 2)
+        let b: Option<u64> = fm_hex2(hex, 4)
+        let a: Option<u64> = fm_hex2(hex, 6)
+        if r is .Some(rv) && g is .Some(gv) && b is .Some(bv) && a is .Some(av) {
+            return .Some([rv.to_f32() / 255.0, gv.to_f32() / 255.0, bv.to_f32() / 255.0, av.to_f32() / 255.0])
+        }
+        return .None
+    }
+    return .None
+}
+
+priv struct TmTriangle {
+    pub verts: [u64; 3],
+    pub pid: Option<u64>,
+    pub p1: Option<u64>,
+}
+
+priv struct TmComponent {
+    pub object_id: u64,
+    pub path: Option<str>,
+    pub transform: Vec<f64>,
+}
+
+priv struct TmObject {
+    pub name: Option<str>,
+    pub pid: Option<u64>,
+    pub pindex: Option<u64>,
+    pub verts: Vec<bsculpta.Vec3>,
+    pub tris: Vec<TmTriangle>,
+    pub components: Vec<TmComponent>,
+}
+
+priv struct TmBuildItem {
+    pub object_id: u64,
+    pub transform: Vec<f64>,
+    pub part_number: Option<str>,
+}
+
+priv struct TmModel {
+    pub unit: bsculpta.Unit,
+    pub materials: std.Map<u64, Vec<(str, [f32; 4])>>,
+    pub objects: std.Map<u64, TmObject>,
+    pub object_order: Vec<u64>,
+    pub build_items: Vec<TmBuildItem>,
+}
+
+priv fn tm_new_object() -> TmObject {
+    return TmObject { name: .None, pid: .None, pindex: .None, verts: Vec.new(), tris: Vec.new(), components: Vec.new() }
+}
+
+priv fn tm_new_model() -> TmModel {
+    return TmModel { unit: bsculpta.Unit.Millimeter, materials: std.Map.new(), objects: std.Map.new(), object_order: Vec.new(), build_items: Vec.new() }
+}
+
+/// mod.rs:809 — unit string -> Unit (default Millimeter).
+priv fn tm_unit(s: str) -> bsculpta.Unit {
+    let t: str = std.text.ascii_lower_str(s.trim())
+    if t == "micron" || t == "um" {
+        return bsculpta.Unit.Micrometer
+    }
+    if t == "millimeter" || t == "mm" {
+        return bsculpta.Unit.Millimeter
+    }
+    if t == "centimeter" || t == "cm" {
+        return bsculpta.Unit.Centimeter
+    }
+    if t == "meter" || t == "m" {
+        return bsculpta.Unit.Meter
+    }
+    if t == "inch" || t == "in" {
+        return bsculpta.Unit.Inch
+    }
+    if t == "foot" || t == "ft" {
+        return bsculpta.Unit.Foot
+    }
+    return bsculpta.Unit.Millimeter
+}
+
+priv fn tm_opt_u64(s: Option<str>) -> Option<u64> {
+    if s is .Some(v) {
+        return try { .Some(std.num.parse_u64(v)?) } catch { _ => .None }
+    }
+    return .None
+}
+
+/// mod.rs:821-1015 — scan `<model>` XML into a TmModel.
+priv fn parse_3mf_model_xml(xml: str) -> TmModel fails { bsculpta.MeshErr } {
+    let tags: Vec<XmlTag> = scan_xml_tags(xml)?
+    let unit: bsculpta.Unit = bsculpta.Unit.Millimeter
+    let materials: std.Map<u64, Vec<(str, [f32; 4])>> = std.Map.new()
+    let objects: std.Map<u64, TmObject> = std.Map.new()
+    let object_order: Vec<u64> = Vec.new()
+    let build_items: Vec<TmBuildItem> = Vec.new()
+
+    let active_mat_group: Option<u64> = .None
+    let active_object: Option<(u64, TmObject)> = .None
+    let total_verts: u64 = 0
+    let total_tris: u64 = 0
+
+    for ti in 0..tags.len() {
+        let tag: XmlTag = tags[ti].clone()
+        let local: str = XmlTag.local_name(tag)
+        if tag.is_end {
+            if local == "basematerials" || local == "colorgroup" {
+                active_mat_group = .None
+            } else if local == "object" {
+                if active_object is .Some(pair) {
+                    let (id, objv): (u64, TmObject) = pair
+                    let obj: TmObject = objv.clone()
+                    std.Map.insert(mut objects, id, obj)
+                    object_order.push(id)
+                    active_object = .None
+                }
+            }
+            continue
+        }
+        if local == "model" {
+            let u: Option<str> = XmlTag.attr(tag, "unit")
+            if u is .Some(us) {
+                unit = tm_unit(us)
+            }
+        } else if local == "basematerials" || local == "colorgroup" {
+            let id: Option<u64> = tm_opt_u64(XmlTag.attr(tag, "id"))
+            if id is .Some(gid) {
+                let g: u64 = gid
+                let cur: Option<Vec<(str, [f32; 4])>> = std.Map.get_cloned(materials, g)
+                if cur is .None {
+                    std.Map.insert(mut materials, g, Vec.new())
+                }
+                if !tag.is_self_closing {
+                    active_mat_group = .Some(g)
+                }
+            }
+        } else if local == "base" {
+            if active_mat_group is .Some(gid_o) {
+                let gid: u64 = gid_o
+                let name: str = (XmlTag.attr(tag, "name") ?? "material").clone()
+                let dc: Option<[f32; 4]> = if XmlTag.attr(tag, "displaycolor") is .Some(ds) { tm_hex_color(ds) } else { .None }
+                let rgba: [f32; 4] = dc ?? [0.75f32, 0.78, 0.82, 1.0]
+                let cur: Option<Vec<(str, [f32; 4])>> = std.Map.get_cloned(materials, gid)
+                if cur is .Some(list) {
+                    let list2: Vec<(str, [f32; 4])> = list
+                    list2.push((name, rgba))
+                    std.Map.insert(mut materials, gid, list2)
+                }
+            }
+        } else if local == "color" {
+            if active_mat_group is .Some(gid_o) {
+                let gid: u64 = gid_o
+                let dc: Option<[f32; 4]> = if XmlTag.attr(tag, "color") is .Some(cs) { tm_hex_color(cs) } else { .None }
+                let rgba: [f32; 4] = dc ?? [0.75f32, 0.78, 0.82, 1.0]
+                let cur: Option<Vec<(str, [f32; 4])>> = std.Map.get_cloned(materials, gid)
+                if cur is .Some(list) {
+                    let list2: Vec<(str, [f32; 4])> = list
+                    let idx: u64 = list2.len()
+                    list2.push(("color_${idx}", rgba))
+                    std.Map.insert(mut materials, gid, list2)
+                }
+            }
+        } else if local == "object" {
+            let id_o: Option<str> = XmlTag.attr(tag, "id")
+            if id_o is .None {
+                fail bsculpta.MeshErr { msg: "3MF <object> missing id" }
+            }
+            let id: Option<u64> = tm_opt_u64(id_o)
+            if id is .None {
+                fail bsculpta.MeshErr { msg: "3MF <object> invalid id: invalid" }
+            }
+            let oid: u64 = id.unwrap_or(0)
+            let obj: TmObject = TmObject {
+                name: if XmlTag.attr(tag, "name") is .Some(nv) { .Some(nv.clone()) } else { .None },
+                pid: tm_opt_u64(XmlTag.attr(tag, "pid")),
+                pindex: tm_opt_u64(XmlTag.attr(tag, "pindex")),
+                verts: Vec.new(),
+                tris: Vec.new(),
+                components: Vec.new(),
+            }
+            if tag.is_self_closing {
+                std.Map.insert(mut objects, oid, obj)
+                object_order.push(oid)
+            } else {
+                active_object = .Some((oid, obj))
+            }
+        } else if local == "vertex" {
+            if active_object is .Some(pair) {
+                let (oid, objv): (u64, TmObject) = pair
+                let obj: TmObject = objv.clone()
+                if total_verts >= FM_MAX_VERTS {
+                    fail bsculpta.MeshErr { msg: "3MF exceeds max vertex budget (${FM_MAX_VERTS})" }
+                }
+                let x_o: Option<str> = XmlTag.attr(tag, "x")
+                if x_o is .None {
+                    fail bsculpta.MeshErr { msg: "3MF <vertex> missing x" }
+                }
+                let x: f64 = try { std.num.parse_f64(x_o.unwrap_or(""))? } catch { _ => fail bsculpta.MeshErr { msg: "3MF vertex x: invalid" } }
+                let y_o: Option<str> = XmlTag.attr(tag, "y")
+                if y_o is .None {
+                    fail bsculpta.MeshErr { msg: "3MF <vertex> missing y" }
+                }
+                let y: f64 = try { std.num.parse_f64(y_o.unwrap_or(""))? } catch { _ => fail bsculpta.MeshErr { msg: "3MF vertex y: invalid" } }
+                let z_o: Option<str> = XmlTag.attr(tag, "z")
+                if z_o is .None {
+                    fail bsculpta.MeshErr { msg: "3MF <vertex> missing z" }
+                }
+                let z: f64 = try { std.num.parse_f64(z_o.unwrap_or(""))? } catch { _ => fail bsculpta.MeshErr { msg: "3MF vertex z: invalid" } }
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    fail bsculpta.MeshErr { msg: "3MF contains non-finite vertex coordinate" }
+                }
+                let obj2: TmObject = obj
+                obj2.verts.push(bsculpta.Vec3.new(x, y, z))
+                active_object = .Some((oid, obj2))
+                total_verts += 1
+            }
+        } else if local == "triangle" {
+            if active_object is .Some(pair) {
+                let (oid, objv): (u64, TmObject) = pair
+                let obj: TmObject = objv.clone()
+                if total_tris >= FM_MAX_FACES {
+                    fail bsculpta.MeshErr { msg: "3MF exceeds max face budget (${FM_MAX_FACES})" }
+                }
+                let v1_o: Option<str> = XmlTag.attr(tag, "v1")
+                if v1_o is .None {
+                    fail bsculpta.MeshErr { msg: "3MF <triangle> missing v1" }
+                }
+                let v1: Option<u64> = tm_opt_u64(v1_o)
+                if v1 is .None {
+                    fail bsculpta.MeshErr { msg: "3MF triangle v1: invalid" }
+                }
+                let v2_o: Option<str> = XmlTag.attr(tag, "v2")
+                if v2_o is .None {
+                    fail bsculpta.MeshErr { msg: "3MF <triangle> missing v2" }
+                }
+                let v2: Option<u64> = tm_opt_u64(v2_o)
+                if v2 is .None {
+                    fail bsculpta.MeshErr { msg: "3MF triangle v2: invalid" }
+                }
+                let v3_o: Option<str> = XmlTag.attr(tag, "v3")
+                if v3_o is .None {
+                    fail bsculpta.MeshErr { msg: "3MF <triangle> missing v3" }
+                }
+                let v3: Option<u64> = tm_opt_u64(v3_o)
+                if v3 is .None {
+                    fail bsculpta.MeshErr { msg: "3MF triangle v3: invalid" }
+                }
+                let obj2: TmObject = obj
+                obj2.tris.push(TmTriangle {
+                    verts: [v1.unwrap_or(0), v2.unwrap_or(0), v3.unwrap_or(0)],
+                    pid: tm_opt_u64(XmlTag.attr(tag, "pid")),
+                    p1: tm_opt_u64(XmlTag.attr(tag, "p1")),
+                })
+                active_object = .Some((oid, obj2))
+                total_tris += 1
+            }
+        } else if local == "component" {
+            if active_object is .Some(pair) {
+                let (oid, objv): (u64, TmObject) = pair
+                let obj: TmObject = objv.clone()
+                let oid_o: Option<str> = XmlTag.attr(tag, "objectid")
+                if oid_o is .None {
+                    fail bsculpta.MeshErr { msg: "3MF <component> missing objectid" }
+                }
+                let target: Option<u64> = tm_opt_u64(oid_o)
+                if target is .None {
+                    fail bsculpta.MeshErr { msg: "3MF component objectid: invalid" }
+                }
+                let transform: Vec<f64> = if XmlTag.attr(tag, "transform") is .Some(ts) { tm_parse(ts)? } else { tm_identity() }
+                let path: Option<str> = if XmlTag.attr(tag, "path") is .Some(ps) {
+                    let q: str = ps.clone()
+                    while q.starts_with("/") {
+                        q = q[1..].clone()
+                    }
+                    .Some(q)
+                } else {
+                    .None
+                }
+                let obj2: TmObject = obj
+                obj2.components.push(TmComponent { object_id: target.unwrap_or(0), path: path, transform: transform })
+                active_object = .Some((oid, obj2))
+            }
+        } else if local == "item" {
+            let oid_o: Option<str> = XmlTag.attr(tag, "objectid")
+            if oid_o is .None {
+                fail bsculpta.MeshErr { msg: "3MF <item> missing objectid" }
+            }
+            let target: Option<u64> = tm_opt_u64(oid_o)
+            if target is .None {
+                fail bsculpta.MeshErr { msg: "3MF build item objectid: invalid" }
+            }
+            let transform: Vec<f64> = if XmlTag.attr(tag, "transform") is .Some(ts) { tm_parse(ts)? } else { tm_identity() }
+            build_items.push(TmBuildItem {
+                object_id: target.unwrap_or(0),
+                transform: transform,
+                part_number: if XmlTag.attr(tag, "partnumber") is .Some(pv) { .Some(pv.clone()) } else { .None },
+            })
+        }
+    }
+
+    return TmModel { unit: unit, materials: materials, objects: objects, object_order: object_order, build_items: build_items }
+}
+
+priv struct TmEmitter {
+    pub models: std.Map<str, TmModel>,
+    pub out: bsculpta.PolyMesh,
+    pub weld: std.Map<str, u64>,
+    pub mat_slots: std.Map<str, u16>,
+    pub face_count: u64,
+    pub imported_tag: Vec<bsculpta.Tag>,
+}
+
+priv fn tm_emitter_new(move models: std.Map<str, TmModel>) -> TmEmitter {
+    return TmEmitter {
+        models: models,
+        out: bsculpta.PolyMesh.new(),
+        weld: std.Map.new(),
+        mat_slots: std.Map.new(),
+        face_count: 0,
+        imported_tag: [bsculpta.Tag.from("imported")],
+    }
+}
+
+/// mod.rs:1038-1064 — material slot cache; returns (slot, updated emitter).
+priv fn tm_resolve_mat_slot(move em: TmEmitter, model_key: str, model: TmModel, pid: Option<u64>, pindex: Option<u64>) -> (Option<u16>, TmEmitter) {
+    if pid is .None {
+        return (.None, em)
+    }
+    let pidv: u64 = pid.unwrap_or(0)
+    let idx: u64 = pindex ?? 0
+    let key: str = "${model_key}|${pidv}|${idx}"
+    let hit: Option<u16> = std.Map.get_cloned(em.mat_slots, key)
+    if hit is .Some(slot) {
+        return (.Some(slot), em)
+    }
+    let mats: Option<Vec<(str, [f32; 4])>> = std.Map.get_cloned(model.materials, pidv)
+    if mats is .None {
+        return (.None, em)
+    }
+    let list: Vec<(str, [f32; 4])> = mats.unwrap_or(Vec.new())
+    if idx >= list.len() {
+        return (.None, em)
+    }
+    let entry: (str, [f32; 4]) = list[idx]
+    let (name, rgba): (str, [f32; 4]) = entry
+    let out2: bsculpta.PolyMesh = em.out.clone()
+    if out2.materials.len() == 0 {
+        let (s0, out3): (u16, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_material(out2, bsculpta.Material.default())
+        out2 = out3
+    }
+    let mat: bsculpta.Material = bsculpta.Material.default()
+    mat.name = name.clone()
+    mat.color = rgba
+    let (slot, out4): (u16, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_material(out2, mat)
+    let em2: TmEmitter = em
+    em2.out = out4
+    std.Map.insert(mut em2.mat_slots, key, slot)
+    return (.Some(slot), em2)
+}
+
+/// mod.rs:1066-1132 — emit one object (plus its components) into the emitter.
+priv fn tm_emit_object(move em: TmEmitter, model_key: str, object_id: u64, xf: Vec<f64>, depth: u64) -> TmEmitter fails { bsculpta.MeshErr } {
+    if depth > FM_MAX_3MF_DEPTH {
+        fail bsculpta.MeshErr { msg: "3MF component hierarchy exceeds maximum nesting depth" }
+    }
+    let model_o: Option<TmModel> = std.Map.get_cloned(em.models, model_key)
+    if model_o is .None {
+        fail bsculpta.MeshErr { msg: "3MF referenced model '${model_key}' not found in archive" }
+    }
+    let model: TmModel = model_o.unwrap_or(tm_new_model())
+    let obj_o: Option<TmObject> = std.Map.get_cloned(model.objects, object_id)
+    if obj_o is .None {
+        fail bsculpta.MeshErr { msg: "3MF object id ${object_id} not found in '${model_key}'" }
+    }
+    let obj: TmObject = obj_o.unwrap_or(tm_new_object())
+
+    let flip: bool = tm_det3(xf) < 0.0
+    let local_v: Vec<u64> = Vec.new()
+    for v in obj.verts {
+        let wp: bsculpta.Vec3 = tm_apply(xf, v)
+        let (vi, out2, weld2): (u64, bsculpta.PolyMesh, std.Map<str, u64>) = fm_weld_vertex(em.out.clone(), em.weld.clone(), wp)
+        em.out = out2
+        em.weld = weld2
+        local_v.push(vi)
+    }
+    for tri in obj.tris {
+        if em.face_count >= FM_MAX_FACES {
+            fail bsculpta.MeshErr { msg: "3MF exceeds max face budget (${FM_MAX_FACES})" }
+        }
+        let i0: u64 = tri.verts[0]
+        let i1: u64 = tri.verts[1]
+        let i2: u64 = tri.verts[2]
+        if i0 >= local_v.len() || i1 >= local_v.len() || i2 >= local_v.len() {
+            fail bsculpta.MeshErr { msg: "3MF triangle vertex index out of bounds" }
+        }
+        let a: u64 = local_v[i0]
+        let b: u64 = if flip { local_v[i2] } else { local_v[i1] }
+        let c: u64 = if flip { local_v[i1] } else { local_v[i2] }
+        if a == b || b == c || c == a {
+            continue
+        }
+        let (fi, out2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_face_with_tags(em.out, [a, b, c].to_vec(), 0, .None, em.imported_tag.clone())
+        em.out = out2
+        em.face_count += 1
+        let pid: Option<u64> = if tri.pid is .Some(pv) { .Some(pv) } else { obj.pid }
+        let pindex: Option<u64> = if tri.p1 is .Some(pv) { .Some(pv) } else { obj.pindex }
+        let (slot_o, em2): (Option<u16>, TmEmitter) = tm_resolve_mat_slot(em, model_key, model, pid, pindex)
+        em = em2
+        if slot_o is .Some(slot) {
+            let out3: bsculpta.PolyMesh = em.out
+            let f: bsculpta.Face = out3.faces[fi].clone()
+            f.mat_id = slot
+            out3.faces[fi] = f
+            em.out = out3
+        }
+    }
+    for comp in obj.components {
+        let target_key: str = if comp.path is .Some(p) { std.text.ascii_lower_str(p) } else { model_key.clone() }
+        let combined: Vec<f64> = tm_then(comp.transform, xf)
+        em = tm_emit_object(em, target_key, comp.object_id, combined, depth + 1)?
+    }
+    return em
+}
+
+/// mod.rs:1134-1143 — drop the default material slot when every face has one.
+priv fn tm_finish(em: TmEmitter) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    let out: bsculpta.PolyMesh = em.out.clone()
+    if out.materials.len() > 0 {
+        let all_nonzero: bool = true
+        let fi: u64 = 0
+        while fi < out.faces.len() {
+            if out.faces[fi].mat_id == 0 {
+                all_nonzero = false
+                break
+            }
+            fi += 1
+        }
+        if all_nonzero {
+            let new_mats: Vec<bsculpta.Material> = Vec.new()
+            let mi: u64 = 1
+            while mi < out.materials.len() {
+                new_mats.push(out.materials[mi].clone())
+                mi += 1
+            }
+            out.materials = new_mats
+            let fi2: u64 = 0
+            while fi2 < out.faces.len() {
+                let f: bsculpta.Face = out.faces[fi2].clone()
+                f.mat_id = f.mat_id - 1
+                out.faces[fi2] = f
+                fi2 += 1
+            }
+        }
+    }
+    out = ensure_outward_winding_if_closed(out)?
+    return out
+}
+
+/// mod.rs:1146-1181 — locate the primary .model entry in the archive.
+priv fn find_3mf_primary_model_path(entries: Vec<(str, Vec<u8>)>) -> Option<str> {
+    let rels_bytes: Option<Vec<u8>> = .None
+    let ei: u64 = 0
+    while ei < entries.len() {
+        let (n, d): (str, Vec<u8>) = entries[ei]
+        if std.text.ascii_lower_str(n) == "_rels/.rels" {
+            rels_bytes = .Some(d.clone())
+            break
+        }
+        ei += 1
+    }
+    if rels_bytes is .Some(rb) {
+        let rbytes: Vec<u8> = rb
+        let rels_xml: Option<str> = try { .Some(std.text.from_utf8(rbytes)?) } catch { _ => .None }
+        if rels_xml is .Some(rx) {
+            let tags_o: Option<Vec<XmlTag>> = try { .Some(scan_xml_tags(rx)?) } catch { _ => .None }
+            if tags_o is .Some(tags) {
+                let tlist: Vec<XmlTag> = tags
+                let ti: u64 = 0
+                while ti < tlist.len() {
+                    let tag: XmlTag = tlist[ti]
+                    if !tag.is_end && std.text.ascii_lower_str(XmlTag.local_name(tag)) == "relationship" {
+                        let type_o: Option<str> = XmlTag.attr(tag, "Type")
+                        let is_3dmodel: bool = if type_o is .Some(t) { std.text.ascii_lower_str(t).ends_with("/3dmodel") } else { false }
+                        if is_3dmodel {
+                            let target_o: Option<str> = XmlTag.attr(tag, "Target")
+                            if target_o is .Some(tg) {
+                                let clean: str = std.text.ascii_lower_str(tg)
+                                while clean.starts_with("/") {
+                                    clean = clean[1..].clone()
+                                }
+                                let ci: u64 = 0
+                                while ci < entries.len() {
+                                    let (n2, _d2): (str, Vec<u8>) = entries[ci]
+                                    if std.text.ascii_lower_str(n2) == clean {
+                                        return .Some(clean)
+                                    }
+                                    ci += 1
+                                }
+                            }
+                        }
+                    }
+                    ti += 1
+                }
+            }
+        }
+    }
+    let fi2: u64 = 0
+    while fi2 < entries.len() {
+        let (n, _d): (str, Vec<u8>) = entries[fi2]
+        if std.text.ascii_lower_str(n) == "3d/3dmodel.model" {
+            return .Some(std.text.ascii_lower_str(n))
+        }
+        fi2 += 1
+    }
+    let fi3: u64 = 0
+    while fi3 < entries.len() {
+        let (n, _d): (str, Vec<u8>) = entries[fi3]
+        if std.text.ascii_lower_str(n).ends_with(".model") {
+            return .Some(std.text.ascii_lower_str(n))
+        }
+        fi3 += 1
+    }
+    return .None
+}
+
+/// mod.rs:1186-1262 — import a `.3mf` archive as (unit, named parts).
+pub fn read_3mf_parts(bytes: Vec<u8>) -> (bsculpta.Unit, Vec<(str, bsculpta.PolyMesh)>) fails { bsculpta.MeshErr } {
+    if bytes.len() > FM_MAX_BYTES {
+        fail bsculpta.MeshErr { msg: "3MF exceeds max size (${FM_MAX_BYTES} bytes)" }
+    }
+    let entries: Vec<(str, Vec<u8>)> = read_zip_entries(bytes, FM_MAX_BYTES * 2)?
+    let pk_o: Option<str> = find_3mf_primary_model_path(entries)
+    if pk_o is .None {
+        fail bsculpta.MeshErr { msg: "3MF archive does not contain a .model file" }
+    }
+    let primary_key: str = pk_o.unwrap_or("")
+
+    let models: std.Map<str, TmModel> = std.Map.new()
+    for ei in 0..entries.len() {
+        let (name, data): (str, Vec<u8>) = entries[ei]
+        let lower: str = std.text.ascii_lower_str(name)
+        while lower.starts_with("/") {
+            lower = lower[1..].clone()
+        }
+        if lower.ends_with(".model") || lower == primary_key {
+            let xml_o: Option<str> = try { .Some(std.text.from_utf8(data)?) } catch { _ => .None }
+            if xml_o is .None {
+                fail bsculpta.MeshErr { msg: "3MF model '${name}' invalid UTF-8: invalid UTF-8 sequence" }
+            }
+            let model: TmModel = parse_3mf_model_xml(xml_o.unwrap_or(""))?
+            std.Map.insert(mut models, lower, model)
+        }
+    }
+
+    let primary_o: Option<TmModel> = std.Map.get_cloned(models, primary_key)
+    if primary_o is .None {
+        fail bsculpta.MeshErr { msg: "3MF primary model could not be loaded" }
+    }
+    let primary: TmModel = primary_o.unwrap_or(tm_new_model())
+    let unit: bsculpta.Unit = primary.unit
+
+    let parts: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    let used_names: Vec<str> = Vec.new()
+
+    if primary.build_items.len() > 0 {
+        let bi: u64 = 0
+        while bi < primary.build_items.len() {
+            let item: TmBuildItem = primary.build_items[bi]
+            let em: TmEmitter = tm_emitter_new(models.clone())
+            let em2: TmEmitter = tm_emit_object(em, primary_key, item.object_id, item.transform, 0)?
+            let mesh: bsculpta.PolyMesh = tm_finish(em2)?
+            if mesh.faces.len() > 0 {
+                let bi1: u64 = bi + 1
+                let raw_name: str = if item.part_number is .Some(pn) && pn.trim().len() > 0 {
+                    pn
+                } else {
+                    let obj_o: Option<TmObject> = std.Map.get_cloned(primary.objects, item.object_id)
+                    let oname: Option<str> = if obj_o is .Some(o) { o.name } else { .None }
+                    if oname is .Some(on) && on.trim().len() > 0 {
+                        on
+                    } else {
+                        "object_${bi1}"
+                    }
+                }
+                let name: str = fc_push_unique_name(raw_name, used_names)
+                used_names.push(name.clone())
+                parts.push((name, mesh))
+            }
+            bi += 1
+        }
+    } else {
+        for oid in primary.object_order {
+            let obj_o: Option<TmObject> = std.Map.get_cloned(primary.objects, oid)
+            if obj_o is .None {
+                continue
+            }
+            let obj: TmObject = obj_o.unwrap_or(tm_new_object())
+            if obj.tris.len() == 0 && obj.components.len() == 0 {
+                continue
+            }
+            let em: TmEmitter = tm_emitter_new(models.clone())
+            let em2: TmEmitter = tm_emit_object(em, primary_key, oid, tm_identity(), 0)?
+            let mesh: bsculpta.PolyMesh = tm_finish(em2)?
+            if mesh.faces.len() > 0 {
+                let raw_name: str = if obj.name is .Some(on) && on.trim().len() > 0 {
+                    on
+                } else {
+                    "object_${oid}"
+                }
+                let name: str = fc_push_unique_name(raw_name, used_names)
+                used_names.push(name.clone())
+                parts.push((name, mesh))
+            }
+        }
+    }
+
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "3MF archive contained no valid triangle meshes" }
+    }
+    return (unit, parts)
+}
+
+/// mod.rs:1265-1275 — import a `.3mf` archive merged into a single mesh.
+pub fn read_3mf_bytes(bytes: Vec<u8>) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    let parts: (bsculpta.Unit, Vec<(str, bsculpta.PolyMesh)>) = read_3mf_parts(bytes)?
+    if parts.1.len() == 0 {
+        fail bsculpta.MeshErr { msg: "3MF archive contained no valid triangle meshes" }
+    }
+    let merged: bsculpta.PolyMesh = parts.1[0].1.clone()
+    let pi: u64 = 1
+    while pi < parts.1.len() {
+        merged = bsculpta.PolyMesh.append_mesh(mut merged, parts.1[pi].1.clone())
+        pi += 1
+    }
+    return merged
+}
+
+// ---- 4. Stanford PLY (.ply) importer/exporter (mod.rs:1277-1994) ----
+
+priv enum PlyFormat {
+    Ascii,
+    BinaryLittleEndian,
+    BinaryBigEndian,
+}
+
+priv enum PlyType {
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    F32,
+    F64,
+}
+
+priv enum PlyPropKind {
+    Scalar(PlyType),
+    List(PlyType, PlyType),
+}
+
+priv struct PlyProp {
+    pub name: str,
+    pub kind: PlyPropKind,
+}
+
+priv struct PlyElement {
+    pub name: str,
+    pub count: u64,
+    pub props: Vec<PlyProp>,
+}
+
+priv fn ply_type_parse(s: str) -> PlyType fails { bsculpta.MeshErr } {
+    if s == "char" || s == "int8" {
+        return PlyType.I8
+    }
+    if s == "uchar" || s == "uint8" {
+        return PlyType.U8
+    }
+    if s == "short" || s == "int16" {
+        return PlyType.I16
+    }
+    if s == "ushort" || s == "uint16" {
+        return PlyType.U16
+    }
+    if s == "int" || s == "int32" {
+        return PlyType.I32
+    }
+    if s == "uint" || s == "uint32" {
+        return PlyType.U32
+    }
+    if s == "float" || s == "float32" {
+        return PlyType.F32
+    }
+    if s == "double" || s == "float64" {
+        return PlyType.F64
+    }
+    fail bsculpta.MeshErr { msg: "unsupported PLY property type '${s}'" }
+}
+
+priv fn ply_type_is_float(t: PlyType) -> bool {
+    return match t {
+        PlyType.F32 => true,
+        PlyType.F64 => true,
+        _ => false,
+    }
+}
+
+/// mod.rs:1319 — read one scalar as f64, threading the offset (D10).
+priv fn ply_read_bin(t: PlyType, data: Vec<u8>, off_in: u64, le: bool) -> (f64, u64) fails { bsculpta.MeshErr } {
+    let n: u64 = match t {
+        PlyType.F64 => 8,
+        PlyType.I32 => 4,
+        PlyType.U32 => 4,
+        PlyType.F32 => 4,
+        PlyType.I16 => 2,
+        PlyType.U16 => 2,
+        _ => 1,
+    }
+    if off_in + n > data.len() {
+        fail bsculpta.MeshErr { msg: "truncated binary PLY payload" }
+    }
+    let off: u64 = off_in
+    let v: f64 = match t {
+        PlyType.I8 => if data[off].to_u64() >= 128 { (data[off].to_u64() - 256).to_f64() } else { data[off].to_u64().to_f64() },
+        PlyType.U8 => data[off].to_u64().to_f64(),
+        PlyType.I16 => if le { fm_i16_as_f64(fm_u16_le(data, off)) } else { fm_i16_as_f64(fm_u16_be(data, off)) },
+        PlyType.U16 => if le { fm_u16_le(data, off).to_f64() } else { fm_u16_be(data, off).to_f64() },
+        PlyType.I32 => if le { fm_i32_as_f64(fm_u32_le(data, off)) } else { fm_i32_as_f64(fm_u32_be(data, off)) },
+        PlyType.U32 => if le { fm_u32_le(data, off).to_f64() } else { fm_u32_be(data, off).to_f64() },
+        PlyType.F32 => fm_f32(data, off, le),
+        _ => fm_f64(data, off, le),
+    }
+    return (v, off + n)
+}
+
+/// mod.rs:1388 — read a count/index as u64 (Rust usize).
+priv fn ply_read_bin_usize(t: PlyType, data: Vec<u8>, off_in: u64, le: bool) -> (u64, u64) fails { bsculpta.MeshErr } {
+    let (v, off): (f64, u64) = ply_read_bin(t, data, off_in, le)?
+    if !v.is_finite() || v < 0.0 || v > 18446744073709551615.0 {
+        fail bsculpta.MeshErr { msg: "invalid negative or out-of-range PLY index/count" }
+    }
+    return (v.to_u64(), off)
+}
+
+/// mod.rs:1416 — scan lines for exact "end_header"; returns (hdr_end, body_start).
+priv fn find_ply_header_end(bytes: Vec<u8>) -> Option<(u64, u64)> {
+    let start: u64 = 0
+    while start < bytes.len() {
+        let end: u64 = bytes.len()
+        let si: u64 = start
+        while si < bytes.len() {
+            if bytes[si] == 10 {
+                end = si
+                break
+            }
+            si += 1
+        }
+        let trimmed_end: u64 = end
+        if trimmed_end > start && bytes[trimmed_end - 1] == 13 {
+            trimmed_end -= 1
+        }
+        let line_len: u64 = trimmed_end - start
+        if line_len == 10 && bytes[start] == 101 && bytes[start + 1] == 110 && bytes[start + 2] == 100 && bytes[start + 3] == 95 && bytes[start + 4] == 104 && bytes[start + 5] == 101 && bytes[start + 6] == 97 && bytes[start + 7] == 100 && bytes[start + 8] == 101 && bytes[start + 9] == 114 {
+            let body_start: u64 = if end < bytes.len() { end + 1 } else { end }
+            return .Some((start, body_start))
+        }
+        if end >= bytes.len() {
+            break
+        }
+        start = end + 1
+    }
+    return .None
+}
+
+priv fn normalize_ply_color(val: f64, ty: PlyType) -> f32 {
+    if !val.is_finite() {
+        return 1.0f32
+    }
+    if ply_type_is_float(ty) {
+        return val.to_f32().clamp(0.0f32, 1.0f32)
+    }
+    return (val / 255.0).to_f32().clamp(0.0f32, 1.0f32)
+}
+
+/// mod.rs:1453 — import a Stanford .ply mesh (ASCII, binary LE, binary BE).
+pub fn read_ply_bytes(bytes: Vec<u8>) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    if bytes.len() > FM_MAX_BYTES {
+        fail bsculpta.MeshErr { msg: "PLY exceeds max size (${FM_MAX_BYTES} bytes)" }
+    }
+    let hdr_o: Option<(u64, u64)> = find_ply_header_end(bytes)
+    if hdr_o is .None {
+        fail bsculpta.MeshErr { msg: "PLY missing 'end_header'" }
+    }
+    let (hdr_end, body_start): (u64, u64) = hdr_o.unwrap_or((0, 0))
+    let hbytes: Vec<u8> = Vec.with_capacity(hdr_end)
+    let hi: u64 = 0
+    while hi < hdr_end {
+        hbytes.push(bytes[hi])
+        hi += 1
+    }
+    let header: str = try { std.text.from_utf8(hbytes)? } catch { _ => fail bsculpta.MeshErr { msg: "PLY header invalid UTF-8: invalid UTF-8 sequence" } }
+    let first_hline: Option<str> = fm_first_nonempty_trimmed(fm_lines(header))
+    if first_hline is .None || first_hline.unwrap_or("") != "ply" {
+        fail bsculpta.MeshErr { msg: "PLY file must start with 'ply'" }
+    }
+
+    let fmt: Option<PlyFormat> = .None
+    let elements: Vec<PlyElement> = Vec.new()
+    for line in fm_lines(header) {
+        let tokens: Vec<str> = std.text.split_whitespace(line)
+        if tokens.len() == 0 {
+            continue
+        }
+        let kw: str = tokens[0]
+        if kw == "comment" || kw == "obj_info" {
+            continue
+        }
+        if kw == "format" {
+            if tokens.len() < 2 {
+                fail bsculpta.MeshErr { msg: "PLY format missing kind" }
+            }
+            let kind: str = tokens[1]
+            if kind == "ascii" {
+                fmt = .Some(PlyFormat.Ascii)
+            } else if kind == "binary_little_endian" {
+                fmt = .Some(PlyFormat.BinaryLittleEndian)
+            } else if kind == "binary_big_endian" {
+                fmt = .Some(PlyFormat.BinaryBigEndian)
+            } else {
+                fail bsculpta.MeshErr { msg: "unsupported PLY format '${kind}'" }
+            }
+        } else if kw == "element" {
+            if tokens.len() < 3 {
+                fail bsculpta.MeshErr { msg: "PLY element missing count" }
+            }
+            let cnt_o: Option<u64> = try { .Some(std.num.parse_u64(tokens[2])?) } catch { _ => .None }
+            if cnt_o is .None {
+                fail bsculpta.MeshErr { msg: "PLY element count: invalid" }
+            }
+            elements.push(PlyElement { name: tokens[1].clone(), count: cnt_o.unwrap_or(0), props: Vec.new() })
+        } else if kw == "property" {
+            if elements.len() == 0 {
+                fail bsculpta.MeshErr { msg: "PLY property before element declaration" }
+            }
+            if tokens.len() < 2 {
+                fail bsculpta.MeshErr { msg: "PLY property missing type" }
+            }
+            let first: str = tokens[1]
+            let ei: u64 = elements.len() - 1
+            let elem: PlyElement = elements[ei].clone()
+            if first == "list" {
+                if tokens.len() < 5 {
+                    fail bsculpta.MeshErr { msg: "PLY list missing name" }
+                }
+                let c_ty: PlyType = ply_type_parse(tokens[2])?
+                let i_ty: PlyType = ply_type_parse(tokens[3])?
+                elem.props.push(PlyProp { name: tokens[4].clone(), kind: PlyPropKind.List(c_ty, i_ty) })
+            } else {
+                let s_ty: PlyType = ply_type_parse(first)?
+                elem.props.push(PlyProp { name: tokens[2].clone(), kind: PlyPropKind.Scalar(s_ty) })
+            }
+            elements[ei] = elem
+        }
+    }
+
+    if fmt is .None {
+        fail bsculpta.MeshErr { msg: "PLY missing format declaration" }
+    }
+    let f: PlyFormat = fmt.unwrap_or(PlyFormat.Ascii)
+    let raw_verts: Vec<bsculpta.Vec3> = Vec.new()
+    let vert_colors: Vec<[f32; 4]> = Vec.new()
+    let has_vert_colors: bool = false
+    let raw_face_rings: Vec<Vec<u64>> = Vec.new()
+    let raw_face_cols: Vec<Option<[f32; 4]>> = Vec.new()
+
+    let is_ascii: bool = match f {
+        PlyFormat.Ascii => true,
+        _ => false,
+    }
+    if is_ascii {
+        let bbytes: Vec<u8> = Vec.with_capacity(bytes.len() - body_start)
+        let bi: u64 = body_start
+        while bi < bytes.len() {
+            bbytes.push(bytes[bi])
+            bi += 1
+        }
+        let body: str = try { std.text.from_utf8(bbytes)? } catch { _ => fail bsculpta.MeshErr { msg: "ASCII PLY body invalid UTF-8: invalid UTF-8 sequence" } }
+        let body_lines: Vec<str> = fm_lines(body)
+        let li: u64 = 0
+        for ei in 0..elements.len() {
+            let elem: PlyElement = elements[ei].clone()
+            if elem.name == "vertex" {
+                if elem.count > FM_MAX_VERTS {
+                    fail bsculpta.MeshErr { msg: "PLY exceeds max vertex budget (${FM_MAX_VERTS})" }
+                }
+                let color_present: bool = false
+                for p in elem.props {
+                    if p.name == "red" || p.name == "r" || p.name == "green" || p.name == "g" || p.name == "blue" || p.name == "b" {
+                        color_present = true
+                    }
+                }
+                has_vert_colors = color_present
+                let ci: u64 = 0
+                while ci < elem.count {
+                    if li >= body_lines.len() {
+                        fail bsculpta.MeshErr { msg: "truncated ASCII PLY vertex data" }
+                    }
+                    let line: str = body_lines[li]
+                    li += 1
+                    let toks: Vec<str> = std.text.split_whitespace(line)
+                    let ti: u64 = 0
+                    let x: f64 = 0.0
+                    let y: f64 = 0.0
+                    let z: f64 = 0.0
+                    let col: [f32; 4] = [1.0f32, 1.0, 1.0, 1.0]
+                    for p in elem.props {
+                        if p.kind is PlyPropKind.Scalar(ty) {
+                            if ti >= toks.len() {
+                                fail bsculpta.MeshErr { msg: "truncated ASCII PLY vertex property" }
+                            }
+                            let val_o: Option<f64> = try { .Some(std.num.parse_f64(toks[ti])?) } catch { _ => .None }
+                            if val_o is .None {
+                                fail bsculpta.MeshErr { msg: "PLY vertex value: invalid" }
+                            }
+                            let val: f64 = val_o.unwrap_or(0.0)
+                            ti += 1
+                            if p.name == "x" {
+                                x = val
+                            } else if p.name == "y" {
+                                y = val
+                            } else if p.name == "z" {
+                                z = val
+                            } else if p.name == "red" || p.name == "r" {
+                                col[0] = normalize_ply_color(val, ty)
+                            } else if p.name == "green" || p.name == "g" {
+                                col[1] = normalize_ply_color(val, ty)
+                            } else if p.name == "blue" || p.name == "b" {
+                                col[2] = normalize_ply_color(val, ty)
+                            } else if p.name == "alpha" || p.name == "a" {
+                                col[3] = normalize_ply_color(val, ty)
+                            }
+                        } else if p.kind is PlyPropKind.List(ct, it) {
+                            if ti >= toks.len() {
+                                fail bsculpta.MeshErr { msg: "truncated ASCII PLY list count" }
+                            }
+                            let n_o: Option<u64> = try { .Some(std.num.parse_u64(toks[ti])?) } catch { _ => .None }
+                            if n_o is .None {
+                                fail bsculpta.MeshErr { msg: "PLY list count: invalid" }
+                            }
+                            let n: u64 = n_o.unwrap_or(0)
+                            ti += 1
+                            let k: u64 = 0
+                            while k < n {
+                                if ti >= toks.len() {
+                                    fail bsculpta.MeshErr { msg: "truncated ASCII PLY list item" }
+                                }
+                                ti += 1
+                                k += 1
+                            }
+                        }
+                    }
+                    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                        fail bsculpta.MeshErr { msg: "PLY contains non-finite vertex coordinate" }
+                    }
+                    raw_verts.push(bsculpta.Vec3.new(x, y, z))
+                    if color_present {
+                        vert_colors.push(col)
+                    }
+                    ci += 1
+                }
+            } else if elem.name == "face" {
+                if elem.count > FM_MAX_FACES {
+                    fail bsculpta.MeshErr { msg: "PLY exceeds max face budget (${FM_MAX_FACES})" }
+                }
+                let face_has_color: bool = false
+                for p in elem.props {
+                    if p.name == "red" || p.name == "r" || p.name == "green" || p.name == "g" || p.name == "blue" || p.name == "b" {
+                        face_has_color = true
+                    }
+                }
+                let ci: u64 = 0
+                while ci < elem.count {
+                    if li >= body_lines.len() {
+                        fail bsculpta.MeshErr { msg: "truncated ASCII PLY face data" }
+                    }
+                    let line: str = body_lines[li]
+                    li += 1
+                    let toks: Vec<str> = std.text.split_whitespace(line)
+                    let ti: u64 = 0
+                    let ring: Vec<u64> = Vec.new()
+                    let fcol: [f32; 4] = [1.0f32, 1.0, 1.0, 1.0]
+                    for p in elem.props {
+                        if p.kind is PlyPropKind.List(ct, it) {
+                            if ti >= toks.len() {
+                                fail bsculpta.MeshErr { msg: "truncated ASCII PLY face count" }
+                            }
+                            let n_o: Option<u64> = try { .Some(std.num.parse_u64(toks[ti])?) } catch { _ => .None }
+                            if n_o is .None {
+                                fail bsculpta.MeshErr { msg: "PLY face count: invalid" }
+                            }
+                            let n: u64 = n_o.unwrap_or(0)
+                            ti += 1
+                            let is_idx: bool = p.name == "vertex_indices" || p.name == "vertex_index" || ring.len() == 0
+                            let k: u64 = 0
+                            while k < n {
+                                if ti >= toks.len() {
+                                    fail bsculpta.MeshErr { msg: "truncated ASCII PLY face index" }
+                                }
+                                if is_idx {
+                                    let vi_o: Option<u64> = try { .Some(std.num.parse_u64(toks[ti])?) } catch { _ => .None }
+                                    if vi_o is .None {
+                                        fail bsculpta.MeshErr { msg: "PLY face index: invalid" }
+                                    }
+                                    let vi: u64 = vi_o.unwrap_or(0)
+                                    ti += 1
+                                    if vi >= raw_verts.len() {
+                                        fail bsculpta.MeshErr { msg: "PLY face vertex index out of bounds" }
+                                    }
+                                    ring.push(vi)
+                                } else {
+                                    ti += 1
+                                }
+                                k += 1
+                            }
+                        } else if p.kind is PlyPropKind.Scalar(ty) {
+                            if ti >= toks.len() {
+                                fail bsculpta.MeshErr { msg: "truncated ASCII PLY face property" }
+                            }
+                            let val_o: Option<f64> = try { .Some(std.num.parse_f64(toks[ti])?) } catch { _ => .None }
+                            if val_o is .None {
+                                fail bsculpta.MeshErr { msg: "PLY face value: invalid" }
+                            }
+                            let val: f64 = val_o.unwrap_or(0.0)
+                            ti += 1
+                            if p.name == "red" || p.name == "r" {
+                                fcol[0] = normalize_ply_color(val, ty)
+                            } else if p.name == "green" || p.name == "g" {
+                                fcol[1] = normalize_ply_color(val, ty)
+                            } else if p.name == "blue" || p.name == "b" {
+                                fcol[2] = normalize_ply_color(val, ty)
+                            } else if p.name == "alpha" || p.name == "a" {
+                                fcol[3] = normalize_ply_color(val, ty)
+                            }
+                        }
+                    }
+                    if ring.len() >= 3 {
+                        raw_face_rings.push(ring)
+                        raw_face_cols.push(if face_has_color { .Some(fcol) } else { .None })
+                    }
+                    ci += 1
+                }
+            } else {
+                let ci: u64 = 0
+                while ci < elem.count {
+                    ci += 1
+                }
+            }
+        }
+    } else {
+        let le: bool = match f {
+            PlyFormat.BinaryLittleEndian => true,
+            _ => false,
+        }
+        let off: u64 = body_start
+        for ei in 0..elements.len() {
+            let elem: PlyElement = elements[ei].clone()
+            if elem.name == "vertex" {
+                if elem.count > FM_MAX_VERTS {
+                    fail bsculpta.MeshErr { msg: "PLY exceeds max vertex budget (${FM_MAX_VERTS})" }
+                }
+                let color_present: bool = false
+                for p in elem.props {
+                    if p.name == "red" || p.name == "r" || p.name == "green" || p.name == "g" || p.name == "blue" || p.name == "b" {
+                        color_present = true
+                    }
+                }
+                has_vert_colors = color_present
+                let ci: u64 = 0
+                while ci < elem.count {
+                    let x: f64 = 0.0
+                    let y: f64 = 0.0
+                    let z: f64 = 0.0
+                    let col: [f32; 4] = [1.0f32, 1.0, 1.0, 1.0]
+                    for p in elem.props {
+                        if p.kind is PlyPropKind.Scalar(ty) {
+                            let (val, off2): (f64, u64) = ply_read_bin(ty, bytes, off, le)?
+                            off = off2
+                            if p.name == "x" {
+                                x = val
+                            } else if p.name == "y" {
+                                y = val
+                            } else if p.name == "z" {
+                                z = val
+                            } else if p.name == "red" || p.name == "r" {
+                                col[0] = normalize_ply_color(val, ty)
+                            } else if p.name == "green" || p.name == "g" {
+                                col[1] = normalize_ply_color(val, ty)
+                            } else if p.name == "blue" || p.name == "b" {
+                                col[2] = normalize_ply_color(val, ty)
+                            } else if p.name == "alpha" || p.name == "a" {
+                                col[3] = normalize_ply_color(val, ty)
+                            }
+                        } else if p.kind is PlyPropKind.List(ct, it) {
+                            let (n, off2): (u64, u64) = ply_read_bin_usize(ct, bytes, off, le)?
+                            off = off2
+                            let k: u64 = 0
+                            while k < n {
+                                let (_v, off3): (f64, u64) = ply_read_bin(it, bytes, off, le)?
+                                off = off3
+                                k += 1
+                            }
+                        }
+                    }
+                    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                        fail bsculpta.MeshErr { msg: "PLY contains non-finite vertex coordinate" }
+                    }
+                    raw_verts.push(bsculpta.Vec3.new(x, y, z))
+                    if color_present {
+                        vert_colors.push(col)
+                    }
+                    ci += 1
+                }
+            } else if elem.name == "face" {
+                if elem.count > FM_MAX_FACES {
+                    fail bsculpta.MeshErr { msg: "PLY exceeds max face budget (${FM_MAX_FACES})" }
+                }
+                let face_has_color: bool = false
+                for p in elem.props {
+                    if p.name == "red" || p.name == "r" || p.name == "green" || p.name == "g" || p.name == "blue" || p.name == "b" {
+                        face_has_color = true
+                    }
+                }
+                let ci: u64 = 0
+                while ci < elem.count {
+                    let ring: Vec<u64> = Vec.new()
+                    let fcol: [f32; 4] = [1.0f32, 1.0, 1.0, 1.0]
+                    for p in elem.props {
+                        if p.kind is PlyPropKind.List(ct, it) {
+                            let (n, off2): (u64, u64) = ply_read_bin_usize(ct, bytes, off, le)?
+                            off = off2
+                            let is_idx: bool = p.name == "vertex_indices" || p.name == "vertex_index" || ring.len() == 0
+                            let k: u64 = 0
+                            while k < n {
+                                if is_idx {
+                                    let (vi, off3): (u64, u64) = ply_read_bin_usize(it, bytes, off, le)?
+                                    off = off3
+                                    if vi >= raw_verts.len() {
+                                        fail bsculpta.MeshErr { msg: "PLY face vertex index out of bounds" }
+                                    }
+                                    ring.push(vi)
+                                } else {
+                                    let (_v, off3): (f64, u64) = ply_read_bin(it, bytes, off, le)?
+                                    off = off3
+                                }
+                                k += 1
+                            }
+                        } else if p.kind is PlyPropKind.Scalar(ty) {
+                            let (val, off2): (f64, u64) = ply_read_bin(ty, bytes, off, le)?
+                            off = off2
+                            if p.name == "red" || p.name == "r" {
+                                fcol[0] = normalize_ply_color(val, ty)
+                            } else if p.name == "green" || p.name == "g" {
+                                fcol[1] = normalize_ply_color(val, ty)
+                            } else if p.name == "blue" || p.name == "b" {
+                                fcol[2] = normalize_ply_color(val, ty)
+                            } else if p.name == "alpha" || p.name == "a" {
+                                fcol[3] = normalize_ply_color(val, ty)
+                            }
+                        }
+                    }
+                    if ring.len() >= 3 {
+                        raw_face_rings.push(ring)
+                        raw_face_cols.push(if face_has_color { .Some(fcol) } else { .None })
+                    }
+                    ci += 1
+                }
+            } else {
+                let ci: u64 = 0
+                while ci < elem.count {
+                    for p in elem.props {
+                        if p.kind is PlyPropKind.Scalar(ty) {
+                            let (_v, off2): (f64, u64) = ply_read_bin(ty, bytes, off, le)?
+                            off = off2
+                        } else if p.kind is PlyPropKind.List(ct, it) {
+                            let (n, off2): (u64, u64) = ply_read_bin_usize(ct, bytes, off, le)?
+                            off = off2
+                            let k: u64 = 0
+                            while k < n {
+                                let (_v, off3): (f64, u64) = ply_read_bin(it, bytes, off, le)?
+                                off = off3
+                                k += 1
+                            }
+                        }
+                    }
+                    ci += 1
+                }
+            }
+        }
+    }
+
+    if raw_face_rings.len() == 0 {
+        fail bsculpta.MeshErr { msg: "PLY contained no valid faces" }
+    }
+
+    let mesh: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    let weld: std.Map<str, u64> = std.Map.new()
+    let imported_tag: Vec<bsculpta.Tag> = [bsculpta.Tag.from("imported")]
+    for ri in 0..raw_face_rings.len() {
+        let ring: Vec<u64> = raw_face_rings[ri]
+        let fcol: Option<[f32; 4]> = raw_face_cols[ri]
+        let mapped: Vec<u64> = Vec.new()
+        let corner_cols: Vec<[f32; 4]> = Vec.new()
+        for raw_vi in ring {
+            let p: bsculpta.Vec3 = raw_verts[raw_vi]
+            let (vi, mesh2, weld2): (u64, bsculpta.PolyMesh, std.Map<str, u64>) = fm_weld_vertex(mesh, weld, p)
+            mesh = mesh2
+            weld = weld2
+            if mapped.len() == 0 || mapped[mapped.len() - 1] != vi {
+                mapped.push(vi)
+                if has_vert_colors {
+                    corner_cols.push(vert_colors[raw_vi])
+                } else if fcol is .Some(c) {
+                    corner_cols.push(c)
+                }
+            }
+        }
+        if mapped.len() >= 3 && mapped[0] == mapped[mapped.len() - 1] {
+            let _dp: u64 = mapped.pop() ?? 0
+            if corner_cols.len() > 0 {
+                let _dc: [f32; 4] = corner_cols.pop() ?? [1.0f32, 1.0, 1.0, 1.0]
+            }
+        }
+        if mapped.len() >= 3 {
+            let (fi, mesh2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_face_with_tags(mesh, mapped.clone(), 0, .None, imported_tag.clone())
+            mesh = mesh2
+            if corner_cols.len() == mesh.faces[fi].verts.len() {
+                let f: bsculpta.Face = mesh.faces[fi].clone()
+                f.colors = corner_cols.clone()
+                mesh.faces[fi] = f
+            }
+        }
+    }
+    if mesh.faces.len() == 0 {
+        fail bsculpta.MeshErr { msg: "PLY contained no valid faces" }
+    }
+    mesh = ensure_outward_winding_if_closed(mesh)?
+    return mesh
+}
+
+/// mod.rs:1833 — per-vertex average RGBA for colored PLY/OFF export (D6: Vec<Vec<u64>>).
+priv fn collect_export_vertex_colors(mesh: bsculpta.PolyMesh) -> Option<Vec<Vec<u64>>> {
+    let has_vc: bool = false
+    for f in mesh.faces {
+        if f.colors.len() > 0 {
+            has_vc = true
+        }
+    }
+    let default_col: [f32; 4] = bsculpta.Material.default().color
+    let has_custom_mat: bool = false
+    for m in mesh.materials {
+        let mi: u64 = 0
+        while mi < 4 {
+            if (m.color[mi] - default_col[mi]).abs() > 0.0001 {
+                has_custom_mat = true
+            }
+            mi += 1
+        }
+    }
+    if !has_vc && !has_custom_mat {
+        return .None
+    }
+    let sums: Vec<Vec<f64>> = Vec.new()
+    let vi0: u64 = 0
+    while vi0 < mesh.verts.len() {
+        sums.push([0.0f64, 0.0, 0.0, 0.0].to_vec())
+        vi0 += 1
+    }
+    let counts: Vec<u64> = Vec.new()
+    let ci0: u64 = 0
+    while ci0 < mesh.verts.len() {
+        counts.push(0)
+        ci0 += 1
+    }
+    for f in mesh.faces {
+        let mat_col: [f32; 4] = if f.mat_id < mesh.materials.len() { mesh.materials[f.mat_id].color } else { default_col }
+        let ci: u64 = 0
+        while ci < f.verts.len() {
+            let vi: u64 = f.verts[ci]
+            let col: [f32; 4] = if ci < f.colors.len() { f.colors[ci] } else { mat_col }
+            let k: u64 = 0
+            while k < 4 {
+                sums[vi][k] += col[k].to_f64()
+                k += 1
+            }
+            counts[vi] += 1
+            ci += 1
+        }
+    }
+    let out: Vec<Vec<u64>> = Vec.new()
+    let oi: u64 = 0
+    while oi < mesh.verts.len() {
+        let count: u64 = counts[oi]
+        if count == 0 {
+            out.push([191u64, 199, 209, 255].to_vec())
+        } else {
+            let inv: f64 = 1.0 / count.to_f64()
+            let row: Vec<u64> = Vec.new()
+            let k: u64 = 0
+            while k < 4 {
+                let v: f64 = sums[oi][k] * inv
+                row.push((v.clamp(0.0, 1.0) * 255.0).round().to_u64())
+                k += 1
+            }
+            out.push(row)
+        }
+        oi += 1
+    }
+    return .Some(out)
+}
+
+/// mod.rs:1876 — faces as vertex-index rings, triangulating oversized rings.
+priv fn collect_ply_faces(mesh: bsculpta.PolyMesh) -> Vec<Vec<u64>> {
+    let faces: Vec<Vec<u64>> = Vec.new()
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let f: bsculpta.Face = mesh.faces[fi]
+        if f.verts.len() <= 255 {
+            faces.push(f.verts.clone())
+        } else {
+            for tri in bsculpta.PolyMesh.triangulate_face(mesh.clone(), fi) {
+                faces.push([tri[0], tri[1], tri[2]].to_vec())
+            }
+        }
+        fi += 1
+    }
+    return faces
+}
+
+/// mod.rs:1891 — binary little-endian `.ply` writer.
+pub fn write_ply_bytes(mesh: bsculpta.PolyMesh) -> Vec<u8> fails { bsculpta.MeshErr } {
+    if mesh.verts.len() == 0 || mesh.faces.len() == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty mesh to PLY" }
+    }
+    let colors: Option<Vec<Vec<u64>>> = collect_export_vertex_colors(mesh.clone())
+    let faces: Vec<Vec<u64>> = collect_ply_faces(mesh.clone())
+    let out: str = std.text.with_capacity(256 + mesh.verts.len() * 16 + faces.len() * 17)
+    let ver: str = PROVENANCE_VERSION
+    let nv: u64 = mesh.verts.len()
+    let nf: u64 = faces.len()
+    out.push("ply\n")
+    out.push("format binary_little_endian 1.0\n")
+    out.push("comment Exported by sculta-core ${ver}\n")
+    out.push("element vertex ${nv}\n")
+    out.push("property float x\n")
+    out.push("property float y\n")
+    out.push("property float z\n")
+    if colors is .Some(_cols) {
+        out.push("property uchar red\n")
+        out.push("property uchar green\n")
+        out.push("property uchar blue\n")
+        out.push("property uchar alpha\n")
+    }
+    out.push("element face ${nf}\n")
+    out.push("property list uchar int vertex_indices\n")
+    out.push("end_header\n")
+    let body: Vec<u8> = Vec.new()
+    for v in mesh.verts {
+        fm_push_f32_le(mut body, v.x.to_f32())
+        fm_push_f32_le(mut body, v.y.to_f32())
+        fm_push_f32_le(mut body, v.z.to_f32())
+    }
+    if colors is .Some(cols) {
+        let clist: Vec<Vec<u64>> = cols
+        let ci: u64 = 0
+        while ci < mesh.verts.len() {
+            let row: Vec<u64> = clist[ci]
+            let k: u64 = 0
+            while k < 4 {
+                body.push(row[k].to_u8())
+                k += 1
+            }
+            ci += 1
+        }
+    }
+    for ring in faces {
+        body.push(ring.len().to_u8())
+        for vi in ring {
+            let bits: u64 = vi - vi / 4294967296 * 4294967296
+            let k: u64 = 0
+            while k < 4 {
+                let b: u64 = bits - bits / 256 * 256
+                body.push(b.to_u8())
+                bits = bits / 256
+                k += 1
+            }
+        }
+    }
+    let hdr: str = out
+    let all: Vec<u8> = Vec.new()
+    let hi: u64 = 0
+    while hi < hdr.len() {
+        all.push(hdr.byte(hi))
+        hi += 1
+    }
+    let bi: u64 = 0
+    while bi < body.len() {
+        all.push(body[bi])
+        bi += 1
+    }
+    return all
+}
+
+/// mod.rs:1948 — ASCII `.ply` writer.
+pub fn write_ply_ascii_bytes(mesh: bsculpta.PolyMesh) -> Vec<u8> fails { bsculpta.MeshErr } {
+    if mesh.verts.len() == 0 || mesh.faces.len() == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty mesh to PLY" }
+    }
+    let colors: Option<Vec<Vec<u64>>> = collect_export_vertex_colors(mesh.clone())
+    let faces: Vec<Vec<u64>> = collect_ply_faces(mesh.clone())
+    let out: str = std.text.with_capacity(256 + mesh.verts.len() * 40 + faces.len() * 24)
+    let ver: str = PROVENANCE_VERSION
+    let nv: u64 = mesh.verts.len()
+    let nf: u64 = faces.len()
+    out.push("ply\n")
+    out.push("format ascii 1.0\n")
+    out.push("comment Exported by sculta-core ${ver}\n")
+    out.push("element vertex ${nv}\n")
+    out.push("property float x\n")
+    out.push("property float y\n")
+    out.push("property float z\n")
+    if colors is .Some(_cols) {
+        out.push("property uchar red\n")
+        out.push("property uchar green\n")
+        out.push("property uchar blue\n")
+        out.push("property uchar alpha\n")
+    }
+    out.push("element face ${nf}\n")
+    out.push("property list uchar int vertex_indices\n")
+    out.push("end_header\n")
+    if colors is .Some(cols) {
+        let clist: Vec<Vec<u64>> = cols
+        let vi: u64 = 0
+        while vi < mesh.verts.len() {
+            let v: bsculpta.Vec3 = mesh.verts[vi]
+            let x: str = fmt_coord(v.x)
+            let y: str = fmt_coord(v.y)
+            let z: str = fmt_coord(v.z)
+            let row: Vec<u64> = clist[vi]
+            let r: u64 = row[0]
+            let g: u64 = row[1]
+            let b: u64 = row[2]
+            let a: u64 = row[3]
+            out.push("${x} ${y} ${z} ${r} ${g} ${b} ${a}\n")
+            vi += 1
+        }
+    } else {
+        for v in mesh.verts {
+            let x: str = fmt_coord(v.x)
+            let y: str = fmt_coord(v.y)
+            let z: str = fmt_coord(v.z)
+            out.push("${x} ${y} ${z}\n")
+        }
+    }
+    for ring in faces {
+        let n: u64 = ring.len()
+        out.push("${n}")
+        for vi in ring {
+            out.push(" ${vi}")
+        }
+        out.push("\n")
+    }
+    let text: str = out
+    let all: Vec<u8> = Vec.new()
+    let ti: u64 = 0
+    while ti < text.len() {
+        all.push(text.byte(ti))
+        ti += 1
+    }
+    return all
+}
+
+// ---- 5. Geomview OFF (.off) importer/exporter (mod.rs:1996-2209) ----
+
+/// mod.rs:2000 — parse 3-4 trailing tokens as RGBA in 0..1.
+priv fn parse_off_color(tokens: Vec<str>) -> Option<[f32; 4]> {
+    if tokens.len() < 3 {
+        return .None
+    }
+    let r_o: Option<f64> = try { .Some(std.num.parse_f64(tokens[0])?) } catch { _ => .None }
+    if r_o is .None {
+        return .None
+    }
+    let g_o: Option<f64> = try { .Some(std.num.parse_f64(tokens[1])?) } catch { _ => .None }
+    if g_o is .None {
+        return .None
+    }
+    let b_o: Option<f64> = try { .Some(std.num.parse_f64(tokens[2])?) } catch { _ => .None }
+    if b_o is .None {
+        return .None
+    }
+    let a_o: Option<f64> = if tokens.len() > 3 { try { .Some(std.num.parse_f64(tokens[3])?) } catch { _ => .None } } else { .None }
+    let r: f64 = r_o.unwrap_or(0.0)
+    let g: f64 = g_o.unwrap_or(0.0)
+    let b: f64 = b_o.unwrap_or(0.0)
+    let a: f64 = a_o ?? -1.0
+    if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+        return .None
+    }
+    let is_byte: bool = r > 1.0 || g > 1.0 || b > 1.0 || a > 1.0
+    let scale: f64 = if is_byte { 1.0 / 255.0 } else { 1.0 }
+    let alpha: f32 = if a < 0.0 || !a.is_finite() { 1.0f32 } else { (a * scale).to_f32() }
+    return .Some([
+        (r * scale).to_f32().clamp(0.0f32, 1.0f32),
+        (g * scale).to_f32().clamp(0.0f32, 1.0f32),
+        (b * scale).to_f32().clamp(0.0f32, 1.0f32),
+        alpha.clamp(0.0f32, 1.0f32),
+    ])
+}
+
+/// mod.rs:2027 — import a Geomview `.off` mesh (OFF/COFF/NOFF/CNOFF/STOFF/4OFF).
+pub fn read_off_bytes(bytes: Vec<u8>) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    if bytes.len() > FM_MAX_BYTES {
+        fail bsculpta.MeshErr { msg: "OFF exceeds max size (${FM_MAX_BYTES} bytes)" }
+    }
+    let text: str = try { std.text.from_utf8(bytes)? } catch { _ => fail bsculpta.MeshErr { msg: "OFF invalid UTF-8: invalid UTF-8 sequence" } }
+    let lines: Vec<str> = Vec.new()
+    for raw in fm_lines(text) {
+        let cut: str = if fm_find_hash(raw) < raw.len() { raw[0..fm_find_hash(raw)].clone() } else { raw.clone() }
+        let trimmed: str = cut.trim()
+        if trimmed.len() > 0 {
+            lines.push(trimmed)
+        }
+    }
+    if lines.len() == 0 {
+        fail bsculpta.MeshErr { msg: "OFF file is empty" }
+    }
+    let first: str = lines[0]
+    let first_toks: Vec<str> = std.text.split_whitespace(first)
+    if first_toks.len() == 0 {
+        fail bsculpta.MeshErr { msg: "OFF header is empty" }
+    }
+    let header_tok: str = first_toks[0]
+    let has_colors: bool = false
+    let has_normals: bool = false
+    let is_4d: bool = false
+    let count_line: Vec<str> = Vec.new()
+    let count_on_header: bool = false
+    if header_tok.ends_with("OFF") {
+        let prefix: str = header_tok[0..header_tok.len() - 3].clone()
+        has_colors = prefix.contains("C")
+        has_normals = prefix.contains("N")
+        is_4d = prefix.contains("4")
+        let rest: Vec<str> = if first_toks.len() > 1 { fm_slice_from(first_toks, 1) } else { Vec.new() }
+        if rest.len() >= 2 {
+            count_line = rest
+            count_on_header = true
+        } else {
+            if lines.len() < 2 {
+                fail bsculpta.MeshErr { msg: "OFF missing vertex/face count line" }
+            }
+            count_line = std.text.split_whitespace(lines[1])
+        }
+    } else {
+        let chained: Vec<str> = [header_tok.clone()].to_vec()
+        let ti: u64 = 1
+        while ti < first_toks.len() {
+            chained.push(first_toks[ti].clone())
+            ti += 1
+        }
+        count_line = chained
+        count_on_header = true
+    }
+    if count_line.len() < 2 {
+        fail bsculpta.MeshErr { msg: "OFF count line must contain vertex and face counts" }
+    }
+    let nv_o: Option<u64> = try { .Some(std.num.parse_u64(count_line[0])?) } catch { _ => .None }
+    if nv_o is .None {
+        fail bsculpta.MeshErr { msg: "OFF vertex count: invalid" }
+    }
+    let nf_o: Option<u64> = try { .Some(std.num.parse_u64(count_line[1])?) } catch { _ => .None }
+    if nf_o is .None {
+        fail bsculpta.MeshErr { msg: "OFF face count: invalid" }
+    }
+    let num_verts: u64 = nv_o.unwrap_or(0)
+    let num_faces: u64 = nf_o.unwrap_or(0)
+    if num_verts > FM_MAX_VERTS {
+        fail bsculpta.MeshErr { msg: "OFF exceeds max vertex budget (${FM_MAX_VERTS})" }
+    }
+    if num_faces > FM_MAX_FACES {
+        fail bsculpta.MeshErr { msg: "OFF exceeds max face budget (${FM_MAX_FACES})" }
+    }
+
+    let raw_verts: Vec<bsculpta.Vec3> = Vec.new()
+    let vert_colors: Vec<Option<[f32; 4]>> = Vec.new()
+    let li: u64 = if count_on_header { 1 } else { 2 }
+    let min_coords: u64 = if is_4d { 4 } else { 3 }
+    let vi: u64 = 0
+    while vi < num_verts {
+        if li >= lines.len() {
+            fail bsculpta.MeshErr { msg: "truncated OFF vertex list" }
+        }
+        let line: str = lines[li]
+        li += 1
+        let toks: Vec<str> = std.text.split_whitespace(line)
+        if toks.len() < min_coords {
+            fail bsculpta.MeshErr { msg: "OFF vertex line has fewer than 3 coordinates" }
+        }
+        let x_o: Option<f64> = try { .Some(std.num.parse_f64(toks[0])?) } catch { _ => .None }
+        if x_o is .None {
+            fail bsculpta.MeshErr { msg: "OFF vertex x: invalid" }
+        }
+        let y_o: Option<f64> = try { .Some(std.num.parse_f64(toks[1])?) } catch { _ => .None }
+        if y_o is .None {
+            fail bsculpta.MeshErr { msg: "OFF vertex y: invalid" }
+        }
+        let z_o: Option<f64> = try { .Some(std.num.parse_f64(toks[2])?) } catch { _ => .None }
+        if z_o is .None {
+            fail bsculpta.MeshErr { msg: "OFF vertex z: invalid" }
+        }
+        let x: f64 = x_o.unwrap_or(0.0)
+        let y: f64 = y_o.unwrap_or(0.0)
+        let z: f64 = z_o.unwrap_or(0.0)
+        if is_4d {
+            let w_o: Option<f64> = try { .Some(std.num.parse_f64(toks[3])?) } catch { _ => .None }
+            if w_o is .None {
+                fail bsculpta.MeshErr { msg: "OFF vertex w: invalid" }
+            }
+            let w: f64 = w_o.unwrap_or(1.0)
+            if w.is_finite() && w.abs() > 0.000000000001 {
+                x /= w
+                y /= w
+                z /= w
+            }
+        }
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            fail bsculpta.MeshErr { msg: "OFF contains non-finite vertex coordinate" }
+        }
+        raw_verts.push(bsculpta.Vec3.new(x, y, z))
+        if has_colors {
+            let c_off: u64 = min_coords
+            if has_normals {
+                c_off += 3
+            }
+            let col: Option<[f32; 4]> = if toks.len() > c_off { parse_off_color(fm_slice_from(toks, c_off)) } else { .None }
+            vert_colors.push(col)
+        }
+        vi += 1
+    }
+
+    let mesh: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    let weld: std.Map<str, u64> = std.Map.new()
+    let imported_tag: Vec<bsculpta.Tag> = [bsculpta.Tag.from("imported")]
+    let fi: u64 = 0
+    while fi < num_faces {
+        if li >= lines.len() {
+            fail bsculpta.MeshErr { msg: "truncated OFF face list" }
+        }
+        let line: str = lines[li]
+        li += 1
+        let toks: Vec<str> = std.text.split_whitespace(line)
+        if toks.len() > 0 {
+            let k_o: Option<u64> = try { .Some(std.num.parse_u64(toks[0])?) } catch { _ => .None }
+            if k_o is .None {
+                fail bsculpta.MeshErr { msg: "OFF face vertex count: invalid" }
+            }
+            let k: u64 = k_o.unwrap_or(0)
+            if toks.len() < 1 + k {
+                fail bsculpta.MeshErr { msg: "OFF face line missing vertex indices" }
+            }
+            let fcol: Option<[f32; 4]> = if toks.len() >= 1 + k + 3 { parse_off_color(fm_slice_from(toks, 1 + k)) } else { .None }
+            let mapped: Vec<u64> = Vec.new()
+            let corner_cols: Vec<[f32; 4]> = Vec.new()
+            let ki: u64 = 1
+            while ki < 1 + k {
+                let raw_vi_o: Option<u64> = try { .Some(std.num.parse_u64(toks[ki])?) } catch { _ => .None }
+                if raw_vi_o is .None {
+                    fail bsculpta.MeshErr { msg: "OFF face index: invalid" }
+                }
+                let raw_vi: u64 = raw_vi_o.unwrap_or(0)
+                if raw_vi >= raw_verts.len() {
+                    fail bsculpta.MeshErr { msg: "OFF face vertex index out of bounds" }
+                }
+                let p: bsculpta.Vec3 = raw_verts[raw_vi]
+                let (vix, mesh2, weld2): (u64, bsculpta.PolyMesh, std.Map<str, u64>) = fm_weld_vertex(mesh, weld, p)
+                mesh = mesh2
+                weld = weld2
+                if mapped.len() == 0 || mapped[mapped.len() - 1] != vix {
+                    mapped.push(vix)
+                    if has_colors {
+                        let vc: Option<[f32; 4]> = vert_colors[raw_vi]
+                        if vc is .Some(c) {
+                            corner_cols.push(c)
+                        }
+                    } else if fcol is .Some(c) {
+                        corner_cols.push(c)
+                    }
+                }
+                ki += 1
+            }
+            if mapped.len() >= 3 && mapped[0] == mapped[mapped.len() - 1] {
+                let _dp: u64 = mapped.pop() ?? 0
+                if corner_cols.len() > 0 {
+                    let _dc: [f32; 4] = corner_cols.pop() ?? [1.0f32, 1.0, 1.0, 1.0]
+                }
+            }
+            if mapped.len() >= 3 {
+                let (fx, mesh2): (u64, bsculpta.PolyMesh) = bsculpta.PolyMesh.add_face_with_tags(mesh, mapped.clone(), 0, .None, imported_tag.clone())
+                mesh = mesh2
+                if corner_cols.len() == mesh.faces[fx].verts.len() {
+                    let f: bsculpta.Face = mesh.faces[fx].clone()
+                    f.colors = corner_cols.clone()
+                    mesh.faces[fx] = f
+                }
+            }
+        }
+        fi += 1
+    }
+
+    if mesh.faces.len() == 0 {
+        fail bsculpta.MeshErr { msg: "OFF contained no valid faces" }
+    }
+    mesh = ensure_outward_winding_if_closed(mesh)?
+    return mesh
+}
+
+/// mod.rs:2180 — Geomview `.off` writer (COFF when colored).
+pub fn write_off_bytes(mesh: bsculpta.PolyMesh) -> Vec<u8> fails { bsculpta.MeshErr } {
+    if mesh.verts.len() == 0 || mesh.faces.len() == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty mesh to OFF" }
+    }
+    let colors: Option<Vec<Vec<u64>>> = collect_export_vertex_colors(mesh.clone())
+    let out: str = std.text.with_capacity(64 + mesh.verts.len() * 36 + mesh.faces.len() * 24)
+    if colors is .Some(_cols) {
+        out.push("COFF\n")
+    } else {
+        out.push("OFF\n")
+    }
+    let nv: u64 = mesh.verts.len()
+    let nf: u64 = mesh.faces.len()
+    out.push("${nv} ${nf} 0\n")
+    if colors is .Some(cols) {
+        let clist: Vec<Vec<u64>> = cols
+        let vi: u64 = 0
+        while vi < mesh.verts.len() {
+            let v: bsculpta.Vec3 = mesh.verts[vi]
+            let x: str = fmt_coord(v.x)
+            let y: str = fmt_coord(v.y)
+            let z: str = fmt_coord(v.z)
+            let row: Vec<u64> = clist[vi]
+            let r: u64 = row[0]
+            let g: u64 = row[1]
+            let b: u64 = row[2]
+            let a: u64 = row[3]
+            out.push("${x} ${y} ${z} ${r} ${g} ${b} ${a}\n")
+            vi += 1
+        }
+    } else {
+        for v in mesh.verts {
+            let x: str = fmt_coord(v.x)
+            let y: str = fmt_coord(v.y)
+            let z: str = fmt_coord(v.z)
+            out.push("${x} ${y} ${z}\n")
+        }
+    }
+    for f in mesh.faces {
+        let n: u64 = f.verts.len()
+        out.push("${n}")
+        for vi in f.verts {
+            out.push(" ${vi}")
+        }
+        out.push("\n")
+    }
+    let text: str = out
+    let all: Vec<u8> = Vec.new()
+    let ti: u64 = 0
+    while ti < text.len() {
+        all.push(text.byte(ti))
+        ti += 1
+    }
+    return all
+}
+
+// ---- local helpers (blood std gaps, D6/D10) ----
+
+/// Rust str::lines() equivalent (split '\n', strip trailing '\r').
+priv fn fm_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 10 {
+            let end: u64 = i
+            if end > start && s.byte(end - 1) == 13 {
+                end -= 1
+            }
+            out.push(s[start..end].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len() {
+        out.push(s[start..].clone())
+    }
+    return out
+}
+
+priv fn fm_find_hash(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 35 {
+            return i
+        }
+        i += 1
+    }
+    return s.len()
+}
+
+/// First trimmed non-empty line (Rust `.lines().map(trim).filter(!empty).next()`).
+priv fn fm_first_nonempty_trimmed(lines: Vec<str>) -> Option<str> {
+    let i: u64 = 0
+    while i < lines.len() {
+        let t: str = lines[i].trim()
+        if t.len() > 0 {
+            return .Some(t)
+        }
+        i += 1
+    }
+    return .None
+}
+
+priv fn fm_slice_from(toks: Vec<str>, from: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = from
+    while i < toks.len() {
+        out.push(toks[i].clone())
+        i += 1
+    }
+    return out
+}
+
+
+priv fn fm_push_f32_le(mut out: Vec<u8>, v: f32) {
+    let bits: u64 = v.to_bits().to_u64()
+    let k: u64 = 0
+    while k < 4 {
+        let b: u64 = bits - bits / 256 * 256
+        out.push(b.to_u8())
+        bits = bits / 256
+        k += 1
+    }
+}

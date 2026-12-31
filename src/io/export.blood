@@ -2356,10 +2356,9 @@ pub fn write_obj_bytes_with_yup(_mesh: bsculpta.PolyMesh, _yup: bool) -> Vec<u8>
     fail bsculpta.MeshErr { msg: "write_obj_bytes_with_yup: TODO(WP-05) obj writer not ported (export.rs:3495)" }
 }
 
-/// TODO(WP-05): glTF JSON unpacker (export.rs:5435 glb_to_gltf_bytes) not ported yet.
-pub fn glb_to_gltf_bytes(_glb: Vec<u8>) -> Vec<u8> fails { bsculpta.MeshErr } {
-    fail bsculpta.MeshErr { msg: "glb_to_gltf_bytes: TODO(WP-05) gltf slice not ported (export.rs:5435)" }
-}
+// glb_to_gltf_bytes (export.rs:5435) landed in formats_mod.blood (WP-05
+// formats slice 3); the stub that lived here is removed so the package-level
+// name resolves to the real implementation.
 
 /// TODO(WP-05): path-dispatch export (export.rs:5935 export_mesh_with_unit) not ported yet.
 pub fn export_mesh_with_unit(_mesh: bsculpta.PolyMesh, _path: str, _unit: bsculpta.Unit) -> u64 fails { bsculpta.MeshErr } {

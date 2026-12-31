@@ -1,0 +1,80 @@
+// developer@task/t_d5b1e45e — formats/mod slice tests (WP-05): PLY/OFF
+// round-trips, OBJ multi-object parts, glb_to_gltf_bytes chunk extraction,
+// and exact error-text parity with mod.rs. Harness mirrors cad2d_tests.blood
+// (error capture via the glb_tests.blood:76 try/catch pattern).
+
+priv fn fm_t_tri() -> bsculpta.PolyMesh {
+    let m: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    m.verts.push(bsculpta.Vec3.new(0.0, 0.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(1.0, 0.0, 0.0))
+    m.verts.push(bsculpta.Vec3.new(0.0, 1.0, 0.0))
+    m.materials.push(bsculpta.Material.default())
+    let fv: Vec<u64> = Vec.new()
+    fv.push(0)
+    fv.push(1)
+    fv.push(2)
+    m.faces.push(bsculpta.Face.new(fv, 1, 0))
+    return m
+}
+
+test "formats/mod PLY ascii round-trip preserves topology" {
+    let mesh: bsculpta.PolyMesh = fm_t_tri()
+    let bytes: Vec<u8> = write_ply_ascii_bytes(mesh)?
+    let text: str = std.text.from_utf8(bytes)?
+    assert text.starts_with("ply\n")
+    assert text.contains("format ascii 1.0")
+    let mesh2: bsculpta.PolyMesh = read_ply_bytes(bytes)?
+    assert mesh2.verts.len() == 3
+    assert mesh2.faces.len() == 1
+    assert mesh2.faces[0].verts.len() == 3
+}
+
+test "formats/mod PLY binary round-trip preserves topology" {
+    let mesh: bsculpta.PolyMesh = fm_t_tri()
+    let bytes: Vec<u8> = write_ply_bytes(mesh)?
+    assert bytes[0] == 112u8 && bytes[1] == 108u8 && bytes[2] == 121u8 // "ply"
+    let mesh2: bsculpta.PolyMesh = read_ply_bytes(bytes)?
+    assert mesh2.verts.len() == 3
+    assert mesh2.faces.len() == 1
+}
+
+test "formats/mod OFF round-trip preserves topology (COFF header when coloured)" {
+    let mesh: bsculpta.PolyMesh = fm_t_tri()
+    let bytes: Vec<u8> = write_off_bytes(mesh)?
+    let text: str = std.text.from_utf8(bytes)?
+    assert text.starts_with("OFF\n") || text.starts_with("COFF\n")
+    let mesh2: bsculpta.PolyMesh = read_off_bytes(bytes)?
+    assert mesh2.verts.len() == 3
+    assert mesh2.faces.len() == 1
+}
+
+test "formats/mod glb_to_gltf_bytes extracts the JSON chunk" {
+    let glb: Vec<u8> = write_glb_bytes(fm_t_tri(), true)?
+    let gltf: Vec<u8> = glb_to_gltf_bytes(glb)?
+    assert gltf[0] == 123u8 // '{'
+    let text: str = std.text.from_utf8(gltf)?
+    assert text.contains("\"asset\"")
+    assert text.contains("\"meshes\"")
+}
+
+test "formats/mod read_obj_parts keeps object names as separate parts" {
+    let obj: str = "o one\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\no two\nv 0 0 0\nv 2 0 0\nv 0 2 0\nf 1 2 3\n"
+    let parts: Vec<(str, bsculpta.PolyMesh)> = read_obj_parts(std.text.into_bytes(obj).into_vec())?
+    assert parts.len() == 2
+    assert parts[0].0 == "one"
+    assert parts[1].0 == "two"
+    assert parts[0].1.verts.len() == 3
+    assert parts[1].1.verts.len() == 3
+}
+
+test "formats/mod error parity: empty-mesh PLY/OFF texts match Rust" {
+    let empty: bsculpta.PolyMesh = bsculpta.PolyMesh.new()
+    let m1: str = try { let _b: Vec<u8> = write_ply_bytes(empty)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m1 == "cannot export empty mesh to PLY"
+    let m2: str = try { let _b: Vec<u8> = write_off_bytes(empty)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m2 == "cannot export empty mesh to OFF"
+    let m3: str = try { let _m: bsculpta.PolyMesh = read_ply_bytes([112u8, 108u8].to_vec())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m3 == "PLY missing 'end_header'"
+    let m4: str = try { let _m: bsculpta.PolyMesh = read_ply_bytes(std.text.into_bytes("xx\nend_header\n").into_vec())?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m4 == "PLY file must start with 'ply'"
+}
