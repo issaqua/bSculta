@@ -186,9 +186,14 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
 - **Progress (run 316)**: value-model slice landed — `src/lang/val.blood` (pipeline.rs :75-642
   Tok/LambdaDef/Val + impl, pipe_expr.rs all, bare_expr.rs all; deviations D1-D8 in header) +
   `src/lang/val_tests.blood` (10 parity tests). Commit 751cf96; container gate: check ok,
-  native 402/402. The plan's `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live
-  there with the Val foundation). Remaining: pipeline.rs parser/dispatch/runner (9459),
-  compact.rs (609), repair.rs (894), lib.rs spec (663).
+  native 402/402. Lexer slice landed — `src/lang/lex.blood` (pipeline.rs :22-418 KwArgs/ArgNames
+  + tokenize, :654-684 limit constants; deviations D1-D7 in header) + `src/lang/lex_tests.blood`
+  (12 parity tests incl. newline-suppression/continuation/colon-error semantics verified against
+  the Rust control flow) + `Tok.describe` and `@derive(std.Eq)` on Tok in val.blood. Commit
+  8e0fdbc; container gate: check ok, native 414/414. The plan's `expr.blood` is satisfied by
+  val.blood (pipe_expr+bare_expr live there with the Val foundation). Remaining: pipeline.rs
+  parser/dispatch/runner (:645-9459 minus the lexed parts), compact.rs (609), repair.rs (894),
+  lib.rs spec (663).
 - **Acceptance criteria**:
   1. Spec parity: `spec` output (pipe, compact, 8 topics, usage hints) byte-identical to
      sculta golden; `--gbnf` byte-identical to asset. BH-LANG-11.
