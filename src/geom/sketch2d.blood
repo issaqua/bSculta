@@ -336,3 +336,619 @@ pub fn chamfer_2d(pts: Vec<(f64, f64)>, dist: f64) -> Vec<(f64, f64)> fails { Me
     }
     return clean_loop_2d(out)
 }
+
+/// A closed-loop segment as four flat coordinates (avoids nested-tuple generics).
+priv struct ArrSeg {
+    pub ax: f64,
+    pub ay: f64,
+    pub bx: f64,
+    pub by: f64,
+}
+
+/// Outward right-hand normal of a CCW edge (a -> b): (dy/l, -dx/l); None if degenerate.
+priv fn edge_normal_2d(a: (f64, f64), b: (f64, f64)) -> Option<(f64, f64)> {
+    let dx: f64 = b.0 - a.0
+    let dy: f64 = b.1 - a.1
+    let l: f64 = (dx).hypot(dy)
+    if l < 1e-12 {
+        return .None
+    }
+    return .Some((dy / l, -dx / l))
+}
+
+/// Offset a closed 2D polygon outward (delta > 0) or inward (delta < 0), returning
+/// cleaned non-self-intersecting output loop(s).
+pub fn offset_2d(pts: Vec<(f64, f64)>, delta: f64, join: JoinStyle2d, segs: u64) -> Vec<Vec<(f64, f64)>> fails { MeshErr } {
+    if !delta.is_finite() {
+        fail MeshErr { msg: "offset2d: delta must be finite (got $delta)" }
+    }
+    let poly0: Vec<(f64, f64)> = clean_loop_2d(pts)
+    if poly0.len() < 3 || signed_area_2d(poly0).abs() <= 1e-12 {
+        fail MeshErr { msg: "offset2d: polygon is degenerate" }
+    }
+    let was_cw: bool = signed_area_2d(poly0) < 0.0
+    let poly: Vec<(f64, f64)> = if was_cw { reverse_pts(poly0) } else { poly0 }
+    if delta.abs() <= 1e-9 {
+        if was_cw {
+            return loops_of_1(reverse_pts(poly))
+        }
+        return loops_of_1(poly)
+    }
+    let n: u64 = poly.len()
+    let raw: Vec<(f64, f64)> = Vec.with_capacity(n * 3)
+    let arc_segs: u64 = prim_clamp_u64(segs, 2, 32)
+    for i in 0..n {
+        let prev: (f64, f64) = poly[(i + n - 1) % n]
+        let curr: (f64, f64) = poly[i]
+        let next: (f64, f64) = poly[(i + 1) % n]
+        let n1o: Option<(f64, f64)> = edge_normal_2d(prev, curr)
+        let n2o: Option<(f64, f64)> = edge_normal_2d(curr, next)
+        if n1o is .None || n2o is .None {
+            continue
+        }
+        let n1: (f64, f64) = if n1o is .Some(x) { x } else { (0.0, 0.0) }
+        let n2: (f64, f64) = if n2o is .Some(x) { x } else { (0.0, 0.0) }
+        let p1: (f64, f64) = (curr.0 + n1.0 * delta, curr.1 + n1.1 * delta)
+        let p2: (f64, f64) = (curr.0 + n2.0 * delta, curr.1 + n2.1 * delta)
+        let cross: f64 = n1.0 * n2.1 - n1.1 * n2.0
+        let is_outer_corner: bool = (delta > 0.0 && cross > 1e-5) || (delta < 0.0 && cross < -1e-5)
+        if is_outer_corner && join is .Round {
+            let a1: f64 = (p1.1 - curr.1).atan2(p1.0 - curr.0)
+            let a2: f64 = (p2.1 - curr.1).atan2(p2.0 - curr.0)
+            let sweep0: f64 = a2 - a1
+            let sweep: f64 = if delta > 0.0 {
+                if sweep0 < -1e-9 { sweep0 + 2.0 * std.f64.PI } else { sweep0 }
+            } else if sweep0 > 1e-9 {
+                sweep0 - 2.0 * std.f64.PI
+            } else {
+                sweep0
+            }
+            if sweep.abs() < 1e-6 {
+                raw.push(p1)
+            } else {
+                let r: f64 = delta.abs()
+                let segs_here_f: f64 = ((sweep.abs() / (0.5 * std.f64.PI)) * arc_segs.to_f64()).ceil()
+                let segs_here: u64 = prim_clamp_u64(segs_here_f.to_u64(), 1, arc_segs)
+                for k in 0..(segs_here + 1) {
+                    let a: f64 = a1 + sweep * k.to_f64() / segs_here.to_f64()
+                    raw.push((curr.0 + r * (a).cos(), curr.1 + r * (a).sin()))
+                }
+            }
+        } else {
+            // Miter intersection of shifted edge lines (miter-limit fallback to bevel)
+            let d1: (f64, f64) = (curr.0 - prev.0, curr.1 - prev.1)
+            let d2: (f64, f64) = (next.0 - curr.0, next.1 - curr.1)
+            let denom: f64 = d1.0 * d2.1 - d1.1 * d2.0
+            if denom.abs() > 1e-12 {
+                let diff: (f64, f64) = (p2.0 - p1.0, p2.1 - p1.1)
+                let t: f64 = (diff.0 * d2.1 - diff.1 * d2.0) / denom
+                let miter: (f64, f64) = (p1.0 + d1.0 * t, p1.1 + d1.1 * t)
+                let miter_dist: f64 = (miter.0 - curr.0).hypot(miter.1 - curr.1)
+                if miter_dist <= delta.abs() * 4.0 {
+                    raw.push(miter)
+                } else {
+                    raw.push(p1)
+                    raw.push(p2)
+                }
+            } else {
+                raw.push(p1)
+            }
+        }
+    }
+    let cleaned: Vec<(f64, f64)> = clean_loop_2d(raw)
+    if cleaned.len() < 3 {
+        fail MeshErr { msg: "offset2d: offset collapsed polygon to empty" }
+    }
+    // Resolve any self-intersections (common on inward offsets) via planar-arrangement winding filter
+    let loops: Vec<Vec<(f64, f64)>> = resolve_self_intersections_2d(cleaned, delta < 0.0, poly, delta)
+    if loops.len() == 0 {
+        fail MeshErr { msg: "offset2d: offset collapsed polygon to empty" }
+    }
+    if was_cw {
+        let out: Vec<Vec<(f64, f64)>> = Vec.new()
+        for li in 0..loops.len() {
+            out.push(reverse_pts(loops[li]))
+        }
+        return out
+    }
+    return loops
+}
+
+/// Reverse a 2D loop in place (returns a new Vec).
+priv fn reverse_pts(pts: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.with_capacity(pts.len())
+    let n_pts: u64 = pts.len()
+    for i in 0..pts.len() {
+        out.push(pts[n_pts - 1 - i])
+    }
+    return out
+}
+
+/// Wrap a single loop into a one-element Vec of loops.
+priv fn loops_of_1(lp: Vec<(f64, f64)>) -> Vec<Vec<(f64, f64)>> {
+    let out: Vec<Vec<(f64, f64)>> = Vec.new()
+    out.push(lp.clone())
+    return out
+}
+
+/// Distance from point to segment (clamped projection).
+priv fn dist_pt_to_seg_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx: f64 = b.0 - a.0
+    let dy: f64 = b.1 - a.1
+    let l2: f64 = dx * dx + dy * dy
+    if l2 < 1e-24 {
+        return (p.0 - a.0).hypot(p.1 - a.1)
+    }
+    let t: f64 = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0)
+    let qx: f64 = a.0 + dx * t
+    let qy: f64 = a.1 + dy * t
+    return (p.0 - qx).hypot(p.1 - qy)
+}
+
+/// Minimum distance from a point to the boundary of a closed 2D loop.
+priv fn min_dist_to_poly_boundary(p: (f64, f64), poly: Vec<(f64, f64)>) -> f64 {
+    let best: f64 = std.f64.INFINITY
+    for i in 0..poly.len() {
+        let d: f64 = dist_pt_to_seg_2d(p, poly[i], poly[(i + 1) % poly.len()])
+        if d < best {
+            best = d
+        }
+    }
+    return best
+}
+
+/// Exact topological winding number of `p` w.r.t. a closed 2D loop (CCW interior > 0).
+priv fn winding_number_2d(p: (f64, f64), poly: Vec<(f64, f64)>) -> i64 {
+    let wn: i64 = 0
+    let n: u64 = poly.len()
+    for i in 0..n {
+        let a: (f64, f64) = poly[i]
+        let b: (f64, f64) = poly[(i + 1) % n]
+        if a.1 <= p.1 {
+            if b.1 > p.1 {
+                let is_left: f64 = (b.0 - a.0) * (p.1 - a.1) - (p.0 - a.0) * (b.1 - a.1)
+                if is_left > 0.0 {
+                    wn = wn + 1
+                }
+            }
+        } else if b.1 <= p.1 {
+            let is_left: f64 = (b.0 - a.0) * (p.1 - a.1) - (p.0 - a.0) * (b.1 - a.1)
+            if is_left < 0.0 {
+                wn = wn - 1
+            }
+        }
+    }
+    return wn
+}
+
+/// Proper segment intersection parameters (t, u) in [0,1] with 1e-9 tolerance; None if
+/// parallel (|rxs| < 1e-14) or out of range.
+priv fn seg_intersection_params(a0: (f64, f64), a1: (f64, f64), b0: (f64, f64), b1: (f64, f64)) -> Option<(f64, f64)> {
+    let r: (f64, f64) = (a1.0 - a0.0, a1.1 - a0.1)
+    let s: (f64, f64) = (b1.0 - b0.0, b1.1 - b0.1)
+    let rxs: f64 = r.0 * s.1 - r.1 * s.0
+    if rxs.abs() < 1e-14 {
+        return .None
+    }
+    let qp: (f64, f64) = (b0.0 - a0.0, b0.1 - a0.1)
+    let t: f64 = (qp.0 * s.1 - qp.1 * s.0) / rxs
+    let u: f64 = (qp.0 * r.1 - qp.1 * r.0) / rxs
+    if (t >= -1e-9 && t <= 1.0 + 1e-9) && (u >= -1e-9 && u <= 1.0 + 1e-9) {
+        return .Some((t.clamp(0.0, 1.0), u.clamp(0.0, 1.0)))
+    }
+    return .None
+}
+
+/// Projection parameter of `p` on segment (a, b) when the foot lies strictly inside and
+/// within `eps` of the segment; None otherwise.
+priv fn project_pt_on_seg_param(p: (f64, f64), a: (f64, f64), b: (f64, f64), eps: f64) -> Option<f64> {
+    let dx: f64 = b.0 - a.0
+    let dy: f64 = b.1 - a.1
+    let l2: f64 = dx * dx + dy * dy
+    if l2 < eps * eps {
+        return .None
+    }
+    let t: f64 = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2
+    if t <= 1e-9 || t >= 1.0 - 1e-9 {
+        return .None
+    }
+    let qx: f64 = a.0 + dx * t
+    let qy: f64 = a.1 + dy * t
+    if (p.0 - qx).hypot(p.1 - qy) <= eps {
+        return .Some(t)
+    }
+    return .None
+}
+
+/// Classification mode for arrangement boundary extraction (blood has no closure params;
+/// the three Rust call-site classifiers become explicit modes over an ArrData bundle).
+priv enum ArrClassify {
+    OffsetInward,
+    OffsetOutward,
+    BoolUnion,
+    BoolDifference,
+    BoolIntersection,
+    GridBars,
+}
+
+/// Data bundle for arrangement classification (fields unused by a mode stay empty).
+priv struct ArrData {
+    pub orig_ccw: Vec<(f64, f64)>,
+    pub raw_poly: Vec<(f64, f64)>,
+    pub region_a: Vec<Vec<(f64, f64)>>,
+    pub region_b: Vec<Vec<(f64, f64)>>,
+    pub bars_u: Vec<f64>,
+    pub bars_v: Vec<f64>,
+    pub hw: f64,
+    pub abs_d: f64,
+}
+
+/// Point classifier dispatched by mode (sculta `classify` closures).
+priv fn arr_classify(mode: ArrClassify, p: (f64, f64), d: ArrData) -> bool {
+    if mode is .BoolUnion {
+        let ia: bool = point_in_region_2d(p, d.region_a)
+        let ib: bool = point_in_region_2d(p, d.region_b)
+        return ia || ib
+    }
+    if mode is .BoolDifference {
+        let ia: bool = point_in_region_2d(p, d.region_a)
+        let ib: bool = point_in_region_2d(p, d.region_b)
+        return ia && !ib
+    }
+    if mode is .BoolIntersection {
+        let ia: bool = point_in_region_2d(p, d.region_a)
+        let ib: bool = point_in_region_2d(p, d.region_b)
+        return ia && ib
+    }
+    if mode is .GridBars {
+        if !point_in_region_2d(p, d.region_a) {
+            return false
+        }
+        let on_bar: bool = false
+        for i in 0..d.bars_u.len() {
+            if (p.0 - d.bars_u[i]).abs() <= d.hw {
+                on_bar = true
+            }
+        }
+        for i in 0..d.bars_v.len() {
+            if (p.1 - d.bars_v[i]).abs() <= d.hw {
+                on_bar = true
+            }
+        }
+        return on_bar
+    }
+    let in_orig: bool = point_in_loop_2d(p, d.orig_ccw)
+    let wn_pos: bool = winding_number_2d(p, d.raw_poly) > 0
+    if mode is .OffsetOutward {
+        return in_orig || wn_pos
+    }
+    return in_orig && wn_pos && min_dist_to_poly_boundary(p, d.orig_ccw) >= d.abs_d * 0.98
+}
+
+/// Welded vertex-pool getter: 3x3 grid neighborhood lookup, write-through pool/map.
+priv fn arr_get_vert(p: (f64, f64), inv_weld: f64, weld_eps: f64, mut verts: Vec<(f64, f64)>, mut vmap: std.Map<(i64, i64), u64>) -> u64 {
+    let qx: i64 = (p.0 * inv_weld).round().to_i64()
+    let qy: i64 = (p.1 * inv_weld).round().to_i64()
+    for ddx in 0..3 {
+        for ddy in 0..3 {
+            let dx: i64 = ddx.to_i64() - 1
+            let dy: i64 = ddy.to_i64() - 1
+            let found: Option<u64> = std.Map.lookup(vmap, (qx + dx, qy + dy))
+            if found is .Some(idx) {
+                let (vx, vy): (f64, f64) = verts[idx]
+                if (vx - p.0).hypot(vy - p.1) <= weld_eps * 2.0 {
+                    return idx
+                }
+            }
+        }
+    }
+    let idx: u64 = verts.len()
+    verts.push(p)
+    std.Map.insert(mut vmap, (qx, qy), idx)
+    return idx
+}
+
+/// Core planar-arrangement boundary extractor: splits all input segments at pairwise
+/// crossings and T-junctions, welds/dedups vertices and undirected edges, keeps directed
+/// half-edges where classify(left) && !classify(right), and traces closed loops (CCW
+/// outer boundaries, CW inner holes; outers sorted largest-first).
+priv fn extract_arrangement_loops(raw_segs: Vec<ArrSeg>, mode: ArrClassify, d: ArrData) -> Vec<Vec<(f64, f64)>> {
+    if raw_segs.len() == 0 {
+        return Vec.new()
+    }
+    let min_x: f64 = std.f64.INFINITY
+    let min_y: f64 = std.f64.INFINITY
+    let max_x: f64 = -std.f64.INFINITY
+    let max_y: f64 = -std.f64.INFINITY
+    for si in 0..raw_segs.len() {
+        let s: ArrSeg = raw_segs[si]
+        min_x = min_x.min(s.ax).min(s.bx)
+        min_y = min_y.min(s.ay).min(s.by)
+        max_x = max_x.max(s.ax).max(s.bx)
+        max_y = max_y.max(s.ay).max(s.by)
+    }
+    let diag: f64 = (max_x - min_x).hypot(max_y - min_y).max(1e-6)
+    let weld_eps: f64 = diag * 1e-7
+    let probe_eps: f64 = diag * 1e-5
+    let inv_weld: f64 = 1.0 / weld_eps
+    let n: u64 = raw_segs.len()
+    let splits: Vec<Vec<f64>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s0: Vec<f64> = Vec.new()
+        s0.push(0.0)
+        s0.push(1.0)
+        splits.push(s0)
+    }
+    // 1. Pairwise crossing + collinear/T-junction split parameters (AABB prefilter)
+    for i in 0..n {
+        let si: ArrSeg = raw_segs[i]
+        let a_min_x: f64 = si.ax.min(si.bx) - weld_eps
+        let a_max_x: f64 = si.ax.max(si.bx) + weld_eps
+        let a_min_y: f64 = si.ay.min(si.by) - weld_eps
+        let a_max_y: f64 = si.ay.max(si.by) + weld_eps
+        for j in (i + 1)..n {
+            let sj: ArrSeg = raw_segs[j]
+            if sj.bx.max(sj.ax) < a_min_x || sj.ax.min(sj.bx) > a_max_x || sj.by.max(sj.ay) < a_min_y || sj.ay.min(sj.by) > a_max_y {
+                continue
+            }
+            let inter: Option<(f64, f64)> = seg_intersection_params((si.ax, si.ay), (si.bx, si.by), (sj.ax, sj.ay), (sj.bx, sj.by))
+            if inter is .Some(tu) {
+                splits[i].push(tu.0)
+                splits[j].push(tu.1)
+            } else {
+                let t1: Option<f64> = project_pt_on_seg_param((sj.ax, sj.ay), (si.ax, si.ay), (si.bx, si.by), weld_eps)
+                if t1 is .Some(x) {
+                    splits[i].push(x)
+                }
+                let t2: Option<f64> = project_pt_on_seg_param((sj.bx, sj.by), (si.ax, si.ay), (si.bx, si.by), weld_eps)
+                if t2 is .Some(x) {
+                    splits[i].push(x)
+                }
+                let u1: Option<f64> = project_pt_on_seg_param((si.ax, si.ay), (sj.ax, sj.ay), (sj.bx, sj.by), weld_eps)
+                if u1 is .Some(x) {
+                    splits[j].push(x)
+                }
+                let u2: Option<f64> = project_pt_on_seg_param((si.bx, si.by), (sj.ax, sj.ay), (sj.bx, sj.by), weld_eps)
+                if u2 is .Some(x) {
+                    splits[j].push(x)
+                }
+            }
+        }
+    }
+    // 2. Welded vertex pool + deduplicated undirected atomic segments
+    let verts: Vec<(f64, f64)> = Vec.new()
+    let vmap: std.Map<(i64, i64), u64> = std.Map.new()
+    let undir: Vec<(u64, u64)> = Vec.new()
+    for si in 0..n {
+        let s: ArrSeg = raw_segs[si]
+        let ts: Vec<f64> = splits[si].clone()
+        ts.sort_by(|x: f64, y: f64| -> std.Ordering {
+            return std.Ord.cmp(f64_ord_u64(x), f64_ord_u64(y))
+        })
+        for wi in 0..(ts.len() - 1) {
+            let t0: f64 = ts[wi]
+            let t1: f64 = ts[wi + 1]
+            if t1 - t0 < 1e-10 {
+                continue
+            }
+            let p0: (f64, f64) = (s.ax + (s.bx - s.ax) * t0, s.ay + (s.by - s.ay) * t0)
+            let p1: (f64, f64) = (s.ax + (s.bx - s.ax) * t1, s.ay + (s.by - s.ay) * t1)
+            let u: u64 = arr_get_vert(p0, inv_weld, weld_eps, mut verts, mut vmap)
+            let v: u64 = arr_get_vert(p1, inv_weld, weld_eps, mut verts, mut vmap)
+            if u != v {
+                let key: (u64, u64) = if u < v { (u, v) } else { (v, u) }
+                undir.push(key)
+            }
+        }
+    }
+    undir.sort_by(|x: (u64, u64), y: (u64, u64)| -> std.Ordering {
+        if x.0 != y.0 {
+            return std.Ord.cmp(x.0, y.0)
+        }
+        return std.Ord.cmp(x.1, y.1)
+    })
+    let undir_u: Vec<(u64, u64)> = Vec.new()
+    for i in 0..undir.len() {
+        let dup: bool = false
+        if i >= 1 {
+            let p: (u64, u64) = undir[i - 1]
+            let c: (u64, u64) = undir[i]
+            if p.0 == c.0 && p.1 == c.1 {
+                dup = true
+            }
+        }
+        if !dup {
+            undir_u.push(undir[i])
+        }
+    }
+    // 3. Classify each atomic edge by probing left/right of its midpoint; keep the
+    //    directed edge (u -> v) when left is INSIDE and right is OUTSIDE
+    let dir_edges: Vec<(u64, u64)> = Vec.new()
+    for i in 0..undir_u.len() {
+        let e: (u64, u64) = undir_u[i]
+        let u: u64 = e.0
+        let v: u64 = e.1
+        let pu: (f64, f64) = verts[u]
+        let pv: (f64, f64) = verts[v]
+        let dx: f64 = pv.0 - pu.0
+        let dy: f64 = pv.1 - pu.1
+        let len: f64 = (dx).hypot(dy)
+        if len < weld_eps {
+            continue
+        }
+        let step: f64 = probe_eps.min(len * 0.25)
+        let nx: f64 = -dy / len
+        let ny: f64 = dx / len
+        let mx: f64 = 0.5 * (pu.0 + pv.0)
+        let my: f64 = 0.5 * (pu.1 + pv.1)
+        let left_in: bool = arr_classify(mode, (mx + nx * step, my + ny * step), d)
+        let right_in: bool = arr_classify(mode, (mx - nx * step, my - ny * step), d)
+        if left_in && !right_in {
+            dir_edges.push((u, v))
+        } else if right_in && !left_in {
+            dir_edges.push((v, u))
+        }
+    }
+    if dir_edges.len() == 0 {
+        return Vec.new()
+    }
+    // 4. Trace closed boundary cycles using angularly ordered outgoing adjacency
+    //    (sharpest right turn at shared vertices so touching loops split cleanly)
+    let outgoing: std.Map<u64, Vec<u64>> = std.Map.new()
+    for ei in 0..dir_edges.len() {
+        let e: (u64, u64) = dir_edges[ei]
+        let u: u64 = e.0
+        let cur: Option<Vec<u64>> = std.Map.lookup(outgoing, u)
+        let lst: Vec<u64> = Vec.new()
+        if cur is .Some(c) {
+            lst = c
+        }
+        lst.push(ei)
+        std.Map.insert(mut outgoing, u, lst)
+    }
+    let used: Vec<bool> = Vec.new()
+    for i in 0..dir_edges.len() {
+        used.push(false)
+    }
+    let loops: Vec<Vec<(f64, f64)>> = Vec.new()
+    for start_e in 0..dir_edges.len() {
+        if used[start_e] {
+            continue
+        }
+        let cycle_verts: Vec<(f64, f64)> = Vec.new()
+        let cur_e: u64 = start_e
+        let start_v: u64 = dir_edges[cur_e].0
+        let closed: bool = false
+        for _step in 0..(dir_edges.len() + 1) {
+            if used[cur_e] {
+                break
+            }
+            used[cur_e] = true
+            let e: (u64, u64) = dir_edges[cur_e]
+            let u: u64 = e.0
+            let v: u64 = e.1
+            cycle_verts.push(verts[u])
+            if v == start_v {
+                closed = true
+                break
+            }
+            let cur: Option<Vec<u64>> = std.Map.lookup(outgoing, v)
+            if cur is .None {
+                break
+            }
+            let cands: Vec<u64> = Vec.new()
+            if cur is .Some(c) {
+                cands = c
+            }
+            let in_ang: f64 = (verts[u].1 - verts[v].1).atan2(verts[u].0 - verts[v].0)
+            let best_e: Option<u64> = .None
+            let best_turn: f64 = std.f64.INFINITY
+            for ci in 0..cands.len() {
+                let ce: u64 = cands[ci]
+                if used[ce] {
+                    continue
+                }
+                let ce_edge: (u64, u64) = dir_edges[ce]
+                let w: u64 = ce_edge.1
+                let out_ang: f64 = (verts[w].1 - verts[v].1).atan2(verts[w].0 - verts[v].0)
+                let turn: f64 = out_ang - in_ang
+                while turn <= 0.0 {
+                    turn = turn + 2.0 * std.f64.PI
+                }
+                if turn < best_turn {
+                    best_turn = turn
+                    best_e = .Some(ce)
+                }
+            }
+            if best_e is .Some(ne) {
+                cur_e = ne
+            } else {
+                break
+            }
+        }
+        if closed {
+            let cleaned: Vec<(f64, f64)> = clean_loop_2d(cycle_verts)
+            if cleaned.len() >= 3 && signed_area_2d(cleaned).abs() > diag * diag * 1e-10 {
+                loops.push(cleaned)
+            }
+        }
+    }
+    // Sort outer loops (positive area, largest first) before holes (negative area)
+    loops.sort_by(|a: Vec<(f64, f64)>, b: Vec<(f64, f64)>| -> std.Ordering {
+        let sa: f64 = signed_area_2d(a)
+        let sb: f64 = signed_area_2d(b)
+        let a_outer: bool = sa > 0.0
+        let b_outer: bool = sb > 0.0
+        if a_outer && !b_outer {
+            return std.Ordering.Less
+        }
+        if !a_outer && b_outer {
+            return std.Ordering.Greater
+        }
+        return std.Ord.cmp(f64_ord_u64(sb.abs()), f64_ord_u64(sa.abs()))
+    })
+    return loops
+}
+
+/// Resolve self-intersections of a cleaned offset loop via the planar arrangement:
+/// outward keeps the union of positive-winding regions of raw and orig; inward keeps
+/// positive-winding regions inside orig and filters double-inverted ghost loops.
+priv fn resolve_self_intersections_2d(raw: Vec<(f64, f64)>, inward: bool, orig_ccw: Vec<(f64, f64)>, delta: f64) -> Vec<Vec<(f64, f64)>> {
+    let segs: Vec<ArrSeg> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let a: (f64, f64) = raw[i]
+        let b: (f64, f64) = raw[(i + 1) % raw.len()]
+        let s: ArrSeg = .{ ax: a.0, ay: a.1, bx: b.0, by: b.1 }
+        segs.push(s)
+    }
+    let has_crossing: bool = false
+    for i in 0..segs.len() {
+        if has_crossing {
+            break
+        }
+        for j in (i + 2)..segs.len() {
+            if i == 0 && j == segs.len() - 1 {
+                continue
+            }
+            let si: ArrSeg = segs[i]
+            let sj: ArrSeg = segs[j]
+            let inter: Option<(f64, f64)> = seg_intersection_params((si.ax, si.ay), (si.bx, si.by), (sj.ax, sj.ay), (sj.bx, sj.by))
+            if inter is .Some(tu) {
+                has_crossing = true
+                break
+            }
+        }
+    }
+    let abs_d: f64 = delta.abs()
+    if !has_crossing && signed_area_2d(raw) > 1e-10 && (!inward || loop_satisfies_inward(raw, orig_ccw, abs_d)) {
+        return loops_of_1(raw)
+    }
+    let d: ArrData = .{ orig_ccw: orig_ccw.clone(), raw_poly: raw.clone(), region_a: Vec.new(), region_b: Vec.new(), bars_u: Vec.new(), bars_v: Vec.new(), hw: 0.0, abs_d: abs_d }
+    let mode: ArrClassify = if inward { .OffsetInward } else { .OffsetOutward }
+    let arr_loops: Vec<Vec<(f64, f64)>> = extract_arrangement_loops(segs, mode, d)
+    if inward {
+        let out: Vec<Vec<(f64, f64)>> = Vec.new()
+        for li in 0..arr_loops.len() {
+            if loop_satisfies_inward(arr_loops[li], orig_ccw, abs_d) {
+                out.push(arr_loops[li].clone())
+            }
+        }
+        return out
+    }
+    return arr_loops
+}
+
+/// Inward-offset loop validity: every edge midpoint stays inside orig and at least
+/// min_req = |delta| * 0.98 away from orig's boundary.
+priv fn loop_satisfies_inward(lp: Vec<(f64, f64)>, orig_ccw: Vec<(f64, f64)>, abs_d: f64) -> bool {
+    let min_req: f64 = abs_d * (1.0 - 2e-2)
+    for i in 0..lp.len() {
+        let a: (f64, f64) = lp[i]
+        let b: (f64, f64) = lp[(i + 1) % lp.len()]
+        let mid: (f64, f64) = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1))
+        if !point_in_loop_2d(mid, orig_ccw) || min_dist_to_poly_boundary(mid, orig_ccw) + 1e-6 < min_req {
+            return false
+        }
+    }
+    return true
+}
