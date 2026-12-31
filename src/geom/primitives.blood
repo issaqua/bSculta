@@ -2835,7 +2835,7 @@ priv fn any_hole_contains(all_holes: Vec<Vec<(f64, f64)>>, mid: (f64, f64)) -> b
 
 /// Triangulate a CCW 2D outer polygon with zero or more CW inner holes
 /// (sculta `triangulate_polygon_with_holes_2d`; `HoleLoop2d` = (pts, idx)).
-priv fn triangulate_polygon_with_holes_2d(
+pub fn triangulate_polygon_with_holes_2d(
     outer_pts: Vec<(f64, f64)>,
     outer_idx: Vec<u64>,
     holes: Vec<Vec<(f64, f64)>>,

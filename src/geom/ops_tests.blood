@@ -270,3 +270,40 @@ test "ops grid_on_faces box top bars" {
     let m2: str = try { grid_on_faces(bx, FaceSelector.Normal { dir: V3_Z, tol_deg: 45.0 }, .{ du: .Some(1.0), dv: .None, width: 0.0, depth: 0.2, origin: V3_ZERO, offset: 1.0 }, 0)?; "" } catch { MeshErr { msg: m } => m }
     assert std.text.starts_with(m2, "grid_on: bar width 'w' must be finite and > 0")
 }
+
+// ---- bevel: specialized exact paths (sculta ops.rs:960-2643) ----
+
+test "bevel: box vertical chamfer removes volume, stays watertight" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let beveled: PolyMesh = bevel_edges(bx.clone(), EdgeSelector.Vertical, 0.5, 1, 7)?
+    assert beveled.verts.len() > bx.verts.len()
+    let inv: MeshInvariants = MeshInvariants.compute(beveled.clone())
+    assert inv.watertight
+    assert inv.signed_volume < 8.0
+    assert inv.signed_volume > 6.0
+}
+
+test "bevel: box top-rim chamfer shrinks volume" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 1)
+    let (beveled, _warning): (PolyMesh, Option<str>) = bevel_edges_with_warning(bx.clone(), EdgeSelector.TopRim, 0.5, 1, 7)?
+    let inv: MeshInvariants = MeshInvariants.compute(beveled.clone())
+    assert inv.watertight
+    assert inv.signed_volume < 8.0
+    assert inv.signed_volume > 6.0
+}
+
+test "bevel: holed extrusion top-rim bevel stays valid solid" {
+    let outer: Vec<(f64, f64)> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+    let hole: Vec<Vec<(f64, f64)>> = [[(-0.3, -0.3), (0.3, -0.3), (0.3, 0.3), (-0.3, 0.3)]]
+    let prism: PolyMesh = make_extrude_2d_with_holes(outer, hole, 0.0, 2.0, 5)?
+    let (beveled, warning): (PolyMesh, Option<str>) = bevel_edges_with_warning(prism.clone(), EdgeSelector.TopRim, 0.5, 1, 7)?
+    let inv: MeshInvariants = MeshInvariants.compute(beveled.clone())
+    assert inv.watertight
+    assert inv.signed_volume < 7.28
+    assert inv.signed_volume > 4.0
+    if warning is .Some(w) {
+        assert w.contains("skipped 1 hole rim")
+    } else {
+        assert false
+    }
+}
