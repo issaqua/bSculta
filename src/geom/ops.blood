@@ -1170,3 +1170,217 @@ priv fn inset_coplanar_region(
 
     return out
 }
+
+/// sculta ops.rs:4370 — Mirror a mesh across the X=0, Y=0, or Z=0 plane, optionally unioning
+/// with the original. BoolErr propagates on the dual fails channel (sculta folds it into its
+/// single String error channel; message text is identical).
+pub fn mirror_mesh(
+    mesh: PolyMesh,
+    axis: str,
+    union_with_orig: bool,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr, BoolErr } {
+    let a: str = axis.ascii_lower_str()
+    let m: PolyMesh = mesh.clone()
+    if a == "x" {
+        m = PolyMesh.scale(mut m, Vec3.new(0.0 - 1.0, 1.0, 1.0))
+    } else if a == "y" {
+        m = PolyMesh.scale(mut m, Vec3.new(1.0, 0.0 - 1.0, 1.0))
+    } else if a == "z" {
+        m = PolyMesh.scale(mut m, Vec3.new(1.0, 1.0, 0.0 - 1.0))
+    } else {
+        fail MeshErr { msg: "invalid mirror axis '$axis' (use x, y, z)" }
+    }
+    if union_with_orig {
+        return boolean_op(mesh, m, BoolOp.Union, .Some("mirror"), op_id)?
+    }
+    return m
+}
+
+/// sculta ops.rs:4393 — Repeat a mesh linearly (defaulting to union for overlapping instances;
+/// pairwise-disjoint instances use the O(1) AABB fast-path with zero CSG overhead). Up to 256
+/// total instances; overlapping CSG unions bounded at 64.
+pub fn array_linear(
+    mesh: PolyMesh,
+    count: u64,
+    step: Vec3,
+    union_all: bool,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr, BoolErr } {
+    return array_linear_bounded(mesh, count, step, union_all, 0, op_id)?
+}
+
+/// sculta ops.rs:4403 — Bounded linear array: `max_faces > 0` caps the accumulated face count.
+pub fn array_linear_bounded(
+    mesh: PolyMesh,
+    count: u64,
+    step: Vec3,
+    union_all: bool,
+    max_faces: u64,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr, BoolErr } {
+    if count == 0 {
+        fail MeshErr { msg: "array count must be >= 1" }
+    }
+    let max_total: u64 = 256
+    let max_csg_unions: u64 = 64
+    if count > max_total {
+        fail MeshErr { msg: "array count $count exceeds limit (256). Split into batches of 256 or use inst(proto, at=[...])" }
+    }
+    let acc: PolyMesh = mesh.clone()
+    let inst_bbs: Vec<Aabb> = Vec.new()
+    inst_bbs.push(PolyMesh.aabb(mesh))
+    let csg_unions: u64 = 0
+    for i in 1..count {
+        let inst: PolyMesh = PolyMesh.translate(mut mesh.clone(), Vec3.scale(step, i.to_f64()))
+        let ibb: Aabb = PolyMesh.aabb(inst)
+        let overlaps_any: bool = false
+        for b in inst_bbs {
+            if Aabb.overlaps(b, ibb, 1e-5) {
+                overlaps_any = true
+            }
+        }
+        if union_all && overlaps_any {
+            csg_unions = csg_unions + 1
+            if csg_unions > max_csg_unions {
+                fail MeshErr { msg: "overlapping array CSG unions exceed limit (64); separate instances or reduce count" }
+            }
+            acc = boolean_op(acc, inst, BoolOp.Union, .None, op_id)?
+            let nf: u64 = acc.faces.len()
+            if max_faces > 0 && nf > max_faces {
+                fail MeshErr { msg: "array union exceeded face limit ($nf > $max_faces); reduce count or simplify input" }
+            }
+        } else {
+            acc = PolyMesh.append_mesh(mut acc, inst)
+            let nf: u64 = acc.faces.len()
+            if max_faces > 0 && nf > max_faces {
+                fail MeshErr { msg: "array exceeded face limit ($nf > $max_faces); reduce count or simplify input" }
+            }
+        }
+        inst_bbs.push(ibb)
+    }
+    if !union_all {
+        // Separate on purpose: lint must not call these copies floating shells.
+        let base_pc: u64 = if mesh.placement_count > 1 { mesh.placement_count } else { 1 }
+        let pc: u64 = if base_pc > std.u64.MAX / count { std.u64.MAX } else { base_pc * count }
+        acc.placement_count = pc
+    }
+    return acc
+}
+
+/// sculta ops.rs:4465 — Repeat a mesh radially around axis `'x'`, `'y'`, or `'z'`, optionally
+/// offset radially by `radius` before rotating. Pairwise-disjoint instances use the O(1) AABB
+/// fast-path (up to 256 total instances; overlapping CSG unions bounded at 64).
+pub fn array_radial_ex(
+    mesh: PolyMesh,
+    count: u64,
+    radius: f64,
+    axis: str,
+    union_all: bool,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr, BoolErr } {
+    return array_radial_ex_bounded(mesh, count, radius, axis, union_all, 0, op_id)?
+}
+
+/// sculta ops.rs:4476 — Bounded radial array: `max_faces > 0` caps the accumulated face count.
+pub fn array_radial_ex_bounded(
+    mesh: PolyMesh,
+    count: u64,
+    radius: f64,
+    axis: str,
+    union_all: bool,
+    max_faces: u64,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr, BoolErr } {
+    if count == 0 {
+        fail MeshErr { msg: "radial array count must be >= 1" }
+    }
+    if !radius.is_finite() {
+        fail MeshErr { msg: "radial array radius must be finite" }
+    }
+    let ax: str = axis.ascii_lower_str()
+    if ax != "x" && ax != "y" && ax != "z" {
+        fail MeshErr { msg: "invalid radial array axis '$axis' (use x, y, or z)" }
+    }
+    let max_total: u64 = 256
+    let max_csg_unions: u64 = 64
+    if count > max_total {
+        fail MeshErr { msg: "radial array count $count exceeds limit (256). Split into batches of 256 or use inst(proto, at=[...], rot=[...])" }
+    }
+    let base: PolyMesh = mesh.clone()
+    if radius.abs() > 1e-12 {
+        let offset: Vec3 = if ax == "x" {
+            Vec3.new(0.0, radius, 0.0)
+        } else {
+            Vec3.new(radius, 0.0, 0.0)
+        }
+        base = PolyMesh.translate(mut base, offset)
+    }
+    let acc: PolyMesh = base.clone()
+    let inst_bbs: Vec<Aabb> = Vec.new()
+    inst_bbs.push(PolyMesh.aabb(base))
+    let csg_unions: u64 = 0
+    for i in 1..count {
+        let ang: f64 = (360.0 * i.to_f64()) / count.to_f64()
+        let inst: PolyMesh = if ax == "x" {
+            PolyMesh.rotate_deg(mut base.clone(), ang, 0.0, 0.0)
+        } else if ax == "y" {
+            PolyMesh.rotate_deg(mut base.clone(), 0.0, ang, 0.0)
+        } else {
+            PolyMesh.rotate_deg(mut base.clone(), 0.0, 0.0, ang)
+        }
+        let ibb: Aabb = PolyMesh.aabb(inst)
+        let overlaps_any: bool = false
+        for b in inst_bbs {
+            if Aabb.overlaps(b, ibb, 1e-5) {
+                overlaps_any = true
+            }
+        }
+        if union_all && overlaps_any {
+            csg_unions = csg_unions + 1
+            if csg_unions > max_csg_unions {
+                fail MeshErr { msg: "overlapping radial array CSG unions exceed limit (64); increase r or reduce count" }
+            }
+            acc = boolean_op(acc, inst, BoolOp.Union, .None, op_id)?
+            let nf: u64 = acc.faces.len()
+            if max_faces > 0 && nf > max_faces {
+                fail MeshErr { msg: "radial array union exceeded face limit ($nf > $max_faces); reduce count or simplify input" }
+            }
+        } else {
+            acc = PolyMesh.append_mesh(mut acc, inst)
+            let nf: u64 = acc.faces.len()
+            if max_faces > 0 && nf > max_faces {
+                fail MeshErr { msg: "radial array exceeded face limit ($nf > $max_faces); reduce count or simplify input" }
+            }
+        }
+        inst_bbs.push(ibb)
+    }
+    if !union_all {
+        let base_pc: u64 = if mesh.placement_count > 1 { mesh.placement_count } else { 1 }
+        let pc: u64 = if base_pc > std.u64.MAX / count { std.u64.MAX } else { base_pc * count }
+        acc.placement_count = pc
+    }
+    return acc
+}
+
+/// sculta ops.rs:4558 — Repeat a mesh radially around the Z axis, optionally offset radially by
+/// `radius` along +X before rotating.
+pub fn array_radial_with_radius(
+    mesh: PolyMesh,
+    count: u64,
+    radius: f64,
+    union_all: bool,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr, BoolErr } {
+    return array_radial_ex(mesh, count, radius, "z", union_all, op_id)?
+}
+
+/// sculta ops.rs:4569 — Repeat a mesh radially around the Z axis (zero radial offset).
+pub fn array_radial(
+    mesh: PolyMesh,
+    count: u64,
+    union_all: bool,
+    op_id: u32,
+) -> PolyMesh fails { MeshErr, BoolErr } {
+    return array_radial_ex(mesh, count, 0.0, "z", union_all, op_id)?
+}
