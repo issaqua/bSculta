@@ -1384,3 +1384,666 @@ pub fn array_radial(
 ) -> PolyMesh fails { MeshErr, BoolErr } {
     return array_radial_ex(mesh, count, 0.0, "z", union_all, op_id)?
 }
+
+/// sculta ops.rs:3723 — Compact intermediate all-quad topology for multi-level Catmull-Clark
+/// subdivision, avoiding intermediate PolyMesh/Face allocations between levels.
+pub struct SubsurfQuads {
+    pub verts: Vec<Vec3>,
+    pub quads: Vec<[u64; 4]>,
+    pub src_face: Vec<u64>,
+}
+
+/// Rust `f64::to_radians` == `x * (PI / 180)` with the constant folded
+/// (mirrors primitives.blood `prim_to_radians`).
+priv fn ops_to_radians(x: f64) -> f64 {
+    return x * (std.f64.PI / 180.0)
+}
+
+/// sculta ops.rs:3604 — Catmull-Clark subdivision, `levels` iterations (capped at 4).
+pub fn subsurf_catmull_clark(mesh: PolyMesh, levels: u64, op_id: u32) -> PolyMesh {
+    return subsurf_catmull_clark_with_seam_creases(mesh, levels, .None, false, op_id)
+}
+
+/// sculta ops.rs:3611 — Crease-aware Catmull-Clark: edges with dihedral >= `crease_deg` act as
+/// sharp Hoppe/DeRose semi-sharp creases (prevents rim/dimension shrinkage).
+pub fn subsurf_catmull_clark_creased(
+    mesh: PolyMesh,
+    levels: u64,
+    crease_deg: Option<f64>,
+    op_id: u32,
+) -> PolyMesh {
+    return subsurf_catmull_clark_with_seam_creases(mesh, levels, crease_deg, false, op_id)
+}
+
+/// sculta ops.rs:3622 — Like creased, optionally also creasing concave / cross-surface boolean
+/// seam edges (`>= 20°`) when `crease_seams` is true (#764).
+pub fn subsurf_catmull_clark_with_seam_creases(
+    mesh: PolyMesh,
+    levels: u64,
+    crease_deg: Option<f64>,
+    crease_seams: bool,
+    op_id: u32,
+) -> PolyMesh {
+    let lv: u64 = if levels > 4 { 4 } else { levels }
+    if lv == 0 {
+        return mesh.clone()
+    }
+    let cos_thresh: Option<f64> = match crease_deg {
+        .Some(d) => .Some(ops_to_radians(d).cos()),
+        .None => .None,
+    }
+    let state: SubsurfQuads = catmull_clark_first_step(mesh, cos_thresh, crease_seams)
+    for i in 1..lv {
+        state = catmull_clark_quad_step(state, mesh.faces, cos_thresh, crease_seams)
+    }
+
+    let out: PolyMesh = PolyMesh.new()
+    out.materials = mesh.materials.clone()
+    out.surfaces = mesh.surfaces.clone()
+    out.smooth_angle_deg = mesh.smooth_angle_deg
+    out.weighted_normals = mesh.weighted_normals
+    out.pivot = mesh.pivot.clone()
+    out.render_meta = mesh.render_meta.clone()
+    out.verts = state.verts.clone()
+    for fi in 0..state.quads.len() {
+        let q: [u64; 4] = state.quads[fi]
+        let src_fi: u64 = state.src_face[fi]
+        let f: Face = mesh.faces[src_fi].clone()
+        let nf: Face = Face.new([q[0], q[1], q[2], q[3]], f.lineage, op_id)
+        if f.tags.len() > 0 {
+            nf.tags = f.tags.clone()
+        }
+        nf.mat_id = f.mat_id
+        out.faces.push(nf)
+    }
+    return out
+}
+
+/// sculta ops.rs:3666 — Count manifold edges whose adjacent face normals differ by more than
+/// `deg` degrees, split into `(convex, concave)` using exact directed half-edge orientation (#764).
+pub fn count_sharp_dihedral_edges(mesh: PolyMesh, deg: f64) -> (u64, u64) {
+    let n_faces: u64 = mesh.faces.len()
+    if n_faces < 2 {
+        return (0, 0)
+    }
+    let cos_thresh: f64 = ops_to_radians(deg).cos()
+    let face_normals: Vec<Vec3> = Vec.new()
+    for fi in 0..n_faces {
+        face_normals.push(PolyMesh.face_normal(mesh, fi))
+    }
+    // (key=(lo<<32)|hi, fi, directed_lo_to_hi)
+    let half_edges: Vec<(u64, u64, bool)> = Vec.new()
+    for fi in 0..n_faces {
+        let fv: Vec<u64> = mesh.faces[fi].verts.clone()
+        let k: u64 = fv.len()
+        for i in 0..k {
+            let a: u64 = fv[i]
+            let b: u64 = fv[(i + 1) % k]
+            if a != b {
+                if a < b {
+                    half_edges.push(((a << 32) | b, fi, true))
+                } else {
+                    half_edges.push(((b << 32) | a, fi, false))
+                }
+            }
+        }
+    }
+    half_edges.sort_by(|x: (u64, u64, bool), y: (u64, u64, bool)| -> std.Ordering {
+        if x.0 < y.0 {
+            return std.Ordering.Less
+        }
+        if x.0 > y.0 {
+            return std.Ordering.Greater
+        }
+        return std.Ordering.Equal
+    })
+    let convex: u64 = 0
+    let concave: u64 = 0
+    let i: u64 = 0
+    let n_he: u64 = half_edges.len()
+    while i < n_he {
+        let key: u64 = half_edges[i].0
+        let j: u64 = i + 1
+        while j < n_he && half_edges[j].0 == key {
+            j = j + 1
+        }
+        if j - i == 2 {
+            let f0: u64 = half_edges[i].1
+            let f1: u64 = half_edges[i + 1].1
+            let n0: Vec3 = face_normals[f0]
+            let n1: Vec3 = face_normals[f1]
+            if Vec3.len_sq(n0) > 1e-18 && Vec3.len_sq(n1) > 1e-18 && Vec3.dot(n0, n1) < cos_thresh {
+                let u: u64 = key >> 32
+                let v: u64 = key & 4294967295
+                let e: Vec3 = if half_edges[i].2 {
+                    Vec3.sub(mesh.verts[v], mesh.verts[u])
+                } else {
+                    Vec3.sub(mesh.verts[u], mesh.verts[v])
+                }
+                if Vec3.dot(Vec3.cross(n0, n1), e) < 0.0 {
+                    concave = concave + 1
+                } else {
+                    convex = convex + 1
+                }
+            }
+        }
+        i = j
+    }
+    return (convex, concave)
+}
+
+/// Newell normal of a quad (sculta ops.rs:3730 `quad_newell_normal`).
+priv fn v3_ne(u: Vec3, v: Vec3) -> Vec3 {
+    return Vec3.new(
+        (u.y - v.y) * (u.z + v.z),
+        (u.z - v.z) * (u.x + v.x),
+        (u.x - v.x) * (u.y + v.y))
+}
+
+priv fn quad_newell_normal(verts: Vec<Vec3>, q: [u64; 4]) -> Vec3 {
+    let origin: Vec3 = verts[q[0]]
+    let p1: Vec3 = Vec3.sub(verts[q[1]], origin)
+    let p2: Vec3 = Vec3.sub(verts[q[2]], origin)
+    let p3: Vec3 = Vec3.sub(verts[q[3]], origin)
+    let norm: Vec3 = V3_ZERO
+    norm = Vec3.add(norm, v3_ne(V3_ZERO, p1))
+    norm = Vec3.add(norm, v3_ne(p1, p2))
+    norm = Vec3.add(norm, v3_ne(p2, p3))
+    norm = Vec3.add(norm, v3_ne(p3, V3_ZERO))
+    return Vec3.normalized(norm)
+}
+
+/// sculta ops.rs:3754 — Finalize updated original vertices + face points + edge points into one
+/// flat vertex array, preserving exact DeRose crease/corner rules and exact FP summation order.
+priv fn finish_subsurf_verts(
+    orig_verts: Vec<Vec3>,
+    face_pts: Vec<Vec3>,
+    edge_pts: Vec<Vec3>,
+    v_face_sum: Vec<Vec3>,
+    v_face_cnt: Vec<u64>,
+    v_edge_sum: Vec<Vec3>,
+    v_edge_cnt: Vec<u64>,
+    v_bnd_sum: Vec<Vec3>,
+    v_bnd_cnt: Vec<u64>,
+) -> Vec<Vec3> {
+    let n_verts: u64 = orig_verts.len()
+    let out_verts: Vec<Vec3> = Vec.new()
+    if v_bnd_cnt.len() == 0 {
+        for vi in 0..n_verts {
+            let p: Vec3 = orig_verts[vi]
+            let np: Vec3 = if v_face_cnt[vi] > 0 && v_edge_cnt[vi] == v_face_cnt[vi] {
+                let n: f64 = v_face_cnt[vi].to_f64()
+                let inv_n: f64 = 1.0 / n
+                let inv_n2: f64 = inv_n * inv_n
+                Vec3.add(
+                    Vec3.scale(Vec3.add(v_face_sum[vi], Vec3.scale(v_edge_sum[vi], 2.0)), inv_n2),
+                    Vec3.scale(p, (n - 3.0) * inv_n))
+            } else {
+                p
+            }
+            out_verts.push(np)
+        }
+    } else {
+        for vi in 0..n_verts {
+            let p: Vec3 = orig_verts[vi]
+            let bc: u64 = v_bnd_cnt[vi]
+            let np: Vec3 = if bc >= 3 {
+                p
+            } else if bc == 2 {
+                Vec3.add(Vec3.scale(v_bnd_sum[vi], 0.25), Vec3.scale(p, 0.5))
+            } else if bc == 1 {
+                Vec3.scale(Vec3.add(v_bnd_sum[vi], p), 0.5)
+            } else if v_face_cnt[vi] > 0 && v_edge_cnt[vi] == v_face_cnt[vi] {
+                let n: f64 = v_face_cnt[vi].to_f64()
+                let inv_n: f64 = 1.0 / n
+                let inv_n2: f64 = inv_n * inv_n
+                Vec3.add(
+                    Vec3.scale(Vec3.add(v_face_sum[vi], Vec3.scale(v_edge_sum[vi], 2.0)), inv_n2),
+                    Vec3.scale(p, (n - 3.0) * inv_n))
+            } else {
+                p
+            }
+            out_verts.push(np)
+        }
+    }
+    for fp in face_pts {
+        out_verts.push(fp)
+    }
+    for ep in edge_pts {
+        out_verts.push(ep)
+    }
+    return out_verts
+}
+
+/// sculta ops.rs:3807 — First Catmull-Clark step from a general PolyMesh into compact all-quad
+/// SubsurfQuads. Deviation: buckets > 16 sort with blood `.sort_by` (stable) vs Rust
+/// `sort_unstable_by_key` — identical except tie order on degenerate duplicate (v, fi) corners.
+priv fn catmull_clark_first_step(mesh: PolyMesh, crease_cos: Option<f64>, crease_seams: bool) -> SubsurfQuads {
+    let n_verts: u64 = mesh.verts.len()
+    let n_faces: u64 = mesh.faces.len()
+    let seam_cos: f64 = ops_to_radians(20.0).cos()
+
+    let face_normals: Vec<Vec3> = Vec.new()
+    if std.Option.is_some(crease_cos) || crease_seams {
+        for fi in 0..n_faces {
+            face_normals.push(PolyMesh.face_normal(mesh, fi))
+        }
+    }
+
+    // 1. Face points, vertex-face accumulation, and per-u half-edge counts in a single pass.
+    let face_pts: Vec<Vec3> = Vec.new()
+    let v_face_sum: Vec<Vec3> = Vec.filled(n_verts, V3_ZERO)
+    let v_face_cnt: Vec<u64> = Vec.filled(n_verts, 0)
+    let fill: Vec<u64> = Vec.filled(n_verts, 0)
+    let total_corners: u64 = 0
+    let total_he: u64 = 0
+
+    for fi in 0..n_faces {
+        let fv: Vec<u64> = mesh.faces[fi].verts.clone()
+        let k: u64 = fv.len()
+        total_corners = total_corners + k
+        let sum: Vec3 = V3_ZERO
+        for vi in fv {
+            sum = Vec3.add(sum, mesh.verts[vi])
+        }
+        let fp: Vec3 = if k > 0 { Vec3.div(sum, k.to_f64()) } else { V3_ZERO }
+        face_pts.push(fp)
+        for i in 0..k {
+            let vi: u64 = fv[i]
+            let vj: u64 = if i + 1 < k { fv[i + 1] } else { fv[0] }
+            v_face_sum[vi] = Vec3.add(v_face_sum[vi], fp)
+            v_face_cnt[vi] = v_face_cnt[vi] + 1
+            if vi != vj {
+                let mn: u64 = if vi < vj { vi } else { vj }
+                fill[mn] = fill[mn] + 1
+                total_he = total_he + 1
+            }
+        }
+    }
+
+    // 2. O(V + E) counting-bucket sort on `u` + tiny per-bucket sort on `v`.
+    let acc: u64 = 0
+    for u in 0..n_verts {
+        let cnt: u64 = fill[u]
+        fill[u] = acc
+        acc = acc + cnt
+    }
+    let grouped: Vec<(u64, u64, u64)> = Vec.filled(total_he, (0, 0, 0))
+    let base: u64 = 0
+    for fi in 0..n_faces {
+        let fv: Vec<u64> = mesh.faces[fi].verts.clone()
+        let k: u64 = fv.len()
+        for i in 0..k {
+            let vi: u64 = fv[i]
+            let vj: u64 = if i + 1 < k { fv[i + 1] } else { fv[0] }
+            if vi != vj {
+                let u: u64 = if vi < vj { vi } else { vj }
+                let v: u64 = if vi < vj { vj } else { vi }
+                let pos: u64 = fill[u]
+                fill[u] = pos + 1
+                grouped[pos] = (v, fi, base + i)
+            }
+        }
+        base = base + k
+    }
+
+    let v_edge_sum: Vec<Vec3> = Vec.filled(n_verts, V3_ZERO)
+    let v_edge_cnt: Vec<u64> = Vec.filled(n_verts, 0)
+    let v_bnd_sum: Vec<Vec3> = Vec.new()
+    let v_bnd_cnt: Vec<u64> = Vec.new()
+
+    let corner_edge: Vec<u64> = Vec.filled(total_corners, std.u64.MAX)
+    let edge_pts: Vec<Vec3> = Vec.new()
+
+    let start: u64 = 0
+    for u in 0..n_verts {
+        let end: u64 = fill[u]
+        let bucket: Vec<(u64, u64, u64)> = Vec.new()
+        for kk in start..end {
+            bucket.push(grouped[kk])
+        }
+        start = end
+        if bucket.len() == 0 {
+            continue
+        }
+        if bucket.len() <= 16 {
+            let bl: u64 = bucket.len()
+            let idx: u64 = 1
+            while idx < bl {
+                let cur: (u64, u64, u64) = bucket[idx]
+                let j: u64 = idx
+                while j > 0 && bucket[j - 1].0 > cur.0 {
+                    bucket[j] = bucket[j - 1]
+                    j = j - 1
+                }
+                bucket[j] = cur
+                idx = idx + 1
+            }
+        } else {
+            bucket.sort_by(|a: (u64, u64, u64), b: (u64, u64, u64)| -> std.Ordering {
+                pair_cmp((a.0, a.1), (b.0, b.1))
+            })
+        }
+
+        let pu: Vec3 = mesh.verts[u]
+        let i: u64 = 0
+        let m: u64 = bucket.len()
+        while i < m {
+            let v: u64 = bucket[i].0
+            let j: u64 = i + 1
+            while j < m && bucket[j].0 == v {
+                j = j + 1
+            }
+            let run: u64 = j - i
+            let pv: Vec3 = mesh.verts[v]
+            let mid: Vec3 = Vec3.scale(Vec3.add(pu, pv), 0.5)
+            let is_sharp_crease: bool = if run == 2 {
+                match crease_cos {
+                    .Some(ct) => {
+                        let f0: u64 = bucket[i].1
+                        let f1: u64 = bucket[i + 1].1
+                        let dot: f64 = Vec3.dot(face_normals[f0], face_normals[f1])
+                        if dot < ct {
+                            true
+                        } else if crease_seams && dot < seam_cos {
+                            let df: Vec3 = Vec3.sub(face_pts[f1], face_pts[f0])
+                            let is_concave: bool = Vec3.dot(df, face_normals[f0]) > 1e-6 * Vec3.len(df)
+                            let s0: Option<SurfaceRef> = mesh.faces[f0].surface
+                            let s1: Option<SurfaceRef> = mesh.faces[f1].surface
+                            let t0: Vec<Tag> = mesh.faces[f0].tags.clone()
+                            let t1: Vec<Tag> = mesh.faces[f1].tags.clone()
+                            let cross_surface: bool = (s0 != s1) || !tags_eq_2d(t0, t1)
+                            is_concave || cross_surface
+                        } else {
+                            false
+                        }
+                    }
+                    .None => false,
+                }
+            } else {
+                true
+            }
+            let ep: Vec3 = if run == 2 && !is_sharp_crease {
+                Vec3.scale(
+                    Vec3.add(
+                        Vec3.add(Vec3.add(pu, pv), face_pts[bucket[i].1]),
+                        face_pts[bucket[i + 1].1]),
+                    0.25)
+            } else {
+                mid
+            }
+            let edge_id: u64 = edge_pts.len()
+            edge_pts.push(ep)
+            for kk in i..j {
+                let item: (u64, u64, u64) = bucket[kk]
+                corner_edge[item.2] = edge_id
+            }
+
+            v_edge_sum[u] = Vec3.add(v_edge_sum[u], mid)
+            v_edge_cnt[u] = v_edge_cnt[u] + 1
+            v_edge_sum[v] = Vec3.add(v_edge_sum[v], mid)
+            v_edge_cnt[v] = v_edge_cnt[v] + 1
+            if run == 1 || is_sharp_crease {
+                if v_bnd_cnt.len() == 0 {
+                    v_bnd_sum = Vec.filled(n_verts, V3_ZERO)
+                    v_bnd_cnt = Vec.filled(n_verts, 0)
+                }
+                v_bnd_sum[u] = Vec3.add(v_bnd_sum[u], mid)
+                v_bnd_cnt[u] = v_bnd_cnt[u] + 1
+                v_bnd_sum[v] = Vec3.add(v_bnd_sum[v], mid)
+                v_bnd_cnt[v] = v_bnd_cnt[v] + 1
+            }
+            i = j
+        }
+    }
+
+    let verts: Vec<Vec3> = finish_subsurf_verts(
+        mesh.verts, face_pts, edge_pts, v_face_sum, v_face_cnt, v_edge_sum, v_edge_cnt, v_bnd_sum, v_bnd_cnt)
+    let face_pt_base: u64 = n_verts
+    let edge_pt_base: u64 = n_verts + n_faces
+
+    let quads: Vec<[u64; 4]> = Vec.new()
+    let src_face: Vec<u64> = Vec.new()
+    let base2: u64 = 0
+    for fi in 0..n_faces {
+        let fv: Vec<u64> = mesh.faces[fi].verts.clone()
+        let fp_idx: u64 = face_pt_base + fi
+        let k: u64 = fv.len()
+        if k > 0 {
+            let idx_prev: u64 = corner_edge[base2 + k - 1]
+            for ci in 0..k {
+                let v_curr: u64 = fv[ci]
+                let idx_next: u64 = corner_edge[base2 + ci]
+                if idx_next != std.u64.MAX && idx_prev != std.u64.MAX {
+                    quads.push([v_curr, edge_pt_base + idx_next, fp_idx, edge_pt_base + idx_prev])
+                    src_face.push(fi)
+                }
+                idx_prev = idx_next
+            }
+        }
+        base2 = base2 + k
+    }
+    let st: SubsurfQuads = SubsurfQuads { verts: verts, quads: quads, src_face: src_face }
+    return st
+}
+
+/// sculta ops.rs:4010 — Fast subsequent Catmull-Clark step operating directly on flat quads.
+priv fn catmull_clark_quad_step(
+    input: SubsurfQuads,
+    orig_faces: Vec<Face>,
+    crease_cos: Option<f64>,
+    crease_seams: bool,
+) -> SubsurfQuads {
+    let n_verts: u64 = input.verts.len()
+    let n_faces: u64 = input.quads.len()
+    let total_corners: u64 = n_faces * 4
+    let seam_cos: f64 = ops_to_radians(20.0).cos()
+
+    let face_normals: Vec<Vec3> = Vec.new()
+    if std.Option.is_some(crease_cos) || crease_seams {
+        for qi in 0..n_faces {
+            let q: [u64; 4] = input.quads[qi]
+            face_normals.push(quad_newell_normal(input.verts, q))
+        }
+    }
+
+    let face_pts: Vec<Vec3> = Vec.new()
+    let v_face_sum: Vec<Vec3> = Vec.filled(n_verts, V3_ZERO)
+    let v_face_cnt: Vec<u64> = Vec.filled(n_verts, 0)
+    let fill: Vec<u64> = Vec.filled(n_verts, 0)
+    let total_he: u64 = 0
+
+    for qi in 0..n_faces {
+        let q: [u64; 4] = input.quads[qi]
+        let v0: u64 = q[0]
+        let v1: u64 = q[1]
+        let v2: u64 = q[2]
+        let v3: u64 = q[3]
+        let fp: Vec3 = Vec3.div(
+            Vec3.add(Vec3.add(Vec3.add(input.verts[v0], input.verts[v1]), input.verts[v2]), input.verts[v3]),
+            4.0)
+        face_pts.push(fp)
+        for i in 0..4 {
+            let vi: u64 = q[i]
+            let vj: u64 = q[(i + 1) % 4]
+            v_face_sum[vi] = Vec3.add(v_face_sum[vi], fp)
+            v_face_cnt[vi] = v_face_cnt[vi] + 1
+            if vi != vj {
+                let mn: u64 = if vi < vj { vi } else { vj }
+                fill[mn] = fill[mn] + 1
+                total_he = total_he + 1
+            }
+        }
+    }
+
+    let acc: u64 = 0
+    for u in 0..n_verts {
+        let cnt: u64 = fill[u]
+        fill[u] = acc
+        acc = acc + cnt
+    }
+    let grouped: Vec<(u64, u64, u64)> = Vec.filled(total_he, (0, 0, 0))
+    for fi in 0..n_faces {
+        let q: [u64; 4] = input.quads[fi]
+        let base: u64 = fi * 4
+        for i in 0..4 {
+            let vi: u64 = q[i]
+            let vj: u64 = q[(i + 1) % 4]
+            if vi != vj {
+                let u: u64 = if vi < vj { vi } else { vj }
+                let v: u64 = if vi < vj { vj } else { vi }
+                let pos: u64 = fill[u]
+                fill[u] = pos + 1
+                grouped[pos] = (v, fi, base + i)
+            }
+        }
+    }
+
+    let v_edge_sum: Vec<Vec3> = Vec.filled(n_verts, V3_ZERO)
+    let v_edge_cnt: Vec<u64> = Vec.filled(n_verts, 0)
+    let v_bnd_sum: Vec<Vec3> = Vec.new()
+    let v_bnd_cnt: Vec<u64> = Vec.new()
+
+    let corner_edge: Vec<u64> = Vec.filled(total_corners, std.u64.MAX)
+    let edge_pts: Vec<Vec3> = Vec.new()
+
+    let start: u64 = 0
+    for u in 0..n_verts {
+        let end: u64 = fill[u]
+        let bucket: Vec<(u64, u64, u64)> = Vec.new()
+        for kk in start..end {
+            bucket.push(grouped[kk])
+        }
+        start = end
+        if bucket.len() == 0 {
+            continue
+        }
+        if bucket.len() <= 16 {
+            let bl: u64 = bucket.len()
+            let idx: u64 = 1
+            while idx < bl {
+                let cur: (u64, u64, u64) = bucket[idx]
+                let j: u64 = idx
+                while j > 0 && bucket[j - 1].0 > cur.0 {
+                    bucket[j] = bucket[j - 1]
+                    j = j - 1
+                }
+                bucket[j] = cur
+                idx = idx + 1
+            }
+        } else {
+            bucket.sort_by(|a: (u64, u64, u64), b: (u64, u64, u64)| -> std.Ordering {
+                pair_cmp((a.0, a.1), (b.0, b.1))
+            })
+        }
+
+        let pu: Vec3 = input.verts[u]
+        let i: u64 = 0
+        let m: u64 = bucket.len()
+        while i < m {
+            let v: u64 = bucket[i].0
+            let j: u64 = i + 1
+            while j < m && bucket[j].0 == v {
+                j = j + 1
+            }
+            let run: u64 = j - i
+            let pv: Vec3 = input.verts[v]
+            let mid: Vec3 = Vec3.scale(Vec3.add(pu, pv), 0.5)
+            let is_sharp_crease: bool = if run == 2 {
+                match crease_cos {
+                    .Some(ct) => {
+                        let f0: u64 = bucket[i].1
+                        let f1: u64 = bucket[i + 1].1
+                        let dot: f64 = Vec3.dot(face_normals[f0], face_normals[f1])
+                        if dot < ct {
+                            true
+                        } else if crease_seams && dot < seam_cos {
+                            let df: Vec3 = Vec3.sub(face_pts[f1], face_pts[f0])
+                            let is_concave: bool = Vec3.dot(df, face_normals[f0]) > 1e-6 * Vec3.len(df)
+                            let s0: u64 = input.src_face[f0]
+                            let s1: u64 = input.src_face[f1]
+                            let t0: Vec<Tag> = orig_faces[s0].tags.clone()
+                            let t1: Vec<Tag> = orig_faces[s1].tags.clone()
+                            let cross_surface: bool = s0 != s1 && !tags_eq_2d(t0, t1)
+                            is_concave || cross_surface
+                        } else {
+                            false
+                        }
+                    }
+                    .None => false,
+                }
+            } else {
+                true
+            }
+            let ep: Vec3 = if run == 2 && !is_sharp_crease {
+                Vec3.scale(
+                    Vec3.add(
+                        Vec3.add(Vec3.add(pu, pv), face_pts[bucket[i].1]),
+                        face_pts[bucket[i + 1].1]),
+                    0.25)
+            } else {
+                mid
+            }
+            let edge_id: u64 = edge_pts.len()
+            edge_pts.push(ep)
+            for kk in i..j {
+                let item: (u64, u64, u64) = bucket[kk]
+                corner_edge[item.2] = edge_id
+            }
+
+            v_edge_sum[u] = Vec3.add(v_edge_sum[u], mid)
+            v_edge_cnt[u] = v_edge_cnt[u] + 1
+            v_edge_sum[v] = Vec3.add(v_edge_sum[v], mid)
+            v_edge_cnt[v] = v_edge_cnt[v] + 1
+            if run == 1 || is_sharp_crease {
+                if v_bnd_cnt.len() == 0 {
+                    v_bnd_sum = Vec.filled(n_verts, V3_ZERO)
+                    v_bnd_cnt = Vec.filled(n_verts, 0)
+                }
+                v_bnd_sum[u] = Vec3.add(v_bnd_sum[u], mid)
+                v_bnd_cnt[u] = v_bnd_cnt[u] + 1
+                v_bnd_sum[v] = Vec3.add(v_bnd_sum[v], mid)
+                v_bnd_cnt[v] = v_bnd_cnt[v] + 1
+            }
+            i = j
+        }
+    }
+
+    let verts: Vec<Vec3> = finish_subsurf_verts(
+        input.verts, face_pts, edge_pts, v_face_sum, v_face_cnt, v_edge_sum, v_edge_cnt, v_bnd_sum, v_bnd_cnt)
+    let face_pt_base: u64 = n_verts
+    let edge_pt_base: u64 = n_verts + n_faces
+
+    let quads: Vec<[u64; 4]> = Vec.new()
+    let src_face: Vec<u64> = Vec.new()
+    for fi in 0..n_faces {
+        let q: [u64; 4] = input.quads[fi]
+        let orig_fi: u64 = input.src_face[fi]
+        let fp_idx: u64 = face_pt_base + fi
+        let base: u64 = fi * 4
+        let idx_prev: u64 = corner_edge[base + 3]
+        for ci in 0..4 {
+            let idx_next: u64 = corner_edge[base + ci]
+            if idx_next != std.u64.MAX && idx_prev != std.u64.MAX {
+                quads.push([q[ci], edge_pt_base + idx_next, fp_idx, edge_pt_base + idx_prev])
+                src_face.push(orig_fi)
+            }
+            idx_prev = idx_next
+        }
+    }
+    let st: SubsurfQuads = SubsurfQuads { verts: verts, quads: quads, src_face: src_face }
+    return st
+}
+
+/// Elementwise tag-vector equality (Vec Eq is not assumed in blood).
+priv fn tags_eq_2d(a: Vec<Tag>, b: Vec<Tag>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}

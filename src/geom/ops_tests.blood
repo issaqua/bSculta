@@ -23,3 +23,50 @@ test "ops inset dense sphere preserves watertightness" {
     let inv: MeshInvariants = MeshInvariants.compute(inset)
     assert inv.watertight && inv.non_manifold_edges == 0
 }
+
+/// sculta pass21_tests::subsurf_extrude_bevel_selector_invariants (subsurf part):
+/// level 0 is the identity, level 1 and creased level 2 preserve watertightness on a
+/// high-valence cylinder cap (exercises both bucket-sort paths).
+test "ops subsurf cylinder levels preserve invariants" {
+    let cyl: PolyMesh = make_cylinder(1.0, 2.0, 24, 1)
+    let sub0: PolyMesh = subsurf_catmull_clark(cyl, 0, 2)
+    assert sub0.faces.len() == cyl.faces.len()
+    let sub1: PolyMesh = subsurf_catmull_clark(cyl, 1, 2)
+    let inv1: MeshInvariants = MeshInvariants.compute(sub1)
+    assert inv1.watertight && inv1.non_manifold_edges == 0
+    let sub_c: PolyMesh = subsurf_catmull_clark_creased(cyl, 2, .Some(55.0), 3)
+    let inv_c: MeshInvariants = MeshInvariants.compute(sub_c)
+    assert inv_c.watertight && inv_c.non_manifold_edges == 0
+}
+
+/// sculta subsurf_flat_quad_steps_and_decimate_collapse_meta (subsurf part): smooth
+/// level-2 sphere (lazy v_bnd), creased box tag propagation (x16 at level 2) and
+/// crease-pinned bbox extent at level 1.
+test "ops subsurf smooth sphere volume and creased box tags" {
+    let sph: PolyMesh = make_sphere(1.0, 16, 12, 1)
+    let smooth_l2: PolyMesh = subsurf_catmull_clark(sph, 2, 2)
+    let inv_s: MeshInvariants = MeshInvariants.compute(smooth_l2)
+    assert inv_s.watertight && inv_s.non_manifold_edges == 0 && inv_s.signed_volume > 3.5
+    let b: PolyMesh = make_box(2.0, 2.0, 1.0, 3)
+    let top_tags: u64 = 0
+    for f in b.faces {
+        if f.has_tag("top") {
+            top_tags = top_tags + 1
+        }
+    }
+    assert top_tags > 0
+    let creased_l2: PolyMesh = subsurf_catmull_clark_creased(b, 2, .Some(55.0), 4)
+    let inv_c: MeshInvariants = MeshInvariants.compute(creased_l2)
+    assert inv_c.watertight && inv_c.non_manifold_edges == 0
+    let top_l2: u64 = 0
+    for f in creased_l2.faces {
+        if f.has_tag("top") {
+            top_l2 = top_l2 + 1
+        }
+    }
+    assert top_l2 == top_tags * 16
+    let creased_l1: PolyMesh = subsurf_catmull_clark_creased(b, 1, .Some(55.0), 5)
+    let bb: Aabb = PolyMesh.aabb(creased_l1)
+    let sz: Vec3 = Aabb.size(bb)
+    assert (sz.x - 2.0).abs() < 1e-9 && (sz.z - 1.0).abs() < 1e-9
+}
