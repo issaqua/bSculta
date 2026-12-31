@@ -4463,3 +4463,315 @@ pub fn imprint_curves_on_faces(
     }
     return out
 }
+
+/// Options for grid_on_faces (sculta `FaceGridOptions`).
+pub struct FaceGridOptions {
+    /// Spacing along the face's horizontal/U axis (`None` omits U-bars).
+    pub du: Option<f64>,
+    /// Spacing along the face's up-slope/V axis (`None` omits V-bars).
+    pub dv: Option<f64>,
+    /// In-plane width of each grid bar.
+    pub width: f64,
+    /// Extrusion depth of the grid bars along the face normal.
+    pub depth: f64,
+    /// World-space reference origin projected onto each face plane so neighboring faces align.
+    pub origin: Vec3,
+    /// Placement along the face normal in `[-1.0, 1.0]`: `+1.0` protrudes outward,
+    /// `0.0` centers, `-1.0` recesses inward.
+    pub offset: f64,
+}
+
+/// Default grid options (sculta `FaceGridOptions::default`).
+pub fn face_grid_options_default() -> FaceGridOptions {
+    return .{ du: .Some(1.0), dv: .Some(1.0), width: 0.05, depth: 0.1, origin: V3_ZERO, offset: 1.0 }
+}
+
+/// Project a 3D point to face-plane UV coordinates around an orthonormal frame
+/// (sculta `grid_on_faces` `project` closure).
+priv fn grid_project_uv(p: Vec3, origin_plane: Vec3, u_axis: Vec3, v_axis: Vec3) -> (f64, f64) {
+    let rel: Vec3 = Vec3.sub(p, origin_plane)
+    return (Vec3.dot(rel, u_axis), Vec3.dot(rel, v_axis))
+}
+
+/// Build a watertight grid of bars (mullions, louvres, panel-joint cutters) in the plane
+/// of each selected planar face region, clipped to its exact outline and aligned to
+/// `opts.origin` (sculta `grid_on_faces`). Adjacent coplanar selected faces merge into
+/// planar regions before clipping so triangulated facades produce continuous bars.
+pub fn grid_on_faces(mesh: PolyMesh, sel: FaceSelector, opts: FaceGridOptions, op_id: u32) -> PolyMesh fails { MeshErr } {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        fail MeshErr { msg: "grid_on: target mesh is empty" }
+    }
+    let depth: f64 = opts.depth
+    let width: f64 = opts.width
+    let offset: f64 = opts.offset
+    if !depth.is_finite() || depth <= 1e-6 {
+        fail MeshErr { msg: "grid_on: bar depth 'd' must be finite and > 0 (got $depth)" }
+    }
+    if !width.is_finite() || width <= 1e-6 {
+        fail MeshErr { msg: "grid_on: bar width 'w' must be finite and > 0 (got $width)" }
+    }
+    if !Vec3.is_finite(opts.origin) {
+        fail MeshErr { msg: "grid_on: origin must have finite coordinates" }
+    }
+    if !offset.is_finite() {
+        fail MeshErr { msg: "grid_on: offset must be finite (got $offset)" }
+    }
+    if opts.du is .None && opts.dv is .None {
+        fail MeshErr { msg: "grid_on: specify at least one spacing ('du' and/or 'dv')" }
+    }
+    let selected: Vec<u64> = FaceSelector.select(sel, mesh.clone())
+    if selected.len() == 0 {
+        fail MeshErr { msg: "grid_on: face selector matched 0 faces" }
+    }
+    let bb: Aabb = PolyMesh.aabb(mesh.clone())
+    let diag: f64 = Vec3.len(Aabb.size(bb)).max(1.0)
+    let plane_tol: f64 = (1e-4 * diag).max(1e-7)
+    // Group selected faces into coplanar edge-connected clusters.
+    let sel_flag: Vec<bool> = Vec.filled(mesh.faces.len(), false)
+    for fi in selected {
+        sel_flag[fi] = true
+    }
+    let e2f: std.Map<(u64, u64), Vec<u64>> = std.Map.new()
+    for fi in selected {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let k: u64 = fv.len()
+        for i in 0..k {
+            let ek: (u64, u64) = edge_key(fv[i], fv[(i + 1) % k])
+            let cur: Option<Vec<u64>> = std.Map.lookup(e2f, ek)
+            let lst: Vec<u64> = Vec.new()
+            if cur is .Some(c) {
+                lst = c
+            }
+            lst.push(fi)
+            std.Map.insert(mut e2f, ek, lst)
+        }
+    }
+    let visited: Vec<bool> = Vec.filled(mesh.faces.len(), false)
+    let clusters: Vec<Vec<u64>> = Vec.new()
+    for seed in selected {
+        if visited[seed] {
+            continue
+        }
+        let n_seed: Vec3 = PolyMesh.face_normal(mesh.clone(), seed)
+        if Vec3.len_sq(n_seed) < 0.5 || mesh.faces[seed].verts.len() < 3 {
+            visited[seed] = true
+            continue
+        }
+        let p_seed: Vec3 = mesh.verts[mesh.faces[seed].verts[0]]
+        visited[seed] = true
+        let queue: Vec<u64> = Vec.new()
+        queue.push(seed)
+        let head: u64 = 0
+        while head < queue.len() {
+            let cur: u64 = queue[head]
+            head = head + 1
+            let fv: Vec<u64> = mesh.faces[cur].verts
+            let k: u64 = fv.len()
+            for i in 0..k {
+                let ek: (u64, u64) = edge_key(fv[i], fv[(i + 1) % k])
+                let inc_o: Option<Vec<u64>> = std.Map.lookup(e2f, ek)
+                if inc_o is .Some(il) {
+                    let ilist: Vec<u64> = il
+                    for nb in ilist {
+                        if visited[nb] || !sel_flag[nb] {
+                            continue
+                        }
+                        let n_nb: Vec3 = PolyMesh.face_normal(mesh.clone(), nb)
+                        if Vec3.len_sq(n_nb) < 0.5 || Vec3.dot(n_nb, n_seed) < 1.0 - 1e-4 {
+                            continue
+                        }
+                        let coplanar: bool = true
+                        let fvn: Vec<u64> = mesh.faces[nb].verts
+                        for vi2 in 0..fvn.len() {
+                            let dvp: f64 = Vec3.dot(Vec3.sub(mesh.verts[fvn[vi2]], p_seed), n_seed)
+                            if dvp.abs() > plane_tol {
+                                coplanar = false
+                                break
+                            }
+                        }
+                        if coplanar {
+                            visited[nb] = true
+                            queue.push(nb)
+                        }
+                    }
+                }
+            }
+        }
+        clusters.push(queue)
+    }
+    if clusters.len() == 0 {
+        fail MeshErr { msg: "grid_on: selected faces have no valid planar geometry" }
+    }
+    let off: f64 = offset.clamp(-1.0, 1.0)
+    let z0: f64 = ((off - 1.0) * 0.5) * depth
+    let z1: f64 = ((off + 1.0) * 0.5) * depth
+    let solids: Vec<PolyMesh> = Vec.new()
+    for ci in 0..clusters.len() {
+        let cluster: Vec<u64> = clusters[ci]
+        let n_sum: Vec3 = V3_ZERO
+        let p_ref: Vec3 = V3_ZERO
+        let p_cnt: u64 = 0
+        for fi in cluster {
+            let area: f64 = PolyMesh.face_area(mesh.clone(), fi)
+            let fnrm: Vec3 = PolyMesh.face_normal(mesh.clone(), fi)
+            if Vec3.len_sq(fnrm) > 0.5 && area > 0.0 {
+                n_sum = Vec3.add(n_sum, Vec3.scale(fnrm, area))
+            }
+            let fvv: Vec<u64> = mesh.faces[fi].verts
+            for vi in 0..fvv.len() {
+                p_ref = Vec3.add(p_ref, mesh.verts[fvv[vi]])
+                p_cnt = p_cnt + 1
+            }
+        }
+        let n: Vec3 = Vec3.normalized(n_sum)
+        if Vec3.len_sq(n) < 0.5 || p_cnt == 0 {
+            continue
+        }
+        let p0: Vec3 = Vec3.div(p_ref, p_cnt.to_f64())
+        let u_axis: Vec3 = V3_ZERO
+        let v_axis: Vec3 = V3_ZERO
+        if n.z.abs() < 0.99 {
+            v_axis = Vec3.normalized(Vec3.sub(V3_Z, Vec3.scale(n, Vec3.dot(n, V3_Z))))
+            u_axis = Vec3.normalized(Vec3.cross(v_axis, n))
+        } else {
+            u_axis = Vec3.normalized(Vec3.sub(V3_X, Vec3.scale(n, Vec3.dot(n, V3_X))))
+            v_axis = Vec3.normalized(Vec3.cross(n, u_axis))
+        }
+        let origin_plane: Vec3 = Vec3.sub(opts.origin, Vec3.scale(n, Vec3.dot(Vec3.sub(opts.origin, p0), n)))
+        // Directed boundary edges of the cluster (reverse-edge cancellation).
+        let dir_counts: std.Map<(u64, u64), i32> = std.Map.new()
+        for fi in cluster {
+            let fv: Vec<u64> = mesh.faces[fi].verts
+            let k: u64 = fv.len()
+            for i in 0..k {
+                let u: u64 = fv[i]
+                let v: u64 = fv[(i + 1) % k]
+                let rev: (u64, u64) = (v, u)
+                let rc: Option<i32> = std.Map.lookup(dir_counts, rev)
+                if rc is .Some(c0) {
+                    let c1: i32 = c0 - 1
+                    if c1 == 0 {
+                        let _rm: Option<i32> = std.Map.remove(mut dir_counts, rev)
+                    } else {
+                        std.Map.insert(mut dir_counts, rev, c1)
+                    }
+                } else {
+                    let cur: i32 = std.Map.lookup(dir_counts, (u, v)) ?? 0
+                    std.Map.insert(mut dir_counts, (u, v), cur + 1)
+                }
+            }
+        }
+        let boundary_edges: Vec<(u64, u64)> = Vec.new()
+        for key in std.Map.keys(dir_counts) {
+            let c: i32 = std.Map.lookup(dir_counts, key) ?? 0
+            for _ in 0..c {
+                boundary_edges.push(key)
+            }
+        }
+        boundary_edges.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+            return pair_cmp(a, b)
+        })
+        if boundary_edges.len() == 0 {
+            continue
+        }
+        let outgoing: std.Map<u64, Vec<u64>> = std.Map.new()
+        for ei in 0..boundary_edges.len() {
+            let eu: u64 = boundary_edges[ei].0
+            let cur: Option<Vec<u64>> = std.Map.lookup(outgoing, eu)
+            let lst: Vec<u64> = Vec.new()
+            if cur is .Some(c) {
+                lst = c
+            }
+            lst.push(ei)
+            std.Map.insert(mut outgoing, eu, lst)
+        }
+        let used_e: Vec<bool> = Vec.filled(boundary_edges.len(), false)
+        let face_loops_2d: Vec<Vec<(f64, f64)>> = Vec.new()
+        for start_e in 0..boundary_edges.len() {
+            if used_e[start_e] {
+                continue
+            }
+            let start_v: u64 = boundary_edges[start_e].0
+            let cur_e: u64 = start_e
+            let loop_pts: Vec<(f64, f64)> = Vec.new()
+            let closed: bool = false
+            for _step in 0..(boundary_edges.len() + 1) {
+                if used_e[cur_e] {
+                    break
+                }
+                used_e[cur_e] = true
+                let uv: (u64, u64) = boundary_edges[cur_e]
+                let u_e: u64 = uv.0
+                let v_e: u64 = uv.1
+                let pu: (f64, f64) = grid_project_uv(mesh.verts[u_e], origin_plane, u_axis, v_axis)
+                let pv: (f64, f64) = grid_project_uv(mesh.verts[v_e], origin_plane, u_axis, v_axis)
+                loop_pts.push(pu)
+                if v_e == start_v {
+                    closed = true
+                    break
+                }
+                let cur: Option<Vec<u64>> = std.Map.lookup(outgoing, v_e)
+                if cur is .None {
+                    break
+                }
+                let cands: Vec<u64> = Vec.new()
+                if cur is .Some(c) {
+                    cands = c
+                }
+                let in_ang: f64 = (pu.1 - pv.1).atan2(pu.0 - pv.0)
+                let best_e: Option<u64> = .None
+                let best_turn: f64 = std.f64.INFINITY
+                for ci2 in 0..cands.len() {
+                    let ce: u64 = cands[ci2]
+                    if used_e[ce] {
+                        continue
+                    }
+                    let w: u64 = boundary_edges[ce].1
+                    let pw: (f64, f64) = grid_project_uv(mesh.verts[w], origin_plane, u_axis, v_axis)
+                    let out_ang: f64 = (pw.1 - pv.1).atan2(pw.0 - pv.0)
+                    let turn: f64 = out_ang - in_ang
+                    while turn <= 0.0 {
+                        turn = turn + 2.0 * std.f64.PI
+                    }
+                    if turn < best_turn {
+                        best_turn = turn
+                        best_e = .Some(ce)
+                    }
+                }
+                if best_e is .Some(ne) {
+                    cur_e = ne
+                } else {
+                    break
+                }
+            }
+            if closed && loop_pts.len() >= 3 {
+                face_loops_2d.push(loop_pts)
+            }
+        }
+        if face_loops_2d.len() == 0 {
+            continue
+        }
+        let clipped: Vec<Vec<(f64, f64)>> = clip_grid_on_region_2d(face_loops_2d, opts.du, opts.dv, width)?
+        if clipped.len() == 0 {
+            continue
+        }
+        let bars: PolyMesh = extrude_region_2d(clipped, z0, z1, std.u32.wrapping_add(op_id, ci.to_u32()))?
+        for vi in 0..bars.verts.len() {
+            let v: Vec3 = bars.verts[vi]
+            let placed: Vec3 = Vec3.add(Vec3.add(origin_plane, Vec3.scale(u_axis, v.x)), Vec3.add(Vec3.scale(v_axis, v.y), Vec3.scale(n, v.z)))
+            bars.verts[vi] = placed
+        }
+        for fi in 0..bars.faces.len() {
+            bars.faces[fi] = Face.add_tag(bars.faces[fi], Tag.from("grid"))
+        }
+        solids.push(bars)
+    }
+    if solids.len() == 0 {
+        fail MeshErr { msg: "grid_on: no grid bars intersected the selected face(s) (adjust 'du'/'dv' or 'origin')" }
+    }
+    let merged: PolyMesh = solids[0].clone()
+    for si in 1..solids.len() {
+        merged = PolyMesh.append_mesh(mut merged, solids[si].clone())
+    }
+    return merged
+}

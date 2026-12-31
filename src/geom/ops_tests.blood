@@ -251,3 +251,22 @@ test "ops imprint validation error texts" {
     let m3: str = try { imprint_curves_on_faces(bx, curves_far, .Some(FaceSelector.Top), "imprint", 0)?; "" } catch { MeshErr { msg: m } => m }
     assert m3 == "imprint: curves did not intersect any selected planar face"
 }
+
+/// sculta ops.rs grid_on_faces: returns ONLY the bar solids (cutter mesh, host mesh is
+/// not appended — the lang layer booleans them). 3 U-bars (spacing 1, width 0.1, depth
+/// 0.2) on a 2x2x2 box top face; edge bars at u=±1 are half-clipped by the region:
+/// 2*(0.05*2*0.2) + 1*(0.1*2*0.2) = 0.08.
+test "ops grid_on_faces box top bars" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let bx_inv: MeshInvariants = MeshInvariants.compute(bx.clone())
+    assert (bx_inv.signed_volume - 8.0).abs() < 1e-9
+    let opts: FaceGridOptions = .{ du: .Some(1.0), dv: .None, width: 0.1, depth: 0.2, origin: V3_ZERO, offset: 1.0 }
+    let out: PolyMesh = grid_on_faces(bx.clone(), FaceSelector.Normal { dir: V3_Z, tol_deg: 45.0 }, opts, 9)?
+    let inv: MeshInvariants = MeshInvariants.compute(out)
+    assert inv.watertight && inv.non_manifold_edges == 0 && inv.boundary_edges == 0
+    assert (inv.signed_volume - 0.08).abs() < 1e-9
+    let m1: str = try { grid_on_faces(bx, FaceSelector.Normal { dir: V3_Z, tol_deg: 45.0 }, .{ du: .None, dv: .None, width: 0.1, depth: 0.2, origin: V3_ZERO, offset: 1.0 }, 0)?; "" } catch { MeshErr { msg: m } => m }
+    assert m1 == "grid_on: specify at least one spacing ('du' and/or 'dv')"
+    let m2: str = try { grid_on_faces(bx, FaceSelector.Normal { dir: V3_Z, tol_deg: 45.0 }, .{ du: .Some(1.0), dv: .None, width: 0.0, depth: 0.2, origin: V3_ZERO, offset: 1.0 }, 0)?; "" } catch { MeshErr { msg: m } => m }
+    assert std.text.starts_with(m2, "grid_on: bar width 'w' must be finite and > 0")
+}
