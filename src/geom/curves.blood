@@ -15,8 +15,8 @@
 ///  - Rust `for i in 0..=segs` -> `for i in 0..(segs + 1)`.
 namespace bsculpta
 
-/// sculta curves.rs:1-10 — Sketch plane for extrude/bevel prism orientation.
-pub enum SketchPlane {
+/// sculta curves.rs:1426-1435 — Sketch plane for extrude/bevel prism orientation.
+@derive(Copy, Eq) pub enum SketchPlane {
     Xy,
     Xz,
     Yz,
@@ -241,6 +241,272 @@ pub fn make_lens_2d(a: f64, b: f64, segs: u64) -> Vec<(f64, f64)> fails { MeshEr
         let x: f64 = r * ang.sin()
         let y: f64 = r * ang.cos() + cy
         out.push((x, y))
+    }
+    return out
+}
+
+/// sculta curves.rs:1453-1506 — Reorient an XY-extruded mesh onto `plane`, keeping outward
+/// winding, cap tags and analytic plane surfaces exact. Deviation: blood takes the mesh by
+/// view and returns a new mesh (clone + add_surface rebinding) instead of `&mut`.
+pub fn orient_extrude_2d_plane(mesh: PolyMesh, plane: SketchPlane) -> PolyMesh {
+    let m: PolyMesh = mesh.clone()
+    if plane == SketchPlane.Xy {
+        return m
+    }
+    if plane == SketchPlane.Xz {
+        for vi in 0..m.verts.len() {
+            let v: Vec3 = m.verts[vi]
+            m.verts[vi] = Vec3.new(v.x, v.z, v.y)
+        }
+        // Swapping Y and Z has determinant -1; reverse loops to keep outward winding.
+        for fi in 0..m.faces.len() {
+            m.faces[fi].verts.reverse()
+        }
+    } else {
+        // Cyclic permutation (x, y, z) -> (z, x, y) has determinant +1.
+        for vi in 0..m.verts.len() {
+            let v: Vec3 = m.verts[vi]
+            m.verts[vi] = Vec3.new(v.z, v.x, v.y)
+        }
+    }
+    let (_, m2): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut m)
+    m = m2
+    m.surfaces.clear()
+    for fi in 0..m.faces.len() {
+        let fnrm: Vec3 = PolyMesh.face_normal(m, fi)
+        let is_cap: bool = m.faces[fi].has_tag("top") || m.faces[fi].has_tag("bottom")
+        if is_cap {
+            let new_tag: str = if plane == SketchPlane.Xz {
+                if fnrm.y < 0.0 {
+                    "front"
+                } else {
+                    "back"
+                }
+            } else {
+                if fnrm.x < 0.0 {
+                    "left"
+                } else {
+                    "right"
+                }
+            }
+            let f: Face = m.faces[fi].clone()
+            f.tags = Vec.new()
+            f.tags.push(Tag.from(new_tag))
+            m.faces[fi] = f
+        }
+        if fnrm.len_sq() > 0.5 {
+            let p0: Vec3 = m.verts[m.faces[fi].verts[0]]
+            let (sid, m3): (u32, PolyMesh) = PolyMesh.add_surface(m, AnalyticSurface.plane(p0, fnrm))
+            let f: Face = m3.faces[fi].clone()
+            f.surface = .Some(SurfaceRef.new(sid, true))
+            m = m3
+            m.faces[fi] = f
+        } else {
+            let f: Face = m.faces[fi].clone()
+            f.surface = .None
+            m.faces[fi] = f
+        }
+    }
+    return m
+}
+
+/// sculta curves.rs:1512-1685 — Round corners of a 2D polygon or open polyline with tangent
+/// circular arcs (`segs=1` produces a chamfer); adjacent trims clamp proportionally.
+pub fn fillet_2d_per_corner(pts_in: Vec<(f64, f64, f64)>, segs: u64, closed: bool) -> Vec<(f64, f64)> fails { MeshErr } {
+    if pts_in.len() > 512 {
+        let msg: str = "fillet2d input length (${pts_in.len()}) exceeds limit (512)"
+        return fail MeshErr { msg: msg }
+    }
+    let pts: Vec<(f64, f64, f64)> = Vec.new()
+    for p in pts_in {
+        let x: f64 = p.0
+        let y: f64 = p.1
+        let r: f64 = p.2
+        if !x.is_finite() || !y.is_finite() || !r.is_finite() {
+            return fail MeshErr { msg: "fillet2d requires finite coordinates and radii" }
+        }
+        if r < 0.0 {
+            let msg: str = "fillet2d radius must be >= 0 (got ${r})"
+            return fail MeshErr { msg: msg }
+        }
+        if pts.len() > 0 {
+            let last: (f64, f64, f64) = pts[pts.len() - 1]
+            if (x - last.0).hypot(y - last.1) <= 1e-9 {
+                continue
+            }
+        }
+        pts.push(p)
+    }
+    if closed && pts.len() > 1 {
+        let first: (f64, f64, f64) = pts[0]
+        let last: (f64, f64, f64) = pts[pts.len() - 1]
+        if (first.0 - last.0).hypot(first.1 - last.1) <= 1e-9 {
+            let _dp: (f64, f64, f64) = pts.pop() ?? (0.0, 0.0, 0.0)
+        }
+    }
+    let min_pts: u64 = if closed {
+        3
+    } else {
+        2
+    }
+    if pts.len() < min_pts {
+        let msg: str = "fillet2d requires at least ${min_pts} distinct 2D points (got ${pts.len()})"
+        return fail MeshErr { msg: msg }
+    }
+    let n: u64 = pts.len()
+    if !closed && n == 2 {
+        let out: Vec<(f64, f64)> = Vec.new()
+        for p in pts {
+            out.push((p.0, p.1))
+        }
+        return out
+    }
+    let nseg: u64 = if segs < 1 {
+        1
+    } else {
+        if segs > 64 {
+            64
+        } else {
+            segs
+        }
+    }
+
+    let d_req: Vec<f64> = Vec.filled(n, 0.0)
+    let half_thetas: Vec<f64> = Vec.filled(n, 0.0)
+    let u1s: Vec<(f64, f64)> = Vec.filled(n, (0.0, 0.0))
+    let u2s: Vec<(f64, f64)> = Vec.filled(n, (0.0, 0.0))
+
+    for i in 0..n {
+        if !closed && (i == 0 || i == n - 1) {
+            continue
+        }
+        let r: f64 = pts[i].2
+        if r <= 1e-9 {
+            continue
+        }
+        let prev: (f64, f64, f64) = pts[(i + n - 1) % n]
+        let curr: (f64, f64, f64) = pts[i]
+        let next: (f64, f64, f64) = pts[(i + 1) % n]
+        let v1: (f64, f64) = (prev.0 - curr.0, prev.1 - curr.1)
+        let v2: (f64, f64) = (next.0 - curr.0, next.1 - curr.1)
+        let l1: f64 = v1.0.hypot(v1.1)
+        let l2: f64 = v2.0.hypot(v2.1)
+        if l1 <= 1e-9 || l2 <= 1e-9 {
+            continue
+        }
+        let u1: (f64, f64) = (v1.0 / l1, v1.1 / l1)
+        let u2: (f64, f64) = (v2.0 / l2, v2.1 / l2)
+        let cross: f64 = u1.0 * u2.1 - u1.1 * u2.0
+        if cross.abs() <= 1e-9 {
+            continue
+        }
+        let dot: f64 = (u1.0 * u2.0 + u1.1 * u2.1).clamp(-1.0, 1.0)
+        let half_theta: f64 = 0.5 * dot.acos()
+        let tan_half: f64 = half_theta.tan()
+        if tan_half <= 1e-9 {
+            continue
+        }
+        d_req[i] = r / tan_half
+        half_thetas[i] = half_theta
+        u1s[i] = u1
+        u2s[i] = u2
+    }
+
+    // Clamp adjacent corner trims proportionally against every shared edge so arcs never overlap.
+    let d_eff: Vec<f64> = d_req.clone()
+    let edge_count: u64 = if closed {
+        n
+    } else {
+        n - 1
+    }
+    for e in 0..edge_count {
+        let i: u64 = e
+        let j: u64 = (e + 1) % n
+        let edge_len: f64 = (pts[j].0 - pts[i].0).hypot(pts[j].1 - pts[i].1)
+        let sum: f64 = d_req[i] + d_req[j]
+        let budget: f64 = edge_len * (1.0 - 1e-4)
+        if sum > budget && sum > 1e-12 {
+            let scale: f64 = budget / sum
+            d_eff[i] = d_eff[i].min(d_req[i] * scale)
+            d_eff[j] = d_eff[j].min(d_req[j] * scale)
+        }
+    }
+
+    let out: Vec<(f64, f64)> = Vec.new()
+    for i in 0..n {
+        let curr: (f64, f64) = (pts[i].0, pts[i].1)
+        let d: f64 = d_eff[i]
+        if d <= 1e-9 {
+            if out.len() > 0 {
+                let last: (f64, f64) = out[out.len() - 1]
+                if (curr.0 - last.0).hypot(curr.1 - last.1) <= 1e-9 {
+                    continue
+                }
+            }
+            out.push(curr)
+            continue
+        }
+        let u1: (f64, f64) = u1s[i]
+        let u2: (f64, f64) = u2s[i]
+        let r_eff: f64 = d * half_thetas[i].tan()
+        let bis_raw: (f64, f64) = (u1.0 + u2.0, u1.1 + u2.1)
+        let bis_len: f64 = bis_raw.0.hypot(bis_raw.1)
+        if r_eff <= 1e-9 || bis_len <= 1e-12 {
+            if out.len() > 0 {
+                let last: (f64, f64) = out[out.len() - 1]
+                if (curr.0 - last.0).hypot(curr.1 - last.1) <= 1e-9 {
+                    continue
+                }
+            }
+            out.push(curr)
+            continue
+        }
+        let t1: (f64, f64) = (curr.0 + u1.0 * d, curr.1 + u1.1 * d)
+        let t2: (f64, f64) = (curr.0 + u2.0 * d, curr.1 + u2.1 * d)
+        let bis: (f64, f64) = (bis_raw.0 / bis_len, bis_raw.1 / bis_len)
+        let dist_c: f64 = d.hypot(r_eff)
+        let cx: f64 = curr.0 + bis.0 * dist_c
+        let cy: f64 = curr.1 + bis.1 * dist_c
+        let a1: f64 = (t1.1 - cy).atan2(t1.0 - cx)
+        let a2: f64 = (t2.1 - cy).atan2(t2.0 - cx)
+        let da: f64 = a2 - a1
+        while da <= 0.0 - std.f64.PI {
+            da = da + 2.0 * std.f64.PI
+        }
+        while da > std.f64.PI {
+            da = da - 2.0 * std.f64.PI
+        }
+        for k in 0..(nseg + 1) {
+            let p: (f64, f64) = if k == 0 {
+                t1
+            } else {
+                if k == nseg {
+                    t2
+                } else {
+                    let a: f64 = a1 + da * (k.to_f64() / nseg.to_f64())
+                    (cx + r_eff * a.cos(), cy + r_eff * a.sin())
+                }
+            }
+            if out.len() > 0 {
+                let last: (f64, f64) = out[out.len() - 1]
+                if (p.0 - last.0).hypot(p.1 - last.1) <= 1e-9 {
+                    continue
+                }
+            }
+            out.push(p)
+        }
+    }
+
+    if closed && out.len() > 1 {
+        let first: (f64, f64) = out[0]
+        let last: (f64, f64) = out[out.len() - 1]
+        if (first.0 - last.0).hypot(first.1 - last.1) <= 1e-9 {
+            let _dp: (f64, f64) = out.pop() ?? (0.0, 0.0)
+        }
+    }
+    if out.len() > 4096 {
+        let msg: str = "fillet2d output length (${out.len()}) exceeds limit (4096)"
+        return fail MeshErr { msg: msg }
     }
     return out
 }

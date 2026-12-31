@@ -52,3 +52,37 @@ test "curves lens profile arc endpoints" {
     assert (lens[0].0 + 1.0).abs() < 1e-12 && lens[0].1.abs() < 1e-12
     assert (lens[8].0 - 1.0).abs() < 1e-12 && lens[8].1.abs() < 1e-12
 }
+
+test "curves orient extrude plane preserves watertight volume" {
+    let sq: Vec<(f64, f64)> = Vec.new()
+    sq.push((0.0, 0.0))
+    sq.push((1.0, 0.0))
+    sq.push((1.0, 1.0))
+    sq.push((0.0, 1.0))
+    let m: PolyMesh = make_extrude_2d(sq, 0.0, 1.0, 1)?
+    let inv0: MeshInvariants = MeshInvariants.compute(m)
+    assert inv0.watertight && inv0.signed_volume > 0.0
+    let mz: PolyMesh = orient_extrude_2d_plane(m, SketchPlane.Xz)
+    let invz: MeshInvariants = MeshInvariants.compute(mz)
+    assert invz.watertight && invz.non_manifold_edges == 0
+    assert (invz.signed_volume - 1.0).abs() < 1e-9
+    let my: PolyMesh = orient_extrude_2d_plane(m, SketchPlane.Yz)
+    let invy: MeshInvariants = MeshInvariants.compute(my)
+    assert invy.watertight && invy.non_manifold_edges == 0
+    assert (invy.signed_volume - 1.0).abs() < 1e-9
+}
+
+test "curves fillet square chamfer and open passthrough" {
+    let sq: Vec<(f64, f64, f64)> = Vec.new()
+    sq.push((0.0, 0.0, 0.2))
+    sq.push((1.0, 0.0, 0.2))
+    sq.push((1.0, 1.0, 0.2))
+    sq.push((0.0, 1.0, 0.2))
+    let out: Vec<(f64, f64)> = fillet_2d_per_corner(sq, 1, true)?
+    assert out.len() == 8
+    let open2: Vec<(f64, f64, f64)> = Vec.new()
+    open2.push((0.0, 0.0, 0.0))
+    open2.push((1.0, 0.0, 0.0))
+    let out2: Vec<(f64, f64)> = fillet_2d_per_corner(open2, 4, false)?
+    assert out2.len() == 2
+}
