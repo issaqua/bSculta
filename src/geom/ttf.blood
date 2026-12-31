@@ -1,0 +1,749 @@
+// bSculta src/geom/ttf.blood — port of sculta ttf.rs: zero-dependency TrueType (.ttf)
+// outline parser & 3D text extruder (#386). Reads standard tables (head, maxp,
+// cmap format 4/12, loca short/long, glyf simple + compound, hmtx), flattens quadratic
+// Bézier glyph contours into 2D loops, splits outer shells from inner holes by signed
+// area, and extrudes each glyph watertight via make_extrude_2d_with_holes.
+// developer@task/t_d5b1e45e
+//
+// Port deviations (documented):
+// - u16/i16/usize -> u64/i64 (port-wide convention); values identical.
+// - `&[u8]` slices -> owned `Vec<u8>` table copies with explicit bounds checks
+//   (Rust `.get()` semantics preserved: out-of-bounds reads yield None/empty).
+// - Rust saturating f64->u16 casts written as explicit clamps (ttf_u16_of_f64).
+// - `& 0xFFFF` on possibly-negative sums written as ((x % 65536) + 65536) % 65536
+//   (mathematically identical two's-complement mask, avoids signed bitwise ops).
+// - char iteration: std.text.decode_char over char boundaries (Rust `text.chars()`).
+// - poly_area_2d / pt_in_poly_2d (curves.rs pub(crate)) reuse sketch2d
+//   signed_area_2d / point_in_loop_2d — identical algorithms, verified against sources.
+// - PolyMesh.translate not yet ported (mesh.blood slice); translation inlined here.
+// - i8 sign extension written explicitly (ttf_i8_f).
+
+namespace bsculpta
+
+/// Big-endian u16 table read (sculta `u16_be`); None when out of bounds.
+priv fn ttf_u16_be(b: Vec<u8>, off: u64) -> Option<u64> {
+    if off + 2 > b.len() {
+        return .None
+    }
+    return .Some(b[off].to_u64() * 256 + b[off + 1].to_u64())
+}
+
+/// Big-endian i16 table read (sculta `i16_be`); None when out of bounds.
+priv fn ttf_i16_be(b: Vec<u8>, off: u64) -> Option<i64> {
+    let v_o: Option<u64> = ttf_u16_be(b, off)
+    if v_o is .None {
+        return .None
+    }
+    let v: u64 = if v_o is .Some(x) { x } else { 0 }
+    if v >= 32768 {
+        return .Some(v.to_i64() - 65536)
+    }
+    return .Some(v.to_i64())
+}
+
+/// Big-endian u32 table read (sculta `u32_be`); None when out of bounds.
+priv fn ttf_u32_be(b: Vec<u8>, off: u64) -> Option<u64> {
+    if off + 4 > b.len() {
+        return .None
+    }
+    return .Some(b[off].to_u64() * 16777216 + b[off + 1].to_u64() * 65536 + b[off + 2].to_u64() * 256 + b[off + 3].to_u64())
+}
+
+/// Four-byte table tag as a big-endian integer key (Rust `[u8; 4]` HashMap keys).
+priv fn ttf_tag4(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    return a * 16777216 + b * 65536 + c * 256 + d
+}
+
+/// Bounds-checked slice copy (Rust `data.get(off..off + len)` -> None when short).
+priv fn ttf_slice(b: Vec<u8>, off: u64, len: u64) -> Option<Vec<u8>> {
+    if off + len > b.len() {
+        return .None
+    }
+    let out: Vec<u8> = Vec.new()
+    for i in 0..len {
+        out.push(b[off + i])
+    }
+    return .Some(out)
+}
+
+/// Rust saturating f64 -> u16 cast semantics (NaN/negative -> 0, above range -> 65535).
+priv fn ttf_u16_of_f64(v: f64) -> u64 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0
+    }
+    if v >= 65535.0 {
+        return 65535
+    }
+    return v.to_u64()
+}
+
+/// i8 sign extension to f64 (Rust `(a as i8) as f64`).
+priv fn ttf_i8_f(v: u64) -> f64 {
+    if v >= 128 {
+        return (v.to_i64() - 256).to_f64()
+    }
+    return v.to_f64()
+}
+
+/// Midpoint of two 2D points (sculta `flatten_ttf_contour` `mid` closure).
+priv fn ttf_mid2(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    return (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1))
+}
+
+/// Reverse a 2D loop (local copy of sketch2d reverse_pts; priv is file-scoped).
+priv fn ttf_reverse2(pts: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.new()
+    let n: u64 = pts.len()
+    for i in 0..n {
+        out.push(pts[n - 1 - i])
+    }
+    return out
+}
+
+/// Parsed TrueType table set (sculta `FontTables`; pub because ttf_tests.blood
+/// probes glyph_id/advance_width/extract_contours directly).
+pub struct FontTables {
+    pub data: Vec<u8>,
+    pub units_per_em: f64,
+    pub index_to_loc_format: i64,
+    pub num_glyphs: u64,
+    pub num_hmetrics: u64,
+    pub cmap: Vec<u8>,
+    pub loca: Vec<u8>,
+    pub glyf: Vec<u8>,
+    pub hmtx: Vec<u8>,
+}
+
+/// Parse and validate a TrueType font byte buffer (sculta `FontTables::parse`).
+pub fn FontTables.parse(data: Vec<u8>) -> FontTables fails { MeshErr } {
+    if data.len() < 12 {
+        fail MeshErr { msg: "font: file too short to be a TrueType (.ttf) font" }
+    }
+    let sfnt_o: Option<u64> = ttf_u32_be(data, 0)
+    let sfnt: u64 = if sfnt_o is .Some(x) { x } else { 0 }
+    if sfnt == ttf_tag4(79, 84, 84, 79) {
+        fail MeshErr { msg: "font: OpenType CFF (.otf) outlines are not supported; provide a TrueType (.ttf) font" }
+    }
+    if sfnt != 65536 && sfnt != ttf_tag4(116, 114, 117, 101) {
+        fail MeshErr { msg: "font: unrecognized header (expected TrueType .ttf)" }
+    }
+    let nt_o: Option<u64> = ttf_u16_be(data, 4)
+    if nt_o is .None {
+        fail MeshErr { msg: "font: truncated header" }
+    }
+    let num_tables: u64 = if nt_o is .Some(x) { x } else { 0 }
+    let dir: std.Map<u64, Vec<u8>> = std.Map.new()
+    for i in 0..num_tables {
+        let rec: u64 = 12 + i * 16
+        let tag_o: Option<u64> = ttf_u32_be(data, rec)
+        if tag_o is .None {
+            fail MeshErr { msg: "font: truncated table directory" }
+        }
+        let tag: u64 = if tag_o is .Some(x) { x } else { 0 }
+        let off_o: Option<u64> = ttf_u32_be(data, rec + 8)
+        if off_o is .None {
+            fail MeshErr { msg: "font: bad table offset" }
+        }
+        let off: u64 = if off_o is .Some(x) { x } else { 0 }
+        let len_o: Option<u64> = ttf_u32_be(data, rec + 12)
+        if len_o is .None {
+            fail MeshErr { msg: "font: bad table length" }
+        }
+        let len: u64 = if len_o is .Some(x) { x } else { 0 }
+        let sl: Option<Vec<u8>> = ttf_slice(data, off, len)
+        if sl is .Some(v) {
+            std.Map.insert(mut dir, tag, v)
+        }
+    }
+    let head_o: Option<Vec<u8>> = std.Map.lookup(dir, ttf_tag4(104, 101, 97, 100))
+    if head_o is .None {
+        fail MeshErr { msg: "font: missing 'head' table" }
+    }
+    let head: Vec<u8> = if head_o is .Some(x) { x } else { Vec.new() }
+    let maxp_o: Option<Vec<u8>> = std.Map.lookup(dir, ttf_tag4(109, 97, 120, 112))
+    if maxp_o is .None {
+        fail MeshErr { msg: "font: missing 'maxp' table" }
+    }
+    let maxp: Vec<u8> = if maxp_o is .Some(x) { x } else { Vec.new() }
+    let hhea_o: Option<Vec<u8>> = std.Map.lookup(dir, ttf_tag4(104, 104, 101, 97))
+    if hhea_o is .None {
+        fail MeshErr { msg: "font: missing 'hhea' table" }
+    }
+    let hhea: Vec<u8> = if hhea_o is .Some(x) { x } else { Vec.new() }
+    let cmap_o: Option<Vec<u8>> = std.Map.lookup(dir, ttf_tag4(99, 109, 97, 112))
+    if cmap_o is .None {
+        fail MeshErr { msg: "font: missing 'cmap' table" }
+    }
+    let cmap: Vec<u8> = if cmap_o is .Some(x) { x } else { Vec.new() }
+    let loca_o: Option<Vec<u8>> = std.Map.lookup(dir, ttf_tag4(108, 111, 99, 97))
+    if loca_o is .None {
+        fail MeshErr { msg: "font: missing 'loca' table" }
+    }
+    let loca: Vec<u8> = if loca_o is .Some(x) { x } else { Vec.new() }
+    let glyf_o: Option<Vec<u8>> = std.Map.lookup(dir, ttf_tag4(103, 108, 121, 102))
+    if glyf_o is .None {
+        fail MeshErr { msg: "font: missing 'glyf' table (not TrueType outlines)" }
+    }
+    let glyf: Vec<u8> = if glyf_o is .Some(x) { x } else { Vec.new() }
+    let hmtx_o: Option<Vec<u8>> = std.Map.lookup(dir, ttf_tag4(104, 109, 116, 120))
+    if hmtx_o is .None {
+        fail MeshErr { msg: "font: missing 'hmtx' table" }
+    }
+    let hmtx: Vec<u8> = if hmtx_o is .Some(x) { x } else { Vec.new() }
+    let upem_o: Option<u64> = ttf_u16_be(head, 18)
+    if upem_o is .None {
+        fail MeshErr { msg: "font: truncated head" }
+    }
+    let units_per_em: f64 = (if upem_o is .Some(x) { x } else { 0 }).to_f64()
+    if units_per_em < 16.0 {
+        fail MeshErr { msg: "font: invalid unitsPerEm" }
+    }
+    let itlf_o: Option<i64> = ttf_i16_be(head, 50)
+    if itlf_o is .None {
+        fail MeshErr { msg: "font: truncated head" }
+    }
+    let index_to_loc_format: i64 = if itlf_o is .Some(x) { x } else { 0 }
+    let ng_o: Option<u64> = ttf_u16_be(maxp, 4)
+    if ng_o is .None {
+        fail MeshErr { msg: "font: truncated maxp" }
+    }
+    let num_glyphs: u64 = if ng_o is .Some(x) { x } else { 0 }
+    let nhm_o: Option<u64> = ttf_u16_be(hhea, 34)
+    if nhm_o is .None {
+        fail MeshErr { msg: "font: truncated hhea" }
+    }
+    let num_hmetrics: u64 = if nhm_o is .Some(x) { x } else { 0 }
+    return .{ data: data.clone(), units_per_em: units_per_em, index_to_loc_format: index_to_loc_format, num_glyphs: num_glyphs, num_hmetrics: num_hmetrics, cmap: cmap, loca: loca, glyf: glyf, hmtx: hmtx }
+}
+
+/// Map a Unicode codepoint to a glyph id via cmap format 12 then format 4
+/// (sculta `FontTables::glyph_id`); 0 when unmapped.
+pub fn FontTables.glyph_id(ft: FontTables, cp: u64) -> u64 {
+    let num_sub_o: Option<u64> = ttf_u16_be(ft.cmap, 2)
+    if num_sub_o is .None {
+        return 0
+    }
+    let num_sub: u64 = if num_sub_o is .Some(x) { x } else { 0 }
+    let best_f4: Option<u64> = .None
+    let best_f12: Option<u64> = .None
+    for i in 0..num_sub {
+        let rec: u64 = 4 + i * 8
+        let pid_o: Option<u64> = ttf_u16_be(ft.cmap, rec)
+        if pid_o is .None {
+            break
+        }
+        let pid: u64 = if pid_o is .Some(x) { x } else { 0 }
+        let sub_o: Option<u64> = ttf_u32_be(ft.cmap, rec + 4)
+        if sub_o is .None {
+            break
+        }
+        let sub_off: u64 = if sub_o is .Some(x) { x } else { 0 }
+        let fmt_o: Option<u64> = ttf_u16_be(ft.cmap, sub_off)
+        if fmt_o is .None {
+            continue
+        }
+        let fmt: u64 = if fmt_o is .Some(x) { x } else { 0 }
+        if pid == 0 || pid == 3 {
+            if fmt == 12 {
+                best_f12 = .Some(sub_off)
+            } else if fmt == 4 && best_f4 is .None {
+                best_f4 = .Some(sub_off)
+            }
+        }
+    }
+    if best_f12 is .Some(off) {
+        let off12: u64 = if best_f12 is .Some(x) { x } else { 0 }
+        let ng_o: Option<u64> = ttf_u32_be(ft.cmap, off12 + 12)
+        if ng_o is .Some(ng) {
+            let ngv: u64 = if ng_o is .Some(x) { x } else { 0 }
+            let lim: u64 = if ngv < 65536 { ngv } else { 65536 }
+            for g in 0..lim {
+                let go: u64 = off12 + 16 + g * 12
+                let start_o: Option<u64> = ttf_u32_be(ft.cmap, go)
+                let end_o: Option<u64> = ttf_u32_be(ft.cmap, go + 4)
+                let gid0_o: Option<u64> = ttf_u32_be(ft.cmap, go + 8)
+                if start_o is .None || end_o is .None || gid0_o is .None {
+                    break
+                }
+                let start: u64 = if start_o is .Some(x) { x } else { 0 }
+                let end: u64 = if end_o is .Some(x) { x } else { 0 }
+                let gid0: u64 = if gid0_o is .Some(x) { x } else { 0 }
+                if cp >= start && cp <= end {
+                    return (gid0 + cp - start) % 65536
+                }
+            }
+        }
+    }
+    if best_f4 is .Some(off) {
+        let off4: u64 = if best_f4 is .Some(x) { x } else { 0 }
+        if cp <= 65535 {
+            let seg_raw: u64 = ttf_u16_be(ft.cmap, off4 + 6) ?? 0
+            let seg_count: u64 = seg_raw / 2
+            let end_off: u64 = off4 + 14
+            let start_off: u64 = end_off + seg_count * 2 + 2
+            let delta_off: u64 = start_off + seg_count * 2
+            let range_off: u64 = delta_off + seg_count * 2
+            for s in 0..seg_count {
+                let end_v: u64 = ttf_u16_be(ft.cmap, end_off + s * 2) ?? 0
+                let start_v: u64 = ttf_u16_be(ft.cmap, start_off + s * 2) ?? 0
+                if cp >= start_v && cp <= end_v {
+                    let delta: i64 = ttf_i16_be(ft.cmap, delta_off + s * 2) ?? 0
+                    let ro_pos: u64 = range_off + s * 2
+                    let ro: u64 = ttf_u16_be(ft.cmap, ro_pos) ?? 0
+                    if ro == 0 {
+                        let x: i64 = cp.to_i64() + delta
+                        return (((x % 65536) + 65536) % 65536).to_u64()
+                    }
+                    let idx_off: u64 = ro_pos + ro + (cp - start_v) * 2
+                    let gid: u64 = ttf_u16_be(ft.cmap, idx_off) ?? 0
+                    if gid == 0 {
+                        return 0
+                    }
+                    let x: i64 = gid.to_i64() + delta
+                    return (((x % 65536) + 65536) % 65536).to_u64()
+                }
+            }
+        }
+    }
+    return 0
+}
+
+/// Advance width of a glyph in font units (sculta `FontTables::advance_width`).
+pub fn FontTables.advance_width(ft: FontTables, gid: u64) -> f64 {
+    let hm1: u64 = if ft.num_hmetrics > 0 { ft.num_hmetrics - 1 } else { 0 }
+    let idx: u64 = if gid < hm1 { gid } else { hm1 }
+    let aw: u64 = ttf_u16_be(ft.hmtx, idx * 4) ?? ttf_u16_of_f64(ft.units_per_em * 0.5)
+    return aw.to_f64()
+}
+
+/// Raw glyf bytes for a glyph id (sculta `FontTables::glyph_slice`); None when the
+/// glyph is out of range or empty.
+pub fn FontTables.glyph_slice(ft: FontTables, gid: u64) -> Option<Vec<u8>> {
+    if gid >= ft.num_glyphs {
+        return .None
+    }
+    let g: u64 = gid
+    let start: u64 = 0
+    let end: u64 = 0
+    if ft.index_to_loc_format == 0 {
+        let a_o: Option<u64> = ttf_u16_be(ft.loca, g * 2)
+        let b_o: Option<u64> = ttf_u16_be(ft.loca, (g + 1) * 2)
+        if a_o is .None || b_o is .None {
+            return .None
+        }
+        let av: u64 = if a_o is .Some(x) { x } else { 0 }
+        let bv: u64 = if b_o is .Some(x) { x } else { 0 }
+        start = av * 2
+        end = bv * 2
+    } else {
+        let a_o: Option<u64> = ttf_u32_be(ft.loca, g * 4)
+        let b_o: Option<u64> = ttf_u32_be(ft.loca, (g + 1) * 4)
+        if a_o is .None || b_o is .None {
+            return .None
+        }
+        start = if a_o is .Some(x) { x } else { 0 }
+        end = if b_o is .Some(x) { x } else { 0 }
+    }
+    if end <= start {
+        return .None
+    }
+    return ttf_slice(ft.glyf, start, end - start)
+}
+
+/// Contours of a glyph, resolving compound references up to depth 6
+/// (sculta `FontTables::extract_contours`).
+pub fn FontTables.extract_contours(ft: FontTables, gid: u64, depth: u64) -> Vec<Vec<(f64, f64)>> {
+    if depth > 6 {
+        return Vec.new()
+    }
+    let g_o: Option<Vec<u8>> = FontTables.glyph_slice(ft, gid)
+    if g_o is .None {
+        return Vec.new()
+    }
+    let g: Vec<u8> = if g_o is .Some(x) { x } else { Vec.new() }
+    let n_contours_o: Option<i64> = ttf_i16_be(g, 0)
+    if n_contours_o is .None {
+        return Vec.new()
+    }
+    let n_contours: i64 = if n_contours_o is .Some(x) { x } else { 0 }
+    if n_contours >= 0 {
+        return FontTables.extract_simple_contours(ft, g, n_contours.to_u64())
+    }
+    return FontTables.extract_compound_contours(ft, g, depth + 1)
+}
+
+/// Contours of a simple glyph: flag decoding, x/y delta accumulation, per-contour
+/// flattening (sculta `FontTables::extract_simple_contours`).
+pub fn FontTables.extract_simple_contours(ft: FontTables, g: Vec<u8>, n_contours: u64) -> Vec<Vec<(f64, f64)>> {
+    if n_contours == 0 {
+        return Vec.new()
+    }
+    let ends: Vec<u64> = Vec.new()
+    for c in 0..n_contours {
+        let e_o: Option<u64> = ttf_u16_be(g, 10 + c * 2)
+        if e_o is .None {
+            return Vec.new()
+        }
+        ends.push(if e_o is .Some(x) { x } else { 0 })
+    }
+    let n_pts: u64 = ends[ends.len() - 1] + 1
+    let instr_off: u64 = 10 + n_contours * 2
+    let il_o: Option<u64> = ttf_u16_be(g, instr_off)
+    if il_o is .None {
+        return Vec.new()
+    }
+    let instr_len: u64 = if il_o is .Some(x) { x } else { 0 }
+    let p: u64 = instr_off + 2 + instr_len
+    let flags: Vec<u64> = Vec.new()
+    while flags.len() < n_pts {
+        if p >= g.len() {
+            return Vec.new()
+        }
+        let fl: u64 = g[p].to_u64()
+        p = p + 1
+        flags.push(fl)
+        if fl & 8 != 0 {
+            if p >= g.len() {
+                return Vec.new()
+            }
+            let rep: u64 = g[p].to_u64()
+            p = p + 1
+            for _ in 0..rep {
+                if flags.len() < n_pts {
+                    flags.push(fl)
+                }
+            }
+        }
+    }
+    let xs: Vec<i64> = Vec.filled(n_pts, 0)
+    let cur_x: i64 = 0
+    for i in 0..n_pts {
+        let fl: u64 = flags[i]
+        let dx: i64 = 0
+        if fl & 2 != 0 {
+            if p >= g.len() {
+                return Vec.new()
+            }
+            let v: u64 = g[p].to_u64()
+            p = p + 1
+            dx = if fl & 16 != 0 { v.to_i64() } else { 0 - v.to_i64() }
+        } else if fl & 16 != 0 {
+            dx = 0
+        } else {
+            let v_o: Option<i64> = ttf_i16_be(g, p)
+            if v_o is .None {
+                return Vec.new()
+            }
+            p = p + 2
+            dx = if v_o is .Some(x) { x } else { 0 }
+        }
+        cur_x = cur_x + dx
+        xs[i] = cur_x
+    }
+    let ys: Vec<i64> = Vec.filled(n_pts, 0)
+    let cur_y: i64 = 0
+    for i in 0..n_pts {
+        let fl: u64 = flags[i]
+        let dy: i64 = 0
+        if fl & 4 != 0 {
+            if p >= g.len() {
+                return Vec.new()
+            }
+            let v: u64 = g[p].to_u64()
+            p = p + 1
+            dy = if fl & 32 != 0 { v.to_i64() } else { 0 - v.to_i64() }
+        } else if fl & 32 != 0 {
+            dy = 0
+        } else {
+            let v_o: Option<i64> = ttf_i16_be(g, p)
+            if v_o is .None {
+                return Vec.new()
+            }
+            p = p + 2
+            dy = if v_o is .Some(x) { x } else { 0 }
+        }
+        cur_y = cur_y + dy
+        ys[i] = cur_y
+    }
+    let contours: Vec<Vec<(f64, f64)>> = Vec.new()
+    let start_i: u64 = 0
+    for ei in 0..ends.len() {
+        let end_i: u64 = ends[ei]
+        if end_i < start_i || end_i >= n_pts {
+            break
+        }
+        let raw: Vec<((f64, f64), bool)> = Vec.new()
+        for i in start_i..(end_i + 1) {
+            raw.push(((xs[i].to_f64(), ys[i].to_f64()), flags[i] & 1 != 0))
+        }
+        let poly: Vec<(f64, f64)> = flatten_ttf_contour(raw, 4)
+        if poly.len() >= 3 && signed_area_2d(poly).abs() > 1e-6 {
+            contours.push(poly)
+        }
+        start_i = end_i + 1
+    }
+    return contours
+}
+
+/// Contours of a compound glyph: component transforms (translation + scale + 2x2
+/// matrix), recursive resolution (sculta `FontTables::extract_compound_contours`).
+pub fn FontTables.extract_compound_contours(ft: FontTables, g: Vec<u8>, depth: u64) -> Vec<Vec<(f64, f64)>> {
+    let p: u64 = 10
+    let out: Vec<Vec<(f64, f64)>> = Vec.new()
+    for _guard in 0..(g.len() + 2) {
+        let fl_o: Option<u64> = ttf_u16_be(g, p)
+        if fl_o is .None {
+            break
+        }
+        let fl: u64 = if fl_o is .Some(x) { x } else { 0 }
+        let sub_o: Option<u64> = ttf_u16_be(g, p + 2)
+        if sub_o is .None {
+            break
+        }
+        let sub_gid: u64 = if sub_o is .Some(x) { x } else { 0 }
+        p = p + 4
+        let dx: f64 = 0.0
+        let dy: f64 = 0.0
+        if fl & 1 != 0 {
+            let a_o: Option<i64> = ttf_i16_be(g, p)
+            let b_o: Option<i64> = ttf_i16_be(g, p + 2)
+            if a_o is .None || b_o is .None {
+                break
+            }
+            p = p + 4
+            if fl & 2 != 0 {
+                dx = (if a_o is .Some(x) { x } else { 0 }).to_f64()
+                dy = (if b_o is .Some(x) { x } else { 0 }).to_f64()
+            }
+        } else {
+            if p + 1 >= g.len() {
+                break
+            }
+            let av: u64 = g[p].to_u64()
+            let bv: u64 = g[p + 1].to_u64()
+            p = p + 2
+            if fl & 2 != 0 {
+                dx = ttf_i8_f(av)
+                dy = ttf_i8_f(bv)
+            }
+        }
+        let m00: f64 = 1.0
+        let m01: f64 = 0.0
+        let m10: f64 = 0.0
+        let m11: f64 = 1.0
+        if fl & 8 != 0 {
+            let s_o: Option<i64> = ttf_i16_be(g, p)
+            if s_o is .None {
+                break
+            }
+            p = p + 2
+            let sv: f64 = (if s_o is .Some(x) { x } else { 0 }).to_f64() / 16384.0
+            m00 = sv
+            m11 = sv
+        } else if fl & 64 != 0 {
+            let sx_o: Option<i64> = ttf_i16_be(g, p)
+            let sy_o: Option<i64> = ttf_i16_be(g, p + 2)
+            if sx_o is .None || sy_o is .None {
+                break
+            }
+            p = p + 4
+            m00 = (if sx_o is .Some(x) { x } else { 0 }).to_f64() / 16384.0
+            m11 = (if sy_o is .Some(x) { x } else { 0 }).to_f64() / 16384.0
+        } else if fl & 128 != 0 {
+            let a_o: Option<i64> = ttf_i16_be(g, p)
+            let b_o: Option<i64> = ttf_i16_be(g, p + 2)
+            let c_o: Option<i64> = ttf_i16_be(g, p + 4)
+            let d_o: Option<i64> = ttf_i16_be(g, p + 6)
+            if a_o is .None || b_o is .None || c_o is .None || d_o is .None {
+                break
+            }
+            p = p + 8
+            m00 = (if a_o is .Some(x) { x } else { 0 }).to_f64() / 16384.0
+            m01 = (if b_o is .Some(x) { x } else { 0 }).to_f64() / 16384.0
+            m10 = (if c_o is .Some(x) { x } else { 0 }).to_f64() / 16384.0
+            m11 = (if d_o is .Some(x) { x } else { 0 }).to_f64() / 16384.0
+        }
+        let sub_contours: Vec<Vec<(f64, f64)>> = FontTables.extract_contours(ft, sub_gid, depth)
+        for c in sub_contours {
+            let transformed: Vec<(f64, f64)> = Vec.new()
+            for pt in c {
+                let x: f64 = pt.0
+                let y: f64 = pt.1
+                transformed.push((m00 * x + m10 * y + dx, m01 * x + m11 * y + dy))
+            }
+            out.push(transformed)
+        }
+        if fl & 32 == 0 {
+            break
+        }
+    }
+    return out
+}
+
+/// Flatten a quadratic-Bézier contour into a polygon (sculta `flatten_ttf_contour`).
+/// Points are (xy, on_curve); off-curve points become control points, consecutive
+/// off-curves are joined at their midpoint; `steps` samples per segment.
+pub fn flatten_ttf_contour(pts: Vec<((f64, f64), bool)>, steps: u64) -> Vec<(f64, f64)> {
+    let n: u64 = pts.len()
+    if n < 2 {
+        return Vec.new()
+    }
+    let first_on_o: Option<u64> = .None
+    for i in 0..n {
+        if pts[i].1 {
+            first_on_o = .Some(i)
+            break
+        }
+    }
+    let seq: Vec<((f64, f64), bool)> = Vec.new()
+    if first_on_o is .Some(idx) {
+        let idxv: u64 = if first_on_o is .Some(x) { x } else { 0 }
+        for k in 0..n {
+            seq.push(pts[(idxv + k) % n])
+        }
+        seq.push(pts[idxv])
+    } else {
+        let start: (f64, f64) = ttf_mid2(pts[n - 1].0, pts[0].0)
+        seq.push((start, true))
+        for i in 0..n {
+            seq.push(pts[i])
+        }
+        seq.push((start, true))
+    }
+    let out: Vec<(f64, f64)> = Vec.new()
+    let i: u64 = 0
+    while i + 1 < seq.len() {
+        let p0: (f64, f64) = seq[i].0
+        let p1: (f64, f64) = seq[i + 1].0
+        let on1: bool = seq[i + 1].1
+        if on1 {
+            if out.len() == 0 || (out[out.len() - 1].0 - p0.0).hypot(out[out.len() - 1].1 - p0.1) > 1e-4 {
+                out.push(p0)
+            }
+            i = i + 1
+        } else {
+            let ctrl: (f64, f64) = p1
+            let p2: (f64, f64) = (0.0, 0.0)
+            let next_i: u64 = 0
+            if i + 2 < seq.len() && seq[i + 2].1 {
+                p2 = seq[i + 2].0
+                next_i = i + 2
+            } else if i + 2 < seq.len() {
+                p2 = ttf_mid2(ctrl, seq[i + 2].0)
+                next_i = i + 1
+            } else {
+                p2 = seq[0].0
+                next_i = i + 1
+            }
+            for s in 0..steps {
+                let t: f64 = s.to_f64() / steps.to_f64()
+                let omt: f64 = 1.0 - t
+                let x: f64 = omt * omt * p0.0 + 2.0 * omt * t * ctrl.0 + t * t * p2.0
+                let y: f64 = omt * omt * p0.1 + 2.0 * omt * t * ctrl.1 + t * t * p2.1
+                if out.len() == 0 || (out[out.len() - 1].0 - x).hypot(out[out.len() - 1].1 - y) > 1e-4 {
+                    out.push((x, y))
+                }
+            }
+            if next_i == i + 1 {
+                seq[i + 1] = (p2, true)
+            }
+            i = next_i
+        }
+    }
+    if out.len() >= 2 && (out[0].0 - out[out.len() - 1].0).hypot(out[0].1 - out[out.len() - 1].1) < 1e-4 {
+        let _dp: (f64, f64) = out.pop() ?? (0.0, 0.0)
+    }
+    return out
+}
+
+/// Extrude UTF-8 `text` using a TrueType (.ttf) font byte buffer into a watertight
+/// PolyMesh, centered in X/Y around the origin (sculta `make_text_3d_ttf`, #386).
+pub fn make_text_3d_ttf(text: str, font_bytes: Vec<u8>, height: f64, depth: f64, op_id: u32) -> PolyMesh fails { MeshErr } {
+    if !height.is_finite() || height <= 1e-6 {
+        fail MeshErr { msg: "text3d: height must be finite and > 0 (got $height)" }
+    }
+    if !depth.is_finite() || depth <= 1e-6 {
+        fail MeshErr { msg: "text3d: depth must be finite and > 0 (got $depth)" }
+    }
+    let font: FontTables = FontTables.parse(font_bytes)?
+    let scale: f64 = height / font.units_per_em
+    let hz: f64 = depth * 0.5
+    let combined: PolyMesh = PolyMesh.new()
+    let pen_x: f64 = 0.0
+    let rendered_any: bool = false
+    let at: u64 = 0
+    for _guard in 0..(text.len() + 1) {
+        if at >= text.len() {
+            break
+        }
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        let c32: u32 = d.c
+        let cp: u64 = c32.to_u64()
+        at = at + d.len
+        let gid: u64 = FontTables.glyph_id(font, cp)
+        let adv: f64 = FontTables.advance_width(font, gid) * scale
+        let raw_contours: Vec<Vec<(f64, f64)>> = FontTables.extract_contours(font, gid, 0)
+        if raw_contours.len() > 0 {
+            // Scale and translate each contour by pen_x.
+            let contours: Vec<Vec<(f64, f64)>> = Vec.new()
+            for c in raw_contours {
+                let scaled: Vec<(f64, f64)> = Vec.new()
+                for pt in c {
+                    scaled.push((pen_x + pt.0 * scale, pt.1 * scale))
+                }
+                contours.push(scaled)
+            }
+            // Classify contours by nesting depth (even = outer CCW, odd = hole CW).
+            let outers: Vec<Vec<(f64, f64)>> = Vec.new()
+            let holes: Vec<Vec<(f64, f64)>> = Vec.new()
+            for ci in 0..contours.len() {
+                let probe: (f64, f64) = contours[ci][0]
+                let depth_inside: u64 = 0
+                for oj in 0..contours.len() {
+                    if oj != ci && point_in_loop_2d(probe, contours[oj]) {
+                        depth_inside = depth_inside + 1
+                    }
+                }
+                let norm: Vec<(f64, f64)> = contours[ci].clone()
+                if depth_inside % 2 == 0 {
+                    if signed_area_2d(norm) < 0.0 {
+                        norm = ttf_reverse2(norm)
+                    }
+                    outers.push(norm)
+                } else {
+                    if signed_area_2d(norm) > 0.0 {
+                        norm = ttf_reverse2(norm)
+                    }
+                    holes.push(norm)
+                }
+            }
+            for oi in 0..outers.len() {
+                let outer: Vec<(f64, f64)> = outers[oi]
+                let my_holes: Vec<Vec<(f64, f64)>> = Vec.new()
+                for hi in 0..holes.len() {
+                    if point_in_loop_2d(holes[hi][0], outer) {
+                        my_holes.push(holes[hi].clone())
+                    }
+                }
+                let glyph_mesh: PolyMesh = make_extrude_2d_with_holes(outer, my_holes, 0.0 - hz, hz, op_id)?
+                combined = PolyMesh.append_mesh(mut combined, glyph_mesh)
+                rendered_any = true
+            }
+        }
+        pen_x = pen_x + adv
+    }
+    if !rendered_any {
+        fail MeshErr { msg: "text3d: font produced no outline geometry for '$text'" }
+    }
+    // Center horizontally in X around origin (matching built-in make_text_3d convention).
+    let bb: Aabb = PolyMesh.aabb(combined.clone())
+    if Aabb.is_valid(bb) {
+        let cx: f64 = 0.5 * (bb.min.x + bb.max.x)
+        let cy: f64 = 0.5 * (bb.min.y + bb.max.y)
+        let delta: Vec3 = Vec3.new(0.0 - cx, 0.0 - cy, 0.0)
+        for vi in 0..combined.verts.len() {
+            combined.verts[vi] = Vec3.add(combined.verts[vi], delta)
+        }
+    }
+    return combined
+}

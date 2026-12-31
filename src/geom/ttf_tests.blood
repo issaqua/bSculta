@@ -1,0 +1,225 @@
+// bSculta src/geom/ttf_tests.blood — port-parity tests for ttf.blood (sculta ttf.rs).
+//
+// The font under test is a synthetic minimal TrueType (.ttf) assembled byte by byte
+// (one square glyph 'A' -> gid 1, 1000 upem, cmap format 4, short loca):
+//   - height 10, depth 2 -> volume 2.0 (1x1x2 solid, square glyph 100x100 @ 0.01 scale)
+//   - 'Z' is unmapped (gid 0, empty glyf) -> loud "no outline geometry" error
+//   - header/height validation errors match sculta texts
+// developer@task/t_d5b1e45e
+
+namespace bsculpta
+
+/// Big-endian u16 push helper for the synthetic font builder.
+priv fn ftb_u16(out: Vec<u8>, v: u64) -> Vec<u8> {
+    let o: Vec<u8> = out.clone()
+    o.push(((v / 256) % 256).to_u8())
+    o.push((v % 256).to_u8())
+    return o
+}
+
+/// Big-endian u32 push helper for the synthetic font builder.
+priv fn ftb_u32(out: Vec<u8>, v: u64) -> Vec<u8> {
+    let o: Vec<u8> = out.clone()
+    o.push(((v / 16777216) % 256).to_u8())
+    o.push(((v / 65536) % 256).to_u8())
+    o.push(((v / 256) % 256).to_u8())
+    o.push((v % 256).to_u8())
+    return o
+}
+
+/// Zero-fill helper for the synthetic font builder.
+priv fn ftb_zeros(out: Vec<u8>, n: u64) -> Vec<u8> {
+    let o: Vec<u8> = out.clone()
+    for _ in 0..n {
+        o.push(0)
+    }
+    return o
+}
+
+/// Build the synthetic minimal TrueType font (one square glyph 'A' -> gid 1).
+/// Layout: sfnt header (0x00010000, 7 tables) + directory @12 + tables @124:
+/// head@124 (upem 1000 @18, indexToLocFormat 0 @50), maxp@178 (numGlyphs 2 @4),
+/// hhea@184 (numHMetrics 2 @34), cmap@220 (format 4, one segment 'A'->gid 1),
+/// loca@256 (short: 0, 0, 17), glyf@262 (34 bytes: square 100x100, CCW),
+/// hmtx@296 (advance 200 glyph 0, 500 glyph 1). Total 304 bytes.
+priv fn mini_font_bytes() -> Vec<u8> {
+    let f: Vec<u8> = ftb_u32(Vec.new(), 65536) // sfnt 0x00010000
+    f.push(0)
+    f.push(7) // numTables = 7
+    f = ftb_zeros(f, 6) // searchRange/entrySelector/rangeShift
+    // table directory: tag, checksum 0, offset, length
+    for rec in 0..7 {
+        if rec == 0 {
+            f = ftb_u32(f, 104 * 16777216 + 101 * 65536 + 97 * 256 + 100) // head
+            f = ftb_u32(f, 0)
+            f = ftb_u32(f, 124)
+            f = ftb_u32(f, 54)
+        } else if rec == 1 {
+            f = ftb_u32(f, 109 * 16777216 + 97 * 65536 + 120 * 256 + 112) // maxp
+            f = ftb_u32(f, 0)
+            f = ftb_u32(f, 178)
+            f = ftb_u32(f, 6)
+        } else if rec == 2 {
+            f = ftb_u32(f, 104 * 16777216 + 104 * 65536 + 101 * 256 + 97) // hhea
+            f = ftb_u32(f, 0)
+            f = ftb_u32(f, 184)
+            f = ftb_u32(f, 36)
+        } else if rec == 3 {
+            f = ftb_u32(f, 99 * 16777216 + 109 * 65536 + 97 * 256 + 112) // cmap
+            f = ftb_u32(f, 0)
+            f = ftb_u32(f, 220)
+            f = ftb_u32(f, 36)
+        } else if rec == 4 {
+            f = ftb_u32(f, 108 * 16777216 + 111 * 65536 + 99 * 256 + 97) // loca
+            f = ftb_u32(f, 0)
+            f = ftb_u32(f, 256)
+            f = ftb_u32(f, 6)
+        } else if rec == 5 {
+            f = ftb_u32(f, 103 * 16777216 + 108 * 65536 + 121 * 256 + 102) // glyf
+            f = ftb_u32(f, 0)
+            f = ftb_u32(f, 262)
+            f = ftb_u32(f, 34)
+        } else {
+            f = ftb_u32(f, 104 * 16777216 + 109 * 65536 + 116 * 256 + 120) // hmtx
+            f = ftb_u32(f, 0)
+            f = ftb_u32(f, 296)
+            f = ftb_u32(f, 8)
+        }
+    }
+    // head @124: 54 bytes; upem=1000 @18, indexToLocFormat=0 @50
+    f = ftb_zeros(f, 18)
+    f = ftb_u16(f, 1000)
+    f = ftb_zeros(f, 30) // offset 20..50
+    f = ftb_u16(f, 0) // indexToLocFormat @50
+    f = ftb_zeros(f, 2) // pad to 54
+    // maxp @178: 6 bytes; version u32, numGlyphs=2 @4
+    f = ftb_u32(f, 65536)
+    f = ftb_u16(f, 2)
+    // hhea @184: 36 bytes; numHMetrics=2 @34
+    f = ftb_zeros(f, 34)
+    f = ftb_u16(f, 2)
+    // cmap @220: 36 bytes; format 4, one segment 'A'(65) -> gid 1 (delta -64)
+    f = ftb_u16(f, 0) // version
+    f = ftb_u16(f, 1) // numSubtables
+    f = ftb_u16(f, 3) // platformID 3
+    f = ftb_u16(f, 0) // encodingID
+    f = ftb_u32(f, 12) // subtable offset
+    // subtable @12
+    f = ftb_u16(f, 4) // format
+    f = ftb_u16(f, 24) // length
+    f = ftb_u16(f, 0) // language
+    f = ftb_u16(f, 2) // segCountX2
+    f = ftb_u16(f, 4) // searchRange
+    f = ftb_u16(f, 1) // entrySelector
+    f = ftb_u16(f, 0) // rangeShift
+    f = ftb_u16(f, 65) // endCode[0]
+    f = ftb_u16(f, 0) // reservedPad
+    f = ftb_u16(f, 65) // startCode[0]
+    f = ftb_u16(f, 65472) // idDelta[0] = -64 (0xFFC0)
+    f = ftb_u16(f, 0) // idRangeOffset[0]
+    // loca @256: short format, glyph0 [0,0), glyph1 [0,34) -> entries /2 = [0, 0, 17]
+    f = ftb_u16(f, 0)
+    f = ftb_u16(f, 0)
+    f = ftb_u16(f, 17)
+    // glyf @262: square 100x100 CCW: ncontours=1, bbox(8), ends=[3], instrLen=0,
+    // flags=[1,1,1,1] (on-curve), dx=[0,100,0,-100], dy=[0,0,100,0] = 34 bytes
+    f = ftb_u16(f, 1) // numberOfContours
+    f = ftb_u16(f, 0) // xMin
+    f = ftb_u16(f, 0) // yMin
+    f = ftb_u16(f, 100) // xMax
+    f = ftb_u16(f, 100) // yMax
+    f = ftb_u16(f, 3) // endOfContour[0]
+    f = ftb_u16(f, 0) // instructionLength
+    for _ in 0..4 {
+        f.push(1) // flags: on-curve (i16 delta path)
+    }
+    f = ftb_u16(f, 0) // dx[0]
+    f = ftb_u16(f, 100) // dx[1]
+    f = ftb_u16(f, 0) // dx[2]
+    f = ftb_u16(f, 65436) // dx[3] = -100 (0xFF9C)
+    f = ftb_u16(f, 0) // dy[0]
+    f = ftb_u16(f, 0) // dy[1]
+    f = ftb_u16(f, 100) // dy[2]
+    f = ftb_u16(f, 0) // dy[3]
+    // hmtx @296: advanceWidth 200 (glyph 0), 500 (glyph 1); lsb zeros
+    f = ftb_u16(f, 200)
+    f = ftb_u16(f, 0)
+    f = ftb_u16(f, 500)
+    f = ftb_u16(f, 0)
+    return f
+}
+
+/// Single square glyph extrudes watertight: 100x100 @ upem 1000, height 10 ->
+/// 1x1 footprint, depth 2 -> volume 2.0.
+test "ttf text3d extrudes square glyph watertight" {
+    let font: Vec<u8> = mini_font_bytes()
+    let m: PolyMesh = make_text_3d_ttf("A", font, 10.0, 2.0, 5)?
+    let inv: MeshInvariants = MeshInvariants.compute(m.clone())
+    assert inv.watertight
+    assert inv.consistent_winding
+    let vol: f64 = m.signed_volume()
+    assert vol > 1.999 && vol < 2.001
+    // Centered: x in [-0.5, 0.5], y in [-0.5, 0.5], z in [-1, 1].
+    let bb: Aabb = PolyMesh.aabb(m.clone())
+    assert bb.min.x > -0.5001 && bb.max.x < 0.5001
+    assert bb.min.y > -0.5001 && bb.max.y < 0.5001
+    assert bb.min.z > -1.0001 && bb.max.z < 1.0001
+}
+
+/// Two glyphs advance the pen (advance 500 @ scale 0.01 -> +5): volume doubles to
+/// 4.0 and the bbox spans both squares.
+test "ttf two glyphs advance the pen" {
+    let font: Vec<u8> = mini_font_bytes()
+    let m: PolyMesh = make_text_3d_ttf("AA", font, 10.0, 2.0, 5)?
+    let vol: f64 = m.signed_volume()
+    assert vol > 3.999 && vol < 4.001
+    let bb: Aabb = PolyMesh.aabb(m.clone())
+    assert bb.max.x - bb.min.x > 5.9 && bb.max.x - bb.min.x < 6.1
+}
+
+/// Unmapped glyph ('Z' -> gid 0 -> empty loca range) fails with the sculta text.
+pub fn blood_test_ttf_unmapped_glyph_error() -> bool {
+    let font: Vec<u8> = mini_font_bytes()
+    let m: str = try { make_text_3d_ttf("Z", font, 10.0, 2.0, 5)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert m == "text3d: font produced no outline geometry for 'Z'"
+    return true
+}
+
+/// Height/depth validation and bad-font header errors match sculta texts.
+pub fn blood_test_ttf_validation_errors() -> bool {
+    let font: Vec<u8> = mini_font_bytes()
+    let m1: str = try { make_text_3d_ttf("A", font, 0.0, 2.0, 5)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert std.text.starts_with(m1, "text3d: height must be finite and > 0")
+    let m2: str = try { make_text_3d_ttf("A", font, 10.0, -1.0, 5)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert std.text.starts_with(m2, "text3d: depth must be finite and > 0")
+    // Too short to be a font.
+    let m3: str = try { make_text_3d_ttf("A", Vec.new(), 10.0, 2.0, 5)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert m3 == "font: file too short to be a TrueType (.ttf) font"
+    // OTTO magic -> CFF rejection.
+    let otto: Vec<u8> = ftb_u32(Vec.new(), 79 * 16777216 + 84 * 65536 + 84 * 256 + 79)
+    let m4: str = try { make_text_3d_ttf("A", otto, 10.0, 2.0, 5)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert m4 == "font: OpenType CFF (.otf) outlines are not supported; provide a TrueType (.ttf) font"
+    return true
+}
+
+/// glyph_id/advance_width/extract_contours direct probes on the synthetic font.
+test "ttf glyph_id advance_width and contours" {
+    let font: Vec<u8> = mini_font_bytes()
+    let ft: FontTables = FontTables.parse(font)?
+    assert ft.units_per_em == 1000.0
+    assert ft.num_glyphs == 2
+    assert FontTables.glyph_id(ft, 65) == 1
+    assert FontTables.glyph_id(ft, 66) == 0
+    assert FontTables.advance_width(ft, 1) == 500.0
+    assert FontTables.advance_width(ft, 0) == 200.0
+    let contours: Vec<Vec<(f64, f64)>> = FontTables.extract_contours(ft, 1, 0)
+    assert contours.len() == 1
+    if contours.len() == 1 {
+        let c: Vec<(f64, f64)> = contours[0].clone()
+        assert c.len() == 4
+        let area: f64 = signed_area_2d(c)
+        assert area > 9999.0 && area < 10001.0
+    }
+    // Empty glyph (gid 0) yields no contours.
+    assert FontTables.extract_contours(ft, 0, 0).len() == 0
+}
