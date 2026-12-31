@@ -7,10 +7,9 @@
 // aabb, Face).
 //
 // The three step_brep.rs helpers (surface_validation_tol, in_surface_band,
-// tri_normal_aligned) come from step_brep.rs — unported (4145 lines, later WP).
-// They are faithful local copies with a `pf_` prefix here (precedent:
-// repair.blood's local boundary copy). When step_brep lands, these should be
-// replaced by imports.
+// tri_normal_aligned) are now imported from step_brep.blood (section A landed;
+// Rust print_facets.rs:20 imports the real helpers — parity). The interim pf_
+// local copies were removed when step_brep landed.
 //
 // Deviations from Rust:
 //   - Cow<'_, PolyMesh> return -> owned PolyMesh always; the no-op / worse-mesh
@@ -76,106 +75,12 @@ priv fn pf_doubly_curved(s: AnalyticSurface) -> bool {
     }
 }
 
-// ---- step_brep.rs helpers (faithful local copies; see header) ----
-
-priv fn pf_surface_validation_tol(s: AnalyticSurface, char_len: f64) -> (f64, f64) {
-    let base: f64 = 1e-4 * char_len
-    match s {
-        AnalyticSurface.Plane { .. } => (base, base),
-        AnalyticSurface.Cylinder { radius, .. } => (base.max(0.036 * radius), base),
-        AnalyticSurface.Sphere { radius, .. } => (base.max(0.036 * radius), base),
-        AnalyticSurface.Cone { base_radius, semi_angle, .. } => {
-            let eff_r: f64 = base_radius.max(char_len * 0.25 * semi_angle.sin())
-            (base.max(0.036 * eff_r), base)
-        }
-        AnalyticSurface.Torus { major_radius, minor_radius, .. } => (base.max(0.036 * (major_radius + minor_radius)), base),
-    }
-}
-
-priv fn pf_in_surface_band(s: AnalyticSurface, p: Vec3, in_tol: f64, out_tol: f64) -> bool {
-    match s {
-        AnalyticSurface.Plane { origin, normal, .. } => {
-            let d: f64 = Vec3.dot(Vec3.sub(p, origin), normal)
-            return d <= in_tol && -d <= out_tol
-        }
-        AnalyticSurface.Sphere { center, radius, .. } => {
-            let d: f64 = Vec3.len(Vec3.sub(p, center))
-            let err: f64 = d - radius
-            return err <= in_tol && -err <= out_tol
-        }
-        AnalyticSurface.Cylinder { origin, axis, radius, .. } => {
-            let off: Vec3 = Vec3.sub(p, origin)
-            let ax: f64 = Vec3.dot(off, axis)
-            let d: f64 = Vec3.len(Vec3.sub(off, Vec3.scale(axis, ax)))
-            let err: f64 = d - radius
-            return err <= in_tol && -err <= out_tol
-        }
-        AnalyticSurface.Cone { origin, axis, base_radius, semi_angle, .. } => {
-            // blood's Cone is the conical SURFACE radius(z) = base_radius + z*tan(semi_angle)
-            // about (origin, axis); step_brep's capped apex/height cone has no blood
-            // counterpart, so the cap band term is omitted (documented deviation).
-            let off: Vec3 = Vec3.sub(p, origin)
-            let z: f64 = Vec3.dot(off, axis)
-            let dr: f64 = Vec3.len(Vec3.sub(off, Vec3.scale(axis, z)))
-            let rad: f64 = base_radius + z * semi_angle.tan()
-            let err: f64 = dr - rad
-            return err <= in_tol && -err <= out_tol
-        }
-        AnalyticSurface.Torus { center, axis, major_radius, minor_radius, .. } => {
-            let off: Vec3 = Vec3.sub(p, center)
-            let ax: f64 = Vec3.dot(off, axis)
-            let rho: f64 = Vec3.len(Vec3.sub(off, Vec3.scale(axis, ax)))
-            let q: f64 = rho - major_radius
-            let err: f64 = (q * q + ax * ax).sqrt() - minor_radius
-            return err <= in_tol && -err <= out_tol
-        }
-    }
-}
-
-priv fn pf_tri_normal_aligned(s: AnalyticSurface, same_sense: bool, cross: Vec3, cl_sq: f64, pa: Vec3, pb: Vec3, pc: Vec3) -> bool {
-    match s {
-        AnalyticSurface.Plane { normal, .. } => {
-            let want: Vec3 = if same_sense { normal } else { Vec3.scale(normal, -1.0) }
-            return Vec3.dot(cross, want) > 0.0
-        }
-        AnalyticSurface.Sphere { center, radius, .. } => {
-            if cl_sq <= 0.0 {
-                return false
-            }
-            let n_tri: Vec3 = Vec3.scale(cross, 1.0 / cl_sq.sqrt())
-            let centre: Vec3 = Vec3.scale(Vec3.add(Vec3.add(pa, pb), pc), 1.0 / 3.0)
-            let n_surf: Vec3 = AnalyticSurface.oriented_normal(s, centre, same_sense)
-            return Vec3.dot(n_tri, n_surf) > 0.0
-        }
-        AnalyticSurface.Cylinder { origin, axis, ref_dir, radius, .. } => {
-            if cl_sq <= 0.0 {
-                return false
-            }
-            let n_tri: Vec3 = Vec3.scale(cross, 1.0 / cl_sq.sqrt())
-            let centre: Vec3 = Vec3.scale(Vec3.add(Vec3.add(pa, pb), pc), 1.0 / 3.0)
-            let off: Vec3 = Vec3.sub(centre, origin)
-            let ax: f64 = Vec3.dot(off, axis)
-            let radial: Vec3 = Vec3.sub(off, Vec3.scale(axis, ax))
-            if Vec3.len_sq(radial) <= 1e-20 {
-                return false
-            }
-            let rl: f64 = Vec3.len(radial)
-            let radial_unit: Vec3 = Vec3.scale(radial, 1.0 / rl)
-            let want: Vec3 = Vec3.scale(radial_unit, radius * (if same_sense { 1.0 } else { -1.0 }))
-            return Vec3.dot(n_tri, want) > 0.0
-        }
-        AnalyticSurface.Cone { .. } => {
-            let centroid: Vec3 = Vec3.scale(Vec3.add(Vec3.add(pa, pb), pc), 1.0 / 3.0)
-            let n_surf: Vec3 = AnalyticSurface.oriented_normal(s, centroid, same_sense)
-            return Vec3.dot(cross, n_surf) > 0.0
-        }
-        AnalyticSurface.Torus { .. } => {
-            let centroid: Vec3 = Vec3.scale(Vec3.add(Vec3.add(pa, pb), pc), 1.0 / 3.0)
-            let n_surf: Vec3 = AnalyticSurface.oriented_normal(s, centroid, same_sense)
-            return Vec3.dot(cross, n_surf) > 0.0
-        }
-    }
-}
+// ---- step_brep.rs helpers: LANDED as bsculpta.sb_surface_validation_tol /
+// ---- sb_in_surface_band / sb_tri_normal_aligned (step_brep.blood section A);
+// ---- pf_follows_surface calls them directly (Rust print_facets.rs:20 imports
+// ---- the real helpers — parity restored; the interim pf_ local copies were
+// ---- per-point band + simple >0.0 alignment, deviations from the Rust
+// ---- squared-band / 0.65-cosine-threshold helpers).
 
 // ---- print_facets.rs ----
 
@@ -192,16 +97,16 @@ priv fn pf_follows_surface(mesh: PolyMesh, sr: SurfaceRef, v: [u64; 3], diagonal
     if !have {
         return false
     }
-    let (inside, outside): (f64, f64) = pf_surface_validation_tol(surf, diagonal)
+    let (inside, outside): (f64, f64) = bsculpta.sb_surface_validation_tol(surf, diagonal)
     let a: Vec3 = mesh.verts[v[0]]
     let b: Vec3 = mesh.verts[v[1]]
     let c: Vec3 = mesh.verts[v[2]]
     let cross: Vec3 = pf_cross3(a, b, c)
     let area_sq: f64 = cross.len_sq()
-    let all_in: bool = pf_in_surface_band(surf, a, inside, outside)
-        && pf_in_surface_band(surf, b, inside, outside)
-        && pf_in_surface_band(surf, c, inside, outside)
-    return all_in && area_sq > 0.0 && pf_tri_normal_aligned(surf, sr.same_sense, cross, area_sq, a, b, c)
+    let all_in: bool = bsculpta.sb_in_surface_band(surf, a, inside, outside)
+        && bsculpta.sb_in_surface_band(surf, b, inside, outside)
+        && bsculpta.sb_in_surface_band(surf, c, inside, outside)
+    return all_in && area_sq > 0.0 && bsculpta.sb_tri_normal_aligned(surf, sr.same_sense, cross, area_sq, a, b, c)
 }
 
 priv fn pf_refiner_new(mesh: PolyMesh, diagonal: f64, tolerance: f64) -> PfRefiner {
