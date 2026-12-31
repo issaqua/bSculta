@@ -1,0 +1,111 @@
+// developer@task/t_d5b1e45e — cad2d slice tests (WP-05): section writers,
+// DXF/SVG importers, exact error-text parity with cad2d.rs (D5 f64 Display
+// texts). Harness mirrors convert_tests.blood / glb_tests.blood; error-text
+// capture uses the glb_tests.blood:76 pattern.
+
+priv fn cad2d_t_square_dxf() -> Vec<u8> {
+    let dxf: str = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0\n20\n0\n10\n1\n20\n0\n10\n1\n20\n1\n10\n0\n20\n1\n0\nENDSEC\n0\nEOF\n"
+    return std.text.into_bytes(dxf).into_vec()
+}
+
+test "cad2d DXF section writer: box mid-section is a closed 4-point LWPOLYLINE" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let mesh: bsculpta.PolyMesh = bsculpta.make_box(2.0, 2.0, 2.0, 42)
+        let dxf: Vec<u8> = write_dxf_section_bytes(mesh, 0.5)?
+        let text: str = std.text.from_utf8(dxf)?
+        assert text.contains("0\nLWPOLYLINE")
+        assert text.contains("90\n8\n70\n1\n")
+        assert text.contains("0\nENDSEC\n0\nEOF\n")
+        let svg: Vec<u8> = write_svg_section_bytes(mesh, 0.5)?
+        let stext: str = std.text.from_utf8(svg)?
+        assert stext.contains("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+        assert stext.contains("<path d=\"M")
+        assert stext.contains("Z\"/>")
+    }
+}
+
+test "cad2d section error texts match Rust (z above mesh, z interpolated)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let mesh: bsculpta.PolyMesh = bsculpta.make_box(2.0, 2.0, 2.0, 42)
+        let m1: str = try { let _v: Vec<u8> = write_dxf_section_bytes(mesh, 5.0)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+        assert m1 == "no 2D cross-section loops found at z=5"
+        let m2: str = try { let _v: Vec<u8> = write_svg_section_bytes(mesh, 5.0)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+        assert m2 == "no 2D cross-section loops found at z=5"
+        let m3: str = try { let _v: Vec<u8> = write_dxf_section_bytes(mesh, 0.0)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+        assert m3 == ""
+    }
+}
+
+test "cad2d DXF importer: unit-square LWPOLYLINE extrudes to a quad prism" {
+    let mesh: bsculpta.PolyMesh = read_dxf_extruded(cad2d_t_square_dxf(), 1.0)?
+    assert mesh.verts.len() == 8
+    assert mesh.faces.len() == 6
+}
+
+test "cad2d DXF importer: four LINE segments chain into a ring and extrude" {
+    let dxf: str = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n1\n21\n0\n0\nLINE\n10\n1\n20\n0\n11\n1\n21\n1\n0\nLINE\n10\n1\n20\n1\n11\n0\n21\n1\n0\nLINE\n10\n0\n20\n1\n11\n0\n21\n0\n0\nENDSEC\n0\nEOF\n"
+    let mesh: bsculpta.PolyMesh = read_dxf_extruded(std.text.into_bytes(dxf).into_vec(), 1.0)?
+    assert mesh.verts.len() == 8
+    assert mesh.faces.len() == 6
+}
+
+test "cad2d DXF importer: bulge-1 arc becomes a sampled semicircle ring" {
+    let dxf: str = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\n0\n90\n2\n70\n1\n10\n0\n20\n0\n42\n1\n10\n1\n20\n0\n0\nENDSEC\n0\nEOF\n"
+    let mesh: bsculpta.PolyMesh = read_dxf_extruded(std.text.into_bytes(dxf).into_vec(), 1.0)?
+    assert mesh.verts.len() >= 30
+    assert mesh.faces.len() >= 18
+}
+
+test "cad2d DXF importer: CIRCLE entity extrudes to a 32-gon prism" {
+    let dxf: str = "0\nSECTION\n2\nENTITIES\n0\nCIRCLE\n8\n0\n10\n0.5\n20\n0.5\n40\n0.5\n0\nENDSEC\n0\nEOF\n"
+    let mesh: bsculpta.PolyMesh = read_dxf_extruded(std.text.into_bytes(dxf).into_vec(), 1.0)?
+    assert mesh.verts.len() == 64
+    assert mesh.faces.len() == 34
+}
+
+test "cad2d SVG importer: rect extrudes to a quad prism" {
+    let svg: str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"0\" y=\"0\" width=\"1\" height=\"1\"/></svg>"
+    let mesh: bsculpta.PolyMesh = read_svg_extruded(std.text.into_bytes(svg).into_vec(), 1.0)?
+    assert mesh.verts.len() == 8
+    assert mesh.faces.len() == 6
+}
+
+test "cad2d SVG importer: path M L L Z extrudes to a triangular prism" {
+    let svg: str = "<svg><path d=\"M 0 0 L 1 0 L 1 1 Z\"/></svg>"
+    let mesh: bsculpta.PolyMesh = read_svg_extruded(std.text.into_bytes(svg).into_vec(), 1.0)?
+    assert mesh.verts.len() == 6
+    assert mesh.faces.len() == 5
+}
+
+test "cad2d SVG importer: transform translate moves the rect (Y flip)" {
+    let svg: str = "<svg><g transform=\"translate(5, 3)\"><rect x=\"0\" y=\"0\" width=\"2\" height=\"2\"/></g></svg>"
+    let mesh: bsculpta.PolyMesh = read_svg_extruded(std.text.into_bytes(svg).into_vec(), 1.0)?
+    assert mesh.verts.len() == 8
+    let bb: bsculpta.Aabb = bsculpta.PolyMesh.aabb(mesh)
+    assert bb.min.x > 4.0
+    assert bb.min.y < -2.0
+}
+
+test "cad2d error parity: invalid UTF-8, zero depth, empty contours (exact texts)" {
+    let bad: Vec<u8> = [0xC3u8, 0x28u8].to_vec()
+    let m1: str = try { let _m: bsculpta.PolyMesh = read_dxf_extruded(bad, 1.0)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m1 == "DXF invalid UTF-8: invalid UTF-8 sequence"
+    let m2: str = try { let _m: bsculpta.PolyMesh = read_dxf_extruded(cad2d_t_square_dxf(), 0.0)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m2 == "extrude depth must be non-zero finite (got 0)"
+    let m3: str = try { let _m: bsculpta.PolyMesh = read_svg_extruded(std.text.into_bytes("<svg></svg>").into_vec(), 1.0)?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+    assert m3 == "no closed non-degenerate 2D contours found to extrude"
+}
+
+test "cad2d STL writer: box exports ASCII STL with sanitised solid name" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let mesh: bsculpta.PolyMesh = bsculpta.make_box(2.0, 2.0, 2.0, 42)
+        let stl: Vec<u8> = write_stl_ascii_bytes(mesh, "my part!")?
+        let text: str = std.text.from_utf8(stl)?
+        assert text.starts_with("solid my_part_")
+        assert text.contains("facet normal ")
+        assert text.contains("outer loop")
+        assert text.contains("endsolid my_part_")
+        let m: str = try { let _v: Vec<u8> = write_stl_ascii_bytes(bsculpta.PolyMesh.new(), "x")?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+        assert m == "cannot export empty mesh to ASCII STL"
+    }
+}
