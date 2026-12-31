@@ -143,3 +143,36 @@ test "curves sweep advanced twisted round cap and apex watertight" {
     let inva: MeshInvariants = MeshInvariants.compute(swa)
     assert inva.watertight && inva.non_manifold_edges == 0
 }
+
+test "curves nurbs endpoints weights and degrees" {
+    let ctrl: Vec<Vec3> = Vec.new()
+    for i in 0..12 {
+        let fi: f64 = i.to_f64()
+        ctrl.push(Vec3.new(fi, (fi * 0.4).sin(), (fi * 0.2).cos()))
+    }
+    let wsrc: Vec<f64> = Vec.new()
+    wsrc.push(1.0)
+    wsrc.push(1.5)
+    wsrc.push(0.8)
+    wsrc.push(1.2)
+    wsrc.push(1.0)
+    wsrc.push(2.0)
+    wsrc.push(1.0)
+    wsrc.push(0.7)
+    wsrc.push(1.3)
+    wsrc.push(1.0)
+    wsrc.push(1.1)
+    wsrc.push(1.0)
+    for deg in 1..6 {
+        let pts: Vec<Vec3> = eval_nurbs_3d(ctrl.clone(), .Some(wsrc.clone()), deg, 32)?
+        assert pts.len() == 33
+        let d0: Vec3 = Vec3.sub(pts[0], ctrl[0])
+        assert d0.len() < 1e-9
+        assert (pts[32].x - ctrl[11].x).abs() < 1e-15
+        assert (pts[32].y - ctrl[11].y).abs() < 1e-15
+        assert (pts[32].z - ctrl[11].z).abs() < 1e-15
+        for p in pts {
+            assert p.is_finite()
+        }
+    }
+}

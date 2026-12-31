@@ -1112,3 +1112,97 @@ priv fn add_sweep_rings_transformed(
     }
     return (out, mm)
 }
+
+/// sculta curves.rs:39-122 — Clamped uniform B-spline / NURBS (Cox-de Boor), degree 1..=5.
+/// Deviation: Rust fixed stack arrays (knots[136], basis/next[128]) become prefilled Vecs.
+pub fn eval_nurbs_3d(ctrl: Vec<Vec3>, weights: Option<Vec<f64>>, degree: u64, segs: u64) -> Vec<Vec3> fails { MeshErr } {
+    let n: u64 = ctrl.len()
+    if n < 2 {
+        fail MeshErr { msg: "nurbs requires at least 2 control points" }
+    }
+    if n > 128 {
+        fail MeshErr { msg: "nurbs exceeds 128 control points" }
+    }
+    let p_cap: u64 = cr_min_u64(n - 1, 5)
+    let p: u64 = if degree < 1 { 1 } else { if degree > p_cap { p_cap } else { degree } }
+    let segs_c: u64 = if segs < 4 { 4 } else { if segs > 128 { 128 } else { segs } }
+    let m: u64 = n + p
+    let internal: u64 = m - 2 * p
+    let knots: Vec<f64> = Vec.filled(m + 1, 0.0)
+    for i in 0..(m + 1) {
+        if i <= p {
+            knots[i] = 0.0
+        } else {
+            if i >= m - p {
+                knots[i] = 1.0
+            } else {
+                knots[i] = (i - p).to_f64() / cr_max_u64(internal, 1).to_f64()
+            }
+        }
+    }
+    let basis: Vec<f64> = Vec.filled(128, 0.0)
+    let next: Vec<f64> = Vec.filled(128, 0.0)
+    let out: Vec<Vec3> = Vec.new()
+    for s in 0..(segs_c + 1) {
+        let u: f64 = if s == segs_c { 1.0 - 1e-12 } else { s.to_f64() / segs_c.to_f64() }
+        let span: Option<u64> = .None
+        for i in 0..n {
+            if u >= knots[i] && u < knots[i + 1] {
+                basis[i] = 1.0
+                span = .Some(i)
+            } else {
+                basis[i] = 0.0
+            }
+        }
+        if span is .Some(sp) {
+            let lo: u64 = sp
+            for d in 1..(p + 1) {
+                let new_lo: u64 = if sp > d { sp - d } else { 0 }
+                for i in new_lo..(sp + 1) {
+                    let d1: f64 = knots[i + d] - knots[i]
+                    let t1: f64 = if i >= lo && d1.abs() > 1e-12 {
+                        ((u - knots[i]) / d1) * basis[i]
+                    } else {
+                        0.0
+                    }
+                    let t2: f64 = if i < sp && i + 1 < n {
+                        let d2: f64 = knots[i + d + 1] - knots[i + 1]
+                        if d2.abs() > 1e-12 {
+                            ((knots[i + d + 1] - u) / d2) * basis[i + 1]
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    }
+                    next[i] = t1 + t2
+                }
+                for j in new_lo..(sp + 1) {
+                    basis[j] = next[j]
+                }
+                lo = new_lo
+            }
+            let num: Vec3 = Vec3.new(0.0, 0.0, 0.0)
+            let den: f64 = 0.0
+            for i in lo..(sp + 1) {
+                let w: f64 = if weights is .Some(ws) && i < ws.len() {
+                    ws[i].max(1e-6)
+                } else {
+                    1.0
+                }
+                let bw: f64 = basis[i] * w
+                num = Vec3.add(num, Vec3.scale(ctrl[i], bw))
+                den = den + bw
+            }
+            if den.abs() > 1e-12 {
+                out.push(Vec3.div(num, den))
+            } else {
+                out.push(ctrl[n - 1])
+            }
+        } else {
+            out.push(ctrl[n - 1])
+        }
+    }
+    out[out.len() - 1] = ctrl[n - 1]
+    return out
+}
