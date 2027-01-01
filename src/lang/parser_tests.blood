@@ -1128,3 +1128,42 @@ test "parser: E4b-2j vcolor arms real dispatch" {
     // axis range exact text (rust :8601-8607) — original case preserved in text.
     assert e2_err("box(6, 6, 6) | vcolor(axis=\"Q\")") == "line 1: | vcolor(): axis must be x, y, or z (got 'Q')${vsuf}"
 }
+
+// ---- slice E4b-2k (imprint arm, pipeline.rs:8709-8740 + parse_imprint_curves
+//      :8909-8985 + parse_single_imprint_polyline :9187-9245 verbatim; core deps
+//      ops.blood:3425/3688/4279 pre-ported; no lib.rs usage suffix for imprint) ----
+test "parser: E4b-2k imprint arms real dispatch" {
+    // missing curves source (rust :8712-8717).
+    assert e2_err("box(6, 6, 6) | imprint()") == "line 1: | imprint(): missing curve points [(x,y[,z]), ...] or text(...) mesh to imprint"
+    // empty curve list (rust :8919-8921).
+    assert e2_err("box(6, 6, 6) | imprint(curves=[])") == "line 1: | imprint(): empty curve list"
+    // polyline < 2 points (rust :9194-9196).
+    assert e2_err("box(6, 6, 6) | imprint(curves=[(1, 2)])") == "line 1: | imprint(): imprint polyline requires at least 2 points"
+    // non-point first item inside a polyline reached via the list-of-polylines
+    // path (rust :9199-9201 fires only inside parse_single_imprint_polyline).
+    assert e2_err("box(6, 6, 6) | imprint(curves=[[42, (1, 2)]])") == "line 1: | imprint(): expected (x, y) or (x, y, z) point in polyline"
+    // 2D polyline non-list item (rust :9218-9221).
+    assert e2_err("box(6, 6, 6) | imprint(curves=[(1, 2), 42])") == "line 1: | imprint(): expected (x, y) point in 2D polyline"
+    // 2D pair length != 2 (rust :9222-9225) — needs a LIST item with len != 2
+    // ((3, 4, 5) parses as Num3 and hits :9218 first, same as rust).
+    assert e2_err("box(6, 6, 6) | imprint(curves=[(1, 2), [3, 4, 5]])") == "line 1: | imprint(): expected 2 coordinates in 2D polyline point"
+    // tuple length not 2/3 (rust :9238-9242) — the polyline's FIRST point must
+    // be a list of length 4 ((1,2,3,4) at the top level is treated as a
+    // polyline whose first element is Num -> :9199, same as rust).
+    assert e2_err("box(6, 6, 6) | imprint(curves=[[(1, 2, 3, 4), (5, 6, 7, 8)]])") == "line 1: | imprint(): expected (x, y) or (x, y, z) points, got tuple of length 4"
+    // wrong source type (rust :8981-8984).
+    assert e2_err("box(6, 6, 6) | imprint(curves=42)") == "line 1: | imprint(): expected polyline [(x,y[,z]), ...], list of polylines, or text(...) mesh"
+    // list-of-polylines path with bad item (rust :8966-8969) — first item must
+    // NOT look like a single point so the list path is taken.
+    assert e2_err("box(6, 6, 6) | imprint(curves=[[(1, 2, 3), (4, 5, 6)], 42])") == "line 1: | imprint(): expected polyline [(x,y[,z]), ...], list of polylines, or mesh"
+    // faces="bogus" -> Tag fallback (parse_simple never fails) -> 0 matched faces
+    // (ops.blood:4352, ctx-wrapped at the arm :8731-8733).
+    assert e2_err("box(6, 6, 6) | imprint(curves=[(1, 1), (2, 2)], faces=\"bogus\")") == "line 1: | imprint(): imprint: face selector matched 0 faces"
+    // success: closed square on the top face imprints without error.
+    let im_v = e2_eval("box(6, 6, 6) | imprint(curves=[(1, 1), (5, 1), (5, 5), (1, 5)])")?
+    if im_v is .Mesh(_) {
+        // ok — mesh preserved
+    } else {
+        assert false
+    }
+}

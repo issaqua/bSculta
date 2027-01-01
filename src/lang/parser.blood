@@ -5883,6 +5883,130 @@ priv fn pl_opt_num(pos: Vec<Val>, i: u64) -> Option<f64> {
 /// (allowed-kwarg check, then positional count, then op_id) — the certified
 /// fast paths guard inside their own fns (translate :5261-5264), so no double
 /// check happens for ops that bypass inner.
+// pipeline.rs:8909-8985 verbatim port — curve-source dispatch for the
+// imprint arm (mesh segments / single polyline / list of polylines).
+priv fn parse_imprint_curves(val: Val, explicit_closed: Option<bool>, ctx: str) -> Vec<ImprintCurve> fails { LangErr } {
+    if val is .Mesh(m) {
+        let segs: Vec<((f64, f64), (f64, f64))> = try { extract_mesh_imprint_segments(m)? } catch { MeshErr { msg: em } => fail LangErr { msg: "${ctx}: ${em}" } };
+        let out: Vec<ImprintCurve> = Vec.new();
+        out.push(ImprintCurve.Segments2D(segs));
+        return out;
+    }
+    if val is .List(items) {
+        if items.len() == 0 {
+            fail LangErr { msg: "${ctx}: empty curve list" };
+        }
+        // Detect single polyline (list of 2D/3D points) vs list of polylines
+        // (rust :8921-8928 first_is_point).
+        let first_is_point: bool = false;
+        if items[0] is .Num3(_) {
+            first_is_point = true;
+        } else if items[0] is .List(pt) {
+            if pt.len() == 2 || pt.len() == 3 {
+                let all_num: bool = true;
+                for v in pt.clone() {
+                    let is_num: bool = false;
+                    if v is .Num(_) {
+                        is_num = true;
+                    }
+                    if !is_num {
+                        all_num = false;
+                    }
+                }
+                if all_num {
+                    first_is_point = true;
+                }
+            }
+        }
+        if first_is_point {
+            let out: Vec<ImprintCurve> = Vec.new();
+            out.push(parse_single_imprint_polyline(items.clone(), explicit_closed, ctx)?);
+            return out;
+        }
+        let out: Vec<ImprintCurve> = Vec.new();
+        for item in items.clone() {
+            if item is .Mesh(m2) {
+                let segs2: Vec<((f64, f64), (f64, f64))> = try { extract_mesh_imprint_segments(m2)? } catch { MeshErr { msg: em2 } => fail LangErr { msg: "${ctx}: ${em2}" } };
+                out.push(ImprintCurve.Segments2D(segs2));
+            } else if item is .List(sub) {
+                out.push(parse_single_imprint_polyline(sub.clone(), explicit_closed, ctx)?);
+            } else {
+                fail LangErr { msg: "${ctx}: expected polyline [(x,y[,z]), ...], list of polylines, or mesh" };
+            }
+        }
+        return out;
+    }
+    fail LangErr { msg: "${ctx}: expected polyline [(x,y[,z]), ...], list of polylines, or text(...) mesh" }
+}
+
+// pipeline.rs:9187-9245 verbatim port — single polyline parse with auto-close
+// detection (3D: endpoint distance < 1e-6; 2D: hypot < 1e-6, closed defaults to
+// true when >= 3 points).
+priv fn parse_single_imprint_polyline(items: Vec<Val>, explicit_closed: Option<bool>, ctx: str) -> ImprintCurve fails { LangErr } {
+    if items.len() < 2 {
+        fail LangErr { msg: "${ctx}: imprint polyline requires at least 2 points" };
+    }
+    let first_len: u64 = 0;
+    if items[0] is .Num3(_) {
+        first_len = 3;
+    } else if items[0] is .List(pt) {
+        first_len = pt.len();
+    } else {
+        fail LangErr { msg: "${ctx}: expected (x, y) or (x, y, z) point in polyline" };
+    }
+    if first_len == 3 {
+        let pts: Vec<Vec3> = Vec.new();
+        for it in items.clone() {
+            pts.push(Val.as_vec3(it, ctx)?);
+        }
+        let auto_closed: bool = pts.len() >= 3 && Vec3.len(Vec3.sub(pts[0], pts[pts.len() - 1])) < 1e-6;
+        let closed: bool = auto_closed;
+        if explicit_closed is .Some(ec) {
+            closed = ec;
+        }
+        if closed && pts.len() >= 3 && Vec3.len(Vec3.sub(pts[0], pts[pts.len() - 1])) < 1e-6 {
+            let pts2: Vec<Vec3> = Vec.new();
+            let k: u64 = 0;
+            while k < pts.len() - 1 {
+                pts2.push(pts[k]);
+                k = k + 1;
+            }
+            pts = pts2;
+        }
+        return ImprintCurve.Poly3D { pts: pts, closed: closed };
+    } else if first_len == 2 {
+        let pts: Vec<(f64, f64)> = Vec.new();
+        for it in items.clone() {
+            if it is .List(pair) {
+                if pair.len() != 2 {
+                    fail LangErr { msg: "${ctx}: expected 2 coordinates in 2D polyline point" };
+                }
+                pts.push((Val.as_num(pair[0], ctx)?, Val.as_num(pair[1], ctx)?));
+            } else {
+                fail LangErr { msg: "${ctx}: expected (x, y) point in 2D polyline" };
+            }
+        }
+        let d0: f64 = (pts[0].0 - pts[pts.len() - 1].0).hypot(pts[0].1 - pts[pts.len() - 1].1);
+        let auto_closed: bool = pts.len() >= 3 && d0 < 1e-6;
+        let closed: bool = auto_closed || pts.len() >= 3;
+        if explicit_closed is .Some(ec) {
+            closed = ec;
+        }
+        if closed && pts.len() >= 3 && d0 < 1e-6 {
+            let pts2: Vec<(f64, f64)> = Vec.new();
+            let k: u64 = 0;
+            while k < pts.len() - 1 {
+                pts2.push(pts[k]);
+                k = k + 1;
+            }
+            pts = pts2;
+        }
+        return ImprintCurve.Poly2D { pts: pts, closed: closed };
+    } else {
+        fail LangErr { msg: "${ctx}: expected (x, y) or (x, y, z) points, got tuple of length ${first_len}" };
+    }
+}
+
 pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, pos: Vec<Val>, kw: KwArgs, line: u64) -> PolyMesh fails { LangErr } {
     // pipeline.rs:7542-7551 — ctx + guards + op_id
     let ctx: str = "line ${line}: | ${op_name}()";
@@ -7275,6 +7399,50 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
                 let _mb: bool = Val.as_bool(mb2v, ctx)?;
             }
             fail LangErr { msg: "${ctx}: TODO(WP-06) sculta_core::ops::op_vcolor not ported (no vcolor bake blood-side; slice E4b-2j)" };
+        } else if op_name == "imprint" {
+            // pipeline.rs:8709-8740. src_val: curves|curve|profile|text kw or
+            // pos[0] (rust kw.get_any.or(pos.first)); explicit closed kw;
+            // parse_imprint_curves (rust :8909-8985 verbatim port above);
+            // faces kw or pos[1] selector (ctx-wrapped parse_simple — note
+            // parse_simple never fails: bare identifier becomes Tag); tag kw
+            // default "imprint"; imprint_curves_on_faces (rust ops.rs:5462,
+            // blood ops.blood:4279, op_id from fn-top next_op :7551). mesh
+            // cloned for the call so the unwrap_or fallback stays valid
+            // (perf-only, D29 class — the fail path exits before it).
+            let src_o: Option<Val> = KwArgs.get_any(kw, ["curves", "curve", "profile", "text"]);
+            let src_o2: Option<Val> = pl_pos_get(pos, 0);
+            let src_val: Option<Val> = if src_o is .Some(_) { src_o.clone() } else { src_o2 };
+            if src_val is .None {
+                fail LangErr { msg: "${ctx}: missing curve points [(x,y[,z]), ...] or text(...) mesh to imprint" };
+            }
+            let ec_o: Option<Val> = KwArgs.get(kw, "closed");
+            let explicit_closed: Option<bool> = .None;
+            if ec_o is .Some(ecv) {
+                explicit_closed = .Some(Val.as_bool(ecv, ctx)?);
+            }
+            let curves: Vec<ImprintCurve> = parse_imprint_curves(src_val.unwrap_or(Val.Num(0.0)), explicit_closed, ctx)?;
+            let sel_o: Option<Val> = KwArgs.get(kw, "faces");
+            let sel_o2: Option<Val> = pl_pos_get(pos, 1);
+            let sel_val: Option<Val> = if sel_o is .Some(_) { sel_o.clone() } else { sel_o2 };
+            let selector: Option<FaceSelector> = .None;
+            if sel_val is .Some(fv) {
+                let sel_s: str = Val.as_str(fv, ctx)?;
+                let sr: (Option<FaceSelector>, Option<str>) = try { (.Some(FaceSelector.parse_simple(sel_s)?), .None) } catch { SelErr { msg: em } => (.None, .Some(em)) };
+                if sr.1 is .Some(em2) {
+                    fail LangErr { msg: "${ctx}: ${em2}" };
+                }
+                selector = sr.0;
+            }
+            let tag_o: Option<Val> = KwArgs.get(kw, "tag");
+            let tag: str = "imprint";
+            if tag_o is .Some(tv) {
+                tag = Val.as_str(tv, ctx)?;
+            }
+            let imp_r: (Option<PolyMesh>, Option<str>) = try { (.Some(imprint_curves_on_faces(mesh.clone(), curves, selector, tag, op_id)?), .None) } catch { e => (.None, .Some(e.msg)) };
+            if imp_r.1 is .Some(em3) {
+                fail LangErr { msg: "${ctx}: ${em3}" };
+            }
+            return imp_r.0.unwrap_or(mesh.clone());
         }
     // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c/d/f/h/i) — the text is
     // the pinned stub text, so unported-op pins keep passing unchanged.
