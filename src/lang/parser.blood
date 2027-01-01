@@ -4109,6 +4109,137 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
                 Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
             }
         }
+    } else if name == "text3d" || name == "text" {
+        // pipeline.rs:5906-5934
+        let txt_v: Option<Val> = KwArgs.get(kw, "text");
+        let txtv: Val = if txt_v is .Some(tv) {
+            tv
+        } else if pos.len() > 0 {
+            pos[0].clone()
+        } else {
+            fail LangErr { msg: "${ctx}: missing text string" };
+        };
+        let txt: str = Val.as_str(txtv, ctx)?;
+        let th: f64 = ec_get_num_any(pos, kw, ctx, 1, ["size", "h", "height"].to_vec(), .Some(0.5))?;
+        let td: f64 = ec_get_num_any(pos, kw, ctx, 2, ["depth", "d", "t"].to_vec(), .Some(0.1))?;
+        let font_any: Option<Val> = KwArgs.get_any(kw, ["font", "fontfile"].to_vec());
+        let fpv: Option<Val> = if font_any is .Some(_) {
+            font_any
+        } else if pos.len() > 3 {
+            .Some(pos[3].clone())
+        } else {
+            .None
+        };
+        let font_path: Option<str> = .None;
+        if fpv is .Some(fv) {
+            font_path = .Some(Val.as_str(fv, ctx)?);
+        }
+        if font_path is .Some(fp) {
+            let fb_r: (Option<Vec<u8>>, Option<SceneError>) = try {
+                (.Some(Scene.read_sandboxed_asset_bytes(p.scene, fp)?), .None)
+            } catch { e => (.None, .Some(e)) };
+            if fb_r.1 is .Some(se) {
+                fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+            }
+            let t3_r: Result<PolyMesh, MeshErr> = try { make_text_3d_ttf(txt, fb_r.0.unwrap_or(Vec.new()), th, td, op_id)? };
+            match t3_r {
+                Result.Ok(mm) => ((.Some(mm), .None)),
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        } else {
+            let t3_r: Result<PolyMesh, MeshErr> = try { make_text_3d(txt, th, td, op_id)? };
+            let mm: PolyMesh = match t3_r {
+                Result.Ok(mv) => mv,
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            };
+            let has_lower: bool = false;
+            let at: u64 = 0;
+            for _guard in 0..(txt.len() + 1) {
+                if at >= txt.len() {
+                    break
+                }
+                let d: std.text.Decoded = std.text.decode_char(txt, at)
+                let c32: u32 = d.c
+                if c32 >= 97 && c32 <= 122 {
+                    has_lower = true;
+                    break
+                }
+                at = at + d.len;
+            }
+            if has_lower {
+                Scene.push_warning(mut p.scene, "${ctx}: lowercase letters in \"${txt}\" are drawn as capitals (the built-in font has capitals only; pass font=\"file.ttf\" for TrueType)");
+            }
+            ((.Some(mm), .None))
+        }
+    } else if name == "gear" {
+        // pipeline.rs:5935-5970
+        let teeth: u64 = whole_count_named(ec_get_num_any(pos, kw, ctx, 0, ["teeth", "z", "n"].to_vec(), .None)?, "teeth (z)", ctx)?;
+        let gm: f64 = ec_get_num_any(pos, kw, ctx, 1, ["module", "m"].to_vec(), .Some(1.0))?;
+        let gh: f64 = ec_get_num_any(pos, kw, ctx, 2, ["h", "height"].to_vec(), .Some(1.0))?;
+        let gpa: f64 = ec_get_num_any(pos, kw, ctx, 3, ["pressure_angle", "pa"].to_vec(), .Some(20.0))?;
+        let internal: bool = false;
+        let in_o: Option<Val> = KwArgs.get(kw, "internal");
+        if in_o is .Some(iv) {
+            internal = Val.as_bool(iv, ctx)?;
+        }
+        if internal {
+            let rim: f64 = 2.5 * gm;
+            let rm_o: Option<Val> = KwArgs.get_any(kw, ["rim", "rim_thickness"].to_vec());
+            if rm_o is .Some(rv) {
+                rim = Val.as_num(rv, ctx)?;
+            }
+            let gi_r: Result<PolyMesh, MeshErr> = try { make_gear_internal(teeth, gm, gh, gpa, rim, op_id)? };
+            match gi_r {
+                Result.Ok(mm) => ((.Some(mm), .None)),
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        } else {
+            let bore: f64 = ec_get_num_any(pos, kw, ctx, 4, ["bore", "bore_r"].to_vec(), .Some(0.0))?;
+            let helix: f64 = ec_get_num_any(pos, kw, ctx, 5, ["helix", "helix_angle"].to_vec(), .Some(0.0))?;
+            let hs_any: Option<Val> = KwArgs.get_any(kw, ["helix_steps", "steps"].to_vec());
+            let hsv: Option<Val> = if hs_any is .Some(_) {
+                hs_any
+            } else if pos.len() > 6 {
+                .Some(pos[6].clone())
+            } else {
+                .None
+            };
+            let helix_steps: Option<u64> = .None;
+            if hsv is .Some(hv) {
+                helix_steps = .Some(whole_count(Val.as_num(hv, ctx)?, ctx)?);
+            }
+            let gH_r: Result<PolyMesh, MeshErr> = try { make_gear_helical(teeth, gm, gh, gpa, bore, helix, helix_steps, op_id)? };
+            match gH_r {
+                Result.Ok(mm) => ((.Some(mm), .None)),
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        }
+    } else if name == "bevel_gear" {
+        // pipeline.rs:5971-5985
+        let bteeth: u64 = whole_count_named(ec_get_num_any(pos, kw, ctx, 0, ["teeth", "z", "n"].to_vec(), .None)?, "teeth (z)", ctx)?;
+        let bm: f64 = ec_get_num_any(pos, kw, ctx, 1, ["module", "m"].to_vec(), .Some(1.0))?;
+        let cone: f64 = ec_get_num_any(pos, kw, ctx, 2, ["cone", "cone_angle"].to_vec(), .Some(45.0))?;
+        let cone_rad: f64 = cone * (std.f64.PI / 180.0);
+        let default_fw: f64 = 0.25 * (bm * bteeth.to_f64() * 0.5) / cone_rad.sin().max(0.1);
+        let bfw: f64 = ec_get_num_any(pos, kw, ctx, 3, ["face_width", "fw", "w"].to_vec(), .Some(default_fw))?;
+        let bpa: f64 = ec_get_num_any(pos, kw, ctx, 4, ["pressure_angle", "pa"].to_vec(), .Some(20.0))?;
+        let bbore: f64 = ec_get_num_any(pos, kw, ctx, 5, ["bore", "bore_r"].to_vec(), .Some(0.0))?;
+        let bg_r: Result<PolyMesh, MeshErr> = try { make_bevel_gear(bteeth, bm, cone, bfw, bpa, bbore, op_id)? };
+        match bg_r {
+            Result.Ok(mm) => ((.Some(mm), .None)),
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        }
+    } else if name == "worm" {
+        // pipeline.rs:5986-5997
+        let wm: f64 = ec_get_num_any(pos, kw, ctx, 0, ["module", "m"].to_vec(), .Some(1.0))?;
+        let wstarts: u64 = whole_count_named(ec_get_num_any(pos, kw, ctx, 1, ["starts"].to_vec(), .Some(1.0))?, "starts", ctx)?;
+        let wlen: f64 = ec_get_num_any(pos, kw, ctx, 2, ["length", "len", "l", "h"].to_vec(), .Some(20.0 * wm))?;
+        let wrp: f64 = ec_get_num_any(pos, kw, ctx, 3, ["pitch_radius", "rp", "r"].to_vec(), .Some(0.0))?;
+        let w_r: Result<PolyMesh, MeshErr> = try { make_worm(wm, wstarts, wlen, wrp, op_id)? };
+        match w_r {
+            Result.Ok(mm) => ((.Some(mm), .None)),
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        }
     } else {
         (.None, .None)
     };
@@ -4118,7 +4249,7 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         p.last_fresh_certs = fin.1;
         return Val.Mesh(fin.0);
     }
-    fail LangErr { msg: "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5906-6289 arms: text3d/gear/bevel_gear/worm/heightfield/conform/merge/hull/nurbs_surface/load family) not ported" };
+    fail LangErr { msg: "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5998-6289 arms: heightfield/conform/merge/hull/nurbs_surface/load family) not ported" };
 }
 
 // pipeline.rs:6690 — loud stub (D14): replaced by the sketch-op slice.

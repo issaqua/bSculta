@@ -546,7 +546,7 @@ test "parser: E3a primitive arm error texts (pipeline.rs:5340-5477)" {
     assert e2_err("icosphere(1, 2.5)") == "line 1: icosphere(): icosphere subdivision levels must be whole numbers >= 0 and at most 1e9 (got 2.5)"
     assert e2_err("torus(1, 3)") == "line 1: torus(): torus minor radius (r=3) must be less than the major radius (R=1)"
     // non-E3b arm falls through to the loud tail with the E3b-window text
-    assert e2_err("gear(1)") == "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5906-6289 arms: text3d/gear/bevel_gear/worm/heightfield/conform/merge/hull/nurbs_surface/load family) not ported"
+    assert e2_err("heightfield(1)") == "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5998-6289 arms: heightfield/conform/merge/hull/nurbs_surface/load family) not ported"
 }
 
 // ---- slice E3b: revolve/arc_tube/tube/pipe/loft arms (pipeline.rs :5481-5650) ----
@@ -617,4 +617,31 @@ test "parser: E3c1 sheet/facets/thread/sweep arm error texts (pipeline.rs:5650-5
     assert e2_err("sweep()") == "line 1: sweep(): missing 2D profile"
     assert e2_err("sheet([[(0, 0, 0), (1, 0, 0)], [(0, 1, 0), (1, 1, 0)]], open=true, t=0.1)") == "line 1: sheet(): open=true produces a single-sided zero-thickness sheet (pass t=0 or omit t)"
     assert e2_err("thread(major=1, length=0)") == "line 1: thread(): thread length (0) and pitch (0.1275) must be positive"
+}
+
+// ---- slice E3c2: text3d/gear/bevel_gear/worm arms (pipeline.rs :5906-5997) ----
+
+test "parser: E3c2 text3d/gear/bevel_gear/worm arms produce meshes (pipeline.rs:5906-5997)" {
+    let out: str = ""
+    let m1: str = try { let v = e2_eval("text3d(\"AB\")") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m1}\n"
+    let m2: str = try { let v = e2_eval("gear(12)") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m2}\n"
+    let m3: str = try { let v = e2_eval("bevel_gear(12)") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m3}\n"
+    let m4: str = try { let v = e2_eval("worm(1)") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m4}\n"
+    // counts pinned from the ported builders: text3d("AB") h=0.5 d=0.1 ->
+    // 184/138 (2 glyphs x 5x7 font pixel-run bars); gear(12) -> 288/146
+    // (helical generator, bore=0 helix=0); bevel_gear(12) -> 288/146
+    // (cone=45 default_fw=2.121...); worm(1) -> 1248/1226 (rp defaults to
+    // 5*module, starts=1, length=20)
+    assert out == "184/138\n288/146\n288/146\n1248/1226\n"
+}
+
+test "parser: E3c2 text3d/gear/bevel_gear/worm arm error texts (pipeline.rs:5906-5997)" {
+    assert e2_err("text3d()") == "line 1: text3d(): missing text string"
+    assert e2_err("gear()") == "line 1: gear(): missing argument 'teeth' (pos 0)"
+    assert e2_err("bevel_gear()") == "line 1: bevel_gear(): missing argument 'teeth' (pos 0)"
+    assert e2_err("gear(3)") == "line 1: gear(): gear: teeth must be in 4..=200 (got 3)"
 }
