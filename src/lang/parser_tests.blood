@@ -545,8 +545,8 @@ test "parser: E3a primitive arm error texts (pipeline.rs:5340-5477)" {
     assert e2_err("icosphere(1, 99)") == "line 1: icosphere(): icosphere subdiv=99 (18446744073709551615 faces) exceeds max subdiv 5 (20480 faces)"
     assert e2_err("icosphere(1, 2.5)") == "line 1: icosphere(): icosphere subdivision levels must be whole numbers >= 0 and at most 1e9 (got 2.5)"
     assert e2_err("torus(1, 3)") == "line 1: torus(): torus minor radius (r=3) must be less than the major radius (R=1)"
-    // non-E3b arm falls through to the loud tail with the E3b-window text
-    assert e2_err("heightfield(1)") == "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5998-6289 arms: heightfield/conform/merge/hull/nurbs_surface/load family) not ported"
+    // unknown name falls through to the loud unknown-function tail (pipeline.rs :6262-6289)
+    assert e2_err("zzz(1)") == "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :6262-6289 unknown-function tail: unknown_name_hint (:1362, repair::synonym + RENDER/LEAN/DEFORM name-set hints) not ported"
 }
 
 // ---- slice E3b: revolve/arc_tube/tube/pipe/loft arms (pipeline.rs :5481-5650) ----
@@ -644,4 +644,32 @@ test "parser: E3c2 text3d/gear/bevel_gear/worm arm error texts (pipeline.rs:5906
     assert e2_err("gear()") == "line 1: gear(): missing argument 'teeth' (pos 0)"
     assert e2_err("bevel_gear()") == "line 1: bevel_gear(): missing argument 'teeth' (pos 0)"
     assert e2_err("gear(3)") == "line 1: gear(): gear: teeth must be in 4..=200 (got 3)"
+}
+
+// ---- slice E3c3: heightfield/conform/merge/hull/nurbs_surface/load arms (pipeline.rs :5998-6261) ----
+
+test "parser: E3c3 heightfield/conform/merge/hull/nurbs_surface arms produce meshes (pipeline.rs:5998-6261)" {
+    let out: str = ""
+    let m1: str = try { let v = e2_eval("heightfield([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]])") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m1}\n"
+    let m2: str = try { let v = e2_eval("merge(box(1, 1, 1), box(2, 2, 2))") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m2}\n"
+    let m3: str = try { let v = e2_eval("hull([(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)])") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m3}\n"
+    let m4: str = try { let v = e2_eval("nurbs_surface([[(0, 0, 0), (1, 0, 0)], [(0, 1, 0), (1, 1, 0)], [(0, 2, 0), (1, 2, 0)]])") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m4}\n"
+    let m5: str = try { let v = e2_eval("conform([(0, 0), (1, 0), (1, 1)], box(1, 1, 1), t=0.2)") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m5}\n"
+    // pinned 2027-01-01: heightfield 2x2 grid -> 24/34 (t=0.02 default solid);
+    // merge(box,box) -> 16/12; hull 4 pts -> tetrahedron 4/4; nurbs 3x2 ctrl -> 12/10;
+    // conform profile at z=0 with default dir (0,0,-1) misses the box surface (source-faithful pass-through).
+    assert out == "24/34\n16/12\n4/4\n12/10\nERR:line 1: conform(): conform: profile point (1.000, 0.000) missed target surface along projection ray\n"
+}
+
+test "parser: E3c3 heightfield/conform/merge/nurbs_surface arm error texts (pipeline.rs:5998-6261)" {
+    assert e2_err("heightfield()") == "line 1: heightfield(): missing elevation grid or .asc file path"
+    assert e2_err("heightfield(5)") == "line 1: heightfield(): expected file path string or 2D list of elevation numbers"
+    assert e2_err("conform()") == "line 1: conform(): missing 2D profile"
+    assert e2_err("merge()") == "line 1: merge(): merge() requires at least one mesh"
+    assert e2_err("nurbs_surface()") == "line 1: nurbs_surface(): missing control point grid"
 }

@@ -2120,6 +2120,36 @@ priv fn ec_parse_dir_vec(v: Val, ctx: str) -> Vec3 fails { LangErr } {
     fail LangErr { msg: "${ctx}: expected direction vector (x,y,z) or axis/face name (x, y, z, top, bottom, front, back, left, right), got '${s}'" }
 }
 
+// pipeline.rs:8835-8851 parity. Naive case-insensitive substring probe
+// (heightfield "ncols" sniff, pipeline.rs:6027 to_ascii_lowercase().contains).
+priv fn ec_contains_ci(hay: str, needle: str) -> bool {
+    let hn: u64 = std.text.len(needle)
+    let hh: u64 = std.text.len(hay)
+    if hn == 0 {
+        return true
+    }
+    if hh < hn {
+        return false
+    }
+    let i: u64 = 0
+    while i + hn <= hh {
+        let ok: bool = true
+        let j: u64 = 0
+        while j < hn {
+            if std.text.byte(hay, i + j) != std.text.byte(needle, j) {
+                ok = false;
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
 priv fn ec_get_num_any(pos: Vec<Val>, kw: KwArgs, ctx: str, idx: u64, keys: Vec<str>, def: Option<f64>) -> f64 fails { LangErr } {
     let ki: u64 = 0;
     while ki < keys.len() {
@@ -4240,6 +4270,313 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
             Result.Ok(mm) => ((.Some(mm), .None)),
             Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
         }
+    } else if name == "heightfield" {
+        // pipeline.rs:5998-6086
+        let src_any: Option<Val> = KwArgs.get_any(kw, ["source", "path", "file", "grid", "heights"].to_vec());
+        let srcv: Val = if src_any is .Some(sv) {
+            sv
+        } else if pos.len() > 0 {
+            pos[0].clone()
+        } else {
+            fail LangErr { msg: "${ctx}: missing elevation grid or .asc file path" };
+        };
+        let explicit_cell: Option<f64> = .None;
+        let ec_o: Option<Val> = KwArgs.get(kw, "cell");
+        if ec_o is .Some(ev) {
+            explicit_cell = .Some(Val.as_num(ev, ctx)?);
+        } else if pos.len() > 1 {
+            explicit_cell = .Some(Val.as_num(pos[1], ctx)?);
+        }
+        let base_z: f64 = ec_get_num_any(pos, kw, ctx, 2, ["base", "base_z"].to_vec(), .Some(0.0))?;
+        let z_scale: f64 = ec_get_num_any(pos, kw, ctx, 3, ["z_scale", "scale_z"].to_vec(), .Some(1.0))?;
+        let grid: Vec<Vec<f64>> = Vec.new();
+        let default_cell: f64 = 1.0;
+        if srcv is .Str(path) {
+            let rb_r: (Option<Vec<u8>>, Option<SceneError>) = try {
+                (.Some(Scene.read_sandboxed_asset_bytes(p.scene, path)?), .None)
+            } catch { e => (.None, .Some(e)) };
+            if rb_r.1 is .Some(se) {
+                fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+            }
+            let bytes: Vec<u8> = rb_r.0.unwrap_or(Vec.new());
+            let text: str = try { std.text.from_utf8(bytes)? } catch { _ => fail LangErr { msg: "${ctx}: '${path}' is not valid UTF-8" } };
+            let low: str = std.text.ascii_lower_str(text);
+            if ec_contains_ci(low, "ncols") {
+                let pr: (Vec<Vec<f64>>, f64) = try { parse_esri_ascii_grid(text)? } catch { e => fail LangErr { msg: "${ctx}: ${e.msg}" } };
+                grid = pr.0;
+                default_cell = pr.1;
+            } else {
+                let lines: Vec<str> = std.text.split(text, "\n");
+                let rows: Vec<Vec<f64>> = Vec.new();
+                for raw_line in lines {
+                    let line_s: str = std.text.trim(raw_line);
+                    if std.text.len(line_s) == 0 || std.text.starts_with(line_s, "#") {
+                        continue
+                    }
+                    let parts: Vec<str> = std.text.split(line_s, ",");
+                    let row: Vec<f64> = Vec.new();
+                    for part in parts {
+                        for tok in std.text.split_whitespace(part) {
+                            let pf: f64 = try { std.num.parse_f64(tok)? } catch { _ => fail LangErr { msg: "${ctx}: invalid elevation '${tok}'" } };
+                            row.push(pf);
+                        }
+                    }
+                    if row.len() > 0 {
+                        rows.push(row);
+                    }
+                }
+                grid = rows;
+            }
+        } else if srcv is .List(rows_val) {
+            let rows: Vec<Vec<f64>> = Vec.with_capacity(rows_val.len());
+            for r in rows_val {
+                if r is .List(cols) {
+                    let row: Vec<f64> = Vec.new();
+                    for v in cols {
+                        row.push(Val.as_num(v, ctx)?);
+                    }
+                    rows.push(row);
+                } else {
+                    fail LangErr { msg: "${ctx}: grid must be a 2D list of elevation numbers" };
+                }
+            }
+            grid = rows;
+        } else {
+            fail LangErr { msg: "${ctx}: expected file path string or 2D list of elevation numbers" };
+        }
+        let cell_x: f64 = default_cell;
+        let cx_o: Option<Val> = KwArgs.get(kw, "cell_x");
+        if cx_o is .Some(cv) {
+            cell_x = Val.as_num(cv, ctx)?;
+        } else if explicit_cell is .Some(fv) {
+            cell_x = fv;
+        }
+        let cell_y: f64 = cell_x;
+        let cy_o: Option<Val> = KwArgs.get(kw, "cell_y");
+        if cy_o is .Some(cv) {
+            cell_y = Val.as_num(cv, ctx)?;
+        }
+        let hf_r: Result<PolyMesh, MeshErr> = try { make_heightfield_from_grid(grid, cell_x, cell_y, base_z, z_scale, op_id)? };
+        match hf_r {
+            Result.Ok(mm) => ((.Some(mm), .None)),
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        }
+    } else if name == "conform" {
+        // pipeline.rs:6087-6109
+        let prof_any: Option<Val> = KwArgs.get_any(kw, ["profile", "points", "pts"].to_vec());
+        let profv: Val = if prof_any is .Some(pv) {
+            pv
+        } else if pos.len() > 0 {
+            pos[0].clone()
+        } else {
+            fail LangErr { msg: "${ctx}: missing 2D profile" };
+        };
+        let prof: Vec<(f64, f64)> = Val.as_vec2_list(profv, ctx)?;
+        let tgt_any: Option<Val> = KwArgs.get_any(kw, ["onto", "target", "mesh"].to_vec());
+        let tgto: Val = if tgt_any is .Some(tv) {
+            tv
+        } else if pos.len() > 1 {
+            pos[1].clone()
+        } else {
+            fail LangErr { msg: "${ctx}: missing target mesh (onto=...)" };
+        };
+        let target: PolyMesh = Val.as_mesh(tgto, ctx)?;
+        let cth: f64 = ec_get_num_any(pos, kw, ctx, 2, ["t", "thickness"].to_vec(), .Some(0.05))?;
+        let cdir: Vec3 = Vec3.new(0.0, 0.0, -1.0);
+        let dir_any: Option<Val> = KwArgs.get_any(kw, ["dir", "direction"].to_vec());
+        if dir_any is .Some(dv) {
+            cdir = Val.as_vec3(dv, ctx)?;
+        } else if pos.len() > 3 {
+            cdir = Val.as_vec3(pos[3], ctx)?;
+        }
+        let coff: f64 = ec_get_num_any(pos, kw, ctx, 4, ["offset"].to_vec(), .Some(0.0))?;
+        let cf_r: Result<PolyMesh, MeshErr> = try { conform_profile_onto_mesh(prof, target, cdir, cth, coff, op_id)? };
+        match cf_r {
+            Result.Ok(mm) => ((.Some(mm), .None)),
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        }
+    } else if name == "merge" {
+        // pipeline.rs:6136-6145
+        let meshes: Vec<PolyMesh> = Vec.new();
+        let mm_any: Option<Val> = KwArgs.get_any(kw, ["parts", "meshes"].to_vec());
+        if mm_any is .Some(mv) {
+            for sm in collect_merge_meshes(mv, ctx)? {
+                meshes.push(sm.clone());
+            }
+        }
+        for v in pos {
+            for sm in collect_merge_meshes(v, ctx)? {
+                meshes.push(sm.clone());
+            }
+        }
+        let mg: PolyMesh = merge_mesh_list(meshes, ctx)?;
+        ((.Some(mg), .None))
+    } else if name == "hull" {
+        // pipeline.rs:6146-6156
+        let pts: Vec<Vec3> = Vec.new();
+        let hl_any: Option<Val> = KwArgs.get_any(kw, ["parts", "points", "pts"].to_vec());
+        if hl_any is .Some(hv) {
+            for pv in collect_hull_points(hv, ctx)? {
+                pts.push(pv.clone());
+            }
+        }
+        for v in pos {
+            for pv in collect_hull_points(v, ctx)? {
+                pts.push(pv.clone());
+            }
+        }
+        let ch_r: Result<PolyMesh, MeshErr> = try { convex_hull_points(pts, op_id)? };
+        match ch_r {
+            Result.Ok(mm) => ((.Some(mm), .None)),
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        }
+    } else if name == "nurbs_surface" {
+        // pipeline.rs:6157-6206
+        let grid_any: Option<Val> = KwArgs.get_any(kw, ["grid", "points", "pts", "ctrl"].to_vec());
+        let gv: Val = if grid_any is .Some(g0) {
+            g0
+        } else if pos.len() > 0 {
+            pos[0].clone()
+        } else {
+            fail LangErr { msg: "${ctx}: missing control point grid" };
+        };
+        let ctrl: Vec<Vec<Vec3>> = Vec.new();
+        if gv is .List(rows) {
+            for r in rows {
+                ctrl.push(Val.as_vec3_list(r, ctx)?);
+            }
+        } else {
+            fail LangErr { msg: "${ctx}: control grid must be a list of point rows" };
+        }
+        let weights: Option<Vec<Vec<f64>>> = .None;
+        let wv_o: Option<Val> = KwArgs.get(kw, "weights");
+        if wv_o is .Some(wv) {
+            if wv is .List(wrows) {
+                let wout: Vec<Vec<f64>> = Vec.with_capacity(wrows.len());
+                for wr in wrows {
+                    if wr is .List(ws) {
+                        let row: Vec<f64> = Vec.new();
+                        for w in ws {
+                            row.push(Val.as_num(w, ctx)?);
+                        }
+                        wout.push(row);
+                    } else {
+                        fail LangErr { msg: "${ctx}: weights must be a 2D list of numbers" };
+                    }
+                }
+                weights = .Some(wout);
+            } else {
+                fail LangErr { msg: "${ctx}: weights must be a 2D list of numbers" };
+            }
+        }
+        let deg_u: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 1, ["degree_u", "deg_u"].to_vec(), .Some(2.0))?, ctx)?;
+        let deg_v: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 2, ["degree_v", "deg_v"].to_vec(), .Some(2.0))?, ctx)?;
+        let ntol: f64 = ec_get_num_any(pos, kw, ctx, 3, ["tol", "tolerance"].to_vec(), .Some(0.01))?;
+        let nth: f64 = ec_get_num_any(pos, kw, ctx, 4, ["thickness", "t", "wall"].to_vec(), .Some(0.05))?;
+        let wrap_u: bool = false;
+        let wu_any: Option<Val> = KwArgs.get_any(kw, ["wrap_u", "closed"].to_vec());
+        if wu_any is .Some(wuv) {
+            wrap_u = Val.as_bool(wuv, ctx)?;
+        } else if pos.len() > 5 {
+            wrap_u = Val.as_bool(pos[5], ctx)?;
+        }
+        let ns_r: Result<PolyMesh, MeshErr> = try { make_nurbs_surface(ctrl, weights, deg_u, deg_v, ntol, nth, wrap_u, op_id)? };
+        match ns_r {
+            Result.Ok(mm) => ((.Some(mm), .None)),
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        }
+    } else if name == "load_scene" || name == "load_solid" {
+        // pipeline.rs:6207-6236 (Scene import entry points are loud WP-05 stubs)
+        let path_any: Option<Val> = KwArgs.get(kw, "path");
+        let pv: Val = if path_any is .Some(sv) {
+            sv
+        } else if pos.len() > 0 {
+            pos[0].clone()
+        } else {
+            fail LangErr { msg: "${ctx}: missing GLB path or asset" };
+        };
+        let path: str = Val.as_str(pv, ctx)?;
+        let yup: Option<bool> = .None;
+        let yv_o: Option<Val> = KwArgs.get(kw, "yup");
+        if yv_o is .Some(yv) {
+            yup = .Some(Val.as_bool(yv, ctx)?);
+        } else if pos.len() > 1 {
+            yup = .Some(Val.as_bool(pos[1], ctx)?);
+        }
+        if name == "load_solid" {
+            let ls_r: (Option<Vec<(str, PolyMesh)>>, Option<SceneError>) = try {
+                (.Some(Scene.load_glb_parts_with_warnings(p.scene, path, yup, SceneGlbImportWarningsPlaceholder { dummy: 0 })?), .None)
+            } catch { e => (.None, .Some(e)) };
+            if ls_r.1 is .Some(se) {
+                fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+            }
+            let ug_r: (Option<PolyMesh>, Option<str>) = try {
+                (.Some(union_glb_parts(ls_r.0.unwrap_or(Vec.new()))?), .None)
+            } catch {
+                bsculpta.MeshErr { msg: m } => (.None, .Some(m))
+                bsculpta.BoolErr { msg: m } => (.None, .Some(m))
+            };
+            if ug_r.1 is .Some(m) {
+                fail LangErr { msg: "${ctx}: ${m}" };
+            }
+            ((.Some(ug_r.0.unwrap_or(PolyMesh.new())), .None))
+        } else {
+            let frames: bool = false;
+            let fv_o: Option<Val> = KwArgs.get(kw, "frames");
+            if fv_o is .Some(fv) {
+                frames = Val.as_bool(fv, ctx)?;
+            }
+            let ig_r: (Option<Vec<str>>, Option<SceneError>) = try {
+                (.Some(Scene.import_glb_scene_with_warnings(p.scene, path, yup, frames, SceneGlbImportWarningsPlaceholder { dummy: 0 })?), .None)
+            } catch { e => (.None, .Some(e)) };
+            if ig_r.1 is .Some(se) {
+                fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+            }
+            fail LangErr { msg: "${ctx}: TODO(WP-06) load_scene var-removal tail not ported" };
+        }
+    } else if name == "load" || name == "import" {
+        // pipeline.rs:6237-6261 (Scene.load_asset_mesh_with_warnings is a loud WP-05 stub)
+        let pa_any: Option<Val> = KwArgs.get_any(kw, ["path", "file"].to_vec());
+        let pav: Val = if pa_any is .Some(sv) {
+            sv
+        } else if pos.len() > 0 {
+            pos[0].clone()
+        } else {
+            fail LangErr { msg: "${ctx}: missing path/asset string" };
+        };
+        let path_or_key: str = Val.as_str(pav, ctx)?;
+        let yup: Option<bool> = .None;
+        let yv_o: Option<Val> = KwArgs.get(kw, "yup");
+        if yv_o is .Some(yv) {
+            yup = .Some(Val.as_bool(yv, ctx)?);
+        } else if pos.len() > 1 {
+            yup = .Some(Val.as_bool(pos[1], ctx)?);
+        }
+        let do_union: bool = false;
+        let uv_o: Option<Val> = KwArgs.get(kw, "union");
+        if uv_o is .Some(uv) {
+            do_union = Val.as_bool(uv, ctx)?;
+        } else if pos.len() > 2 {
+            do_union = Val.as_bool(pos[2], ctx)?;
+        }
+        let am_r: (Option<PolyMesh>, Option<SceneError>) = try {
+            (.Some(Scene.load_asset_mesh_with_warnings(p.scene, path_or_key, yup, SceneGlbImportWarningsPlaceholder { dummy: 0 })?), .None)
+        } catch { e => (.None, .Some(e)) };
+        if am_r.1 is .Some(se) {
+            fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+        }
+        let mesh0: PolyMesh = am_r.0.unwrap_or(PolyMesh.new());
+        if do_union {
+            let un_r: (Option<PolyMesh>, Option<str>) = try {
+                (.Some(union_components(mesh0, op_id)?), .None)
+            } catch { e => (.None, .Some(e.msg)) };
+            if un_r.1 is .Some(m) {
+                fail LangErr { msg: "${ctx}: union failed: ${m}" };
+            }
+            ((.Some(un_r.0.unwrap_or(PolyMesh.new())), .None))
+        } else {
+            ((.Some(mesh0), .None))
+        }
     } else {
         (.None, .None)
     };
@@ -4249,7 +4586,7 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         p.last_fresh_certs = fin.1;
         return Val.Mesh(fin.0);
     }
-    fail LangErr { msg: "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5998-6289 arms: heightfield/conform/merge/hull/nurbs_surface/load family) not ported" };
+    fail LangErr { msg: "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :6262-6289 unknown-function tail: unknown_name_hint (:1362, repair::synonym + RENDER/LEAN/DEFORM name-set hints) not ported" };
 }
 
 // pipeline.rs:6690 — loud stub (D14): replaced by the sketch-op slice.
