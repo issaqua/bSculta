@@ -363,24 +363,31 @@ fn eval_ladder(args: Vec<str>, is_lint: bool) -> Result<EvalArgs, u8> needs { st
                 return .Err(2)
             }
             let v: str = args[i + 1].clone()
-            // comma-separated list; each export extension validated (CLI-06b pins the text)
+            // rust main.rs:773-780: split on ',', trim each segment, empty segment ->
+            // exit 2 with the raw-value text. Extension validation is NOT here: rust
+            // validates post-eval (main.rs:1152-1161) so a failed export leaves stdout
+            // empty (CLI-06b golden: stdout "" + exit 1). Bounds fix: the old loop
+            // never broke after the final segment, so the next si2>=vn iteration
+            // sliced v[seg_s..seg_end] with seg_s > seg_end -> bounds_check trap 101
+            // on every --out row (CLI-08/IO-02 gate-1 diagnosis).
             let vn: u64 = v.len()
             let seg_s = 0u64
             let si2 = 0u64
-            loop {
+            let seg_done = false
+            while !seg_done {
                 if si2 >= vn || v[si2..si2 + 1] == "," {
                     let seg_end: u64 = if si2 >= vn { vn } else { si2 }
-                    let seg: str = v[seg_s..seg_end].clone()
-                    if seg.len() > 0 {
-                        out_list.push(seg.clone())
-                        let dp: u64 = last_dot(seg)
-                        let ext: str = if dp < seg.len() { seg[dp..].clone() } else { "" }
-                        if !ext_ok(ext) {
-                            let _ = err_line("ERR: ${seg}: unsupported export extension '${ext}' (supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .vox, .dxf, .pdf, .step, .stp, .blend)")
-                            return .Err(1)
-                        }
+                    let raw_seg: str = v[seg_s..seg_end].clone()
+                    let seg: str = std.text.trim(raw_seg)
+                    if seg.len() == 0 {
+                        let _ = err_line("ERR: --out list contains an empty path ('${v}')")
+                        return .Err(2)
                     }
+                    out_list.push(seg)
                     seg_s = seg_end + 1
+                    if si2 >= vn {
+                        seg_done = true
+                    }
                 }
                 si2 += 1
             }
@@ -473,11 +480,182 @@ fn last_dot(s: str) -> u64 {
     }
 }
 
-fn ext_ok(ext: str) -> bool {
-    if ext == ".glb" || ext == ".gltf" || ext == ".obj" || ext == ".stl" || ext == ".3mf" || ext == ".ply" || ext == ".off" || ext == ".usda" || ext == ".usdz" || ext == ".dae" || ext == ".amf" || ext == ".x3d" || ext == ".wrl" || ext == ".vox" || ext == ".dxf" || ext == ".pdf" || ext == ".step" || ext == ".stp" || ext == ".blend" {
-        return true
+// ---------------------------------------------------------------------------
+// wave-2 slice-1 helpers: fail_output + extension validation (rust main.rs:517-539
+// fail_output; export.rs:5389-5430 unsupported_export_extension family).
+// ---------------------------------------------------------------------------
+
+pub const MESH_EXT_LIST: Vec<str> = ["glb", "gltf", "obj", "stl", "3mf", "ply", "off", "usda", "usdz", "dae", "amf", "x3d", "wrl", "vox", "dxf", "pdf", "step", "stp", "blend"]
+pub const SCENE_EXT_LIST: Vec<str> = ["glb", "gltf", "blend", "obj", "3mf", "stl", "ply", "off", "usda", "usdz", "dae", "amf", "x3d", "wrl", "vox", "dxf", "pdf", "step", "stp", "png", "svg"]
+
+/// rust main.rs:517-539 fail_output: json arm = sorted-keys compact payload
+/// ({"error","ok"[,"warnings"]}); text arm = WARN lines + ERR line. Exit 1.
+/// Raw concat mirrors the .Err-arm json above — escaping deviation registered;
+/// no pinned row reaches the json branch in this slice.
+priv fn fail_output(obs: SceneObservation, msg: str, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let pj: str = "{\"error\":\"${msg}\",\"ok\":false"
+        if obs.warnings.len() > 0 {
+            let wj: str = "["
+            let wi: u64 = 0u64
+            while wi < obs.warnings.len() {
+                if wi > 0u64 {
+                    wj = std.text.concat(wj, ",")
+                }
+                wj = std.text.concat(wj, std.text.concat("\"", std.text.concat(obs.warnings[wi].clone(), "\"")))
+                wi += 1u64
+            }
+            wj = std.text.concat(wj, "]")
+            pj = std.text.concat(pj, std.text.concat(",\"warnings\":", wj))
+        }
+        pj = std.text.concat(pj, "}")
+        let _ = out_line(pj)
+    } else {
+        let wi2: u64 = 0u64
+        while wi2 < obs.warnings.len() {
+            let _ = err_line("WARN: ${obs.warnings[wi2]}")
+            wi2 += 1u64
+        }
+        let _ = err_line("ERR: ${msg}")
     }
-    false
+    return 1
+}
+
+priv fn join_names(vs: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < vs.len() {
+        if i > 0u64 {
+            out = std.text.concat(out, sep)
+        }
+        out = std.text.concat(out, vs[i])
+        i += 1u64
+    }
+    return out
+}
+
+priv fn vec_has_str(vs: Vec<str>, x: str) -> bool {
+    let i: u64 = 0u64
+    while i < vs.len() {
+        if vs[i] == x {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+/// seg extension without the dot, lowercased ("" when absent; rust
+/// validate_export_path maps Path::extension absence to "").
+priv fn seg_ext_lower(seg: str) -> str {
+    let dp: u64 = last_dot(seg)
+    if dp < seg.len() {
+        return std.text.ascii_lower_str(seg[dp + 1..].clone())
+    }
+    return ""
+}
+
+/// rust export.rs:5389-5398 unsupported_export_extension — exact text shape:
+/// "unsupported {kind} extension '.{ext}' (supported: .{joined})" + closest
+/// suffix when a unique one-edit/stand-in match exists (+ fbx guidance line).
+priv fn unsupported_export_extension(kind: str, ext: str, supported: Vec<str>) -> str {
+    let ei: u64 = 0u64
+    while ei < ext.len() && ext[ei..ei + 1] == "." {
+        ei += 1u64
+    }
+    let e2: str = if ei > 0u64 { ext[ei..].clone() } else { ext.clone() }
+    let el: str = std.text.ascii_lower_str(e2)
+    let list_joined: str = join_names(supported, ", .")
+    let msg: str = std.text.concat("unsupported ", kind)
+    msg = std.text.concat(msg, " extension '.")
+    msg = std.text.concat(msg, el)
+    msg = std.text.concat(msg, "' (supported: .")
+    msg = std.text.concat(msg, list_joined)
+    msg = std.text.concat(msg, ")")
+    let closest: Option<str> = closest_export_extension(el, supported)
+    if closest is .Some(c) {
+        msg = std.text.concat(msg, ". Closest supported format is .")
+        msg = std.text.concat(msg, c)
+        msg = std.text.concat(msg, ".")
+        if el == "fbx" {
+            msg = std.text.concat(msg, " For FBX, export .glb and convert it in Blender or another DCC tool.")
+        }
+    }
+    return msg
+}
+
+/// rust export.rs:5403-5412 closest_export_extension: stand-in format first,
+/// else a UNIQUE single-edit spelling correction.
+priv fn closest_export_extension(ext: str, supported: Vec<str>) -> Option<str> {
+    let w: Option<str> = stand_in_format(ext)
+    if w is .Some(wanted) {
+        let i: u64 = 0u64
+        while i < supported.len() {
+            if supported[i] == wanted {
+                return .Some(wanted)
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let first: Option<str> = .None
+    let second: Option<str> = .None
+    let i2: u64 = 0u64
+    while i2 < supported.len() {
+        if one_edit_apart(ext, supported[i2]) {
+            if first is .None {
+                first = .Some(supported[i2].clone())
+            } else {
+                second = .Some(supported[i2].clone())
+            }
+        }
+        i2 += 1u64
+    }
+    if first is .Some(f) {
+        if second is .None {
+            return .Some(f)
+        }
+    }
+    return .None
+}
+
+/// rust export.rs:5379-5388 stand_in_format.
+priv fn stand_in_format(ext: str) -> Option<str> {
+    if ext == "vrml" {
+        return .Some("wrl")
+    }
+    if ext == "usd" {
+        return .Some("usda")
+    }
+    if ext == "blend" || ext == "fbx" || ext == "3ds" {
+        return .Some("glb")
+    }
+    return .None
+}
+
+/// rust export.rs:5414-5430 one_edit_apart — single substitution (equal len)
+/// or single insertion (len diff 1) after the common prefix.
+priv fn one_edit_apart(a: str, b: str) -> bool {
+    let short_s: str = b
+    let long_s: str = a
+    if a.len() < b.len() {
+        short_s = a
+        long_s = b
+    }
+    if long_s.len() - short_s.len() > 1u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < short_s.len() && short_s[i..i + 1] == long_s[i..i + 1] {
+        i += 1u64
+    }
+    if long_s.len() == short_s.len() {
+        if i >= short_s.len() {
+            return false
+        }
+        return long_s[i + 1..] == short_s[i + 1..]
+    }
+    return long_s[i + 1..] == short_s[i..]
 }
 
 fn read_source(args: EvalArgs) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio } {
@@ -523,6 +701,10 @@ fn run_eval_like(args: Vec<str>, cmd: str) -> u8 needs { std.sys.Stdio, std.sys.
         }
     }
     let scene0 = bsculpta.Scene.new()
+    // rust main.rs:1081 scene.strict_manifold = strict (default true; --strict/--no-strict
+    // arms above). Feeds the patched strict gate (scene.blood validate_strict_solid,
+    // t_9e14cfde) — CLI-05c/d + LANG-02d grade on it.
+    scene0.strict_manifold = ea.strict
     // CLI-15a: --no-fs disables filesystem imports (scene.rs allow_fs_import gate,
     // resolve_import_path sandbox branch — exact text pinned by the CLI-15a golden).
     if ea.no_fs {
@@ -571,11 +753,99 @@ fn run_eval_like(args: Vec<str>, cmd: str) -> u8 needs { std.sys.Stdio, std.sys.
                 }
                 return 0
             }
+            // rust main.rs ordering: NOTE-1 (:1102-1123) -> NOTE-2 (:1124-1133)
+            // -> pre-export validation (:1152-1161) -> export loop (:1176-1216,
+            // lands with the writer port, slice 2) -> observation print -> strict check.
+            // NOTE-1 (CLI-07 golden; rust scene.rs:2184 implicit_single_export_omitted:
+            // MAX_NAMES=6 cap on the shown list, total_omitted counts every omitted
+            // part, truncated join "... (+N more)" when shown < total). Deviation:
+            // instances not counted (obs.parts-only; no pinned row mixes instances).
+            if !ea.scene && ea.out_list.len() > 0 && obs.parts.len() >= 2 {
+                let keys: Vec<str> = obs.parts.keys()
+                let kn: u64 = keys.len()
+                let last_i: u64 = kn - 1u64
+                let last: str = keys[last_i].clone()
+                let omitted: Vec<str> = Vec.new()
+                let total_omitted: u64 = 0u64
+                let c: u64 = 0u64
+                while c < last_i {
+                    total_omitted += 1u64
+                    if omitted.len() < 6u64 {
+                        omitted.push(keys[c].clone())
+                    }
+                    c += 1u64
+                }
+                let om: str = join_names(omitted, ", ")
+                let extra: u64 = total_omitted - omitted.len()
+                let om_str: str = if total_omitted > omitted.len() {
+                    std.text.concat(std.text.concat(om, ", ... (+"), std.text.concat("${extra}", " more)"))
+                } else {
+                    om
+                }
+                let total_objs: u64 = 1u64 + total_omitted
+                let _ = err_line("NOTE: scene has ${total_objs} objects, but exported/rendered only the last part ('${last}') because --scene was not set (omitted: ${om_str}). Pass --scene to export/render all ${total_objs} objects together.")
+            }
+            // NOTE-2 (rust main.rs:1124-1133; scene.rs:2977 consumed_helper_names —
+            // parts-present filter, BTreeSet sorted+deduped). blood version preserves
+            // consumed_operands insertion order -> selection-sort+dedup below for the
+            // golden shape (CLI-08: "[a, b]").
+            if ea.scene && ea.out_list.len() > 0 {
+                let helpers_raw: Vec<str> = bsculpta.Scene.consumed_helper_names(scene0.clone())
+                let helpers: Vec<str> = Vec.new()
+                let outer: u64 = 0u64
+                while outer < helpers_raw.len() {
+                    let best_i: u64 = 0u64
+                    let found_best = false
+                    let inner: u64 = 0u64
+                    while inner < helpers_raw.len() {
+                        if !vec_has_str(helpers, helpers_raw[inner]) {
+                            if !found_best || std.text.cmp(helpers_raw[inner], helpers_raw[best_i]) == std.Ordering.Less {
+                                best_i = inner
+                                found_best = true
+                            }
+                        }
+                        inner += 1u64
+                    }
+                    if found_best {
+                        helpers.push(helpers_raw[best_i].clone())
+                    }
+                    outer += 1u64
+                }
+                if helpers.len() > 0 {
+                    let hj: str = join_names(helpers, ", ")
+                    let _ = err_line("NOTE: --scene includes ${helpers.len()} consumed helper part(s) [${hj}]; prefix helpers with '_' or call del() to omit them from multi-part exports.")
+                }
+            }
+            // rust main.rs:1152-1161 pre-export validation: multi-path --out validates
+            // every path BEFORE any export runs, so a rejected later format leaves
+            // stdout empty (CLI-06b golden: stdout "" + exit 1). Preview formats skip
+            // (render.rs:4248 PreviewFormat::from_path — png only in this build; G-12
+            // keeps jpeg out of scope). Scene vs mesh lists: export.rs:5901/5878.
+            if ea.out_list.len() > 1 {
+                let vi: u64 = 0u64
+                while vi < ea.out_list.len() {
+                    let seg: str = ea.out_list[vi]
+                    let ext: str = seg_ext_lower(seg)
+                    if ext != "png" {
+                        let ext_ok_flag: bool = if ea.scene { vec_has_str(SCENE_EXT_LIST, ext) } else { vec_has_str(MESH_EXT_LIST, ext) }
+                        if !ext_ok_flag {
+                            let kind: str = if ea.scene { "scene export" } else { "export" }
+                            let list: Vec<str> = if ea.scene { SCENE_EXT_LIST } else { MESH_EXT_LIST }
+                            let errtxt: str = unsupported_export_extension(kind, ext, list)
+                            return fail_output(obs, std.text.concat(seg, std.text.concat(": ", errtxt)), ea.as_json)
+                        }
+                    }
+                    vi += 1u64
+                }
+            }
             // scene.report() already appends " unit=<sym>" to the header when
             // scene.unit != default (scene.rs:4177-4179; mirrored scene.blood:3283).
             // rust main.rs does NOT re-append it — the CLI-14a golden is
             // "OK [T] parts=1 unit=mm" (once). The earlier tail-append duplicated
             // the symbol ("unit=mm mm"); removed (certification finding CLI-14a).
+            // Print position: rust prints the observation AFTER the export loop
+            // (main.rs:1176-1216 then :1298); the export loop lands with slice 2.
+            // Validate above runs pre-print so a failed export leaves stdout empty.
             let text_out: str = obs.text.clone()
             if ea.as_json {
                 // rust main.rs:1298 to_value(&obs): serde struct declaration order
@@ -585,23 +855,6 @@ fn run_eval_like(args: Vec<str>, cmd: str) -> u8 needs { std.sys.Stdio, std.sys.
                 let _ = out_line(json_text)
             } else {
                 let _ = out_line(text_out)
-            }
-            // NOTE-1 (CLI-07 golden): --out without --scene on a multi-part scene.
-            // parts iterate in map order == script order == sorted for pinned rows.
-            if ea.out_list.len() > 0 && !ea.scene && obs.parts.len() >= 2 {
-                let keys: Vec<str> = obs.parts.keys()
-                let kn: u64 = keys.len()
-                let last: str = keys[kn - 1].clone()
-                let om: str = ""
-                let c = 0u64
-                while c + 1 < kn {
-                    if c > 0 {
-                        om = std.text.concat(om, ", ")
-                    }
-                    om = std.text.concat(om, keys[c].clone())
-                    c += 1
-                }
-                let _ = err_line("NOTE: scene has ${kn} objects, but exported/rendered only the last part ('${last}') because --scene was not set (omitted: ${om}). Pass --scene to export/render all ${kn} objects together.")
             }
             if ea.strict && !ok {
                 return 3

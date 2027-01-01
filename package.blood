@@ -15,5 +15,8 @@ Package {
     // output); uv_policy_head.blood redeclares src/scene/uv_policy.blood symbols and
     // `blood check .` rejects the duplicate_definition at load. Evidence-only per the
     // criterion-4 ruling — never build inputs. Flagged to orchestrator on t_0b594766.
+    // Wave-2 merge (t_726f4ac6): t_9e14cfde patch hunk byte-identical to the
+    // facade card t_0b594766 patch already landed at fce311a; trunk superset
+    // (repro/diag/*.blood) retained per hotspot flag on t_9e14cfde.
     unloaded: ["tests/parity/fixtures/scripts/*.blood", "docs/tools/*.blood", "repro/diag/*.blood"]
 }

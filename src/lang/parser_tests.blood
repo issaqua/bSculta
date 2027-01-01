@@ -470,6 +470,32 @@ priv fn e2_err(src: str) -> str needs { std.sys.Fs, std.sys.FsSys } {
     return e
 }
 
+/// Strict-mode E2 error helper (card t_9e14cfde): same parse pipeline with
+/// strict_manifold=true. The CLI facade passes this LangErr straight through,
+/// so these assertions pin the exact bytes the CLI-05c/05d goldens expect.
+priv fn e2_strict_err(src: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { bsculpta.LangErr } {
+    let toks = bsculpta.tokenize(src)?
+    let s: bsculpta.Scene = bsculpta.Scene.new()
+    s.strict_manifold = true
+    let p = bsculpta.Parser.new(toks, s)
+    let e: str = try { bsculpta.Parser.run(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    return e
+}
+
+test "parser: E2 strict bowtie -> CLI-05c golden bytes (t_9e14cfde)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+    let msg: str = e2_strict_err("a = revolve([(0.2,0),(1,0),(0.2,1),(1,1)])")?
+    assert msg == "line 1: invariant violation on 'a': self-intersecting surface on result (faces of one shell pass through each other) near (0.563, 0.039, 0.833); reduce bevel/shell/solidify thickness or widen overlap/clearance (auto-rolled back)"
+    }
+}
+
+test "parser: E2 strict overlap array -> CLI-05d golden bytes (t_9e14cfde)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+    let msg: str = e2_strict_err("a = box(1, 1, 1) | array(2, step=(0.5, 0, 0), union=false)")?
+    assert msg == "line 1: invariant violation on 'a': overlapping/self-intersecting multi-shell result (2 components overlap). Split the shells into separate parts or use union=true with mirror, array or radial. (auto-rolled back)"
+    }
+}
+
 test "parser: E2 range arm (pipeline.rs:4713-4720)" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let v = e2_eval("range(5)")?

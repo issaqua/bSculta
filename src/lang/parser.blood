@@ -8400,10 +8400,139 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
             }
             return dm_r.0.unwrap_or(PolyMesh.new());
         }
-    // Loud fallback: arms not yet ported stay stub-loud (E4b-2 series) — the text is
-    // the pinned stub text, so unported-op pins keep passing unchanged.
-    fail LangErr { msg: "apply_pipe_op_inner('${op_name}'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2)" };
+    // rust pipeline.rs:8795 unknown-op arm — exact text "${ctx}: unknown pipeline
+    // op '{op_name}'{hint}" with unknown_name_hint (pipeline.rs:1361). CLI-11 golden.
+    let op_hint: str = unknown_pipeline_op_hint(op_name)
+    fail LangErr { msg: "${ctx}: unknown pipeline op '${op_name}'${op_hint}" };
     return mesh;
+}
+
+// ---------------------------------------------------------------------------
+// wave-2 slice-1: unknown-pipeline-op hint machinery (rust pipeline.rs:1278
+// PIPE_OP_NAMES, :1354-1394 hint lists + unknown_name_hint, :858 edit_distance).
+// ---------------------------------------------------------------------------
+
+pub const PIPE_OP_NAMES: Vec<str> = ["add", "union", "cut", "sub", "diff", "intersect", "smooth_add", "sadd", "smooth_cut", "scut", "smooth_intersect", "sintersect", "repair", "fillet2d", "chamfer2d", "offset2d", "union2d", "cut2d", "intersect2d", "extrude2d", "bevel", "shell", "offset", "extrude", "inset", "subsurf", "subdiv", "move", "translate", "rot", "rotate", "scale", "align_z0", "align", "on", "place_on", "mat", "material", "color", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "smooth", "flat", "solidify", "deform", "map_surface", "unwrap", "uv", "tangents", "decal_anchor", "anchor", "vcolor", "bake_color", "remesh", "bisect", "imprint", "grid_on", "pivot", "group", "intent"]
+
+pub const RENDER_SCENE_NAMES: Vec<str> = ["camera", "light", "lamp", "sun", "spot", "point_light", "spot_light", "sun_light", "area_light", "env", "sky", "world"]
+// RENDER_SCENE_HINT / LEAN_TRANSFORM_HINT already declared in src/lang/argcheck.blood
+// (WP-09 slice) — flat package namespace resolves them; no duplicate here.
+pub const LEAN_TRANSFORM_NAMES: Vec<str> = ["lean", "tilt", "slant", "skew", "shear"]
+pub const DEFORM_MODE_NAMES: Vec<str> = ["bend", "twist", "taper"]
+
+priv fn pipe_join_names(vs: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < vs.len() {
+        if i > 0u64 {
+            out = std.text.concat(out, ", ")
+        }
+        out = std.text.concat(out, vs[i])
+        i += 1u64
+    }
+    return out
+}
+
+priv fn pipe_has(vs: Vec<str>, x: str) -> bool {
+    let i: u64 = 0u64
+    while i < vs.len() {
+        if vs[i] == x {
+            return true
+        }
+        i += 1u64
+    }
+    return false
+}
+
+/// rust pipeline.rs:1361 unknown_name_hint — meaning beats spelling (synonym
+/// first; Rename carries the accepted list, Hint does not), then topic lists,
+/// then edit-distance suggestion with the (name.len()/3).max(2) threshold and
+/// alphabetical tie-break; "; accepted: ..." always appended on the None path.
+/// Deviation: ascii_lower_str subset of rust to_lowercase (op names ASCII).
+priv fn unknown_pipeline_op_hint(name: str) -> str {
+    let syn: Option<Synonym> = synonym(name)
+    if syn is .Some(s) {
+        if s is .Rename(k) {
+            return std.text.concat(" (did you mean '", std.text.concat(k, std.text.concat("'?); accepted: ", pipe_join_names(PIPE_OP_NAMES))))
+        }
+        if s is .Hint(h) {
+            return std.text.concat(" (", std.text.concat(h, ")"))
+        }
+    }
+    let lower: str = std.text.ascii_lower_str(name)
+    let suggestion: str = ""
+    if pipe_has(RENDER_SCENE_NAMES, lower) {
+        suggestion = RENDER_SCENE_HINT
+    } else if pipe_has(LEAN_TRANSFORM_NAMES, lower) {
+        suggestion = LEAN_TRANSFORM_HINT
+    } else if pipe_has(DEFORM_MODE_NAMES, lower) {
+        suggestion = " (use | deform(\"${lower}\", axis=z, ...); run inspect(topic=\"deform\") for options)"
+    } else {
+        let nl: u64 = name.len()
+        let maxd: u64 = nl / 3u64
+        if maxd < 2u64 {
+            maxd = 2u64
+        }
+        let best_d: u64 = 0u64
+        let best_n: str = ""
+        let found = false
+        let pi: u64 = 0u64
+        while pi < PIPE_OP_NAMES.len() {
+            let k: str = PIPE_OP_NAMES[pi].clone()
+            let d: u64 = edit_distance_lev(lower, k)
+            if d <= maxd {
+                if !found || d < best_d || (d == best_d && std.text.cmp(k, best_n) == std.Ordering.Less) {
+                    found = true
+                    best_d = d
+                    best_n = k
+                }
+            }
+            pi += 1u64
+        }
+        if found {
+            suggestion = std.text.concat(" (did you mean '", std.text.concat(best_n, "'?)"))
+        }
+    }
+    return std.text.concat(std.text.concat(suggestion, "; accepted: "), pipe_join_names(PIPE_OP_NAMES))
+}
+
+/// rust pipeline.rs:858 edit_distance — Levenshtein. Flat-matrix port (no
+/// row swap needed); byte-wise subset of rust char-wise (op names ASCII).
+priv fn edit_distance_lev(a: str, b: str) -> u64 {
+    let an: u64 = a.len()
+    let bn: u64 = b.len()
+    let w: u64 = bn + 1u64
+    let m: Vec<u64> = Vec.with_capacity((an + 1u64) * w)
+    let idx: u64 = 0u64
+    while idx < (an + 1u64) * w {
+        m.push(0u64)
+        idx += 1u64
+    }
+    let i: u64 = 0u64
+    while i <= an {
+        m[i * w] = i
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j <= bn {
+        m[j] = j
+        j += 1u64
+    }
+    i = 1u64
+    while i <= an {
+        j = 1u64
+        while j <= bn {
+            let cost: u64 = if a[i - 1u64..i] == b[j - 1u64..j] { 0u64 } else { 1u64 }
+            let d: u64 = m[(i - 1u64) * w + j] + 1u64
+            let l: u64 = m[i * w + (j - 1u64)] + 1u64
+            let u: u64 = m[(i - 1u64) * w + (j - 1u64)] + cost
+            let mn: u64 = if d < l { d } else { l }
+            m[i * w + j] = if mn < u { mn } else { u }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    return m[an * w + bn]
 }
 
 /// lib.rs:172-181 — attach_topic_usage_hint.

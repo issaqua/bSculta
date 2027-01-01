@@ -460,3 +460,221 @@ test "scene: add_box validates dims + exact rust error text (WP-04 round-8)" {
     let err_msg: str = try { let _iv2: SceneInv = Scene.add_box(mut s, "bad", -2.0, 1.0, 1.0, Vec3.new(0.0, 0.0, 0.0))?; "" } catch { SceneError.OpFailed { msg: mm } => mm, _ => "" }
     assert err_msg == "box requires finite dimensions > 1e-9 (got sx=-2, sy=1, sz=1)"
 }
+
+// ============================================================================
+// t_9e14cfde: validate_strict_solid hard-gate tests (CLI-05c/05d parity).
+// Goldens verbatim from tests/parity/expected/CLI-05{c,d}.* — fixtures are
+// tests/parity/fixtures/scripts/{bowtie,overlap_array}.blood (read-only).
+// Stamp: developer@task/t_9e14cfde
+// ============================================================================
+
+test "scene: strict bowtie revolve fails CLI-05c golden text (t_9e14cfde)" {
+    let s: Scene = Scene.new()
+    s.strict_manifold = true
+    // Mirror the parser revolve arm (parser.blood:4497-4530): segs_req=32 default,
+    // max_segs=128 (chord_tol None), op_id from Scene.next_op.
+    let op_id: u32 = Scene.next_op(mut s).to_u32()
+    let prof: Vec<(f64, f64)> = Vec.new()
+    prof.push((0.2, 0.0))
+    prof.push((1.0, 0.0))
+    prof.push((0.2, 1.0))
+    prof.push((1.0, 1.0))
+    let max_r: f64 = 0.0
+    for pr in prof {
+        let ar: f64 = pr.0.abs()
+        if ar > max_r {
+            max_r = ar
+        }
+    }
+    let segs: u64 = resolve_circular_segs(mut s, "revolve", max_r, 32, 3, 128)
+    let rv: (PolyMesh, Option<str>) = make_revolve_with_max_segs(prof, segs, 128, op_id)?
+    let mesh: PolyMesh = rv.0
+    let caught: str = try {
+        let _inv: SceneInv = Scene.set_part(mut s, "a", mesh.clone())?
+        "NO_FAIL"
+    } catch {
+        SceneError.InvariantViolation { part: pp, reason: rr } => "${pp}|${rr}",
+        _ => "OTHER_FAIL",
+    }
+    assert caught == "a|self-intersecting surface on result (faces of one shell pass through each other) near (0.563, 0.039, 0.833); reduce bevel/shell/solidify thickness or widen overlap/clearance"
+}
+
+test "scene: strict overlapping boxes fail CLI-05d golden text (t_9e14cfde)" {
+    // overlap_array.blood equivalent: two unit boxes overlapping by 0.5 in x.
+    let s: Scene = Scene.new()
+    s.strict_manifold = true
+    let a_m: PolyMesh = st_box_raw(1.0, 1.0, 1.0, 1)
+    let b_raw: PolyMesh = st_box_raw(1.0, 1.0, 1.0, 2)
+    let b_m: PolyMesh = PolyMesh.translate(mut b_raw, Vec3.new(0.5, 0.0, 0.0))
+    let merged: PolyMesh = PolyMesh.append_mesh(mut a_m, b_m)
+    let caught: str = try {
+        let _inv: SceneInv = Scene.set_part(mut s, "a", merged)?
+        "NO_FAIL"
+    } catch {
+        SceneError.InvariantViolation { part: pp, reason: rr } => "${pp}|${rr}",
+        _ => "OTHER_FAIL",
+    }
+    assert caught == "a|overlapping/self-intersecting multi-shell result (2 components overlap). Split the shells into separate parts or use union=true with mirror, array or radial."
+}
+
+test "scene: InvariantViolation Display + LangErr.from_scene golden bytes (CLI-05c)" {
+    let e1: SceneError = SceneError.InvariantViolation { part: "a", reason: "self-intersecting surface on result (faces of one shell pass through each other) near (0.563, 0.039, 0.833); reduce bevel/shell/solidify thickness or widen overlap/clearance" }
+    let disp: str = SceneError.message(e1)
+    assert disp == "invariant violation on 'a': self-intersecting surface on result (faces of one shell pass through each other) near (0.563, 0.039, 0.833); reduce bevel/shell/solidify thickness or widen overlap/clearance (auto-rolled back)"
+    let e2: SceneError = SceneError.InvariantViolation { part: "a", reason: "self-intersecting surface on result (faces of one shell pass through each other) near (0.563, 0.039, 0.833); reduce bevel/shell/solidify thickness or widen overlap/clearance" }
+    let le: LangErr = LangErr.from_scene("line 1", e2)
+    assert LangErr.is_invariant_violation(le)
+    assert le.msg == "line 1: invariant violation on 'a': self-intersecting surface on result (faces of one shell pass through each other) near (0.563, 0.039, 0.833); reduce bevel/shell/solidify thickness or widen overlap/clearance (auto-rolled back)"
+}
+
+test "scene: strict empty mesh fails empty-result arm (t_9e14cfde)" {
+    let s: Scene = Scene.new()
+    s.strict_manifold = true
+    let caught: str = try {
+        let _inv: SceneInv = Scene.set_part(mut s, "a", PolyMesh.new())?
+        "NO_FAIL"
+    } catch {
+        SceneError.InvariantViolation { part: pp, reason: rr } => "${pp}|${rr}",
+        _ => "OTHER_FAIL",
+    }
+    assert caught == "a|empty result: no geometry is left (for cut/intersect the tool contains the part, the operands do not overlap, or what remains is thinner than the boolean tolerance)"
+}
+
+test "scene: strict open box fails non-manifold arm with diag suffix (t_9e14cfde)" {
+    let s: Scene = Scene.new()
+    s.strict_manifold = true
+    // 5-face box: st_box_raw construction minus the "right" face (pop is not
+    // std-expressible; Vec.pop has no std definition).
+    let hx: f64 = 0.5
+    let hy: f64 = 0.5
+    let hz: f64 = 0.5
+    let m0: PolyMesh = PolyMesh.new()
+    let (v0, m1): (u64, PolyMesh) = PolyMesh.add_vert(m0, Vec3.new(-hx, -hy, -hz))
+    let (v1, m2): (u64, PolyMesh) = PolyMesh.add_vert(m1, Vec3.new(hx, -hy, -hz))
+    let (v2, m3): (u64, PolyMesh) = PolyMesh.add_vert(m2, Vec3.new(hx, hy, -hz))
+    let (v3, m4): (u64, PolyMesh) = PolyMesh.add_vert(m3, Vec3.new(-hx, hy, -hz))
+    let (v4, m5): (u64, PolyMesh) = PolyMesh.add_vert(m4, Vec3.new(-hx, -hy, hz))
+    let (v5, m6): (u64, PolyMesh) = PolyMesh.add_vert(m5, Vec3.new(hx, -hy, hz))
+    let (v6, m7): (u64, PolyMesh) = PolyMesh.add_vert(m6, Vec3.new(hx, hy, hz))
+    let (v7, m8): (u64, PolyMesh) = PolyMesh.add_vert(m7, Vec3.new(-hx, hy, hz))
+    let (s_top, m9): (u32, PolyMesh) = PolyMesh.add_surface(m8, AnalyticSurface.plane(Vec3.new(0.0, 0.0, hz), V3_Z))
+    let (s_bot, m10): (u32, PolyMesh) = PolyMesh.add_surface(m9, AnalyticSurface.plane(Vec3.new(0.0, 0.0, -hz), V3_Z.neg()))
+    let (s_front, m11): (u32, PolyMesh) = PolyMesh.add_surface(m10, AnalyticSurface.plane(Vec3.new(0.0, -hy, 0.0), V3_Y.neg()))
+    let (s_back, m12): (u32, PolyMesh) = PolyMesh.add_surface(m11, AnalyticSurface.plane(Vec3.new(0.0, hy, 0.0), V3_Y))
+    let (s_left, m13): (u32, PolyMesh) = PolyMesh.add_surface(m12, AnalyticSurface.plane(Vec3.new(-hx, 0.0, 0.0), V3_X.neg()))
+    let (_, m15): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m13, [v4, v5, v6, v7], 1, Tag.from("top"), .Some(SurfaceRef.new(s_top, true)))
+    let (_, m16): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m15, [v0, v3, v2, v1], 1, Tag.from("bottom"), .Some(SurfaceRef.new(s_bot, true)))
+    let (_, m17): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m16, [v0, v1, v5, v4], 1, Tag.from("front"), .Some(SurfaceRef.new(s_front, true)))
+    let (_, m18): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m17, [v2, v3, v7, v6], 1, Tag.from("back"), .Some(SurfaceRef.new(s_back, true)))
+    let (_, m19): (u64, PolyMesh) = PolyMesh.push_face_fast(mut m18, [v3, v0, v4, v7], 1, Tag.from("left"), .Some(SurfaceRef.new(s_left, true)))
+    let open: PolyMesh = m19
+    let caught: str = try {
+        let _inv: SceneInv = Scene.set_part(mut s, "a", open)?
+        "NO_FAIL"
+    } catch {
+        SceneError.InvariantViolation { part: pp, reason: rr } => rr,
+        _ => "OTHER_FAIL",
+    }
+    // Exact rust prefix (scene.rs:2519-2527 format) + "; {diagnose_bad_edges}" suffix.
+    assert caught.starts_with("non-manifold result (WT=false, CW=true, NM=0, NMV=0, B=4, NaN=0); ")
+}
+
+test "scene: strict thin box fails negligible-volume arm with exact e-format bytes (t_9e14cfde)" {
+    let s: Scene = Scene.new()
+    s.strict_manifold = true
+    // vol=2e-9 -> {:.3e} "2.000e-9"; compactness ~7.07e-10 -> {:.1e} "7.1e-10";
+    // MIN_COMPACTNESS 1e-9 -> {:.0e} "1e-9" (scene.rs:2537-2543).
+    let mesh: PolyMesh = st_box_raw(1.0, 1.0, 2e-9, 1)
+    let caught: str = try {
+        let _inv: SceneInv = Scene.set_part(mut s, "a", mesh)?
+        "NO_FAIL"
+    } catch {
+        SceneError.InvariantViolation { part: pp, reason: rr } => rr,
+        _ => "OTHER_FAIL",
+    }
+    assert caught == "zero or negligible volume result (vol=2.000e-9, vol/area^1.5=7.1e-10, minimum 1e-9)"
+}
+
+test "scene: strict certified box short-circuits SI witness (t_9e14cfde)" {
+    let s: Scene = Scene.new()
+    s.strict_manifold = true
+    let mesh: PolyMesh = st_box(1)
+    let caught: str = try {
+        let _inv: SceneInv = Scene.set_part(mut s, "a", mesh)?
+        "NO_FAIL"
+    } catch {
+        _ => "FAIL",
+    }
+    assert caught == "NO_FAIL"
+}
+
+test "scene: strict known_checks Unverified fails SI budget arm (t_9e14cfde)" {
+    let s: Scene = Scene.new()
+    s.strict_manifold = true
+    let mesh: PolyMesh = st_box_raw(1.0, 1.0, 1.0, 1)
+    let caught: str = try {
+        let _inv: SceneInv = Scene.set_part_with_checks(mut s, "a", mesh, .None, (.None, .Some(SceneOverlapCheck.Unverified)))?
+        "NO_FAIL"
+    } catch {
+        SceneError.InvariantViolation { part: pp, reason: rr } => rr,
+        _ => "OTHER_FAIL",
+    }
+    assert caught == "self-intersection check on result exceeded its work budget"
+}
+
+test "scene: strict known_checks Clear short-circuits SI pass (t_9e14cfde)" {
+    let s: Scene = Scene.new()
+    s.strict_manifold = true
+    let mesh: PolyMesh = st_box_raw(1.0, 1.0, 1.0, 1)
+    let caught: str = try {
+        let _inv: SceneInv = Scene.set_part_with_checks(mut s, "a", mesh, .None, (.None, .Some(SceneOverlapCheck.Clear)))?
+        "NO_FAIL"
+    } catch {
+        _ => "FAIL",
+    }
+    assert caught == "NO_FAIL"
+}
+
+test "scene: strict overlap Unverified fails shell-budget arm (t_9e14cfde)" {
+    let s: Scene = Scene.new()
+    s.strict_manifold = true
+    let a_m: PolyMesh = st_box_raw(1.0, 1.0, 1.0, 1)
+    let b_raw: PolyMesh = st_box_raw(1.0, 1.0, 1.0, 2)
+    let b_m: PolyMesh = PolyMesh.translate(mut b_raw, Vec3.new(0.5, 0.0, 0.0))
+    let merged: PolyMesh = PolyMesh.append_mesh(mut a_m, b_m)
+    let caught: str = try {
+        let _inv: SceneInv = Scene.set_part_with_checks(mut s, "a", merged, .None, (.Some(SceneOverlapCheck.Unverified), .None))?
+        "NO_FAIL"
+    } catch {
+        SceneError.InvariantViolation { part: pp, reason: rr } => rr,
+        _ => "OTHER_FAIL",
+    }
+    assert caught == "shell overlap check on result ran out of its work budget (2 shells). Union them, split the part, or use non-strict mode"
+}
+
+test "scene: scene_push_f64_e matches rust {:.Ne} bytes (t_9e14cfde)" {
+    let s1: str = ""
+    scene_push_f64_e(mut s1, 1.2344, 3)
+    assert s1 == "1.234e0"
+    let s2: str = ""
+    scene_push_f64_e(mut s2, 9.9996, 3)
+    assert s2 == "1.000e1"
+    let s3: str = ""
+    scene_push_f64_e(mut s3, 0.000123, 3)
+    assert s3 == "1.230e-4"
+    let s4: str = ""
+    scene_push_f64_e(mut s4, -2.5, 3)
+    assert s4 == "-2.500e0"
+    let s5: str = ""
+    scene_push_f64_e(mut s5, 0.0, 3)
+    assert s5 == "0.000e0"
+    let s6: str = ""
+    scene_push_f64_e(mut s6, 1e-9, 0)
+    assert s6 == "1e-9"
+    let s7: str = ""
+    scene_push_f64_e(mut s7, 2.5, 0)
+    assert s7 == "2e0"
+    let s8: str = ""
+    scene_push_f64_e(mut s8, 3.5, 0)
+    assert s8 == "4e0"
+}

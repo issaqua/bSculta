@@ -640,6 +640,80 @@ pub fn scene_observed_volume_delta(previous: f64, current: f64) -> f64 {
     return 0.0;
 }
 
+/// Rust `{:.Ne}` byte formatter (scene.rs:2540 `vol={:.3e}` etc.): mantissa in
+/// [1,10) with exactly `decimals` places (decimals==0 -> integer mantissa, no
+/// point), ties-to-even with carry (9.9996 -> "1.000e1"), 'e', exponent signed
+/// only when negative, never zero-padded (rust has no '+' and no padding).
+/// DEVIATION (registered, scene.blood card t_9e14cfde): iterative /10 normalization
+/// instead of rust's exact Dragon rounding — <= ~k ulps mantissa drift, only
+/// observable within ~1e-16 relative of a tie boundary (no golden row hits it).
+/// std.text.push_f64_sci is Python-style ("1.23e-05") and does NOT match rust.
+pub fn scene_push_f64_e(mut out: str, v: f64, decimals: u64) {
+    if std.f64.is_nan(v) {
+        std.text.push(mut out, "NaN");
+        return;
+    }
+    if std.f64.is_infinite(v) {
+        if v > 0.0 { std.text.push(mut out, "inf"); } else { std.text.push(mut out, "-inf"); }
+        return;
+    }
+    let neg: bool = (v.to_bits() & 9223372036854775808) != 0;
+    if neg { std.text.push(mut out, "-"); }
+    let a: f64 = v.abs();
+    if a == 0.0 {
+        std.text.push(mut out, "0");
+        if decimals > 0 {
+            std.text.push(mut out, ".");
+            let zi: u64 = 0;
+            while zi < decimals { std.text.push(mut out, "0"); zi = zi + 1; }
+        }
+        std.text.push(mut out, "e0");
+        return;
+    }
+    let m: f64 = a;
+    let e: i64 = 0;
+    while m >= 10.0 { m = m / 10.0; e = e + 1; }
+    while m < 1.0 { m = m * 10.0; e = e - 1; }
+    let pow10d: f64 = std.f64.pow(10.0, decimals.to_f64());
+    let scaled: f64 = m * pow10d;
+    let fl_u: u64 = scaled.to_u64();
+    let fl: f64 = fl_u.to_f64();
+    let frac: f64 = scaled - fl;
+    let r: f64 = fl;
+    if frac > 0.5 || (frac == 0.5 && fl_u % 2 == 1) {
+        r = fl + 1.0;
+    }
+    if r >= 10.0 * pow10d {
+        r = r / 10.0;
+        e = e + 1;
+    }
+    if decimals == 0 {
+        std.text.push_byte(mut out, (48 + r.to_u64()).to_u8());
+    } else {
+        let ipart: u64 = (r / pow10d).to_u64();
+        let fv: u64 = r.to_u64() - ipart * (pow10d.to_u64());
+        std.text.push_byte(mut out, (48 + ipart).to_u8());
+        std.text.push(mut out, ".");
+        let place: u64 = decimals;
+        while place > 0 {
+            let div: u64 = 1;
+            let pi: u64 = 0;
+            while pi < place - 1 { div = div * 10; pi = pi + 1; }
+            let digit: u64 = fv / div;
+            fv = fv % div;
+            std.text.push_byte(mut out, (48 + digit).to_u8());
+            place = place - 1;
+        }
+    }
+    std.text.push(mut out, "e");
+    if e < 0 {
+        std.text.push(mut out, "-");
+        scene_push_usize_str(mut out, (0 - e).to_u64());
+    } else {
+        scene_push_usize_str(mut out, e.to_u64());
+    }
+}
+
 /// invariants.rs `MIN_COMPACTNESS`.
 pub const SCENE_MIN_COMPACTNESS: f64 = 1e-9;
 
@@ -3560,7 +3634,11 @@ pub fn Scene.placed_nodes(s: Scene) -> Vec<SceneExportNode> {
     return out;
 }
 
-/// sculta `set_named_part_impl` (non-strict path; op_cache omitted).
+/// sculta `validate_part` (scene.rs:2797-2862): one fingerprint pass (or zero when
+/// `known_certs` is supplied), conditional winding flip, then the strict chain
+/// (validate_strict_solid, scene.rs:2486-2640 — landed with card t_9e14cfde for
+/// CLI-05c/05d parity) or the non-strict cached verdicts, certificate stamping, insert.
+/// Stamp: developer@task/t_9e14cfde
 priv fn Scene.set_named_part_impl(mut s: Scene, name: str, mesh: PolyMesh, known_certs: Option<(bool, bool)>, known_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), certs_already_stamped: bool) -> SceneInv fails { SceneError } {
     Scene.require_unperturbed_session(s)?;
     let inst_set: Option<str> = Scene.instance_set_with_node(s, name.clone());
@@ -3570,8 +3648,9 @@ priv fn Scene.set_named_part_impl(mut s: Scene, name: str, mesh: PolyMesh, known
     if s.max_faces_per_part > 0 && mesh.faces.len() > s.max_faces_per_part {
         fail SceneError.OpFailed { msg: "part '${name}' has ${mesh.faces.len()} faces, exceeding safety budget (${s.max_faces_per_part}). Lower segs/subsurf levels, decimate(), or split into separate parts / inst()" };
     }
-    if s.strict_manifold {
-        fail SceneError.OpFailed { msg: "set_part: strict_manifold validation chain unported (scene.rs:2500-2610); DORMANT — strict_manifold never true in ported paths (criterion-3 register)" };
+    let certs_stamped: bool = certs_already_stamped;
+    if known_certs is .None {
+        certs_stamped = true;
     }
     let certs: (bool, bool) = (true, true);
     if known_certs is .Some {
@@ -3579,25 +3658,58 @@ priv fn Scene.set_named_part_impl(mut s: Scene, name: str, mesh: PolyMesh, known
     } else {
         certs = mesh.certificates();
     }
-    let inv: MeshInvariants = MeshInvariants.compute_known(mesh.clone(), certs.1);
+    let si_ok: bool = certs.0;
+    let manifold_ok: bool = certs.1;
     let working: PolyMesh = mesh.clone();
+    let inv: MeshInvariants = MeshInvariants.compute_known(working.clone(), manifold_ok);
     if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
-        let flipped: PolyMesh = PolyMesh.flip_winding(working.clone());
-        certs = flipped.certificates();
-        inv = MeshInvariants.compute_known(flipped.clone(), certs.1);
-        working = flipped;
+        working = PolyMesh.flip_winding(working);
+        certs_stamped = false;
+        if known_certs is .None {
+            certs = working.certificates();
+            si_ok = certs.0;
+            manifold_ok = certs.1;
+        }
+        inv = MeshInvariants.compute_known(working.clone(), manifold_ok);
     }
-    if !certs_already_stamped {
-        working = PolyMesh.add_certificates(working, certs.0, certs.1);
+    let final_certs: (bool, bool) = (si_ok, manifold_ok);
+    let cached_overlap: Option<SceneOverlapCheck> = .None;
+    let cached_self_ix: Option<SceneOverlapCheck> = .None;
+    if s.strict_manifold {
+        let checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>) = Scene.validate_strict_solid(name.clone(), "result", working.clone(), inv.clone(), si_ok, known_checks)?;
+        // Later booleans re-check only created faces; later invariant passes skip the
+        // edge/vertex-fan checks just made (scene.rs:2833-2837).
+        let newly_mf: bool = !manifold_ok && inv.watertight && inv.boundary_edges == 0 && inv.non_manifold_edges == 0 && PolyMesh.faces_have_distinct_verts(working.clone(), 0);
+        let c1: Option<SceneOverlapCheck> = checks.1;
+        let si_clear: bool = false;
+        if c1 is .Some(cc) {
+            if cc == SceneOverlapCheck.Clear {
+                si_clear = true;
+            }
+        }
+        let final_si: bool = si_ok || si_clear;
+        let final_mf: bool = manifold_ok || newly_mf;
+        let stamp_si: bool = final_si && (!certs_stamped || !si_ok);
+        let stamp_mf: bool = final_mf && (!certs_stamped || newly_mf);
+        working = PolyMesh.add_certificates(working, stamp_si, stamp_mf);
+        final_certs = (final_si, final_mf);
+        cached_overlap = checks.0;
+        cached_self_ix = checks.1;
+    } else {
+        if !certs_stamped {
+            working = PolyMesh.add_certificates(working, si_ok, manifold_ok);
+        }
+        // sculta non-strict cache: components<=1 short-circuits overlap to Clear;
+        // si_ok short-circuits self_ix to Clear (scene.rs:2846-2856).
+        cached_overlap = if inv.components <= 1 { .Some(SceneOverlapCheck.Clear) } else { known_checks.0 };
+        cached_self_ix = if si_ok { .Some(SceneOverlapCheck.Clear) } else { known_checks.1 };
     }
-    let ov: Option<SceneOverlapCheck> = if inv.components <= 1 { .None } else { known_checks.0 };
-    let si_chk: Option<SceneOverlapCheck> = if certs.0 { .None } else { known_checks.1 };
     let entry: SceneCachedPart = SceneCachedPart {
         mesh: working.clone(),
         inv: scene_inv_of(inv.clone()),
-        certs,
-        overlap: ov,
-        self_ix: si_chk,
+        certs: final_certs,
+        overlap: cached_overlap,
+        self_ix: cached_self_ix,
         sealed_cavities: .None,
         bad_edges: .None,
         content: .None,
@@ -3623,8 +3735,126 @@ pub fn Scene.set_part_with_checks(mut s: Scene, name: str, mesh: PolyMesh, known
     return Scene.set_named_part_impl(mut s, name, mesh, known_certs, known_checks, false)?;
 }
 
-fn Scene.validate_strict_solid(_name: str, _kind_label: str, _mesh: PolyMesh, _inv: SceneInv, _si_certified: bool, _known_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) -> (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>) fails { SceneError } {
-    fail SceneError.OpFailed { msg: "validate_strict_solid: strict_manifold validation chain unported (scene.rs:2500-2610); DORMANT — strict_manifold is never true in any ported path (criterion-3 register)" };
+/// sculta `validate_strict_solid` (scene.rs:2486-2640): the strict-mode hard gate.
+/// Check order mirrors rust exactly so reason bytes match the CLI-05c/05d goldens:
+/// empty -> non-manifold -> negligible volume -> inverted outer shell -> overlapping
+/// shells (known_checks.0 or fresh) -> self-intersection short-circuits (si_certified /
+/// known_checks.1) -> witness pass. Each failure is SceneError::InvariantViolation;
+/// SceneError.message renders "invariant violation on '<part>': <reason> (auto-rolled
+/// back)" and the parser prefixes "line N: " (val.blood LangErr.from_scene).
+/// Returns the cached (overlap, self_ix) verdicts on success (scene.rs:2607-2609).
+/// Stamp: developer@task/t_9e14cfde
+fn Scene.validate_strict_solid(name: str, kind_label: str, mesh: PolyMesh, inv: MeshInvariants, si_certified: bool, known_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) -> (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>) fails { SceneError } {
+    if mesh.faces.len() == 0 {
+        let reason: str = if kind_label == "result" {
+            "empty result: no geometry is left (for cut/intersect the tool contains the part, the operands do not overlap, or what remains is thinner than the boolean tolerance)"
+        } else {
+            "empty ${kind_label}"
+        };
+        fail SceneError.InvariantViolation { part: name.clone(), reason: reason };
+    }
+    if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.non_manifold_verts > 0 || inv.nan_verts > 0 {
+        // Only sort all edges for a bad-edge diagnosis when invariants actually found an
+        // edge or winding defect; pinched or NaN vertices have no bad edges (#829).
+        let diag: str = "";
+        if inv.boundary_edges > 0 || inv.non_manifold_edges > 0 || !inv.consistent_winding {
+            let dg: Option<str> = diagnose_bad_edges(mesh.clone());
+            if dg is .Some(d) {
+                diag = "; ${d}";
+            }
+        }
+        let wt_s: str = if inv.watertight { "true" } else { "false" };
+        let cw_s: str = if inv.consistent_winding { "true" } else { "false" };
+        let r: str = "non-manifold ${kind_label} (WT=${wt_s}, CW=${cw_s}, NM=";
+        scene_push_usize_str(mut r, inv.non_manifold_edges);
+        std.text.push(mut r, ", NMV=");
+        scene_push_usize_str(mut r, inv.non_manifold_verts);
+        std.text.push(mut r, ", B=");
+        scene_push_usize_str(mut r, inv.boundary_edges);
+        std.text.push(mut r, ", NaN=");
+        scene_push_usize_str(mut r, inv.nan_verts);
+        std.text.push(mut r, ")");
+        std.text.push(mut r, diag);
+        fail SceneError.InvariantViolation { part: name.clone(), reason: r };
+    }
+    if MeshInvariants.has_negligible_volume(inv.clone()) {
+        let r: str = "zero or negligible volume ${kind_label} (vol=";
+        scene_push_f64_e(mut r, inv.signed_volume, 3);
+        std.text.push(mut r, ", vol/area^1.5=");
+        scene_push_f64_e(mut r, MeshInvariants.compactness(inv.clone()), 1);
+        std.text.push(mut r, ", minimum ");
+        scene_push_f64_e(mut r, MIN_COMPACTNESS, 0);
+        std.text.push(mut r, ")");
+        fail SceneError.InvariantViolation { part: name.clone(), reason: r };
+    }
+    if inv.components > 1 && has_inverted_outer_shell(mesh.clone()) {
+        let r: str = "inverted (inside-out) outer shell in multi-shell ${kind_label} (";
+        scene_push_usize_str(mut r, inv.components);
+        std.text.push(mut r, " components); split shells or ensure outward winding");
+        fail SceneError.InvariantViolation { part: name.clone(), reason: r };
+    }
+    let overlap: SceneOverlapCheck = SceneOverlapCheck.Clear;
+    if inv.components > 1 {
+        let ko: Option<SceneOverlapCheck> = known_checks.0;
+        if ko is .Some(k) {
+            overlap = k;
+        } else {
+            let oc: OverlapCheck = check_overlapping_components(mesh.clone());
+            overlap = match oc {
+                OverlapCheck.Overlap => SceneOverlapCheck.Overlap,
+                OverlapCheck.Unverified => SceneOverlapCheck.Unverified,
+                OverlapCheck.Clear => SceneOverlapCheck.Clear,
+            };
+        }
+    }
+    if overlap == SceneOverlapCheck.Overlap {
+        let r: str = "overlapping/self-intersecting multi-shell ${kind_label} (";
+        scene_push_usize_str(mut r, inv.components);
+        std.text.push(mut r, " components overlap). ");
+        std.text.push(mut r, SCENE_OVERLAP_HINT);
+        fail SceneError.InvariantViolation { part: name.clone(), reason: r };
+    }
+    if overlap == SceneOverlapCheck.Unverified {
+        let r: str = "shell overlap check on ${kind_label} ran out of its work budget (";
+        scene_push_usize_str(mut r, inv.components);
+        std.text.push(mut r, " shells). Union them, split the part, or use non-strict mode");
+        fail SceneError.InvariantViolation { part: name.clone(), reason: r };
+    }
+    if si_certified {
+        return (.Some(overlap), .Some(SceneOverlapCheck.Clear));
+    }
+    let kc1: Option<SceneOverlapCheck> = known_checks.1;
+    if kc1 is .Some(c) {
+        if c == SceneOverlapCheck.Clear {
+            return (.Some(overlap), .Some(SceneOverlapCheck.Clear));
+        }
+    }
+    if kc1 is .Some(c2) {
+        if c2 == SceneOverlapCheck.Unverified {
+            fail SceneError.InvariantViolation { part: name.clone(), reason: "self-intersection check on ${kind_label} exceeded its work budget" };
+        }
+    }
+    let res: (OverlapCheck, Option<Vec3>) = check_self_intersections_with_witness(mesh.clone(), SELF_INTERSECTION_BUDGET);
+    let six: OverlapCheck = res.0;
+    if six == OverlapCheck.Clear {
+        return (.Some(overlap), .Some(SceneOverlapCheck.Clear));
+    }
+    if six == OverlapCheck.Overlap {
+        let loc: str = "";
+        if res.1 is .Some(p) {
+            if Vec3.is_finite(p) {
+                loc = " near (";
+                std.text.push_f64_ties_even(mut loc, p.x, 3);
+                std.text.push(mut loc, ", ");
+                std.text.push_f64_ties_even(mut loc, p.y, 3);
+                std.text.push(mut loc, ", ");
+                std.text.push_f64_ties_even(mut loc, p.z, 3);
+                std.text.push(mut loc, "); reduce bevel/shell/solidify thickness or widen overlap/clearance");
+            }
+        }
+        fail SceneError.InvariantViolation { part: name.clone(), reason: "self-intersecting surface on ${kind_label} (faces of one shell pass through each other)${loc}" };
+    }
+    fail SceneError.InvariantViolation { part: name.clone(), reason: "self-intersection check on ${kind_label} exceeded its work budget" };
 }
 
 /// sculta `accept_boolean_nudges_with_operands` (scene.rs:1107) = `check_boolean_nudges`

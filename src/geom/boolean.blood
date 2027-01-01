@@ -34,7 +34,9 @@ pub enum BoolOp {
     Intersect,
 }
 
-/// sculta `OverlapCheck` (boolean.rs:10965).
+/// sculta `OverlapCheck` (boolean.rs:10965). @derive(Copy, Eq) added with card
+/// t_9e14cfde: validate_strict_solid / witness pass compare variants with `==`.
+@derive(Copy, Eq)
 pub enum OverlapCheck {
     Clear,
     Overlap,
@@ -2230,12 +2232,8 @@ pub fn face_pairs_self_intersect(mesh: PolyMesh, pairs: Vec<[u64; 2]>) -> bool {
     return false
 }
 
-/// sculta `has_inverted_outer_shell` (boolean.rs:11301): LOUD STUB — the
-/// dominant-edge-frame + ray shell-counter path is not ported (wave C: needs
-/// scene shell bookkeeping).
-pub fn has_inverted_outer_shell(_mesh: PolyMesh) -> bool fails { BoolErr } {
-    fail BoolErr { msg: "has_inverted_outer_shell: TODO(WP-03) outer-shell ray framing not ported" }
-}
+// sculta `has_inverted_outer_shell` (boolean.rs:11301): real port landed at the
+// t_9e14cfde witness-pass section below (the WP-03 LOUD stub is superseded).
 
 // ============================================================================
 // sculta `lost_result_reason` family (boolean.rs:9071-9125) + sampling helpers
@@ -2258,7 +2256,9 @@ pub fn tri_from_verts_rel(v0: Vec3, v1: Vec3, v2: Vec3) -> Option<Tri> {
     if !l.is_finite() || l < 1e-13 {
         return .None
     }
-    let normal: Vec3 = Vec3.scale(n, 1.0 / l)
+    // sculta from_verts_rel uses component-wise `n / l` (boolean.rs:113) — div, not
+    // scale-by-reciprocal, keeps plane-distance signs bit-identical (t_9e14cfde).
+    let normal: Vec3 = Vec3.div(n, l)
     let w: f64 = Vec3.dot(normal, v0)
     let aabb: Aabb = Aabb {
         min: Vec3.min(v0, Vec3.min(v1, v2)),
@@ -3641,4 +3641,684 @@ pub fn union_components(mesh: PolyMesh, op_id: u32) -> PolyMesh fails { BoolErr 
     }
     let certs: (bool, bool) = boolean_certificates(acc.clone())
     return PolyMesh.add_certificates(acc, certs.0, certs.1)
+}
+// ============================================================================
+// Strict self-intersection witness pass + inverted-shell detector
+// (sculta boolean.rs:11504-11585 check_self_intersections_with_witness,
+// 13230-13345 self_intersection_pass, 11063-11160 dominant_edge_frame /
+// fallback_overlap_frames / SHELL_RAYS / ShellCounter, 11301-11420
+// has_inverted_outer_shell, 12681-12760 reuse_coincident_indices /
+// si_query_count, 4749 position_hash). Ported for scene.rs:2486-2640
+// validate_strict_solid — card t_9e14cfde (CLI-05c/05d parity).
+// Stamp: developer@task/t_9e14cfde
+// DEVIATIONS (registered, not silent):
+//  - parallel tri fill / parallel dual-tree walks collapsed to sequential
+//    (bvh4.blood D3 precedent: slot-compaction order == serial order;
+//    self_overlap_pairs_budgeted mirrors for_each_self_overlap_budgeted).
+//  - lean pass (faces >= 1M, #817/#823) omitted — unreachable in ported
+//    fixtures; blood runs native 64-bit.
+//  - has_inverted_outer_shell BVH mirrors TriBvh::build dispatch
+//    (build < 1024 tris, build_parallel >= 1024); verdict is per-shell ray
+//    parity, traversal-order independent.
+//  - area.powf(1.5) -> std.f64.pow (<= 1 ulp; threshold comparisons are
+//    1e-12-scale, far from boundaries).
+// ============================================================================
+
+/// sculta `position_hash` (boolean.rs:4749): u64 mix of the three bit keys.
+pub fn si_position_hash(k: [u64; 3]) -> u64 {
+    let h: u64 = std.u64.wrapping_mul(k[0], 0x9E37_79B9_7F4A_7C15)
+        ^ std.u64.wrapping_mul(k[1].rotate_left(21), 0xBF58_476D_1CE4_E5B9)
+        ^ std.u64.wrapping_mul(k[2].rotate_left(42), 0x94D0_49BB_1331_11EB)
+    return h ^ (h >> 32)
+}
+
+/// sculta `Frozen::key` (boolean.rs:4729 region): bit pattern of the coords.
+priv fn si_frozen_key(p: Vec3) -> [u64; 3] {
+    return [std.f64.to_bits(p.x), std.f64.to_bits(p.y), std.f64.to_bits(p.z)]
+}
+
+/// sculta `reuse_coincident_indices` (boolean.rs:12681): single-slot open
+/// addressing on the position hash; a later corner whose bit-key equals the
+/// stored one reuses the stored vertex id (welds unwelded coincident verts).
+pub fn si_reuse_coincident_indices(verts: Vec<Vec3>, mut indices: Vec<[u64; 3]>) -> Vec<[u64; 3]> {
+    let n: u64 = indices.len()
+    if n == 0 {
+        return indices.clone()
+    }
+    let cap_raw: u64 = if n < 65536 { n } else { 65536 }
+    // sculta `next_power_of_two` (0 -> 1).
+    let capacity: u64 = 1
+    while capacity < cap_raw {
+        capacity = capacity * 2
+    }
+    let max_slot: u64 = 18446744073709551615
+    let slots: Vec<u64> = Vec.new()
+    let si: u64 = 0
+    while si < capacity {
+        slots.push(max_slot)
+        si = si + 1
+    }
+    let mask: u64 = capacity - 1
+    let total: u64 = n * 3
+    let fi: u64 = 0
+    while fi < total {
+        let pos: u64 = fi / 3
+        let comp: u64 = fi % 3
+        let id: u64 = indices[pos][comp]
+        let key: [u64; 3] = si_frozen_key(verts[id])
+        let slot_idx: u64 = si_position_hash(key) & mask
+        let cur: u64 = slots[slot_idx]
+        if cur != max_slot {
+            let cur_key: [u64; 3] = si_frozen_key(verts[cur])
+            if cur_key == key {
+                indices[pos][comp] = cur
+            } else {
+                slots[slot_idx] = id
+            }
+        } else {
+            slots[slot_idx] = id
+        }
+        fi = fi + 1
+    }
+    // view_escapes guard: `indices.len()` borrows the parameter; hand back an owned copy.
+    return indices.clone()
+}
+
+/// sculta `si_query_count` (boolean.rs:12697): peel trailing fans whose bounds
+/// miss the whole tail; exact visit bound when the budget could run out.
+pub fn si_query_count(tris: Vec<Tri>, indices: Vec<[u64; 3]>, budget: u64) -> u64 {
+    let n: u64 = tris.len()
+    if std.u64.saturating_mul(n, n + 1) > budget {
+        return n
+    }
+    let min_fan: u64 = 8
+    let end: u64 = n
+    let tail: Aabb = Aabb.empty()
+    while end >= min_fan {
+        let last: [u64; 3] = indices[end - 1]
+        let start: u64 = end
+        let hi: u64 = 0
+        while hi < 3 {
+            let hub: u64 = last[hi]
+            let probe: [u64; 3] = indices[end - min_fan]
+            if !arr3_has(probe, hub) {
+                hi = hi + 1
+                continue
+            }
+            let i: u64 = end - 1
+            while i > 0 {
+                let prev: [u64; 3] = indices[i - 1]
+                if arr3_has(prev, hub) {
+                    i = i - 1
+                } else {
+                    break
+                }
+            }
+            if i < start {
+                start = i
+            }
+            hi = hi + 1
+        }
+        if end - start < min_fan {
+            break
+        }
+        let fan: Aabb = Aabb.empty()
+        let t: u64 = start
+        while t < end {
+            let tri: Tri = tris[t]
+            Aabb.include(mut fan, tri.aabb.min)
+            Aabb.include(mut fan, tri.aabb.max)
+            t = t + 1
+        }
+        if si_bounds_overlap(tail, fan) {
+            break
+        }
+        Aabb.include(mut tail, fan.min)
+        Aabb.include(mut tail, fan.max)
+        end = start
+    }
+    return end
+}
+
+/// sculta `dominant_edge_frame` (boolean.rs:11063): edge-covariance power
+/// iteration (start (0.62,0.55,0.47), <= 65 elements, last usable axis).
+pub fn dominant_edge_frame(mesh: PolyMesh) -> [Vec3; 3] {
+    let nf: u64 = mesh.faces.len()
+    let columns: [Vec3; 3] = [V3_ZERO, V3_ZERO, V3_ZERO]
+    let fi: u64 = 0
+    while fi < nf {
+        let corners: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh.clone(), fi)
+        let ci: u64 = 0
+        while ci < corners.len() {
+            let c: [u64; 3] = corners[ci]
+            let a: Vec3 = mesh.verts[c[0]]
+            let b: Vec3 = mesh.verts[c[1]]
+            let cc: Vec3 = mesh.verts[c[2]]
+            let side_ab: Vec3 = Vec3.sub(b, a)
+            let side_bc: Vec3 = Vec3.sub(cc, b)
+            let side_ca: Vec3 = Vec3.sub(a, cc)
+            let best: Vec3 = side_ab
+            if Vec3.len_sq(side_bc) > Vec3.len_sq(best) {
+                best = side_bc
+            }
+            if Vec3.len_sq(side_ca) > Vec3.len_sq(best) {
+                best = side_ca
+            }
+            let len: f64 = Vec3.len(best)
+            if len >= 1e-300 && len.is_finite() {
+                let unit: Vec3 = Vec3.div(best, len)
+                let arr: [f64; 3] = Vec3.to_array(unit)
+                columns[0] = Vec3.add(columns[0], Vec3.scale(unit, arr[0]))
+                columns[1] = Vec3.add(columns[1], Vec3.scale(unit, arr[1]))
+                columns[2] = Vec3.add(columns[2], Vec3.scale(unit, arr[2]))
+            }
+            ci = ci + 1
+        }
+        fi = fi + 1
+    }
+    let axis: Vec3 = Vec3.normalized(Vec3.new(0.62, 0.55, 0.47))
+    let it: u64 = 0
+    while it < 64 {
+        let mix: Vec3 = Vec3.add(
+            Vec3.add(Vec3.scale(columns[0], axis.x), Vec3.scale(columns[1], axis.y)),
+            Vec3.scale(columns[2], axis.z),
+        )
+        let len: f64 = Vec3.len(mix)
+        if len >= 1e-300 && len.is_finite() {
+            axis = Vec3.div(mix, len)
+        } else {
+            break
+        }
+        it = it + 1
+    }
+    let helper: Vec3 = if axis.x.abs() < 0.6 { V3_X } else { V3_Y }
+    let second: Vec3 = Vec3.normalized(Vec3.cross(axis, helper))
+    return [axis, second, Vec3.cross(axis, second)]
+}
+
+/// sculta `fallback_overlap_frames` (boolean.rs:11098): deterministic
+/// orthonormal fallbacks for isotropic edge covariances.
+pub fn fallback_overlap_frames() -> [[Vec3; 3]; 4] {
+    let s: f64 = 0.7071067811865475
+    let phi: f64 = 0.5 * (1.0 + std.f64.sqrt(5.0))
+    let g0: Vec3 = Vec3.normalized(Vec3.new(1.0, phi, 1.0 / phi))
+    let g1: Vec3 = Vec3.normalized(Vec3.cross(g0, Vec3.new(0.0 - phi, 1.0, 0.0)))
+    let g2: Vec3 = Vec3.normalized(Vec3.cross(g0, g1))
+    return [
+        [Vec3.new(s, s, 0.0), Vec3.new(0.0 - s, s, 0.0), Vec3.new(0.0, 0.0, 1.0)],
+        [Vec3.new(s, 0.0, s), Vec3.new(0.0, 1.0, 0.0), Vec3.new(0.0 - s, 0.0, s)],
+        [Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.0, s, s), Vec3.new(0.0, 0.0 - s, s)],
+        [g0, g1, g2],
+    ]
+}
+
+/// sculta `SHELL_RAYS` (boolean.rs:11113): containment ray directions.
+pub const SHELL_RAYS: [[f64; 3]; 3] = [
+    [0.7310552815, 0.5178911243, 0.4442371891],
+    [0.3917284512, 0.8129471638, 0.4309184726],
+    [0.4127083561, 0.3648120977, 0.8346161034],
+]
+
+/// sculta `aabb_ray_pad` (boolean.rs:419).
+pub fn aabb_ray_pad(bb: Aabb) -> f64 {
+    let len_sq: f64 = Vec3.len_sq(Aabb.size(bb))
+    if len_sq > 100.0 {
+        return 1e-5 * len_sq.sqrt()
+    }
+    return 1e-4
+}
+
+/// sculta `ray_hits_aabb_padded` (boolean.rs:431): conservative padded slab
+/// prefilter for the parity rays.
+pub fn ray_hits_aabb_padded(p: Vec3, inv_d: Vec3, bb: Aabb, pad: f64) -> bool {
+    let tx0: f64 = (bb.min.x - p.x - pad) * inv_d.x
+    let tx1: f64 = (bb.max.x - p.x + pad) * inv_d.x
+    let ty0: f64 = (bb.min.y - p.y - pad) * inv_d.y
+    let ty1: f64 = (bb.max.y - p.y + pad) * inv_d.y
+    let tz0: f64 = (bb.min.z - p.z - pad) * inv_d.z
+    let tz1: f64 = (bb.max.z - p.z + pad) * inv_d.z
+    let tmin: f64 = tx0.max(ty0).max(tz0).max(0.0)
+    let tmax: f64 = tx1.min(ty1).min(tz1)
+    return tmax >= tmin
+}
+
+/// sculta `tri_half_solid_angle` / `half_solid_angle` (boolean.rs:507-523).
+pub fn tri_half_solid_angle(t: Tri, p: Vec3) -> f64 {
+    let a: Vec3 = Vec3.sub(t.v[0], p)
+    let b: Vec3 = Vec3.sub(t.v[1], p)
+    let c: Vec3 = Vec3.sub(t.v[2], p)
+    let la: f64 = Vec3.len(a)
+    let lb: f64 = Vec3.len(b)
+    let lc: f64 = Vec3.len(c)
+    let det: f64 = Vec3.dot(a, Vec3.cross(b, c))
+    let denom: f64 = la * lb * lc + Vec3.dot(a, b) * lc + Vec3.dot(b, c) * la + Vec3.dot(c, a) * lb
+    return det.atan2(denom)
+}
+
+/// sculta `ShellCounter::enclosing` (boolean.rs:11155-11240), relevant=all:
+/// parity-ray count of shells enclosing `p`; solid-angle fallback when every
+/// ray grazes. Returns Some(shell_count) — even counts signal an inverted shell.
+pub fn si_shell_encloses(p: Vec3, tris: Vec<Tri>, shell_of: Vec<u64>, bvh: Bvh4, nc: u64) -> Option<u64> {
+    let root_bb: Aabb = bvh.root_aabb
+    let pad: f64 = if Aabb.is_valid(root_bb) {
+        let rl: f64 = Vec3.len(Aabb.size(root_bb))
+        if 1e-4 > 1e-5 * rl { 1e-4 } else { 1e-5 * rl }
+    } else {
+        1e-4
+    }
+    let p_lo: Vec3 = Vec3.add(p, Vec3.splat(pad))
+    let p_hi: Vec3 = Vec3.sub(p, Vec3.splat(pad))
+    let ri: u64 = 0
+    while ri < 3 {
+        let dir_arr: [f64; 3] = SHELL_RAYS[ri]
+        let dir: Vec3 = Vec3.new(dir_arr[0], dir_arr[1], dir_arr[2])
+        let inv_dir: Vec3 = Vec3.new(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z)
+        let res: (Vec<u32>, bool) = Bvh4.traverse_pos_ray(bvh, p_lo, p_hi, inv_dir, 18446744073709551615)
+        let leaves: Vec<u32> = res.0
+        let crossings: Vec<u64> = Vec.new()
+        let ci0: u64 = 0
+        while ci0 < nc {
+            crossings.push(0)
+            ci0 = ci0 + 1
+        }
+        let touched: Vec<u64> = Vec.new()
+        let graze: bool = false
+        let li: u64 = 0
+        while li < leaves.len() && !graze {
+            let ti: u64 = leaves[li].to_u64()
+            let shell: u64 = shell_of[ti]
+            let t: Tri = tris[ti]
+            if !ray_hits_aabb_padded(p, inv_dir, t.aabb, aabb_ray_pad(t.aabb)) {
+                li = li + 1
+                continue
+            }
+            let hit: RayHit = ray_tri_intersect(p, dir, t.v[0], t.v[1], t.v[2])
+            match hit {
+                RayHit.Miss => {},
+                RayHit.Graze => {
+                    graze = true
+                },
+                RayHit.Hit => {
+                    if crossings[shell] == 0 {
+                        touched.push(shell)
+                    }
+                    crossings[shell] = crossings[shell] + 1
+                },
+            }
+            li = li + 1
+        }
+        if !graze {
+            let odd: u64 = 0
+            for s in touched {
+                if crossings[s] % 2 == 1 {
+                    odd = odd + 1
+                }
+            }
+            return .Some(odd)
+        }
+        ri = ri + 1
+    }
+    // Every ray grazed: solid-angle fallback (boolean.rs:11229-11239).
+    let half_angle: Vec<f64> = Vec.new()
+    let ha0: u64 = 0
+    while ha0 < nc {
+        half_angle.push(0.0)
+        ha0 = ha0 + 1
+    }
+    let ti: u64 = 0
+    while ti < tris.len() {
+        half_angle[shell_of[ti]] = half_angle[shell_of[ti]] + tri_half_solid_angle(tris[ti], p)
+        ti = ti + 1
+    }
+    let cnt: u64 = 0
+    for a in half_angle {
+        if (a / (2.0 * std.f64.PI)).abs() > 0.5 {
+            cnt = cnt + 1
+        }
+    }
+    return .Some(cnt)
+}
+
+/// sculta `has_inverted_outer_shell` (boolean.rs:11301-11420): a multi-shell
+/// mesh whose outer shell is inside-out (negative compactness) and not a
+/// legitimate internal cavity.
+pub fn has_inverted_outer_shell(mesh: PolyMesh) -> bool {
+    let comp_faces: Vec<Vec<u64>> = connected_face_groups(mesh.clone())
+    let nc: u64 = comp_faces.len()
+    if nc <= 1 {
+        return false
+    }
+    let comp_vols: Vec<f64> = Vec.new()
+    let global_bb: Aabb = Aabb.empty()
+    let ci: u64 = 0
+    while ci < nc {
+        let cf: Vec<u64> = comp_faces[ci]
+        let comp_bb: Aabb = Aabb.empty()
+        let fi: u64 = 0
+        while fi < cf.len() {
+            let f: Face = mesh.faces[cf[fi]]
+            let vi: u64 = 0
+            while vi < f.verts.len() {
+                let p: Vec3 = mesh.verts[f.verts[vi]]
+                Aabb.include(mut comp_bb, p)
+                Aabb.include(mut global_bb, p)
+                vi = vi + 1
+            }
+            fi = fi + 1
+        }
+        if !Aabb.is_valid(comp_bb) {
+            comp_vols.push(0.0)
+            ci = ci + 1
+            continue
+        }
+        let cs: Vec3 = Aabb.size(comp_bb)
+        let c_ext: f64 = cs.x.max(cs.y).max(cs.z)
+        if !c_ext.is_finite() || c_ext <= 0.0 {
+            comp_vols.push(0.0)
+            ci = ci + 1
+            continue
+        }
+        let c_orig: Vec3 = comp_bb.min
+        let c_inv: f64 = 1.0 / c_ext
+        let vol6: f64 = 0.0
+        let area2: f64 = 0.0
+        let fi2: u64 = 0
+        while fi2 < cf.len() {
+            let corners: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh.clone(), cf[fi2])
+            let ti: u64 = 0
+            while ti < corners.len() {
+                let c: [u64; 3] = corners[ti]
+                let va: Vec3 = Vec3.scale(Vec3.sub(mesh.verts[c[0]], c_orig), c_inv)
+                let vb: Vec3 = Vec3.scale(Vec3.sub(mesh.verts[c[1]], c_orig), c_inv)
+                let vc: Vec3 = Vec3.scale(Vec3.sub(mesh.verts[c[2]], c_orig), c_inv)
+                vol6 = vol6 + Vec3.dot(va, Vec3.cross(vb, vc))
+                area2 = area2 + Vec3.len(Vec3.cross(Vec3.sub(vb, va), Vec3.sub(vc, va)))
+                ti = ti + 1
+            }
+            fi2 = fi2 + 1
+        }
+        let area: f64 = 0.5 * area2
+        let compactness: f64 = if area > 0.0 && area.is_finite() && vol6.is_finite() {
+            (vol6 / 6.0) / std.f64.pow(area, 1.5)
+        } else {
+            0.0
+        }
+        comp_vols.push(compactness)
+        ci = ci + 1
+    }
+    let any_neg: bool = false
+    for v in comp_vols {
+        if v < 0.0 - 1e-12 {
+            any_neg = true
+        }
+    }
+    if !any_neg {
+        return false
+    }
+    if !Aabb.is_valid(global_bb) {
+        return false
+    }
+    let ext: Vec3 = Aabb.size(global_bb)
+    let max_ext: f64 = ext.x.max(ext.y).max(ext.z).max(1e-9)
+    let inv_s: f64 = 1.0 / max_ext
+    let orig: Vec3 = global_bb.min
+    let pos_tris: Vec<Tri> = Vec.new()
+    let pos_tri_comp: Vec<u64> = Vec.new()
+    let neg_probes: Vec<Vec3> = Vec.new()
+    let cid: u64 = 0
+    while cid < nc {
+        let cf: Vec<u64> = comp_faces[cid]
+        let cv: f64 = comp_vols[cid]
+        if cv > 1e-12 {
+            let fi: u64 = 0
+            while fi < cf.len() {
+                let corners: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh.clone(), cf[fi])
+                let ti: u64 = 0
+                while ti < corners.len() {
+                    let c: [u64; 3] = corners[ti]
+                    let pa: Vec3 = Vec3.scale(Vec3.sub(mesh.verts[c[0]], orig), inv_s)
+                    let pb: Vec3 = Vec3.scale(Vec3.sub(mesh.verts[c[1]], orig), inv_s)
+                    let pc: Vec3 = Vec3.scale(Vec3.sub(mesh.verts[c[2]], orig), inv_s)
+                    if tri_from_verts_rel(pa, pb, pc) is .Some(t) {
+                        pos_tris.push(t)
+                        pos_tri_comp.push(cid)
+                    }
+                    ti = ti + 1
+                }
+                fi = fi + 1
+            }
+        } else if cv < 0.0 - 1e-12 {
+            let fi: u64 = 0
+            let found_probe: bool = false
+            while fi < cf.len() && !found_probe {
+                let corners: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh.clone(), cf[fi])
+                let ti: u64 = 0
+                while ti < corners.len() && !found_probe {
+                    let c: [u64; 3] = corners[ti]
+                    let pa: Vec3 = Vec3.scale(Vec3.sub(mesh.verts[c[0]], orig), inv_s)
+                    let pb: Vec3 = Vec3.scale(Vec3.sub(mesh.verts[c[1]], orig), inv_s)
+                    let pc: Vec3 = Vec3.scale(Vec3.sub(mesh.verts[c[2]], orig), inv_s)
+                    if tri_from_verts_rel(pa, pb, pc) is .Some(t) {
+                        neg_probes.push(Tri.centroid(t))
+                        found_probe = true
+                    }
+                    ti = ti + 1
+                }
+                fi = fi + 1
+            }
+        }
+        cid = cid + 1
+    }
+    if neg_probes.len() == 0 {
+        return false
+    }
+    if pos_tris.len() == 0 {
+        return true
+    }
+    let aabbs: Vec<Aabb> = Vec.new()
+    let ckeys: Vec<Vec3> = Vec.new()
+    for t in pos_tris {
+        aabbs.push(t.aabb)
+        ckeys.push(Tri.center_sum(t))
+    }
+    let bvh: Bvh4 = if pos_tris.len() < 1024 {
+        Bvh4.build(aabbs, ckeys)
+    } else {
+        Bvh4.build_parallel(aabbs, ckeys)
+    }
+    let pi: u64 = 0
+    while pi < neg_probes.len() {
+        let p: Vec3 = neg_probes[pi]
+        if si_shell_encloses(p, pos_tris, pos_tri_comp, bvh, nc) is .Some(cnt) {
+            if cnt % 2 == 0 {
+                return true
+            }
+        }
+        pi = pi + 1
+    }
+    return false
+}
+
+/// sculta `self_intersection_pass` (boolean.rs:13230-13345), serial build via
+/// `PolyMesh.triangulate_face` (quad logic verified bit-identical to the inline
+/// n==4 arm: same Newell ZERO edges, 1e-30 guard, e2 vs (v1-v3) tiebreak).
+pub fn self_intersection_pass(mesh: PolyMesh, frame: Option<[Vec3; 3]>, budget: u64, need_witness: bool) -> (OverlapCheck, Option<Vec3>) {
+    let nf: u64 = mesh.faces.len()
+    if nf < 2 {
+        return (.Clear, .None)
+    }
+    let unit_opt: Option<SiFrame> = SiFrame.new(PolyMesh.aabb(mesh.clone()))
+    let unit: SiFrame = match unit_opt {
+        .Some(u) => u,
+        .None => return (.Clear, .None),
+    }
+    let tris: Vec<Tri> = Vec.new()
+    let tri_v: Vec<[u64; 3]> = Vec.new()
+    let fi: u64 = 0
+    while fi < nf {
+        let corners: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh.clone(), fi)
+        let ti: u64 = 0
+        while ti < corners.len() {
+            let c: [u64; 3] = corners[ti]
+            let a: u64 = c[0]
+            let b: u64 = c[1]
+            let cc: u64 = c[2]
+            if a == b || b == cc || cc == a {
+                ti = ti + 1
+                continue
+            }
+            let pa: Vec3 = si_xf(unit, frame, mesh.verts[a])
+            let pb: Vec3 = si_xf(unit, frame, mesh.verts[b])
+            let pc: Vec3 = si_xf(unit, frame, mesh.verts[cc])
+            if tri_from_verts_rel(pa, pb, pc) is .Some(t) {
+                tris.push(t)
+                tri_v.push([a, b, cc])
+            }
+            ti = ti + 1
+        }
+        fi = fi + 1
+    }
+    let nt: u64 = tri_v.len()
+    if nt < 2 {
+        return (.Clear, .None)
+    }
+    if mesh.verts.len() > nt {
+        tri_v = si_reuse_coincident_indices(mesh.verts.clone(), mut tri_v)
+    }
+    let queries: u64 = si_query_count(tris.clone(), tri_v.clone(), budget)
+    if queries == 0 {
+        return (.Clear, .None)
+    }
+    if queries == nt && std.u64.saturating_mul(nt, nt + 1) <= budget && nt <= 48 {
+        let found: bool = false
+        let i: u64 = 0
+        while i < nt && !found {
+            let ti_t: Tri = tris[i]
+            let vi: [u64; 3] = tri_v[i]
+            let j: u64 = i + 1
+            while j < nt && !found {
+                let tj_t: Tri = tris[j]
+                if Aabb.overlaps(ti_t.aabb, tj_t.aabb, SI_AABB_EPS) && si_pair_overlaps(vi, ti_t, tri_v[j], tj_t) {
+                    found = true
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        if !found {
+            return (.Clear, .None)
+        }
+    }
+    let bvh: Bvh4 = si_bvh_of(tris.clone())
+    let base_work: u64 = std.u64.saturating_mul(nt, 2)
+    if queries == nt && budget >= base_work {
+        let pair_budget: u64 = if std.u64.saturating_mul(nt, nt + 1) <= budget {
+            18446744073709551615
+        } else {
+            (budget - base_work) / 2
+        }
+        let dp: (Vec<(u32, u32)>, bool) = Bvh4.self_overlap_pairs_budgeted(bvh, SI_AABB_EPS, pair_budget)
+        if !dp.1 {
+            if dp.0.len() == 0 {
+                return (.Clear, .None)
+            }
+            if !need_witness {
+                return (.Overlap, .None)
+            }
+        }
+    }
+    let work: u64 = 0
+    let i: u64 = 0
+    while i < queries {
+        let ti_t: Tri = tris[i]
+        let hits: Vec<u32> = Bvh4.query_aabb(bvh, ti_t.aabb, SI_AABB_EPS)
+        work = std.u64.saturating_add(work, hits.len() + 1)
+        if work > budget {
+            return (.Unverified, .None)
+        }
+        let hi: u64 = 0
+        let done: bool = false
+        while hi < hits.len() && !done {
+            let j: u64 = hits[hi].to_u64()
+            if j > i {
+                let vi: [u64; 3] = tri_v[i]
+                if si_pair_overlaps(vi, ti_t, tri_v[j], tris[j]) {
+                    let w: Vec3 = si_witness(mesh.clone(), vi, tri_v[j])
+                    return (.Overlap, .Some(w))
+                }
+            }
+            hi = hi + 1
+        }
+        i = i + 1
+    }
+    return (.Clear, .None)
+}
+
+/// sculta `check_self_intersections_with_witness` (boolean.rs:11504-11585):
+/// world-frame probe first, then dominant-edge and fallback frames under the
+/// world budget, full budget on the dominant frame last.
+pub fn check_self_intersections_with_witness(mesh: PolyMesh, budget: u64) -> (OverlapCheck, Option<Vec3>) {
+    if PolyMesh.self_intersection_certified(mesh.clone()) {
+        return (.Clear, .None)
+    }
+    let probe: u64 = if budget < OVERLAP_WORLD_BUDGET { budget } else { OVERLAP_WORLD_BUDGET }
+    let first: (OverlapCheck, Option<Vec3>) = self_intersection_pass(mesh.clone(), .None, probe, true)
+    if first.0 != OverlapCheck.Unverified || budget <= OVERLAP_WORLD_BUDGET {
+        return first
+    }
+    let dom: [Vec3; 3] = dominant_edge_frame(mesh.clone())
+    let second: (OverlapCheck, Option<Vec3>) = self_intersection_pass(mesh.clone(), .Some(dom), probe, true)
+    if second.0 != OverlapCheck.Unverified {
+        return second
+    }
+    let fbs: [[Vec3; 3]; 4] = fallback_overlap_frames()
+    let fi: u64 = 0
+    while fi < 4 {
+        let r: (OverlapCheck, Option<Vec3>) = self_intersection_pass(mesh.clone(), .Some(fbs[fi]), probe, true)
+        if r.0 != OverlapCheck.Unverified {
+            return r
+        }
+        fi = fi + 1
+    }
+    return self_intersection_pass(mesh.clone(), .Some(dom), budget, true)
+}
+
+/// sculta `SiFrame::point` + optional frame rotation (boolean.rs:13252-13260).
+priv fn si_xf(unit: SiFrame, frame: Option<[Vec3; 3]>, p: Vec3) -> Vec3 {
+    let q: Vec3 = SiFrame.point(unit, p)
+    return match frame {
+        .Some(f) => Vec3.new(Vec3.dot(q, f[0]), Vec3.dot(q, f[1]), Vec3.dot(q, f[2])),
+        .None => q,
+    }
+}
+
+/// sculta witness centroid (boolean.rs:13325-13331): mean of the six corner
+/// positions, left-associative sum then `* (1.0/6.0)`.
+priv fn si_witness(mesh: PolyMesh, vi: [u64; 3], vj: [u64; 3]) -> Vec3 {
+    let s: Vec3 = Vec3.add(
+        Vec3.add(
+            Vec3.add(
+                Vec3.add(
+                    Vec3.add(mesh.verts[vi[0]], mesh.verts[vi[1]]),
+                    mesh.verts[vi[2]],
+                ),
+                mesh.verts[vj[0]],
+            ),
+            mesh.verts[vj[1]],
+        ),
+        mesh.verts[vj[2]],
+    )
+    return Vec3.scale(s, 1.0 / 6.0)
+}
+
+/// build_si over face triangles: f32 centroid keys, parallel-shaped build
+/// (boolean.rs `TriBvh::build_si` -> `Bvh4::build_parallel_f32`).
+priv fn si_bvh_of(tris: Vec<Tri>) -> Bvh4 {
+    let aabbs: Vec<Aabb> = Vec.new()
+    let ckeys: Vec<Vec3> = Vec.new()
+    for t in tris {
+        aabbs.push(t.aabb)
+        ckeys.push(Tri.center_sum(t))
+    }
+    return Bvh4.build_parallel_f32(aabbs, ckeys)
 }

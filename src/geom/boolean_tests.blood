@@ -369,3 +369,34 @@ test "boolean: fuzz pinned seeds 20261231 — no panics, certificates consistent
         i = i + 1
     }
 }
+// ---------------------------------------------------------------------------
+// t_9e14cfde: witness SI pass agrees with the legacy verdict; inverted-shell
+// detector sanity. Goldens: tests/parity/fixtures/scripts/bowtie.blood.
+// Stamp: developer@task/t_9e14cfde
+// ---------------------------------------------------------------------------
+
+test "geom: witness SI pass vs legacy verdict (box Clear, bowtie Overlap) (t_9e14cfde)" {
+    let box_m: PolyMesh = make_box(1.0, 1.0, 1.0, 1)
+    let rb: OverlapCheck = check_self_intersections_with_witness(box_m.clone(), SELF_INTERSECTION_BUDGET).0
+    assert rb == OverlapCheck.Clear
+    let legacy_b: OverlapCheck = check_self_intersections(box_m.clone(), SELF_INTERSECTION_BUDGET)
+    assert legacy_b == OverlapCheck.Clear
+    assert !has_inverted_outer_shell(box_m)
+    let prof: Vec<(f64, f64)> = Vec.new()
+    prof.push((0.2, 0.0))
+    prof.push((1.0, 0.0))
+    prof.push((0.2, 1.0))
+    prof.push((1.0, 1.0))
+    let rvb: (PolyMesh, Option<str>) = make_revolve_with_max_segs(prof, 32, 128, 1)?
+    let bw: PolyMesh = rvb.0
+    let rw: OverlapCheck = check_self_intersections_with_witness(bw.clone(), SELF_INTERSECTION_BUDGET).0
+    assert rw == OverlapCheck.Overlap
+    let legacy_w: OverlapCheck = check_self_intersections(bw.clone(), SELF_INTERSECTION_BUDGET)
+    assert legacy_w == rw
+    let ww: Option<Vec3> = check_self_intersections_with_witness(bw.clone(), SELF_INTERSECTION_BUDGET).1
+    if ww is .Some(p) {
+        assert Vec3.is_finite(p)
+    } else {
+        assert false
+    }
+}
