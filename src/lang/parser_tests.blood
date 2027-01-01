@@ -596,6 +596,77 @@ test "parser: E4b-2b subsurf arm real dispatch (pipeline.rs:7678-7745)" {
     }
 }
 
+
+test "parser: E4b-2c mesh-level arms real dispatch (pipeline.rs:7765-8147)" {
+    // rot real: 90 deg about z -> mesh with faces
+    let v = e2_eval("box(6, 6, 6) | rot(0, 0, 90)")?
+    if v is .Mesh(m) {
+        assert m.faces.len() > 0
+    } else {
+        fail bsculpta.LangErr { msg: "rot op-call did not produce a mesh" }
+    }
+    // scale real + zero-axis exact text (ec_f64_disp Display parity) + missing exact text
+    let v2 = e2_eval("box(6, 6, 6) | scale(2)")?
+    if v2 is .Mesh(m2) {
+        assert m2.faces.len() > 0
+    } else {
+        fail bsculpta.LangErr { msg: "scale op-call did not produce a mesh" }
+    }
+    assert e2_err("box(6, 6, 6) | scale(0)") == "line 1: | scale(): scale requires non-zero finite axes (sx=0, sy=0, sz=0)"
+    assert e2_err("box(6, 6, 6) | scale()") == "line 1: | scale(): missing scale"
+    // align_z0 real (valid bb -> translate by z - min.z)
+    let v3 = e2_eval("box(6, 6, 6) | align_z0(2)")?
+    if v3 is .Mesh(m3) {
+        assert m3.faces.len() > 0
+    } else {
+        fail bsculpta.LangErr { msg: "align_z0 op-call did not produce a mesh" }
+    }
+    // mirror real (union with original) + empty-axis exact text
+    let v4 = e2_eval("box(6, 6, 6) | mirror(\"x\")")?
+    if v4 is .Mesh(m4) {
+        assert m4.faces.len() > 0
+    } else {
+        fail bsculpta.LangErr { msg: "mirror op-call did not produce a mesh" }
+    }
+    assert e2_err("box(6, 6, 6) | mirror(\"\")") == "line 1: | mirror(): invalid axis '' (use x, y, z)"
+    // pattern_linear real (step kw tuple) + missing-step exact text
+    let v5 = e2_eval("box(2, 2, 2) | pattern_linear(3, step=(5, 0, 0))")?
+    if v5 is .Mesh(m5) {
+        assert m5.faces.len() > 0
+    } else {
+        fail bsculpta.LangErr { msg: "pattern_linear op-call did not produce a mesh" }
+    }
+    assert e2_err("box(2, 2, 2) | pattern_linear(3)") == "line 1: | pattern_linear(): missing step (dx,dy,dz)"
+    // pattern_radial real (radius positional 5 — not a Bool so pos_r path; axis default z)
+    let v6 = e2_eval("box(2, 2, 2) | radial(4, 5)")?
+    if v6 is .Mesh(m6) {
+        assert m6.faces.len() > 0
+    } else {
+        fail bsculpta.LangErr { msg: "radial op-call did not produce a mesh" }
+    }
+    // smooth + flat real
+    let v7 = e2_eval("box(6, 6, 6) | smooth(30)")?
+    if v7 is .Mesh(m7) {
+        assert m7.faces.len() > 0
+    } else {
+        fail bsculpta.LangErr { msg: "smooth op-call did not produce a mesh" }
+    }
+    let v8 = e2_eval("box(6, 6, 6) | flat()")?
+    if v8 is .Mesh(m8) {
+        assert m8.faces.len() > 0
+    } else {
+        fail bsculpta.LangErr { msg: "flat op-call did not produce a mesh" }
+    }
+    // pivot real + missing exact text
+    let v9 = e2_eval("box(6, 6, 6) | pivot(\"origin\")")?
+    if v9 is .Mesh(m9) {
+        assert m9.faces.len() > 0
+    } else {
+        fail bsculpta.LangErr { msg: "pivot op-call did not produce a mesh" }
+    }
+    assert e2_err("box(6, 6, 6) | pivot()") == "line 1: | pivot(): missing pivot (\"origin\", \"center\", \"base\" or (x, y, z))"
+}
+
 test "parser: E4b-1 at= batch limit exact text (pipeline.rs:7099-7112)" {
     let src: str = "box(1, 1, 1) | cut(sphere(0.5), at=["
     let pi: u64 = 0

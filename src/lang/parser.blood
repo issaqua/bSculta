@@ -166,6 +166,39 @@
 //       suffix (bevel has no Rust table entry). Pipe-form sketch2d ops (union2d/
 //       offset2d) bypass eval_call in both trees — no suffix, parity preserved.
 //       mesh.assign_material(_selector) un-stubbed on the ported FaceSelector.
+//   D25 (slice E4b-2c) axis chars: rust passes the decoded `char` from axis_letter
+//       (pipeline.rs:752) into mirror_mesh / array_radial_ex_bounded; blood's
+//       axis_letter (argcheck.blood:162) returns the u32 code point and the ops
+//       take `str`. The mirror/radial arms decode the first char (std.text.
+//       decode_char) and map codes 120/121/122 to "x"/"y"/"z"; any other char
+//       passes the FULL string through so the op's own validation text fires —
+//       identical to rust for single-char input; degenerate multi-char axis
+//       strings differ only in the quoted token (rust quotes the first char).
+//       radial maps the axis_letter code with the same if-chain (default 'z').
+//   E4b-2 arm ledger (pipeline.rs:7533-8805). LANDED real: head guards
+//       (:7542-7551), hull (:7553), merge (:7555), offset (:7589), bevel (:7599,
+//       #859 positional shift + current_target warning loc), shell (:7641,
+//       dual-type catch), extrude (:7652), inset (:7663), subsurf|subdiv (:7678-
+//       7745, full crease matrix + face budget + seam-warning chain), rot (:7765,
+//       PolyMesh.rotate_deg), scale (:7784, PolyMesh.scale mesh.blood:3162 full
+//       port: verts + AnalyticSurface.scaled + winding flip + render_meta),
+//       align_z0 (:7813, Aabb validity inlined from math.rs:231 — blood Aabb has
+//       no is_valid method), mirror (:8021, mirror_mesh), pattern_linear|array
+//       (:8035, array_linear_bounded), pattern_radial|radial (:8059,
+//       array_radial_ex_bounded), smooth (:8113, clamp warning via ec_f64_disp
+//       Display parity), flat (:8134), pivot (:8140, Val.as_pivot). STAY LOUD
+//       (deferred, deps missing or out of slice): box_uv (:7556, uv::
+//       box_uv_project_ex unverified), move|translate inner arm (:7744 — the
+//       certified fast path :5250 covers the pipe route), align (:7825 + on|
+//       place_on :7844 — sculta_core::spatial align_mesh/place_on_mesh not
+//       ported), mat inner arm (:7855 — certified fast path covers), color
+//       (:7971), intent (:8148, scene-level labels), decimate|lod (:8094 —
+//       WP-07 deferral per port-plan WP-04), deform (:8199-8355), map_surface
+//       (:8356), unwrap|uv (:8357), tangents (:8429), decal_anchor|anchor
+//       (:8474), vcolor|bake_color (:8479), smooth_* family (:8633, sdf_blend),
+//       repair (:8662), remesh/bisect/imprint/grid_on/group (:8662-8805).
+//       Loud-fallback text is the pinned stub text, so unported-op pins keep
+//       passing unchanged slice by slice.
 
 namespace bsculpta
 
@@ -5975,6 +6008,224 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
             }
         }
         return out;
+    }
+    if op_name == "rot" || op_name == "rotate" {
+        // pipeline.rs:7765-7783 — rx/ry/rz from pos[0..2], default 0.0, then rotate_deg
+        let rx: f64 = 0.0;
+        let ry: f64 = 0.0;
+        let rz: f64 = 0.0;
+        if pos.len() > 0 {
+            rx = Val.as_num(pos[0], ctx)?;
+        }
+        if pos.len() > 1 {
+            ry = Val.as_num(pos[1], ctx)?;
+        }
+        if pos.len() > 2 {
+            rz = Val.as_num(pos[2], ctx)?;
+        }
+        let m2: PolyMesh = mesh.clone();
+        return PolyMesh.rotate_deg(mut m2, rx, ry, rz);
+    }
+    if op_name == "scale" {
+        // pipeline.rs:7784-7812 — sx required ("missing scale"), sy default sx,
+        // sz default sy; finite + |axis| > 1e-9 gate with exact text (rust
+        // format!{} Display via ec_f64_disp); PolyMesh.scale (ported mesh.rs
+        // :3308: verts, surfaces via AnalyticSurface.scaled, winding flip on
+        // odd negative count, render_meta radial tangent + decal anchors).
+        let sx_opt: Option<Val> = pl_pos_get(pos, 0);
+        if sx_opt is .None {
+            fail LangErr { msg: "${ctx}: missing scale" };
+        }
+        let sx: f64 = Val.as_num(sx_opt.unwrap_or(.Bool(false)), ctx)?;
+        let sy: f64 = sx;
+        if pos.len() > 1 {
+            sy = Val.as_num(pos[1], ctx)?;
+        }
+        let sz: f64 = sy;
+        if pos.len() > 2 {
+            sz = Val.as_num(pos[2], ctx)?;
+        }
+        if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx.abs() <= 1e-9 || sy.abs() <= 1e-9 || sz.abs() <= 1e-9 {
+            fail LangErr { msg: "${ctx}: scale requires non-zero finite axes (sx=${ec_f64_disp(sx)}, sy=${ec_f64_disp(sy)}, sz=${ec_f64_disp(sz)})" };
+        }
+        let m2: PolyMesh = mesh.clone();
+        return PolyMesh.scale(mut m2, Vec3.new(sx, sy, sz));
+    }
+    if op_name == "align_z0" {
+        // pipeline.rs:7813-7824 — z default 0.0; bb valid (min <= max per axis,
+        // math.rs:231 inlined — blood Aabb has no is_valid method) then translate
+        // by z - bb.min.z.
+        let z: f64 = 0.0;
+        if pos.len() > 0 {
+            z = Val.as_num(pos[0], ctx)?;
+        }
+        let bb: Aabb = PolyMesh.aabb(mesh.clone());
+        let m2: PolyMesh = mesh.clone();
+        if bb.min.x <= bb.max.x && bb.min.y <= bb.max.y && bb.min.z <= bb.max.z {
+            return PolyMesh.translate(mut m2, Vec3.new(0.0, 0.0, z - bb.min.z));
+        }
+        return m2;
+    }
+    if op_name == "mirror" {
+        // pipeline.rs:8021-8034 — axis (pos[0] first, then kw axis) as_str, first char;
+        // union (kw, then pos[1]) default true; mirror_mesh internal ascii_lower +
+        // x/y/z validation carries the error texts. D25: blood passes the decoded
+        // first char as x/y/z when recognised, else the full string (rust passes the
+        // raw char; identical texts for single-char input, degenerate multi-char
+        // axis strings differ only in the quoted token).
+        let axv: Option<Val> = pl_pos_get(pos, 0);
+        let axv2: Option<Val> = KwArgs.get(kw, "axis");
+        let ax_opt: Option<Val> = if axv is .Some(_) { axv.clone() } else { axv2 };
+        if ax_opt is .None {
+            fail LangErr { msg: "${ctx}: missing axis" };
+        }
+        let ax_s: str = Val.as_str(ax_opt.unwrap_or(.Bool(false)), ctx)?;
+        if ax_s.len() == 0 {
+            fail LangErr { msg: "${ctx}: invalid axis '' (use x, y, z)" };
+        }
+        let axd: std.text.Decoded = std.text.decode_char(ax_s, 0u64);
+        let ax: str = if axd.c == 120u64 { "x" } else if axd.c == 121u64 { "y" } else if axd.c == 122u64 { "z" } else { ax_s };
+        let uv_opt: Option<Val> = KwArgs.get(kw, "union");
+        let uv_opt2: Option<Val> = pl_pos_get(pos, 1);
+        let u_val: Option<Val> = if uv_opt is .Some(_) { uv_opt.clone() } else { uv_opt2 };
+        let u: bool = true;
+        if u_val is .Some(ov) {
+            u = Val.as_bool(ov, ctx)?;
+        }
+        let mi_r: (Option<PolyMesh>, Option<str>) = try { (.Some(mirror_mesh(mesh.clone(), ax, u, op_id)?), .None) } catch { MeshErr { msg: em } => (.None, .Some(em)), BoolErr { msg: em } => (.None, .Some(em)) };
+        if mi_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        return mi_r.0.unwrap_or(PolyMesh.new());
+    }
+    if op_name == "pattern_linear" || op_name == "array" {
+        // pipeline.rs:8035-8058 — count (kw count|n, then pos[0]) whole_count,
+        // step vec3 (kw step, then pos[1]) "missing step (dx,dy,dz)", union default
+        // true; array_linear_bounded with scene.max_faces_per_part.
+        let cnt_opt: Option<Val> = KwArgs.get_any(kw, ["count", "n"].to_vec());
+        let cnt_opt2: Option<Val> = pl_pos_get(pos, 0);
+        let c_val: Option<Val> = if cnt_opt is .Some(_) { cnt_opt.clone() } else { cnt_opt2 };
+        if c_val is .None {
+            fail LangErr { msg: "${ctx}: missing count" };
+        }
+        let cnt: u64 = whole_count(Val.as_num(c_val.unwrap_or(.Bool(false)), ctx)?, ctx)?;
+        let st_opt: Option<Val> = KwArgs.get(kw, "step");
+        let st_opt2: Option<Val> = pl_pos_get(pos, 1);
+        let s_val: Option<Val> = if st_opt is .Some(_) { st_opt.clone() } else { st_opt2 };
+        if s_val is .None {
+            fail LangErr { msg: "${ctx}: missing step (dx,dy,dz)" };
+        }
+        let step: Vec3 = Val.as_vec3(s_val.unwrap_or(.Bool(false)), ctx)?;
+        let u_opt: Option<Val> = KwArgs.get(kw, "union");
+        let u_opt2: Option<Val> = pl_pos_get(pos, 2);
+        let uu: Option<Val> = if u_opt is .Some(_) { u_opt } else { u_opt2 };
+        let u: bool = true;
+        if uu is .Some(ov) {
+            u = Val.as_bool(ov, ctx)?;
+        }
+        let mfp: u64 = p.scene.max_faces_per_part;
+        let al_r: (Option<PolyMesh>, Option<str>) = try { (.Some(array_linear_bounded(mesh.clone(), cnt, step, u, mfp, op_id)?), .None) } catch { MeshErr { msg: em } => (.None, .Some(em)), BoolErr { msg: em } => (.None, .Some(em)) };
+        if al_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        return al_r.0.unwrap_or(PolyMesh.new());
+    }
+    if op_name == "pattern_radial" || op_name == "radial" {
+        // pipeline.rs:8059-8093 — count same as linear; pos[1] is the union bool
+        // when it is a Bool, else radius (pos[2] then union); radius (kw r|radius,
+        // then pos_r) default 0.0; axis = axis_letter(kw axis) — blood returns the
+        // char code, mapped to x/y/z strings (D25 degenerate note as mirror);
+        // union (kw, then pos_u) default true; array_radial_ex_bounded bounded.
+        let cnt_opt: Option<Val> = KwArgs.get_any(kw, ["count", "n"].to_vec());
+        let cnt_opt2: Option<Val> = pl_pos_get(pos, 0);
+        let c_val: Option<Val> = if cnt_opt is .Some(_) { cnt_opt.clone() } else { cnt_opt2 };
+        if c_val is .None {
+            fail LangErr { msg: "${ctx}: missing count" };
+        }
+        let cnt: u64 = whole_count(Val.as_num(c_val.unwrap_or(.Bool(false)), ctx)?, ctx)?;
+        let p1: Option<Val> = pl_pos_get(pos, 1);
+        let p2: Option<Val> = pl_pos_get(pos, 2);
+        let pos_r: Option<Val> = .None;
+        let pos_u: Option<Val> = .None;
+        if p1 is .Some(p1v) {
+            if p1v is .Bool(_) {
+                pos_u = p1.clone();
+            } else {
+                pos_r = p1.clone();
+                pos_u = p2.clone();
+            }
+        }
+        let r_opt: Option<Val> = KwArgs.get_any(kw, ["r", "radius"].to_vec());
+        let r_val: Option<Val> = if r_opt is .Some(_) { r_opt.clone() } else { pos_r };
+        let radius: f64 = 0.0;
+        if r_val is .Some(rv) {
+            radius = Val.as_num(rv, ctx)?;
+        }
+        let ax_code: u32 = axis_letter(KwArgs.get(kw, "axis"), ctx)?;
+        let ax: str = if ax_code == 120u32 { "x" } else if ax_code == 121u32 { "y" } else { "z" };
+        let u_opt: Option<Val> = KwArgs.get(kw, "union");
+        let u_val: Option<Val> = if u_opt is .Some(_) { u_opt.clone() } else { pos_u };
+        let u: bool = true;
+        if u_val is .Some(ov) {
+            u = Val.as_bool(ov, ctx)?;
+        }
+        let mfp: u64 = p.scene.max_faces_per_part;
+        let ar_r: (Option<PolyMesh>, Option<str>) = try { (.Some(array_radial_ex_bounded(mesh.clone(), cnt, radius, ax, u, mfp, op_id)?), .None) } catch { MeshErr { msg: em } => (.None, .Some(em)), BoolErr { msg: em } => (.None, .Some(em)) };
+        if ar_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        return ar_r.0.unwrap_or(PolyMesh.new());
+    }
+    if op_name == "smooth" {
+        // pipeline.rs:8113-8133 — angle (kw angle, then pos[0]) default 35.0;
+        // weighted (kw, then pos[1]) default true; finite-and-out-of-range angle
+        // pushes the clamp warning (rust format!{} Display via ec_f64_disp parity);
+        // clamped = angle.clamp(0,180); smooth_angle_deg = Some(clamped) when > 0;
+        // weighted_normals = clamped > 0 && weighted; smooth_spans cleared.
+        let a_opt: Option<Val> = KwArgs.get(kw, "angle");
+        let a_opt2: Option<Val> = pl_pos_get(pos, 0);
+        let a_val: Option<Val> = if a_opt is .Some(_) { a_opt.clone() } else { a_opt2 };
+        let angle: f64 = 35.0;
+        if a_val is .Some(av) {
+            angle = Val.as_num(av, ctx)?;
+        }
+        let w_opt: Option<Val> = KwArgs.get(kw, "weighted");
+        let w_opt2: Option<Val> = pl_pos_get(pos, 1);
+        let w_val: Option<Val> = if w_opt is .Some(_) { w_opt.clone() } else { w_opt2 };
+        let weighted: bool = true;
+        if w_val is .Some(wv) {
+            weighted = Val.as_bool(wv, ctx)?;
+        }
+        if angle.is_finite() && (angle < 0.0 || angle > 180.0) {
+            let clamped_w: f64 = if angle < 0.0 { 0.0 } else { 180.0 };
+            Scene.push_warning(mut p.scene, "smooth: angle=${ec_f64_disp(angle)} clamped to ${ec_f64_disp(clamped_w)} (allowed: 0 to 180 degrees)");
+        }
+        let clamped: f64 = if angle < 0.0 { 0.0 } else if angle > 180.0 { 180.0 } else { angle };
+        let m2: PolyMesh = mesh.clone();
+        m2.smooth_angle_deg = if clamped > 0.0 { .Some(clamped) } else { .None };
+        m2.weighted_normals = clamped > 0.0 && weighted;
+        return PolyMesh.set_smooth_spans(m2, Vec.new());
+    }
+    if op_name == "flat" {
+        // pipeline.rs:8134-8139 — clear smooth_angle_deg, weighted_normals, spans
+        let m2: PolyMesh = mesh.clone();
+        m2.smooth_angle_deg = .None;
+        m2.weighted_normals = false;
+        return PolyMesh.set_smooth_spans(m2, Vec.new());
+    }
+    if op_name == "pivot" {
+        // pipeline.rs:8140-8147 — at|mode kw or pos[0], "missing pivot" exact text,
+        // Val.as_pivot, mesh.pivot = Some(...)
+        let pv_opt: Option<Val> = KwArgs.get_any(kw, ["at", "mode"].to_vec());
+        let pv_opt2: Option<Val> = pl_pos_get(pos, 0);
+        let p_val: Option<Val> = if pv_opt is .Some(_) { pv_opt.clone() } else { pv_opt2 };
+        if p_val is .None {
+            fail LangErr { msg: "${ctx}: missing pivot (\"origin\", \"center\", \"base\" or (x, y, z))" };
+        }
+        let piv: Pivot = Val.as_pivot(p_val.unwrap_or(.Bool(false)), ctx)?;
+        let m2: PolyMesh = mesh.clone();
+        m2.pivot = .Some(piv);
+        return m2;
     }
     // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c) — the text is
     // the pinned stub text, so unported-op pins keep passing unchanged.
