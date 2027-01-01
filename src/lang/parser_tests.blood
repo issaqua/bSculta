@@ -405,13 +405,6 @@ test "parser: E1 box/cyl fast paths (pipeline.rs:4224-4293)" {
     assert v3 is .Mesh(m3) && m3.verts.len() == 16
 }
 
-test "parser: E1 non-E1 arm stays loud (slice E3 pending)" {
-    let toks = bsculpta.tokenize("sphere(1)")?
-    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
-    let e: str = try { bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
-    assert e == "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5338-6357 primitive arms) not ported"
-}
-
 // ---- slice E2 (scene arms, pipeline.rs :4604-5337) ----
 
 priv fn e2_eval(src: str) -> bsculpta.Val fails { bsculpta.LangErr } {
@@ -500,4 +493,58 @@ test "parser: E2 loud stubs for unported deps (WP-05/06/07 arms)" {
     assert e2_err("decal_anchor()") == "line 1: decal_anchor(): TODO(WP-06) decal anchor parse (pipeline.rs :8853) not ported"
     assert e2_err("cut()") == "line 1: cut(): requires target mesh as first argument (or use `mesh | cut(...)`)"
     assert e2_err("cut(box(1, 1, 1))") == "mesh_or_union: TODO(WP-06) (pipeline.rs :6834+) not ported"
+}
+
+// ---- slice E3a: primitive arms (pipeline.rs :5338-5481, :6110-6136) ----
+
+test "parser: E3a primitive arms produce meshes (pipeline.rs:5338-5481)" {
+    let out: str = ""
+    let v = e2_eval("sphere(2)")?
+    if v is .Mesh(m) {
+        out = "${out}${m.verts.len()}/${m.faces.len()}\n"
+    }
+    let v2 = e2_eval("cyl(1, 2, axis=\"y\")")?
+    if v2 is .Mesh(m2) {
+        out = "${out}${m2.verts.len()}\n"
+    }
+    let v3 = e2_eval("cone(1, 0, 2)")?
+    if v3 is .Mesh(m3) {
+        out = "${out}${m3.verts.len()}/${m3.faces.len()}\n"
+    }
+    let v4 = e2_eval("icosphere(1, 2)")?
+    if v4 is .Mesh(m4) {
+        out = "${out}${m4.verts.len()}/${m4.faces.len()}\n"
+    }
+    let v5 = e2_eval("torus(2, 0.5)")?
+    if v5 is .Mesh(m5) {
+        out = "${out}${m5.verts.len()}/${m5.faces.len()}\n"
+    }
+    let v6 = e2_eval("ellipsoid(1, 2, 3)")?
+    if v6 is .Mesh(m6) {
+        out = "${out}${m6.faces.len()}\n"
+    }
+    let v7 = e2_eval("capsule(1, 2)")?
+    if v7 is .Mesh(m7) {
+        out = "${out}${m7.faces.len()}\n"
+    }
+    let v8 = e2_eval("box(1, 1, 1, at=(0, 0, 5))")?
+    if v8 is .Mesh(m8) {
+        let bb = bsculpta.PolyMesh.aabb(m8)
+        out = "${out}${bb.min.z}..${bb.max.z}\n"
+    }
+    // counts pinned from the ported builders: sphere(2)=482/512 (u=32,v=16),
+    // cyl=64, cone(1,0,2)=33/33, icosphere(1,2)=162/320, torus(2,0.5)=512/512,
+    // ellipsoid=512 faces, capsule=544 faces, box at=(0,0,5) -> z 4.5..5.5
+    assert out == "482/512\n64\n33/33\n162/320\n512/512\n512\n544\n4.5..5.5\n"
+}
+
+test "parser: E3a primitive arm error texts (pipeline.rs:5340-5477)" {
+    assert e2_err("sphere(0)") == "line 1: sphere(): sphere requires positive radius (r=0)"
+    assert e2_err("box(1, -2, 3)") == "line 1: box(): box requires finite dimensions > 1e-9 (sx=1, sy=-2, sz=3)"
+    assert e2_err("cone(1, 1, 0)") == "line 1: cone(): cone requires positive height and at least one positive radius (r0=1, r1=1, h=0)"
+    assert e2_err("icosphere(1, 99)") == "line 1: icosphere(): icosphere subdiv=99 (18446744073709551615 faces) exceeds max subdiv 5 (20480 faces)"
+    assert e2_err("icosphere(1, 2.5)") == "line 1: icosphere(): icosphere subdivision levels must be whole numbers >= 0 and at most 1e9 (got 2.5)"
+    assert e2_err("torus(1, 3)") == "line 1: torus(): torus minor radius (r=3) must be less than the major radius (R=1)"
+    // non-E1 arm falls through to the loud tail with the E3a-window text
+    assert e2_err("sweep(1)") == "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5481-6357 arms minus ellipsoid/capsule) not ported"
 }

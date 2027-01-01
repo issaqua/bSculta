@@ -129,6 +129,23 @@
 //       /apply_pipe_op/parse_decal_anchor_val (:6834+/:5310+/:8853, E4 region)
 //       unported — arms fail loudly with the stubs' exact texts after the real
 //       empty-pos check; Rust's post-mesh_or_union logic is unreachable here.
+//   D22 (slice E3a) MeshErr/BoolErr -> LangErr: blood makers fail with MeshErr
+//       (primitives) / BoolErr (boolean_op), not LangErr; each failing call is
+//       wrapped in `Result<T, E> = try { f(...)? }` + match (remesh.blood:1355
+//       idiom), mapping e.msg into "${ctx}: ${e.msg}" exactly like Rust's
+//       .map_err(|e| format!("{ctx}: {e}")). Non-failing makers (make_box,
+//       make_cylinder/_cone_with_max_segs, make_sphere/_torus_with_max_segs,
+//       make_icosphere) are called directly.
+//   D23 (slice E3a) pipeline.rs:700 make_icosphere wrapper (whole_count_named +
+//       subdiv-max error texts) ported as module fn ec_make_icosphere; blood
+//       primitives.blood make_icosphere takes u64 subdiv, no ctx (mirrors Rust
+//       primitives.rs:416).
+//   Slice E3a (pipeline.rs :5338-5481 + :6110-6136 + trailing ~:6295-6355):
+//       box, cyl|cylinder|prism, cone|frustum, sphere, icosphere, torus,
+//       ellipsoid, capsule arms + the shared rot=/at=/z0= placement tail +
+//       last_fresh_certs stamp. Remaining arms (revolve..nurbs_surface,
+//       merge/hull, inst) stay loud until E3b; the unknown-name fallback arm
+//       (CALL_NAMES/PIPE_OP_NAMES/unknown_name_hint) lands with E3b.
 
 namespace bsculpta
 
@@ -2064,6 +2081,146 @@ priv fn ec_get_num(pos: Vec<Val>, kw: KwArgs, ctx: str, idx: u64, key: str, def:
 // (:4210-4293), kwarg/positional preamble (:4294-4303), scalar/list/curve arms
 // (:4324-4603). E2 (scene arms :4604-5337) and E3 (primitive arms :5338-6357)
 // stay loud at the tail.
+// ---- slice E3a helpers (pipeline.rs trailing placement + icosphere wrapper) ----
+
+// math.rs:243 Aabb::overlaps (batch instancing broad-phase).
+priv fn ec_aabb_overlaps(a: Aabb, b: Aabb, eps: f64) -> bool {
+    return a.min.x <= b.max.x + eps
+        && a.max.x >= b.min.x - eps
+        && a.min.y <= b.max.y + eps
+        && a.max.y >= b.min.y - eps
+        && a.min.z <= b.max.z + eps
+        && a.max.z >= b.min.z - eps;
+}
+
+// prim_certs.map(|(s, m, _)| (s, m)) — the known-certs pair for translate_certified.
+priv fn ec_cert_pair(certs: Option<(bool, bool, bool)>) -> Option<(bool, bool)> {
+    let out: Option<(bool, bool)> = .None;
+    if certs is .Some(pc) {
+        out = .Some((pc.0, pc.1));
+    }
+    return out;
+}
+
+// prim_certs.is_some_and(|(_, _, st)| st) — the stamped flag of the OLD certs.
+priv fn ec_cert_st(certs: Option<(bool, bool, bool)>) -> bool {
+    let st: bool = false;
+    if certs is .Some(pc) {
+        st = pc.2;
+    }
+    return st;
+}
+
+// pipeline.rs:700-715 — lang-level icosphere wrapper (radius check, named
+// whole-count, subdiv cap with face-count texts).
+priv fn ec_make_icosphere(r: f64, level: f64, op_id: u32, ctx: str) -> PolyMesh fails { LangErr } {
+    if !r.is_finite() || r <= 1e-9 {
+        fail LangErr { msg: "${ctx}: icosphere requires a positive radius (r=${ec_f64_disp(r)})" };
+    }
+    let subdiv: u64 = whole_count_named(level, "icosphere subdivision levels", ctx)?;
+    if subdiv > MAX_ICOSPHERE_SUBDIV {
+        fail LangErr { msg: "${ctx}: icosphere subdiv=${subdiv} (${icosphere_face_count(subdiv)} faces) exceeds max subdiv ${MAX_ICOSPHERE_SUBDIV} (${icosphere_face_count(MAX_ICOSPHERE_SUBDIV)} faces)" };
+    }
+    return make_icosphere(r, subdiv, op_id);
+}
+
+// pipeline.rs ~:6295-6355 — shared placement tail: rot= (rigid rotate, clears
+// certs), at=/center= (single translate_certified OR multi-point batch with
+// overlap-union/append + face budget), z0= (aabb-min translate). Returns the
+// placed mesh and the updated prim_certs triple.
+priv fn ec_finish_placement(name: str, mesh: PolyMesh, prim_certs: Option<(bool, bool, bool)>, kw: KwArgs, pos: Vec<Val>, ctx: str, op_id: u32, max_faces: u64) -> (PolyMesh, Option<(bool, bool, bool)>) fails { LangErr } {
+    let m: PolyMesh = mesh.clone();
+    let certs: Option<(bool, bool, bool)> = prim_certs;
+    let rot_o: Option<Val> = KwArgs.get_any(kw, ["rot", "rotate"].to_vec());
+    if rot_o is .Some(rv_val) {
+        let rv: Vec3 = Val.as_vec3(rv_val, ctx)?;
+        m = PolyMesh.rotate_deg(mut m, rv.x, rv.y, rv.z);
+        certs = .None;
+    }
+    if name != "arc_tube" {
+        let at_o: Option<Val> = KwArgs.get_any(kw, ["at", "center"].to_vec());
+        if at_o is .Some(at_val) {
+            let pts: Vec<Vec3> = Val.as_vec3_list(at_val, ctx)?;
+            if pts.len() > MAX_BATCH_POINTS {
+                let key: str = "center";
+                if KwArgs.contains_key(kw, "at") {
+                    key = "at";
+                }
+                fail LangErr { msg: "${ctx}: ${key}=[...] count ${pts.len()} exceeds limit (${MAX_BATCH_POINTS}). For separate copies of one shape, use inst(shape, at=[...])" };
+            }
+            if pts.len() == 1 {
+                let cert_pair: Option<(bool, bool)> = ec_cert_pair(certs);
+                let st_old: bool = ec_cert_st(certs);
+                let placed: (PolyMesh, bool, bool) = PolyMesh.translate_certified(m, pts[0], cert_pair);
+                m = placed.0;
+                certs = .Some((placed.1, placed.2, pts[0] == V3_ZERO && st_old));
+            } else if pts.len() > 1 {
+                certs = .None;
+                let base: PolyMesh = m.clone();
+                let base_bb: Aabb = PolyMesh.aabb(base.clone());
+                let combined: PolyMesh = PolyMesh.new();
+                let inst_bbs: Vec<Aabb> = Vec.with_capacity(pts.len());
+                let pi: u64 = 0;
+                while pi < pts.len() {
+                    let pt: Vec3 = pts[pi];
+                    let inst: PolyMesh = PolyMesh.translate(mut base.clone(), pt);
+                    let ibb: Aabb = Aabb.empty();
+                    if Aabb.is_valid(base_bb) {
+                        ibb = Aabb { min: Vec3.add(base_bb.min, pt), max: Vec3.add(base_bb.max, pt) };
+                    } else {
+                        ibb = PolyMesh.aabb(inst.clone());
+                    }
+                    if combined.faces.len() == 0 {
+                        combined = inst;
+                    } else {
+                        let ov: bool = false;
+                        for b in inst_bbs {
+                            if ec_aabb_overlaps(b, ibb, 1e-5) {
+                                ov = true;
+                            }
+                        }
+                        if ov {
+                            let bo_r: Result<PolyMesh, BoolErr> = try { boolean_op(combined, inst, BoolOp.Union, .None, op_id)? };
+                            match bo_r {
+                                Result.Ok(cm) => {
+                                    combined = cm;
+                                }
+                                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+                            }
+                        } else {
+                            combined = PolyMesh.append_mesh(mut combined, inst);
+                        }
+                    }
+                    if max_faces > 0 && combined.faces.len() > max_faces {
+                        fail LangErr { msg: "${ctx}: at=[...] exceeded face limit (${combined.faces.len()} > ${max_faces}). Lower segs=, split into separate parts, or use inst(proto, at=[...])" };
+                    }
+                    inst_bbs.push(ibb);
+                    pi += 1;
+                }
+                let placed_count: u64 = inst_bbs.len();
+                combined.placement_count = placed_count;
+                m = combined;
+            }
+        }
+    }
+    if name != "extrude2d" {
+        let z0_o: Option<Val> = KwArgs.get(kw, "z0");
+        if z0_o is .Some(z0v) {
+            let z0: f64 = Val.as_num(z0v, ctx)?;
+            let bb: Aabb = PolyMesh.aabb(m.clone());
+            if Aabb.is_valid(bb) {
+                let delta: Vec3 = Vec3.new(0.0, 0.0, z0 - bb.min.z);
+                let cert_pair: Option<(bool, bool)> = ec_cert_pair(certs);
+                let st_old: bool = ec_cert_st(certs);
+                let placed: (PolyMesh, bool, bool) = PolyMesh.translate_certified(m, delta, cert_pair);
+                m = placed.0;
+                certs = .Some((placed.1, placed.2, delta == V3_ZERO && st_old));
+            }
+        }
+    }
+    return (m, certs);
+}
+
 pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move kw: KwArgs, arg_names: ArgNames, line: u64) -> Val fails { LangErr } {
     let defer_stamp: bool = p.bool_read_depth == 0 && (Parser.peek(p) is .Pipe);
     if KwArgs.is_empty(kw) && name == "box" && pos.len() == 3 {
@@ -3179,7 +3336,161 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         }
         fail LangErr { msg: "mesh_or_union: TODO(WP-06) (pipeline.rs :6834+) not ported" };
     }
-    fail LangErr { msg: "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5338-6357 primitive arms) not ported" };
+    // ---- slice E3a: primitive arms (pipeline.rs :5338-5481, :6110-6136) ----
+    let op_id: u32 = Scene.next_op(mut p.scene).to_u32();
+    let arm_r: (Option<PolyMesh>, Option<(bool, bool, bool)>) = if name == "box" {
+        let sx: f64 = ec_get_num_any(pos, kw, ctx, 0, ["sx", "x", "w", "width"].to_vec(), .None)?;
+        let sy: f64 = ec_get_num_any(pos, kw, ctx, 1, ["sy", "y", "d", "depth"].to_vec(), .Some(sx))?;
+        let sz: f64 = ec_get_num_any(pos, kw, ctx, 2, ["sz", "z", "h", "height"].to_vec(), .Some(sy))?;
+        if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
+            fail LangErr { msg: "${ctx}: box requires finite dimensions > 1e-9 (sx=${ec_f64_disp(sx)}, sy=${ec_f64_disp(sy)}, sz=${ec_f64_disp(sz)})" };
+        }
+        ((.Some(make_box(sx, sy, sz, op_id)), .Some((true, true, true))))
+    } else if name == "cyl" || name == "cylinder" || name == "prism" {
+        let r: f64 = ec_get_num_any(pos, kw, ctx, 0, ["r", "radius"].to_vec(), .None)?;
+        let h: f64 = ec_get_num_any(pos, kw, ctx, 1, ["h", "height", "len", "length"].to_vec(), .None)?;
+        if !r.is_finite() || !h.is_finite() || r <= 1e-9 || h <= 1e-9 {
+            fail LangErr { msg: "${ctx}: cyl requires positive radius and height (r=${ec_f64_disp(r)}, h=${ec_f64_disp(h)})" };
+        }
+        let segs_req: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 2, ["segs", "segments", "sides"].to_vec(), .Some(32.0))?, ctx)?;
+        let segs: u64 = resolve_circular_segs(mut p.scene, "cyl", r, segs_req, 3, 128);
+        let max_segs: u64 = 128;
+        if Scene.chord_tol(p.scene).is_some() {
+            max_segs = MAX_CHORD_SEGS;
+        }
+        let m0: PolyMesh = make_cylinder_with_max_segs(r, h, segs, max_segs, op_id);
+        let axis_sel: Option<Val> = KwArgs.get(kw, "axis");
+        if axis_sel is .None && pos.len() > 3 {
+            axis_sel = .Some(pos[3].clone());
+        }
+        let m1: PolyMesh = orient_along_axis(m0, axis_sel, ctx)?;
+        let cyl_certs: Option<(bool, bool, bool)> = .None;
+        if axis_sel is .None {
+            cyl_certs = .Some((true, true, true));
+        }
+        ((.Some(m1), cyl_certs))
+    } else if name == "cone" || name == "frustum" {
+        let r0: f64 = ec_get_num_any(pos, kw, ctx, 0, ["r0", "r_bot", "r_bottom"].to_vec(), .None)?;
+        let r1: f64 = ec_get_num_any(pos, kw, ctx, 1, ["r1", "r_top"].to_vec(), .None)?;
+        let h: f64 = ec_get_num_any(pos, kw, ctx, 2, ["h", "height"].to_vec(), .None)?;
+        if !h.is_finite() || h <= 1e-9 || !r0.is_finite() || !r1.is_finite() || r0 < 0.0 || r1 < 0.0 || r0.max(r1) <= 1e-9 {
+            fail LangErr { msg: "${ctx}: cone requires positive height and at least one positive radius (r0=${ec_f64_disp(r0)}, r1=${ec_f64_disp(r1)}, h=${ec_f64_disp(h)})" };
+        }
+        let segs_req: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 3, ["segs", "segments"].to_vec(), .Some(32.0))?, ctx)?;
+        let segs: u64 = resolve_circular_segs(mut p.scene, "cone", r0.max(r1), segs_req, 3, 128);
+        let max_segs: u64 = 128;
+        if Scene.chord_tol(p.scene).is_some() {
+            max_segs = MAX_CHORD_SEGS;
+        }
+        let m0: PolyMesh = make_cone_with_max_segs(r0, r1, h, segs, max_segs, op_id);
+        let axis_arg: Option<Val> = KwArgs.get(kw, "axis");
+        let m1: PolyMesh = orient_along_axis(m0, axis_arg, ctx)?;
+        let cone_certs: Option<(bool, bool, bool)> = .None;
+        if axis_arg is .None {
+            cone_certs = .Some((true, true, true));
+        }
+        ((.Some(m1), cone_certs))
+    } else if name == "sphere" {
+        let r: f64 = ec_get_num_any(pos, kw, ctx, 0, ["r", "radius"].to_vec(), .None)?;
+        if !r.is_finite() || r <= 1e-9 {
+            fail LangErr { msg: "${ctx}: sphere requires positive radius (r=${ec_f64_disp(r)})" };
+        }
+        let segs_req: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 1, ["segs", "segments"].to_vec(), .Some(32.0))?, ctx)?;
+        let segs: u64 = resolve_circular_segs(mut p.scene, "sphere", r, segs_req, 4, 96);
+        let rings_o: Option<Val> = KwArgs.get(kw, "rings");
+        let rings: u64 = 0;
+        if rings_o is .Some(rv2) {
+            let n: u64 = whole_count(Val.as_num(rv2, ctx)?, ctx)?;
+            warn_if_clamped(mut p.scene, "sphere", "rings", n, 3, 48);
+            rings = n;
+        } else {
+            let half: u64 = segs / 2;
+            rings = if half > 12 { half } else { 12 };
+        }
+        let max_u: u64 = 96;
+        let max_v: u64 = 48;
+        if Scene.chord_tol(p.scene).is_some() {
+            max_u = MAX_CHORD_SEGS;
+            max_v = MAX_CHORD_SEGS / 2;
+        }
+        ((.Some(make_sphere_with_max_segs(r, segs, rings, max_u, max_v, op_id)), .Some((true, true, true))))
+    } else if name == "icosphere" {
+        let r: f64 = ec_get_num_any(pos, kw, ctx, 0, ["r", "radius"].to_vec(), .None)?;
+        let level: f64 = ec_get_num_any(pos, kw, ctx, 1, ["subdiv", "subdivisions", "level", "levels"].to_vec(), .Some(1.0))?;
+        ((.Some(ec_make_icosphere(r, level, op_id, ctx)?), .None))
+    } else if name == "torus" {
+        let maj: f64 = ec_get_num_any(pos, kw, ctx, 0, ["R", "major"].to_vec(), .None)?;
+        let min: f64 = ec_get_num_any(pos, kw, ctx, 1, ["r", "minor"].to_vec(), .None)?;
+        let terr: Option<str> = try { validate_torus_radii(maj, min)?; .None } catch { e => .Some(e.msg) };
+        if terr is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        let segs_req: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 2, ["segs", "segments"].to_vec(), .Some(32.0))?, ctx)?;
+        let segs: u64 = resolve_circular_segs(mut p.scene, "torus", maj + min, segs_req, 3, 96);
+        let rings_o: Option<Val> = KwArgs.get(kw, "rings");
+        let rings: u64 = 0;
+        if rings_o is .Some(rv3) {
+            let n: u64 = whole_count(Val.as_num(rv3, ctx)?, ctx)?;
+            warn_if_clamped(mut p.scene, "torus", "rings", n, 3, 48);
+            rings = n;
+        } else {
+            let half: u64 = segs / 2;
+            rings = if half > 12 { half } else { 12 };
+        }
+        let max_maj: u64 = 96;
+        let max_min: u64 = 48;
+        if Scene.chord_tol(p.scene).is_some() {
+            max_maj = MAX_CHORD_SEGS;
+            max_min = MAX_CHORD_SEGS / 2;
+        }
+        ((.Some(make_torus_with_max_segs(maj, min, segs, rings, max_maj, max_min, op_id)), .None))
+    } else if name == "ellipsoid" {
+        let rx: f64 = ec_get_num(pos, kw, ctx, 0, "rx", .None)?;
+        let ry: f64 = ec_get_num(pos, kw, ctx, 1, "ry", .Some(rx))?;
+        let rz: f64 = ec_get_num(pos, kw, ctx, 2, "rz", .Some(ry))?;
+        let segs: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 3, ["segs", "segments"].to_vec(), .Some(32.0))?, ctx)?;
+        let dr: u64 = segs / 2;
+        let dr2: u64 = if dr < 12 { 12 } else { if dr > 48 { 48 } else { dr } };
+        let default_rings: f64 = dr2.to_f64();
+        let rings: u64 = whole_count(ec_get_num(pos, kw, ctx, 4, "rings", .Some(default_rings))?, ctx)?;
+        let el_r: Result<PolyMesh, MeshErr> = try { make_ellipsoid(rx, ry, rz, segs, rings, op_id)? };
+        match el_r {
+            Result.Ok(mm) => ((.Some(mm), .None)),
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        }
+    } else if name == "capsule" {
+        let r: f64 = ec_get_num_any(pos, kw, ctx, 0, ["r", "radius"].to_vec(), .None)?;
+        let h: f64 = ec_get_num_any(pos, kw, ctx, 1, ["h", "height", "len", "length"].to_vec(), .Some(1.0))?;
+        let segs: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 2, ["segs", "segments"].to_vec(), .Some(32.0))?, ctx)?;
+        let axis_sel: Option<Val> = KwArgs.get(kw, "axis");
+        if axis_sel is .None && pos.len() > 3 {
+            axis_sel = .Some(pos[3].clone());
+        }
+        let axis_str: str = "z";
+        if axis_sel is .Some(av) {
+            axis_str = Val.as_str(av, ctx)?;
+        }
+        let axis_cp: u32 = 122;
+        if axis_str.len() > 0 {
+            let d: std.text.Decoded = std.text.decode_char(axis_str, 0);
+            let c32: u32 = d.c;
+            axis_cp = c32;
+        }
+        let cp_r: Result<PolyMesh, MeshErr> = try { make_capsule(r, h, segs, axis_cp, op_id)? };
+        match cp_r {
+            Result.Ok(mm) => ((.Some(mm), .None)),
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        }
+    } else {
+        (.None, .None)
+    };
+    let mesh_o: Option<PolyMesh> = arm_r.0;
+    if mesh_o is .Some(m0) {
+        let fin: (PolyMesh, Option<(bool, bool, bool)>) = ec_finish_placement(name, m0, arm_r.1, kw, pos, ctx, op_id, p.scene.max_faces_per_part)?;
+        p.last_fresh_certs = fin.1;
+        return Val.Mesh(fin.0);
+    }
+    fail LangErr { msg: "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5481-6357 arms minus ellipsoid/capsule) not ported" };
 }
 
 // pipeline.rs:6690 — loud stub (D14): replaced by the sketch-op slice.
