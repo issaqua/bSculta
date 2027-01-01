@@ -3472,20 +3472,49 @@ fn Scene.validate_strict_solid(_name: str, _kind_label: str, _mesh: PolyMesh, _i
     fail SceneError.OpFailed { msg: "validate_strict_solid: TODO(WP-03) boolean not ported" };
 }
 
-fn Scene.check_boolean_nudges(_s: Scene, _part: str, _operand_pair: Option<str>, _events: Vec<SceneToolNudgePlaceholder>) fails { SceneError } {
-    fail SceneError.OpFailed { msg: "check_boolean_nudges: TODO(WP-03) boolean::ToolNudge not ported" };
+/// sculta `accept_boolean_nudges_with_operands` (scene.rs:1107) = `check_boolean_nudges`
+/// (scene.rs:1074, strict-mode rejection with the nudge warning text) + `publish_boolean_nudges`
+/// (scene.rs:1122, boolean_approximate flag + warning text). Inlined here: Scene has no
+/// Clone derive, and check-then-publish must share one ownership of `s`. Real port —
+/// boolean.blood ToolNudge landed in WP-03, replacing the placeholder stubs (slice E4b-1).
+pub fn Scene.accept_boolean_nudges_with_operands(mut s: Scene, context: str, part: str, operand_pair: Option<str>, events: Vec<ToolNudge>) fails { SceneError } {
+    if s.strict_manifold {
+        let perturbed: bool = false;
+        for e in events {
+            if ToolNudgeKind.perturbs_result(e.kind) {
+                perturbed = true;
+            }
+        }
+        if perturbed {
+            if tool_nudge_warning(events) is .Some(reason0) {
+                let reason: str = if operand_pair is .Some(pair) { "${reason0} [operands: ${pair}]" } else { reason0 };
+                fail SceneError.InvariantViolation { part: part.clone(), reason: reason };
+            }
+        }
+    }
+    if events.len() == 0 {
+        return ();
+    }
+    let perturbed2: bool = false;
+    for e in events {
+        if ToolNudgeKind.perturbs_result(e.kind) {
+            perturbed2 = true;
+        }
+    }
+    if perturbed2 {
+        s.boolean_approximate = true;
+        if tool_nudge_warning(events) is .Some(message0) {
+            let message: str = if operand_pair is .Some(pair) { "${message0} [operands: ${pair}]" } else { message0 };
+            Scene.push_warning(mut s, "${context}: ${message}");
+        }
+    } else {
+        Scene.push_warning(mut s, "${context}: Boolean retry discarded a thin sliver and returned an empty result (thin-result suppressions=${events.len()})");
+    }
+    return ();
 }
 
-pub fn Scene.accept_boolean_nudges(_s: Scene, _context: str, _part: str, _events: Vec<SceneToolNudgePlaceholder>) fails { SceneError } {
-    fail SceneError.OpFailed { msg: "accept_boolean_nudges: TODO(WP-03) boolean::ToolNudge not ported" };
-}
-
-pub fn Scene.accept_boolean_nudges_with_operands(_s: Scene, _context: str, _part: str, _operand_pair: Option<str>, _events: Vec<SceneToolNudgePlaceholder>) fails { SceneError } {
-    fail SceneError.OpFailed { msg: "accept_boolean_nudges_with_operands: TODO(WP-03) boolean::ToolNudge not ported" };
-}
-
-fn Scene.publish_boolean_nudges(_s: Scene, _context: str, _operand_pair: Option<str>, _events: Vec<SceneToolNudgePlaceholder>) fails { SceneError } {
-    fail SceneError.OpFailed { msg: "publish_boolean_nudges: TODO(WP-03) boolean::ToolNudge not ported" };
+pub fn Scene.accept_boolean_nudges(mut s: Scene, context: str, part: str, events: Vec<ToolNudge>) fails { SceneError } {
+    return Scene.accept_boolean_nudges_with_operands(mut s, context, part, .None, events)?;
 }
 
 fn Scene.set_reported_part(_s: Scene, _target: str, _mesh: PolyMesh, _certs: Option<(bool, bool)>, _events: Vec<SceneToolNudgePlaceholder>) -> SceneInv fails { SceneError } {
@@ -3722,8 +3751,13 @@ pub fn Scene.enable_op_cache(_s: Scene, _max_bytes: u64) fails { SceneError } {
     fail SceneError.OpFailed { msg: "enable_op_cache: TODO(WP-02-opcache) op_cache not ported" };
 }
 
+/// DEVIATION(D22, slice E4b-1): blood keeps the op cache OFF — sculta shares one
+/// Arc<Mutex<OpCache>> between scenes; blood Scene has no shared-cache field and op_cache.blood
+/// has no scene-side glue. With no cache enabled the pipe path is behaviour-identical (key is
+/// always None, no lookup/store). enable_op_cache/cached_op/store_op/op_key stay loud until a
+/// scene-integration pass lands the glue (TODO(WP-02-opcache)).
 pub fn Scene.has_op_cache(_s: Scene) -> bool fails { SceneError } {
-    fail SceneError.OpFailed { msg: "has_op_cache: TODO(WP-02-opcache) op_cache not ported" };
+    return false;
 }
 
 pub fn Scene.fresh_with_same_cache(_s: Scene) -> Scene fails { SceneError } {

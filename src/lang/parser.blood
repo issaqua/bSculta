@@ -97,13 +97,13 @@
 //       `locals.truncate(mark)` runs on both Ok and Err paths (Rust's step_res
 //       does the same). Rust `pos.drain(..)` -> indexed read + `call_pos.clone()`
 //       into pos_buf (drain is unobservable: pos_buf is recycled, never read).
-//   D16 (slice D) Rust `eval_call` wraps `eval_call_inner` with
+//   D16 (slice D, wrapper landed E4b-1) Rust `eval_call` wraps `eval_call_inner` with
 //       `attach_topic_usage_hint(name, err)` (:1390-1397: appends "(usage: ...)"
 //       when op_usage_hint has a table entry and the error lacks "usage:").
-//       Blood's eval_call does the macro-first dispatch (:4218) and fails loudly
-//       for builtins; the hint wrapper unifies with eval_call_inner in slice E.
-//       Macro-call errors bypass the hint until then — op_usage_hint is a
-//       builtin-name table, and `def` rejects redefining built-in names.
+//       Blood ports the wrapper at the eval_call return (:2057, pipeline.rs:4196-4206
+//       parity, idempotent via the "usage:" contains-check). Macro-call errors still
+//       bypass it: op_usage_hint is a builtin-name table and `def` rejects redefining
+//       built-in names, so a macro name never matches — unobservable, same as Rust.
 //   D17 (slice E1) Rust eval_call_inner's get_num_any/get_num closures
 //       (:4304-4320) -> module fns ec_get_num_any/ec_get_num (blood closures
 //       cannot capture kw/pos/ctx); f64 Display in error texts goes through
@@ -146,6 +146,26 @@
 //       last_fresh_certs stamp. Remaining arms (revolve..nurbs_surface,
 //       merge/hull, inst) stay loud until E3b; the unknown-name fallback arm
 //       (CALL_NAMES/PIPE_OP_NAMES/unknown_name_hint) lands with E3b.
+//   D24 (slice E4b-1) op-call family :5310-5337 + apply_pipe_op_certified :6881-7032
+//       landed real: translate family (:7179-7282, closures -> module fns), mat fast
+//       path (:7283-7532), boolean reported variant (:7034-7178) with exact texts.
+//       apply_pipe_op_inner (:7533-8805) + helper parses (:8806-9356) stay loud until
+//       E4b-2. ToolNudge events thread explicitly through boolean_op_report /
+//       boolean_batch_report (blood has no TLS report scope); Scene.
+//       accept_boolean_nudges_with_operands is the scene.rs:1107 real port. op-cache
+//       stays off (scene.blood D22) so the key.is_some() store path never fires.
+//       attach_topic_usage_hint (pipeline.rs:1390-1397) + op_usage_hint (lib.rs:226-268,
+//       38 arms generated mechanically from the Rust match table — verified verbatim)
+//       landed in E4b-1; the eval_call wrapper (pipeline.rs:4196-4206) landed with them
+//       (D16). A hand-written table landed earlier in this slice carried transcription
+//       artifacts (entries for bevel/shell/offset/extrude/inset/subsurf/subdiv/lod/uv
+//       that do not exist in the Rust source; wrong texts for deform/remesh/bisect/
+//       decimate/smooth_*/decal_anchor/anchor/unwrap) and was replaced. Error pins
+//       updated to the wrapper's real output: scatter/group/inst/rect2d/decal_anchor/
+//       sweep gained their verbatim suffixes; the bevel stub pin dropped a fabricated
+//       suffix (bevel has no Rust table entry). Pipe-form sketch2d ops (union2d/
+//       offset2d) bypass eval_call in both trees — no suffix, parity preserved.
+//       mesh.assign_material(_selector) un-stubbed on the ported FaceSelector.
 
 namespace bsculpta
 
@@ -2044,7 +2064,13 @@ pub fn Parser.eval_call(mut p: Parser, name: str, move pos: Vec<Val>, move kw: K
         }
         mi = mi + 1;
     }
-    return Parser.eval_call_inner(mut p, name, pos, kw, arg_names, line)?;
+    // pipeline.rs:4196-4206 — eval_call wraps eval_call_inner with the topic usage
+    // hint (idempotent: attach skips errors that already carry "usage:").
+    let ic_r: Result<Val, LangErr> = try { Parser.eval_call_inner(mut p, name, pos, kw, arg_names, line)? };
+    match ic_r {
+        Result.Ok(v) => return v,
+        Result.Err(e) => fail LangErr { msg: attach_topic_usage_hint(name, e.msg) },
+    }
 }
 
 // D17: Rust get_num_any/get_num closures (:4304-4320) -> module fns.
@@ -3552,13 +3578,29 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         // pipeline.rs:5295-5309 — parse_decal_anchor_val (:8853) unported (D21).
         fail LangErr { msg: "${ctx}: TODO(WP-06) decal anchor parse (pipeline.rs :8853) not ported" };
     } else if name == "add" || name == "union" || name == "cut" || name == "sub" || name == "diff" || name == "intersect" || name == "smooth_add" || name == "sadd" || name == "smooth_cut" || name == "scut" || name == "smooth_intersect" || name == "sintersect" || name == "repair" || name == "bevel" || name == "shell" || name == "offset" || name == "extrude" || name == "inset" || name == "subsurf" || name == "subdiv" || name == "move" || name == "translate" || name == "rot" || name == "rotate" || name == "scale" || name == "align_z0" || name == "align" || name == "on" || name == "place_on" || name == "mirror" || name == "pattern_linear" || name == "pattern_radial" || name == "array" || name == "radial" || name == "mat" || name == "material" || name == "color" || name == "decimate" || name == "lod" || name == "smooth" || name == "flat" || name == "solidify" || name == "deform" || name == "unwrap" || name == "uv" || name == "box_uv" || name == "tangents" || name == "decal_anchor" || name == "anchor" || name == "vcolor" || name == "bake_color" || name == "remesh" || name == "bisect" || name == "imprint" || name == "grid_on" || name == "pivot" || name == "intent" {
-        // pipeline.rs:5310-5337 — op-call family. mesh_or_union/apply_pipe_op
-        // unported (D21): the empty-pos check is real; the rest fails loudly
-        // with the mesh_or_union stub's exact text (Rust's first action).
+        // pipeline.rs:5310-5337 — op-call family: real dispatch (slice E4b-1). The
+        // empty-pos check was already ported under D21; mesh_or_union landed in E4a
+        // (:5003) and apply_pipe_op/apply_pipe_op_certified land here (E4b-1). Non-
+        // boolean/non-translate/non-mat ops route through apply_pipe_op_inner, which
+        // stays a loud stub until slice E4b-2.
         if pos.len() == 0 {
-            fail LangErr { msg: "${ctx}: requires target mesh as first argument (or use `mesh | ${name}(...)`)" };
+            fail LangErr { msg: "${ctx}: requires target mesh as first argument (or use `mesh | ${name}(...)`)"};
         }
-        fail LangErr { msg: "mesh_or_union: TODO(WP-06) (pipeline.rs :6834+) not ported" };
+        let first_oc: Val = pos[0].clone();
+        let was_list_oc: bool = first_oc is .List(_);
+        let rest_oc: Vec<Val> = Vec.new();
+        let ri_oc: u64 = 1;
+        while ri_oc < pos.len() {
+            rest_oc.push(pos[ri_oc].clone());
+            ri_oc += 1;
+        }
+        let base_oc: PolyMesh = Parser.mesh_or_union(mut p, first_oc, ctx)?;
+        // `union([a, b, c])` / `add([a, b, c])`: the list is the whole operation.
+        if was_list_oc && rest_oc.len() == 0 && KwArgs.is_empty(kw) && (name == "add" || name == "union") {
+            return Val.Mesh(base_oc);
+        }
+        let out_oc: PolyMesh = Parser.apply_pipe_op(mut p, base_oc, name, rest_oc, kw, line)?;
+        return Val.Mesh(out_oc);
     }
     // ---- slice E3a: primitive arms (pipeline.rs :5338-5481, :6110-6136) ----
     let op_id: u32 = Scene.next_op(mut p.scene).to_u32();
@@ -5064,9 +5106,768 @@ priv fn ec_trim_leading_us(s: str) -> str {
     return s[i..].clone()
 }
 
-// pipeline.rs:6881 — loud stub (D14): replaced by the pipe-op slice.
-pub fn Parser.apply_pipe_op_certified(mut p: Parser, base: PolyMesh, in_certs: Option<(bool, bool)>, in_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), op_name: str, pos_args: Vec<Val>, kw_args: KwArgs, line: u64, head_ident: Option<str>, arg_span: Option<(u64, u64)>) -> (PolyMesh, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) fails { LangErr } {
-    fail LangErr { msg: "apply_pipe_op_certified: TODO(WP-06) pipe op application (pipeline.rs :6881+) not ported" };
+// pipeline.rs:6852-6878 — apply_pipe_op wrapper (op-call path :5329) + certified variant.
+// DEVIATION (slice E4b-1, D24): the boolean path collects ToolNudge events via
+// boolean_batch_report/boolean_op_report and runs Scene.accept_boolean_nudges_with_operands
+// (scene.rs:1107 real port); the non-boolean apply_pipe_op_inner stays a loud stub (E4b-2)
+// so no inner-path events exist yet — Rust stores ops into the cache on key.is_some(), but
+// has_op_cache() is false in blood (scene.blood DEVIATION D22), so key is always None and
+// store_op never fires — behaviour-identical.
+pub fn Parser.apply_pipe_op(mut p: Parser, mesh: PolyMesh, op_name: str, pos: Vec<Val>, kw: KwArgs, line: u64) -> PolyMesh fails { LangErr } {
+    let r: (PolyMesh, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) = Parser.apply_pipe_op_certified(mut p, mesh, .None, (.None, .None), op_name, pos, kw, line, .None, .None)?;
+    let out: PolyMesh = r.0;
+    if r.1 is .Some(c) {
+        out = PolyMesh.add_certificates(out, c.0, c.1);
+    }
+    return out;
+}
+
+/// pipeline.rs:6881-7032 — apply_pipe_op_certified.
+pub fn Parser.apply_pipe_op_certified(mut p: Parser, mesh: PolyMesh, known_certs: Option<(bool, bool)>, known_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), op_name: str, pos: Vec<Val>, kw: KwArgs, line: u64, lhs_ident: Option<str>, arg_span: Option<(u64, u64)>) -> (PolyMesh, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) fails { LangErr } {
+    // :6895-6907 translate family fast path
+    if op_name == "move" || op_name == "translate" || op_name == "align_z0" {
+        let tr_r: Result<(PolyMesh, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)), LangErr> = try {
+            Parser.apply_translate_op_certified(mut p, mesh, known_certs, known_checks, op_name, pos, kw, line)?
+        };
+        match tr_r {
+            Result.Ok(v) => return v,
+            Result.Err(e) => fail LangErr { msg: attach_topic_usage_hint(op_name, e.msg) },
+        }
+    }
+    // :6908-6925 material family — fast path unless texture kwargs present
+    if op_name == "mat" || op_name == "material" {
+        let has_tex: bool = false;
+        let ki: u64 = 0;
+        while ki < KwArgs.len(kw) {
+            let k: str = kw.pairs[ki].0.clone();
+            if k == "texture" || k == "map" || k == "base_color_texture" || k == "emissive_texture" || k == "emissive_map" {
+                has_tex = true;
+            }
+            ki += 1;
+        }
+        let inner_r: Result<PolyMesh, LangErr> = try {
+            if !has_tex {
+                Parser.apply_mat_op_fast(mut p, mesh, op_name, pos, kw, line)?
+            } else {
+                Parser.apply_pipe_op_inner(p, mesh, op_name, pos, kw, line)?
+            }
+        };
+        match inner_r {
+            Result.Ok(m) => return (m, known_certs.clone(), known_checks.clone()),
+            Result.Err(e) => fail LangErr { msg: attach_topic_usage_hint(op_name, e.msg) },
+        }
+    }
+    // :6926-6934 metadata ops -> inner
+    if op_name == "color" || op_name == "smooth" || op_name == "flat" || op_name == "pivot" || op_name == "decal_anchor" || op_name == "anchor" || op_name == "group" {
+        let in_r: Result<PolyMesh, LangErr> = try { Parser.apply_pipe_op_inner(p, mesh, op_name, pos, kw, line)? };
+        match in_r {
+            Result.Ok(m) => return (m, known_certs.clone(), known_checks.clone()),
+            Result.Err(e) => fail LangErr { msg: attach_topic_usage_hint(op_name, e.msg) },
+        }
+    }
+    // :6935-6951 op-cache key — DEVIATION D22 (scene.blood): has_op_cache() false, key None.
+    // :6956-7000 preserve-checks for rot/rotate/scale
+    let can_preserve: bool = (known_checks.0 is .Some(_) || known_checks.1 is .Some(_) || known_certs is .Some(_)) && (op_name == "rot" || op_name == "rotate" || op_name == "scale");
+    let preserved: (Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) = (.None, (.None, .None));
+    if can_preserve {
+        let preserve_checks: bool = false;
+        if op_name == "scale" {
+            let sx_o: Option<f64> = pl_opt_num(pos, 0);
+            let sy_o: Option<f64> = pl_opt_num(pos, 1);
+            let sz_o: Option<f64> = pl_opt_num(pos, 2);
+            let sx: f64 = sx_o.unwrap_or(0.0);
+            let sy: f64 = if sy_o is .Some(y) { y } else { sx };
+            let sz: f64 = if sz_o is .Some(z) { z } else { sy };
+            if sx_o is .Some(x) && sy_o is .Some(_sy) && sz_o is .Some(_sz) {
+                if x.is_finite() && x > 0.0 && x == sy && sy == sz {
+                    preserve_checks = true;
+                }
+            }
+        } else {
+            let bb: Aabb = PolyMesh.aabb(mesh);
+            let szv: Vec3 = Aabb.size(bb);
+            let ext: f64 = szv.x.max(szv.y).max(szv.z);
+            let max_abs: f64 = pl_fabs(bb.min.x).max(pl_fabs(bb.max.x)).max(pl_fabs(bb.min.y)).max(pl_fabs(bb.max.y)).max(pl_fabs(bb.min.z)).max(pl_fabs(bb.max.z));
+            preserve_checks = ext > 0.0 && ext.is_finite() && max_abs <= 1024.0 * ext;
+        }
+        if preserve_checks {
+            let mf: bool = false;
+            let si0: bool = false;
+            if known_certs is .Some(c) {
+                mf = c.1;
+                si0 = c.0;
+            }
+            let si: bool = si0 || known_checks.1 == .Some(SceneOverlapCheck.Clear);
+            let checks1: Option<SceneOverlapCheck> = known_checks.1;
+            let checks2: Option<SceneOverlapCheck> = if checks1 is .None && si { .Some(SceneOverlapCheck.Clear) } else { checks1 };
+            let certs: Option<(bool, bool)> = if si || mf { .Some((si, mf)) } else { .None };
+            preserved = (certs, (known_checks.0.clone(), checks2));
+        }
+    }
+    // :7002-7028 boolean vs inner dispatch + nudge acceptance
+    if is_boolean_op(op_name) {
+        let bc_r: Result<(PolyMesh, (bool, bool), Vec<ToolNudge>), LangErr> = try {
+            Parser.apply_boolean_op_reported(mut p, mesh, known_certs, op_name, pos, kw, line)?
+        };
+        match bc_r {
+            Result.Ok(t) => {
+                if t.2.len() > 0 {
+                    let context: str = "line ${line}: | ${op_name}()";
+                    let target: str = if p.current_target is .Some(tv) { tv } else { "result" };
+                    let lhs: str = if lhs_ident is .Some(id) { id } else { target };
+                    let rhs: str = "tool";
+                    if arg_span is .Some((s0, e0)) {
+                        if format_first_operand_label(p.toks.clone(), s0, e0) is .Some(lbl) {
+                            rhs = lbl;
+                        }
+                    }
+                    let pair: str = "${lhs} ${op_name} ${rhs}";
+                    let acc_r: Result<(), SceneError> = try {
+                        Scene.accept_boolean_nudges_with_operands(mut p.scene, context, target, .Some(pair), t.2.clone())?
+                    };
+                    // Rust `?` on Err; blood: is-match + fail (no unit match-arm precedent).
+                    if acc_r is .Err(se) {
+                        let msg3: str = Parser.map_scene_err(mut p, context, se);
+                        fail LangErr { msg: msg3 };
+                    }
+                }
+                return (t.0, .Some(t.1), (.None, .None));
+            },
+            Result.Err(e) => fail LangErr { msg: attach_topic_usage_hint(op_name, e.msg) },
+        }
+    } else {
+        let in_r: Result<PolyMesh, LangErr> = try { Parser.apply_pipe_op_inner(p, mesh, op_name, pos, kw, line)? };
+        match in_r {
+            Result.Ok(m) => return (m, preserved.0, preserved.1),
+            Result.Err(e) => fail LangErr { msg: attach_topic_usage_hint(op_name, e.msg) },
+        }
+    }
+    return (PolyMesh.new(), .None, (.None, .None));
+}
+
+/// pipeline.rs:7179-7282 — apply_translate_op_certified (closures preserve_for_delta /
+/// finish_translate -> module fns pl_preserve_for_delta / pl_finish_translate, D17 rule).
+pub fn Parser.apply_translate_op_certified(mut p: Parser, mesh: PolyMesh, known_certs: Option<(bool, bool)>, known_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), op_name: str, pos: Vec<Val>, kw: KwArgs, line: u64) -> (PolyMesh, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) fails { LangErr } {
+    // :7226-7237 — | move(x, y, z) with exactly 3 numeric args and no kwargs
+    if KwArgs.is_empty(kw) && (op_name == "move" || op_name == "translate") && pos.len() == 3 {
+        if pos[0] is .Num(x) && pos[1] is .Num(y) && pos[2] is .Num(z) {
+            let delta: Vec3 = Vec3.new(x, y, z);
+            Parser.recycle_pos_buf(mut p, pos.clone());
+            Parser.recycle_kw_buf(mut p, kw.clone());
+            return pl_finish_translate(mesh, delta, known_certs, known_checks);
+        }
+    }
+    let ctx: str = "line ${line}: | ${op_name}()";
+    if allowed_pipe_kwargs(op_name) is .Some(allowed) {
+        check_allowed_kwargs(kw, allowed, ctx)?;
+    }
+    check_positional_count(pos.len(), max_pipe_positional(op_name), allowed_pipe_kwargs(op_name), ctx)?;
+    let delta: Vec3 = V3_ZERO;
+    if op_name == "move" || op_name == "translate" {
+        if pos.len() == 1 {
+            delta = Val.as_vec3(pos[0], ctx)?;
+        } else {
+            let dx: f64 = if pos.len() > 0 { Val.as_num(pos[0], ctx)? } else { 0.0 };
+            let dy: f64 = if pos.len() > 1 { Val.as_num(pos[1], ctx)? } else { 0.0 };
+            let dz: f64 = if pos.len() > 2 { Val.as_num(pos[2], ctx)? } else { 0.0 };
+            delta = Vec3.new(dx, dy, dz);
+        }
+    } else if op_name == "align_z0" {
+        let z: f64 = if pos.len() > 0 { Val.as_num(pos[0], ctx)? } else { 0.0 };
+        let bb: Aabb = PolyMesh.aabb(mesh);
+        if Aabb.is_valid(bb) {
+            delta = Vec3.new(0.0, 0.0, z - bb.min.z);
+        }
+    } else {
+        fail LangErr { msg: "apply_translate_op_certified: unexpected op '${op_name}' (unreachable)" };
+    }
+    let r: (PolyMesh, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) = pl_finish_translate(mesh, delta, known_certs, known_checks);
+    Parser.recycle_pos_buf(mut p, pos.clone());
+    Parser.recycle_kw_buf(mut p, kw.clone());
+    return r;
+}
+
+/// pipeline.rs:7283-7532 — apply_mat_op_fast (full kwarg-index scan, defaults, warnings,
+/// clamp, name-only-mats registration, assign_material).
+pub fn Parser.apply_mat_op_fast(mut p: Parser, mesh0: PolyMesh, op_name: str, pos0: Vec<Val>, kw0: KwArgs, line: u64) -> PolyMesh fails { LangErr } {
+    let mesh: PolyMesh = mesh0.clone();
+    let pos: Vec<Val> = pos0;
+    let kw: KwArgs = kw0;
+    let ctx: str = "line ${line}: | ${op_name}()";
+    // :7306-7310 — full argcheck only when positional count exceeds the 5-slot fast path
+    if pos.len() > 5 {
+        if allowed_pipe_kwargs(op_name) is .Some(allowed) {
+            check_allowed_kwargs(kw, allowed, ctx)?;
+        }
+        check_positional_count(pos.len(), max_pipe_positional(op_name), allowed_pipe_kwargs(op_name), ctx)?;
+    }
+    // :7311-7385 — kwarg index scan; unknown kwarg -> allowed-list check + exact error
+    let kw_name_idx: Option<u64> = .None;
+    let kw_faces: Option<u64> = .None;
+    let kw_tag: Option<u64> = .None;
+    let kw_color: Option<u64> = .None;
+    let kw_metallic: Option<u64> = .None;
+    let kw_m: Option<u64> = .None;
+    let kw_roughness: Option<u64> = .None;
+    let kw_r: Option<u64> = .None;
+    let kw_alpha: Option<u64> = .None;
+    let kw_opacity: Option<u64> = .None;
+    let kw_a: Option<u64> = .None;
+    let kw_emissive: Option<u64> = .None;
+    let kw_emissive_strength: Option<u64> = .None;
+    let kw_transmission: Option<u64> = .None;
+    let kw_ior: Option<u64> = .None;
+    let kw_double_sided: Option<u64> = .None;
+    let all_name_or_filter: bool = true;
+    let ki: u64 = 0;
+    while ki < KwArgs.len(kw) {
+        let k: str = kw.pairs[ki].0.clone();
+        if k == "name" {
+            kw_name_idx = .Some(ki);
+        } else if k == "faces" {
+            kw_faces = .Some(ki);
+        } else if k == "tag" {
+            kw_tag = .Some(ki);
+        } else if k == "color" {
+            all_name_or_filter = false;
+            kw_color = .Some(ki);
+        } else if k == "metallic" {
+            all_name_or_filter = false;
+            kw_metallic = .Some(ki);
+        } else if k == "m" {
+            all_name_or_filter = false;
+            kw_m = .Some(ki);
+        } else if k == "roughness" {
+            all_name_or_filter = false;
+            kw_roughness = .Some(ki);
+        } else if k == "r" {
+            all_name_or_filter = false;
+            kw_r = .Some(ki);
+        } else if k == "alpha" {
+            all_name_or_filter = false;
+            kw_alpha = .Some(ki);
+        } else if k == "opacity" {
+            all_name_or_filter = false;
+            kw_opacity = .Some(ki);
+        } else if k == "a" {
+            all_name_or_filter = false;
+            kw_a = .Some(ki);
+        } else if k == "emissive" {
+            all_name_or_filter = false;
+            kw_emissive = .Some(ki);
+        } else if k == "emissive_strength" {
+            all_name_or_filter = false;
+            kw_emissive_strength = .Some(ki);
+        } else if k == "transmission" {
+            all_name_or_filter = false;
+            kw_transmission = .Some(ki);
+        } else if k == "ior" {
+            all_name_or_filter = false;
+            kw_ior = .Some(ki);
+        } else if k == "double_sided" {
+            all_name_or_filter = false;
+            kw_double_sided = .Some(ki);
+        } else {
+            if allowed_pipe_kwargs(op_name) is .Some(allowed) {
+                check_allowed_kwargs(kw, allowed, ctx)?;
+            }
+            fail LangErr { msg: "${ctx}: unknown keyword argument '${k}'" };
+        }
+        ki += 1;
+    }
+    // :7387-7399 — material name (kw name > pos[0]; string-likes stay raw, else as_str)
+    let mname: str = "mat";
+    if kw_name_idx is .Some(idx) {
+        let v: Val = kw.pairs[idx].1.clone();
+        if v is .Str(s) {
+            mname = s.clone();
+        } else if v is .BareAxis(s) {
+            mname = s.clone();
+        } else {
+            mname = Val.as_str(v, ctx)?;
+        }
+    } else if pos.len() > 0 {
+        let v: Val = pos[0].clone();
+        if v is .Str(s) {
+            mname = s.clone();
+        } else if v is .BareAxis(s) {
+            mname = s.clone();
+        } else {
+            mname = Val.as_str(v, ctx)?;
+        }
+    }
+    // :7400-7415 — base colour (kw color > pos[1]); Vec3/3-list fast paths, else as_rgba
+    let color_o: Option<Val> = if kw_color is .Some(ci) { .Some(kw.pairs[ci].1.clone()) } else if pos.len() > 1 { .Some(pos[1].clone()) } else { .None };
+    let rgba: [f32; 4] = [0.78f32, 0.80f32, 0.84f32, 1.0f32];
+    if color_o is .Some(cv) {
+        if cv is .Num3(t3) {
+            rgba = [t3[0].to_f32(), t3[1].to_f32(), t3[2].to_f32(), 1.0f32];
+        } else if cv is .List(items) && items.len() == 3 {
+            if items[0] is .Num(r0) && items[1] is .Num(g0) && items[2] is .Num(b0) {
+                rgba = [r0.to_f32(), g0.to_f32(), b0.to_f32(), 1.0f32];
+            } else {
+                rgba = Val.as_rgba(cv, ctx)?;
+            }
+        } else {
+            rgba = Val.as_rgba(cv, ctx)?;
+        }
+    }
+    // :7416-7428 — metallic / roughness (kw chains > pos[2]/pos[3])
+    let met_o: Option<Val> = if KwArgs.get(kw, "metallic") is .Some(_ma) { KwArgs.get(kw, "metallic") } else if KwArgs.get(kw, "m") is .Some(_mb) { KwArgs.get(kw, "m") } else { pl_pos_get(pos, 2) };
+    let metallic: f32 = 0.0;
+    if met_o is .Some(mv) {
+        if mv is .Num(mn) {
+            metallic = mn.to_f32();
+        } else {
+            metallic = Val.as_num(mv, ctx)?.to_f32();
+        }
+    }
+    let rgh_o: Option<Val> = if KwArgs.get(kw, "roughness") is .Some(_ra) { KwArgs.get(kw, "roughness") } else if KwArgs.get(kw, "r") is .Some(_rb) { KwArgs.get(kw, "r") } else { pl_pos_get(pos, 3) };
+    let roughness: f32 = 0.5;
+    if rgh_o is .Some(rv) {
+        if rv is .Num(rn) {
+            roughness = rn.to_f32();
+        } else {
+            roughness = Val.as_num(rv, ctx)?.to_f32();
+        }
+    }
+    // :7430-7445 — alpha (kw alpha/opacity/a > pos[4])
+    let alpha_o: Option<Val> = if KwArgs.get(kw, "alpha") is .Some(_aa) { KwArgs.get(kw, "alpha") } else if KwArgs.get(kw, "opacity") is .Some(_oa) { KwArgs.get(kw, "opacity") } else if KwArgs.get(kw, "a") is .Some(_sa) { KwArgs.get(kw, "a") } else { pl_pos_get(pos, 4) };
+    if alpha_o is .Some(av) {
+        let af: f32 = if av is .Num(an) { an.to_f32() } else { Val.as_num(av, ctx)?.to_f32() };
+        rgba[3] = af;
+    }
+    // :7447-7470 — range warnings (pre-clamp values)
+    if rgba[0] < 0.0 || rgba[0] > 1.0 || rgba[1] < 0.0 || rgba[1] > 1.0 || rgba[2] < 0.0 || rgba[2] > 1.0 {
+        warn_if_outside_unit(mut p.scene, ctx, "color", [rgba[0], rgba[1], rgba[2]].to_vec());
+    }
+    if rgba[3] < 0.0 || rgba[3] > 1.0 {
+        warn_if_outside_unit(mut p.scene, ctx, "alpha", [rgba[3]].to_vec());
+    }
+    if metallic < 0.0 || metallic > 1.0 {
+        warn_if_outside_unit(mut p.scene, ctx, "metallic", [metallic].to_vec());
+    }
+    if roughness < 0.0 || roughness > 1.0 {
+        warn_if_outside_unit(mut p.scene, ctx, "roughness", [roughness].to_vec());
+    }
+    // :7472-7481 — emissive Vec3 (warn + clamp)
+    let emissive: [f32; 3] = [0.0f32, 0.0f32, 0.0f32];
+    if kw_emissive is .Some(ei) {
+        let ev: Val = kw.pairs[ei].1.clone();
+        let v: Vec3 = Val.as_vec3(ev, ctx)?;
+        emissive = [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()];
+        if emissive[0] < 0.0 || emissive[0] > 1.0 || emissive[1] < 0.0 || emissive[1] > 1.0 || emissive[2] < 0.0 || emissive[2] > 1.0 {
+            warn_if_outside_unit(mut p.scene, ctx, "emissive", emissive.to_vec());
+        }
+        emissive = [pl_clamp32(emissive[0], 0.0, 1.0), pl_clamp32(emissive[1], 0.0, 1.0), pl_clamp32(emissive[2], 0.0, 1.0)];
+    }
+    // :7482-7495 — emissive_strength (default 1.0; warn if <0 or non-finite; no clamp)
+    let emissive_strength: f32 = 1.0;
+    if kw_emissive_strength is .Some(si) {
+        let sv: Val = kw.pairs[si].1.clone();
+        emissive_strength = if sv is .Num(sn) { sn.to_f32() } else { Val.as_num(sv, ctx)?.to_f32() };
+        if emissive_strength < 0.0 || !emissive_strength.is_finite() {
+            warn_if_outside_range(mut p.scene, ctx, "emissive_strength", [emissive_strength].to_vec(), 0.0, std.f32.INFINITY, "");
+        }
+    }
+    // :7496-7501 — transmission (default 0.0, unit warn+clamp), ior (default 1.5, range warn+clamp)
+    let transmission: f32 = 0.0;
+    if kw_transmission is .Some(ti) {
+        let tv: Val = kw.pairs[ti].1.clone();
+        transmission = if tv is .Num(tn) { tn.to_f32() } else { Val.as_num(tv, ctx)?.to_f32() };
+        if transmission < 0.0 || transmission > 1.0 {
+            warn_if_outside_unit(mut p.scene, ctx, "transmission", [transmission].to_vec());
+        }
+        transmission = pl_clamp32(transmission, 0.0, 1.0);
+    }
+    let ior: f32 = 1.5;
+    if kw_ior is .Some(ii) {
+        let iv: Val = kw.pairs[ii].1.clone();
+        ior = if iv is .Num(ino) { ino.to_f32() } else { Val.as_num(iv, ctx)?.to_f32() };
+        if ior < 1.0 || ior > 3.0 {
+            warn_if_outside_range(mut p.scene, ctx, "ior", [ior].to_vec(), 1.0, 3.0, "");
+        }
+        ior = pl_clamp32(ior, 1.0, 3.0);
+    }
+    let double_sided: bool = false;
+    if kw_double_sided is .Some(di) {
+        let dv: Val = kw.pairs[di].1.clone();
+        double_sided = if dv is .Bool(db) { db } else { Val.as_bool(dv, ctx)? };
+    }
+    // :7503-7508 — tag filter (kw faces/tag)
+    let tag_filter: Option<str> = .None;
+    if kw_faces is .Some(fi) {
+        let v: Val = kw.pairs[fi].1.clone();
+        if v is .Str(s) {
+            tag_filter = .Some(s.clone());
+        } else if v is .BareAxis(s) {
+            tag_filter = .Some(s.clone());
+        } else {
+            tag_filter = .Some(Val.as_str(v, ctx)?);
+        }
+    } else if kw_tag is .Some(ti) {
+        let v: Val = kw.pairs[ti].1.clone();
+        if v is .Str(s) {
+            tag_filter = .Some(s.clone());
+        } else if v is .BareAxis(s) {
+            tag_filter = .Some(s.clone());
+        } else {
+            tag_filter = .Some(Val.as_str(v, ctx)?);
+        }
+    }
+    // :7509-7521 — Material construction (clamped)
+    let mat: Material = Material.default();
+    mat.name = mname.clone();
+    mat.color = [pl_clamp32(rgba[0], 0.0, 1.0), pl_clamp32(rgba[1], 0.0, 1.0), pl_clamp32(rgba[2], 0.0, 1.0), pl_clamp32(rgba[3], 0.0, 1.0)];
+    mat.metallic = pl_clamp32(metallic, 0.0, 1.0);
+    mat.roughness = pl_clamp32(roughness, 0.0, 1.0);
+    mat.emissive = emissive.clone();
+    mat.emissive_strength = if emissive_strength < 0.0 { 0.0 } else { emissive_strength };
+    mat.transmission = transmission;
+    mat.ior = ior;
+    mat.double_sided = double_sided;
+    // :7522-7530 — name-only-mats registration (name-only call + all name/filter kwargs)
+    if (pos.len() == 1 || (pos.len() == 0 && kw_name_idx is .Some(_n))) && all_name_or_filter {
+        if !std.Map.contains(p.name_only_mats, mat.name.clone()) {
+            std.Map.insert(mut p.name_only_mats, mat.name.clone(), NameOnlyMaterial { line: line, material: mat.clone(), used: false, other_owner: .None });
+        }
+    }
+    // :7531-7533 — assign + recycle
+    let am_r: Result<PolyMesh, MeshErr> = try { PolyMesh.assign_material(mesh, mat, tag_filter)? };
+    match am_r {
+        Result.Ok(m2) => mesh = m2,
+        Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+    }
+    Parser.recycle_pos_buf(mut p, pos.clone());
+    Parser.recycle_kw_buf(mut p, kw.clone());
+    return mesh;
+}
+
+/// pipeline.rs:7034-7178 — apply_boolean_op_certified, reported variant: same argcheck/
+/// operand/placement logic, but the boolean drivers are the event-collecting
+/// boolean_op_report/boolean_batch_report (boolean.blood) and the refusal gate is applied
+/// here per Rust's boolean_op_owned_certified ordering (report -> lost-result gate ->
+/// certificates). DEVIATION D23 (boolean.blood:3089): batch fold ignores known_certs
+/// (sequential fold, no disjoint grouping); events from failed steps never surface
+/// because the BoolErr propagates immediately — equivalent to Rust's
+/// discard_nudges_on_error truncation.
+pub fn Parser.apply_boolean_op_reported(mut p: Parser, mesh: PolyMesh, known_certs: Option<(bool, bool)>, op_name: str, pos: Vec<Val>, kw: KwArgs, line: u64) -> (PolyMesh, (bool, bool), Vec<ToolNudge>) fails { LangErr } {
+    let ctx: str = "line ${line}: | ${op_name}()";
+    if allowed_pipe_kwargs(op_name) is .Some(allowed) {
+        check_allowed_kwargs(kw, allowed, ctx)?;
+    }
+    check_positional_count(pos.len(), max_pipe_positional(op_name), allowed_pipe_kwargs(op_name), ctx)?;
+    let op_id: u32 = Scene.next_op(mut p.scene).to_u32();
+    let kind: BoolOp = BoolOp.Difference;
+    if op_name == "add" || op_name == "union" {
+        kind = BoolOp.Union;
+    } else if op_name == "intersect" {
+        kind = BoolOp.Intersect;
+    }
+    let operand_o: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else { KwArgs.get(kw, "other") };
+    if operand_o is .None {
+        fail LangErr { msg: "${ctx}: missing operand mesh" };
+    }
+    let operand: Val = operand_o.unwrap_or(.Bool(false));
+    let others: Vec<PolyMesh> = Vec.new();
+    if operand is .List(items) {
+        others = mesh_list(items.clone(), ctx)?;
+    } else {
+        others.push(Val.as_mesh(operand, ctx)?);
+    }
+    // :7067-7081 — intersect of multiple tools: batch-union the rest first
+    if kind == BoolOp.Intersect && others.len() > 1 {
+        let first: PolyMesh = others[0].clone();
+        let rest_o: Vec<PolyMesh> = Vec.new();
+        let ri: u64 = 1;
+        while ri < others.len() {
+            rest_o.push(others[ri].clone());
+            ri += 1;
+        }
+        let pu_r: Result<(PolyMesh, (bool, bool), Vec<ToolNudge>), BoolErr> = try { boolean_batch_report(first, rest_o, BoolOp.Union, .None, op_id)? };
+        match pu_r {
+            // Rust discards the batch-step events (`let (u, _) = ...`): only the final
+            // op's events surface. Parity: drop t.2 here.
+            Result.Ok(t) => {
+                others = Vec.new();
+                others.push(t.0.clone());
+            },
+            Result.Err(be) => fail LangErr { msg: "${ctx}: ${be.msg}" },
+        }
+    }
+    // :7083-7092 — rot=/rotate= pre-transform
+    let rot_o: Option<Val> = KwArgs.get(kw, "rot");
+    let rot_o2: Option<Val> = if rot_o is .None { KwArgs.get(kw, "rotate") } else { rot_o };
+    if rot_o2 is .Some(rv) {
+        let r: Vec3 = Val.as_vec3(rv, ctx)?;
+        if Vec3.len_sq(r) > 1e-12 {
+            let oi: u64 = 0;
+            while oi < others.len() {
+                others[oi] = PolyMesh.rotate_deg(mut others[oi], r.x, r.y, r.z);
+                oi += 1;
+            }
+        }
+    }
+    // :7094-7113 — at= placements + batch-size limit
+    let placements: Vec<Vec3> = Vec.new();
+    if KwArgs.get(kw, "at") is .Some(atv) {
+        let pts: Vec<Vec3> = Val.as_vec3_list(atv, ctx)?;
+        let max_points: u64 = MAX_BATCH_POINTS / others.len();
+        if pts.len() > max_points {
+            let count: str = if others.len() == 1 { "at=[...] count ${pts.len()}" } else { "${others.len()} tools x ${pts.len()} placements" };
+            fail LangErr { msg: "${ctx}: ${count} exceeds limit (${MAX_BATCH_POINTS}). Split into batches of ${max_points} or fewer placements, one call each" };
+        }
+        placements = pts;
+    } else {
+        placements.push(V3_ZERO);
+    }
+    // :7115-7143 — batch path (placements x tools > 1)
+    if placements.len() * others.len() > 1 {
+        let tools: Vec<PolyMesh> = Vec.new();
+        let pi: u64 = 0;
+        while pi < placements.len() {
+            let oi2: u64 = 0;
+            while oi2 < others.len() {
+                let inst: PolyMesh = others[oi2].clone();
+                if Vec3.len_sq(placements[pi]) > 1e-12 {
+                    inst = PolyMesh.translate(mut inst, placements[pi]);
+                }
+                tools.push(inst);
+                oi2 += 1;
+            }
+            pi += 1;
+        }
+        let bb_r: Result<(PolyMesh, (bool, bool), Vec<ToolNudge>), BoolErr> = try { boolean_batch_report(mesh, tools, kind, .None, op_id)? };
+        match bb_r {
+            Result.Ok(t) => return (t.0, t.1, t.2),
+            Result.Err(be) => fail LangErr { msg: "${ctx}: ${be.msg}" },
+        }
+    } else if placements.len() > 0 && others.len() > 0 {
+        // :7144-7163 — single-op path: translate if needed, report + refusal gate + certs
+        let inst: PolyMesh = others[0].clone();
+        if Vec3.len_sq(placements[0]) > 1e-12 {
+            inst = PolyMesh.translate(mut inst, placements[0]);
+        }
+        let rep_r: Result<(PolyMesh, Vec<ToolNudge>), BoolErr> = try { boolean_op_report(mesh, inst, kind, .None, op_id)? };
+        match rep_r {
+            Result.Ok(t) => {
+                if lost_result_reason(mesh, inst, kind, t.0.clone()) is .Some(msg) {
+                    fail LangErr { msg: "${ctx}: ${msg}" };
+                }
+                let certs: (bool, bool) = boolean_certificates(t.0.clone());
+                return (t.0, certs, t.1);
+            },
+            Result.Err(be) => fail LangErr { msg: "${ctx}: ${be.msg}" },
+        }
+    }
+    // :7164-7169 — defensive else (placements/others empty cannot happen: argcheck +
+    // missing-operand gate above); Rust returns the mesh with known_certs.unwrap_or(false).
+    let certs_def: (bool, bool) = if known_certs is .Some(c) { c } else { (false, false) };
+    return (mesh.clone(), certs_def, Vec.new());
+}
+
+// pipeline.rs:7213-7225 — finish_translate closure as a module fn (D17).
+priv fn pl_finish_translate(mesh: PolyMesh, delta: Vec3, known_certs: Option<(bool, bool)>, known_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) -> (PolyMesh, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) {
+    let safe: bool = pl_preserve_for_delta(mesh, delta);
+    if safe {
+        let (m2, si_c, mf_c): (PolyMesh, bool, bool) = PolyMesh.translate_certified(mesh, delta, known_certs);
+        let si: bool = si_c || known_checks.1 == .Some(SceneOverlapCheck.Clear);
+        let checks: Option<SceneOverlapCheck> = if known_checks.1 is .Some(_k) {
+            known_checks.1
+        } else if si {
+            .Some(SceneOverlapCheck.Clear)
+        } else {
+            .None
+        };
+        let certs: Option<(bool, bool)> = if si || mf_c { .Some((si, mf_c)) } else { .None };
+        return (m2, certs, (known_checks.0.clone(), checks));
+    }
+    let m3: PolyMesh = PolyMesh.translate(mut mesh.clone(), delta);
+    return (m3, .None, (.None, .None));
+}
+
+// pipeline.rs:7183-7212 — preserve_for_delta closure as a module fn (D17).
+priv fn pl_preserve_for_delta(mesh: PolyMesh, d: Vec3) -> bool {
+    let bb: Aabb = PolyMesh.aabb(mesh);
+    let sz: Vec3 = Aabb.size(bb);
+    let ext: f64 = sz.x.max(sz.y).max(sz.z);
+    let max_abs: f64 = pl_fabs(bb.min.x).max(pl_fabs(bb.max.x)).max(pl_fabs(bb.min.y)).max(pl_fabs(bb.max.y)).max(pl_fabs(bb.min.z)).max(pl_fabs(bb.max.z));
+    let d_max: f64 = pl_fabs(d.x).max(pl_fabs(d.y)).max(pl_fabs(d.z));
+    return ext > 0.0 && ext.is_finite() && d_max.is_finite() && (max_abs + d_max) <= 1024.0 * ext;
+}
+
+priv fn pl_fabs(x: f64) -> f64 {
+    return if x < 0.0 { 0.0 - x } else { x };
+}
+
+priv fn pl_clamp32(x: f32, lo: f32, hi: f32) -> f32 {
+    let v: f32 = x;
+    if v < lo {
+        v = lo;
+    }
+    if v > hi {
+        v = hi;
+    }
+    return v;
+}
+
+priv fn pl_pos_get(pos: Vec<Val>, i: u64) -> Option<Val> {
+    if pos.len() > i {
+        return .Some(pos[i].clone());
+    }
+    return .None;
+}
+
+/// pipeline.rs:7331-7333 — first numeric positional without error propagation
+/// (`v.as_num("").ok()`): empty ctx swallows parse errors into None.
+priv fn pl_opt_num(pos: Vec<Val>, i: u64) -> Option<f64> {
+    if pos.len() > i {
+        let r: Result<f64, LangErr> = try { Val.as_num(pos[i], "")? };
+        match r {
+            Result.Ok(v) => return .Some(v),
+            Result.Err(_e) => return .None,
+        }
+    }
+    return .None;
+}
+
+/// pipeline.rs:7533-7540+ — apply_pipe_op_inner: LOUD STUB until slice E4b-2 (the inner
+/// op family — bevel/shell/offset/extrude/decimate/... — spans pipeline.rs :7533-8805 plus
+/// helper parses :8806-9356). Every non-boolean, non-translate, non-mat op-call arm routes
+/// through here and fails loudly with a TODO anchor (port-plan standing rule 3).
+pub fn Parser.apply_pipe_op_inner(_p: Parser, mesh: PolyMesh, op_name: str, _pos: Vec<Val>, _kw: KwArgs, _line: u64) -> PolyMesh fails { LangErr } {
+    fail LangErr { msg: "apply_pipe_op_inner('${op_name}'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2)" };
+    return mesh;
+}
+
+/// lib.rs:172-181 — attach_topic_usage_hint.
+priv fn attach_topic_usage_hint(name: str, err: str) -> str {
+    if op_usage_hint(name) is .Some(usage) {
+        if !err.contains("usage:") {
+            return "${err} (usage: ${usage})";
+        }
+    }
+    return err.clone();
+}
+
+/// lib.rs:226-268 — op_usage_hint: verbatim topic-usage strings (generated
+/// mechanically from the Rust match table; do not hand-edit).
+priv fn op_usage_hint(name: str) -> Option<str> {
+    if name == "solidify" {
+        return .Some("solidify(t, offset=-1.0, open_top=false)");
+    }
+    if name == "deform" {
+        return .Some("deform(\"bend\"|\"twist\"|\"taper\"|\"shear\", axis=x|y|z, angle=45, factor=0.5, dir=x|y|z, subdivs=0) | deform(\"curve\", path=[(x,y,z),...], axis=x|y|z) | deform(\"lattice\", corners=[8 pts]) | deform(\"noise\", amount=0.2, scale=1.0, octaves=4, seed=0)");
+    }
+    if name == "map_surface" {
+        return .Some("map_surface(target, mode=\"project\"|\"wrap\"|\"radial\", dir=\"top\"|(x,y,z), axis=z, offset=0.0, anchor=\"base\"|\"center\"|\"top\", angle=0, span=0, subdivs=0)");
+    }
+    if name == "bezier" {
+        return .Some("bezier([(x,y,z),...], segs=24)");
+    }
+    if name == "nurbs" || name == "bspline" {
+        return .Some("nurbs([(x,y,z),...], degree=3, segs=32, weights=)");
+    }
+    if name == "sweep" {
+        return .Some("sweep(profile2d, path3d, scale_end=1.0, scales=, cap=\"flat\"|\"round\"|\"round_tip\", twist=0.0, closed=false, up=)");
+    }
+    if name == "unwrap" || name == "uv" {
+        return .Some("unwrap(angle=45, margin=0.01)");
+    }
+    if name == "tangents" {
+        return .Some("tangents(mode=\"mikk\"|\"radial\", origin=(x,y,z), axis=z)");
+    }
+    if name == "decal_anchor" || name == "anchor" {
+        return .Some("decal_anchor(name, size=(w,h[,d]), at=(x,y,z), normal=(0,0,1), up=(0,1,0), mode=)");
+    }
+    if name == "vcolor" || name == "bake_color" {
+        return .Some("vcolor(color=(r,g,b), low=, high=, ramp=[(pos,(r,g,b)),...], axis=z, sun=(x,y,z), shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false)");
+    }
+    if name == "decimate" || name == "lod" {
+        return .Some("decimate(ratio=0.5, faces=)");
+    }
+    if name == "remesh" {
+        return .Some("remesh(voxel_size=0.0)");
+    }
+    if name == "repair" {
+        return .Some("repair(weld_tol=0.0, fill_holes=true, fix_winding=true)");
+    }
+    if name == "smooth_add" || name == "sadd" {
+        return .Some("smooth_add(other, r, voxel_size=0.0, at=)");
+    }
+    if name == "smooth_cut" || name == "scut" {
+        return .Some("smooth_cut(other, r, voxel_size=0.0, at=)");
+    }
+    if name == "smooth_intersect" || name == "sintersect" {
+        return .Some("smooth_intersect(other, r, voxel_size=0.0, at=)");
+    }
+    if name == "rect2d" {
+        return .Some("rect2d(w, h, at=(0,0), r=0, segs=8)");
+    }
+    if name == "circle2d" {
+        return .Some("circle2d(r, at=(0,0), segs=32)");
+    }
+    if name == "ellipse2d" {
+        return .Some("ellipse2d(rx, ry, at=(0,0), segs=32)");
+    }
+    if name == "slot2d" {
+        return .Some("slot2d(length, width, at=(0,0), segs=16)");
+    }
+    if name == "regpoly2d" {
+        return .Some("regpoly2d(n, r, at=(0,0), rot=0)");
+    }
+    if name == "fillet2d" {
+        return .Some("fillet2d(r, segs=6) or fillet2d([(x,y[,r]),...], r=0, segs=4, closed=true)");
+    }
+    if name == "chamfer2d" {
+        return .Some("chamfer2d(d)");
+    }
+    if name == "offset2d" {
+        return .Some("offset2d(d, join=\"miter\"|\"round\", segs=6)");
+    }
+    if name == "union2d" || name == "cut2d" || name == "intersect2d" {
+        return .Some("cut2d(other_2d_profile)");
+    }
+    if name == "swing_clear" {
+        return .Some("swing_clear(moving, obstacle, origin=(0,0,0), axis=z, deg=90, steps=24, tol=0)");
+    }
+    if name == "slide_clear" {
+        return .Some("slide_clear(moving, obstacle, dir=x, dist=1.0, steps=24, tol=0)");
+    }
+    if name == "grounded" {
+        return .Some("grounded(part, z=0, tol=1e-4)");
+    }
+    if name == "connected" {
+        return .Some("connected([part], tol=1e-4)");
+    }
+    if name == "bisect" {
+        return .Some("bisect(normal=(0,0,1), offset=0.0, clear_inner=false)");
+    }
+    if name == "load_scene" {
+        return .Some("load_scene(\"path.glb\", yup=, frames=)");
+    }
+    if name == "load_solid" {
+        return .Some("load_solid(\"path.glb\", yup=)");
+    }
+    if name == "load" || name == "import" {
+        return .Some("load(\"path.glb|obj|stl\", yup=, union=false)");
+    }
+    if name == "intent" {
+        return .Some("intent(\"seated\"|\"reveal\"|\"display\"|\"sheet\")");
+    }
+    if name == "noise" {
+        return .Some("noise(x, y=0, z=0, seed=0)");
+    }
+    if name == "scatter" {
+        return .Some("scatter(part, count, seed=0, faces=)");
+    }
+    if name == "group" {
+        return .Some("group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"])");
+    }
+    if name == "inst" || name == "instance" {
+        return .Some("inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=)");
+    }
+    return .None;
 }
 
 // pipeline.rs:2245-2274 — run_stmts: statement loop with the max-statement limit

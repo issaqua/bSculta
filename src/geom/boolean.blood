@@ -27,6 +27,7 @@ pub const BOOL_FEATURE_RATIO: f64 = 32.0
 pub const BOOL_MAX_NORM_EXTENT: f64 = 1000000.0
 
 /// sculta `BoolOp` (boolean.rs:37).
+@derive(std.Eq)
 pub enum BoolOp {
     Union,
     Difference,
@@ -3077,6 +3078,36 @@ pub fn boolean_batch(a: PolyMesh, tools: Vec<PolyMesh>, op: BoolOp, b_name: Opti
     }
     let certs: (bool, bool) = boolean_certificates(acc.clone())
     return PolyMesh.add_certificates(acc, certs.0, certs.1)
+}
+
+/// sculta `boolean_batch_owned_certified` + `with_tool_nudge_report` event collection, in one
+/// call: fold per tool through `boolean_op_report` (same refusal gate as boolean_op_certified),
+/// accumulating ToolNudge events for the caller's nudge acceptance (slice E4b-1). Same
+/// sequential-fold deviation as `boolean_batch` (no disjoint grouping); events from failed
+/// steps never surface because the BoolErr propagates immediately (Rust truncates them via
+/// `discard_nudges_on_error` — equivalent outcome). Certificates are recomputed on the
+/// accumulator (DEVIATION D23: known_certs not threaded).
+pub fn boolean_batch_report(a: PolyMesh, tools: Vec<PolyMesh>, op: BoolOp, b_name: Option<str>, op_id: u32) -> (PolyMesh, (bool, bool), Vec<ToolNudge>) fails { BoolErr } {
+    let acc: PolyMesh = a.clone()
+    let events: Vec<ToolNudge> = Vec.new()
+    if tools.len() == 0 {
+        let certs: (bool, bool) = boolean_certificates(acc.clone())
+        return (acc, certs, events)
+    }
+    let ti: u64 = 0
+    while ti < tools.len() {
+        let (r, ev): (PolyMesh, Vec<ToolNudge>) = boolean_op_report(acc.clone(), tools[ti].clone(), op, b_name.clone(), op_id)?
+        if lost_result_reason(acc.clone(), tools[ti].clone(), op, r.clone()) is .Some(msg) {
+            fail BoolErr { msg: msg }
+        }
+        for e in ev {
+            events.push(e.clone())
+        }
+        acc = r
+        ti = ti + 1
+    }
+    let certs: (bool, bool) = boolean_certificates(acc.clone())
+    return (acc, certs, events)
 }
 
 priv fn submesh_faces(mesh: PolyMesh, face_ids: Vec<u64>) -> PolyMesh {

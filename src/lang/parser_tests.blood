@@ -331,7 +331,7 @@ test "parser: E1 arm error texts (pipeline.rs:4373-4564)" {
         ("linspace(0, 1, 0)", "line 1: linspace(): count must be in 1..=512 (got 0)"),
         ("rev(3)", "line 1: rev(): expected a list or string"),
         ("concat(3)", "line 1: concat(): concat() expects list arguments"),
-        ("scatter(box(1, 1, 1))", "line 1: scatter(): missing point count"),
+        ("scatter(box(1, 1, 1))", "line 1: scatter(): missing point count (usage: scatter(part, count, seed=0, faces=))"),
     ]
     for c in cases {
         let toks = bsculpta.tokenize(c.0)?
@@ -469,12 +469,12 @@ test "parser: E2 pivot scene-wide (pipeline.rs:4956-4980)" {
 }
 
 test "parser: E2 group unknown part (pipeline.rs:4981-5018)" {
-    assert e2_err("group(\"g\", \"nope\")") == "line 1: group(): unknown part 'nope' (existing parts: none)"
-    assert e2_err("group()") == "line 1: group(): missing group path (e.g. group(\"pavilion/drum\", [\"a\", \"b\"]))"
+    assert e2_err("group(\"g\", \"nope\")") == "line 1: group(): unknown part 'nope' (existing parts: none) (usage: group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"]))"
+    assert e2_err("group()") == "line 1: group(): missing group path (e.g. group(\"pavilion/drum\", [\"a\", \"b\"])) (usage: group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"]))"
 }
 
 test "parser: E2 inst stub + del text (pipeline.rs:5019-5138, 4943-4955)" {
-    assert e2_err("inst(box(1, 1, 1), (0, 0, 0))") == "line 1: inst(): operation failed: add_instances: TODO(WP-02-sibling) invariants::MeshInvariants::compute not ported"
+    assert e2_err("inst(box(1, 1, 1), (0, 0, 0))") == "line 1: inst(): operation failed: add_instances: TODO(WP-02-sibling) invariants::MeshInvariants::compute not ported (usage: inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=))"
     assert e2_err("del(\"nope\")") == "line 1: del(): unknown part 'nope' (existing parts: none)"
 }
 
@@ -487,12 +487,93 @@ test "parser: E2 loud stubs for unported deps (WP-05/06/07 arms)" {
     assert e2_err("section(box(1, 1, 1), 0.5)") == "line 1: section(): TODO(WP-07) spatial::section_z not ported (pipeline.rs :4668)"
     assert e2_err("features(box(1, 1, 1))") == "line 1: features(): TODO(WP-07) features::extract_features not ported (pipeline.rs :4721)"
     assert e2_err("volume(box(1, 1, 1))") == "line 1: volume(): TODO(WP-07) eval_spatial_query_call not ported (pipeline.rs :4657)"
-    assert e2_err("rect2d(2, 1)") == "line 1: rect2d(): TODO(WP-06) eval_sketch2d_prim_call not ported (pipeline.rs :4661)"
+    assert e2_err("rect2d(2, 1)") == "line 1: rect2d(): TODO(WP-06) eval_sketch2d_prim_call not ported (pipeline.rs :4661) (usage: rect2d(w, h, at=(0,0), r=0, segs=8))"
     assert e2_err("include(\"x.sculta\")") == "line 1: include(): operation failed: load_include_text: TODO(WP-05) import/fs not ported"
     assert e2_err("load_csv(\"x.csv\")") == "line 1: load_csv(): operation failed: read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported"
-    assert e2_err("decal_anchor()") == "line 1: decal_anchor(): TODO(WP-06) decal anchor parse (pipeline.rs :8853) not ported"
-    assert e2_err("cut()") == "line 1: cut(): requires target mesh as first argument (or use `mesh | cut(...)`)"
-    assert e2_err("cut(box(1, 1, 1))") == "mesh_or_union: TODO(WP-06) (pipeline.rs :6834+) not ported"
+    assert e2_err("decal_anchor()") == "line 1: decal_anchor(): TODO(WP-06) decal anchor parse (pipeline.rs :8853) not ported (usage: decal_anchor(name, size=(w,h[,d]), at=(x,y,z), normal=(0,0,1), up=(0,1,0), mode=))"
+    assert e2_err("cut()") == "line 1: cut(): requires target mesh as first argument (or use `mesh | cut(...)`)";
+    // E4b-1 superseded the mesh_or_union stub: cut(mesh) now reaches the boolean arm and
+    // fails with Rust's exact `missing operand mesh` text (pipeline.rs:7060-7062).
+    assert e2_err("cut(box(1, 1, 1))") == "line 1: | cut(): missing operand mesh"
+}
+
+// ---- slice E4b-1: op-call family real dispatch (pipeline.rs:5310-5337, :6852-7532) ----
+
+test "parser: E4b-1 op-call family real dispatch (pipeline.rs:5310-5337)" {
+    // boolean op-call: cut(box, sphere) -> mesh with cavity
+    let v = e2_eval("cut(box(6, 6, 6), sphere(2))")?
+    if v is .Mesh(m) {
+        assert m.faces.len() > 0
+    } else {
+        fail bsculpta.LangErr { msg: "cut op-call did not produce a mesh" }
+    }
+    // intersect multi-tool via other= list kwarg (intersect caps positionals at 1);
+    // batch-union of the rest first (boolean_batch_report path); box(3,3,3) corners
+    // poke outside sphere(2) so the union is not "unchanged" (the refusal gate,
+    // boolean.rs:8729, would reject a contained-tool union).
+    let v2 = e2_eval("intersect(box(6, 6, 6), other=[sphere(2), box(3, 3, 3)])")?
+    if v2 is .Mesh(m2) {
+        assert m2.faces.len() > 0
+    } else {
+        fail bsculpta.LangErr { msg: "intersect op-call did not produce a mesh" }
+    }
+    // rot= pre-transform parity (pipeline.rs:7083-7092)
+    let v3 = e2_eval("cut(box(6, 6, 6), sphere(2), rot=[10, 0, 0])")?
+    if v3 is .Mesh(m3) {
+        assert m3.faces.len() > 0
+    } else {
+        fail bsculpta.LangErr { msg: "rot op-call did not produce a mesh" }
+    }
+    // union([a, b]) list fast path: the list is the whole operation (Rust :5325-5328)
+    let v4 = e2_eval("union([box(2, 2, 2), sphere(3)])")?
+    if v4 is .Mesh(m4) {
+        assert m4.faces.len() > 0
+    } else {
+        fail bsculpta.LangErr { msg: "union list op-call did not produce a mesh" }
+    }
+}
+
+test "parser: E4b-1 translate fast path shifts mesh (pipeline.rs:7226-7237)" {
+    let v1 = e2_eval("box(4, 4, 4)")?
+    let v2 = e2_eval("box(4, 4, 4) | move(1, 2, 3)")?
+    let m1: bsculpta.PolyMesh = if v1 is .Mesh(mm) { mm } else { fail bsculpta.LangErr { msg: "box not mesh" } }
+    let b1: bsculpta.Aabb = bsculpta.PolyMesh.aabb(m1)
+    let m2: bsculpta.PolyMesh = if v2 is .Mesh(mm) { mm } else { fail bsculpta.LangErr { msg: "moved not mesh" } }
+    let b2: bsculpta.Aabb = bsculpta.PolyMesh.aabb(m2)
+    assert b2.min.x - b1.min.x == 1.0
+    assert b2.min.y - b1.min.y == 2.0
+    assert b2.min.z - b1.min.z == 3.0
+}
+
+test "parser: E4b-1 mat fast path assigns clamped material (pipeline.rs:7283-7532)" {
+    let v = e2_eval("box(4, 4, 4) | mat(\"red\", color=[2, 0, 0])")?
+    let m: bsculpta.PolyMesh = if v is .Mesh(mm) { mm } else { fail bsculpta.LangErr { msg: "mat not mesh" } }
+    assert m.materials.len() == 1
+    assert m.materials[0].name == "red"
+    assert m.materials[0].color[0] == 1.0 // clamped from 2 (pre-clamp warn fires on scene)
+    assert m.faces[0].mat_id == 0
+}
+
+test "parser: E4b-1 loud stub + usage hint parity (pipeline.rs:7533, lib.rs:172-181)" {
+    // inner op family stays loud until E4b-2; bevel has NO entry in rust's op_usage_hint
+    // table (lib.rs:227-266), so attach_topic_usage_hint leaves the stub text untouched
+    // (pipeline.rs:1390-1397). The fabricated bevel hint the pin used to carry was a
+    // transcription artifact — the table is now generated verbatim from lib.rs.
+    assert e2_err("box(6, 6, 6) | bevel(0.5)") == "apply_pipe_op_inner('bevel'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2)"
+}
+
+test "parser: E4b-1 at= batch limit exact text (pipeline.rs:7099-7112)" {
+    let src: str = "box(1, 1, 1) | cut(sphere(0.5), at=["
+    let pi: u64 = 0
+    while pi < 513 {
+        if pi > 0 {
+            src = "${src}, "
+        }
+        src = "${src}[0, 0, 0]"
+        pi = pi + 1
+    }
+    src = "${src}])"
+    assert e2_err(src) == "line 1: | cut(): at=[...] count 513 exceeds limit (512). Split into batches of 512 or fewer placements, one call each"
 }
 
 // ---- slice E3a: primitive arms (pipeline.rs :5338-5481, :6110-6136) ----
@@ -619,7 +700,7 @@ test "parser: E3c1 sheet/facets/thread/sweep arms produce meshes (pipeline.rs:56
 test "parser: E3c1 sheet/facets/thread/sweep arm error texts (pipeline.rs:5650-5905)" {
     assert e2_err("sheet()") == "line 1: sheet(): missing 3D point grid [[(x,y,z),...], ...]"
     assert e2_err("facets()") == "line 1: facets(): missing 3D corner points [(x,y,z), ...]"
-    assert e2_err("sweep()") == "line 1: sweep(): missing 2D profile"
+    assert e2_err("sweep()") == "line 1: sweep(): missing 2D profile (usage: sweep(profile2d, path3d, scale_end=1.0, scales=, cap=\"flat\"|\"round\"|\"round_tip\", twist=0.0, closed=false, up=))"
     assert e2_err("sheet([[(0, 0, 0), (1, 0, 0)], [(0, 1, 0), (1, 1, 0)]], open=true, t=0.1)") == "line 1: sheet(): open=true produces a single-sided zero-thickness sheet (pass t=0 or omit t)"
     assert e2_err("thread(major=1, length=0)") == "line 1: thread(): thread length (0) and pitch (0.1275) must be positive"
 }

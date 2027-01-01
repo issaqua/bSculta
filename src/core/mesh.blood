@@ -4553,15 +4553,54 @@ pub fn PolyMesh.bisect_edges(_m: PolyMesh, _edges: Vec<[u64; 2]>) -> PolyMesh fa
     fail MeshErr { msg: "bisect_edges: TODO(WP-06) invariants.rs MeshInvariants not ported" };
 }
 
-/// Assign a PBR material via a FaceSelector (selector.rs, WP-06): loud stub.
-pub fn PolyMesh.assign_material_selector(_m: PolyMesh, _mat: Material) -> PolyMesh fails { MeshErr } {
-    fail MeshErr { msg: "assign_material_selector: TODO(WP-06) selector.rs FaceSelector not ported" };
+/// sculta `assign_material_selector` (mesh.rs:2882): real port — selector.blood FaceSelector
+/// landed in WP-01, replacing the stale loud stub (slice E4b-1, mat-op path).
+pub fn PolyMesh.assign_material_selector(m0: PolyMesh, mat: Material, selector: FaceSelector) -> PolyMesh fails { MeshErr } {
+    let m: PolyMesh = m0.clone();
+    let is_all: bool = selector is .All;
+    if !is_all && m.materials.len() == 0 {
+        m.materials.push(Material.default());
+    }
+    let selected: Vec<u64> = FaceSelector.select(selector, m.clone());
+    let (id, m2): (u16, PolyMesh) = m.add_material(mat);
+    m = m2;
+    for fi in selected {
+        m.faces[fi].mat_id = id;
+    }
+    return m;
 }
 
-/// Assign a PBR material to faces matching a tag filter (routes through FaceSelector):
-/// loud stub until selector.rs lands.
-pub fn PolyMesh.assign_material(_m: PolyMesh, _mat: Material, _tag_filter: Option<str>) -> PolyMesh fails { MeshErr } {
-    fail MeshErr { msg: "assign_material: TODO(WP-06) selector.rs FaceSelector not ported" };
+/// sculta `assign_material` (mesh.rs:2901): semantic filter via FaceSelector.parse_simple
+/// when it parses, else plain tag matching (`is_none_or`).
+pub fn PolyMesh.assign_material(m0: PolyMesh, mat: Material, tag_filter: Option<str>) -> PolyMesh fails { MeshErr } {
+    let m: PolyMesh = m0.clone();
+    if tag_filter is .Some(filter) {
+        // sculta `if let Ok(sel) = FaceSelector::parse_simple(filter)` — parse errors fall
+        // through to tag matching (parity); try/catch Option form per parser.blood:2232.
+        let sel_o: Option<FaceSelector> = try { .Some(FaceSelector.parse_simple(filter)?) } catch { _ => .None };
+        if sel_o is .Some(sel) {
+            return PolyMesh.assign_material_selector(m, mat, sel)?;
+        }
+    }
+    // Ensure slot 0 exists if we're assigning a subset of faces so untagged faces keep default
+    if tag_filter is .Some(_tf) && m.materials.len() == 0 {
+        m.materials.push(Material.default());
+    }
+    let (id, m2): (u16, PolyMesh) = m.add_material(mat);
+    m = m2;
+    for fi in 0..m.faces.len() {
+        let keep: bool = if tag_filter is .None {
+            true
+        } else if tag_filter is .Some(t) {
+            Face.has_tag(m.faces[fi], t)
+        } else {
+            false
+        };
+        if keep {
+            m.faces[fi].mat_id = id;
+        }
+    }
+    return m;
 }
 
 // ============================================================================
