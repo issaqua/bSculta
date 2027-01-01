@@ -50,3 +50,86 @@ test "parser: enter depth-limit message parity (pipeline.rs:2194-2207)" {
     bsculpta.Parser.leave(mut p)
     assert p.depth == bsculpta.MAX_PARSE_DEPTH
 }
+
+// ---- slice B: statement layer (stubbed expression parser pins the loud TODO) ----
+
+test "parser: def stmt error texts (pipeline.rs:2555-2697)" {
+    let cases: Vec<(str, str)> = [
+        ("def 5", "line 1: expected macro name after 'def', got number '5'"),
+        ("def box(a) = a", "line 1: cannot redefine built-in 'box'"),
+        ("def f(a, a) = a", "line 1: duplicate parameter 'a' in macro 'f'"),
+        ("def f(a=1, b) = a", "line 1: non-default parameter 'b' follows default parameter in macro 'f'"),
+        ("def f(a=) = a", "line 1: missing default expression for parameter 'a' in macro 'f'"),
+        ("def f(a) = (a", "line 1: unclosed delimiter in macro 'f'"),
+        ("def f(a) =", "line 1: macro 'f' requires a body expression after '='"),
+        ("def f(a) = a)", "line 1: unmatched ')' in macro 'f'"),
+        ("def f(a) = a]", "line 1: unmatched ']' in macro 'f'"),
+    ]
+    for c in cases {
+        let toks = bsculpta.tokenize(c.0)?
+        let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+        let e: str = try { bsculpta.Parser.parse_stmt(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+        assert e == c.1
+    }
+}
+
+test "parser: def stmt happy path registers macro (pipeline.rs:2555-2697)" {
+    let toks = bsculpta.tokenize("def box3(a=1) = box(a, a, a)")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    bsculpta.Parser.parse_stmt(mut p)?
+    assert p.macros.len() == 1
+    let md: bsculpta.MacroDef = p.macros[0].1
+    assert p.macros[0].0 == "box3"
+    assert md.params.len() == 1 && md.params[0].name == "a"
+    assert md.params[0].default_range is .Some(r) && r.0 == 5 && r.1 == 6 // Num(1) token span
+    assert md.body_start < md.body_end
+    // redefinition replaces in place
+    p.toks = bsculpta.tokenize("def box3(a=2) = box(a, a, a)")?
+    p.pos = 0
+    bsculpta.Parser.parse_def_stmt(mut p)?
+    assert p.macros.len() == 1
+    assert p.macros[0].1.params[0].default_range is .Some(r2) && r2.0 == 5 && r2.1 == 6
+}
+
+test "parser: reserved/for/if statement guards (pipeline.rs:2358-2390)" {
+    let toks = bsculpta.tokenize("pi = 1")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let e: str = try { bsculpta.Parser.parse_stmt(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "line 1: cannot assign to built-in constant 'pi'"
+    let toks2 = bsculpta.tokenize("for i in range(3)")?
+    let p2 = bsculpta.Parser.new(toks2, bsculpta.Scene.new())
+    let e2: str = try { bsculpta.Parser.parse_stmt(mut p2)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == bsculpta.pipe_statement_for_error(1)
+    let toks3 = bsculpta.tokenize("if x")?
+    let p3 = bsculpta.Parser.new(toks3, bsculpta.Scene.new())
+    let e3: str = try { bsculpta.Parser.parse_stmt(mut p3)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e3 == bsculpta.pipe_statement_if_error(1)
+}
+
+test "parser: arg_expr leaf fast path + loud stub fallback (pipeline.rs:2697-2726)" {
+    let p = bsculpta.Parser.new([(bsculpta.Tok.Num(2.0), 1), (bsculpta.Tok.Comma, 1), (bsculpta.Tok.Eof, 1)], bsculpta.Scene.new())
+    let v = bsculpta.Parser.parse_arg_expr(mut p)?
+    let n: f64 = bsculpta.Val.as_num(v, "t")?
+    assert n == 2.0
+    assert p.pos == 1
+    let p2 = bsculpta.Parser.new([(bsculpta.Tok.Str("red"), 1), (bsculpta.Tok.RParen, 1), (bsculpta.Tok.Eof, 1)], bsculpta.Scene.new())
+    let v2 = bsculpta.Parser.parse_arg_expr(mut p2)?
+    let s2: str = bsculpta.Val.as_str(v2, "t")?
+    assert s2 == "red"
+    let p3 = bsculpta.Parser.new([(bsculpta.Tok.Ident("n"), 1), (bsculpta.Tok.Comma, 1), (bsculpta.Tok.Eof, 1)], bsculpta.Scene.new())
+    p3.locals = [("n", bsculpta.Val.Num(7.0))]
+    let v3 = bsculpta.Parser.parse_arg_expr(mut p3)?
+    let n3: f64 = bsculpta.Val.as_num(v3, "t")?
+    assert n3 == 7.0
+    // non-leaf falls through to the D10 stub — loud, never silent
+    let p4 = bsculpta.Parser.new([(bsculpta.Tok.Ident("n"), 1), (bsculpta.Tok.Eq, 1), (bsculpta.Tok.Num(1.0), 1), (bsculpta.Tok.Eof, 1)], bsculpta.Scene.new())
+    let e: str = try { let _x = bsculpta.Parser.parse_arg_expr(mut p4)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "parse_pipe: TODO(WP-06) expression parser (pipeline.rs :2762+) not ported"
+}
+
+test "parser: assert stmt reaches the loud expression stub (pipeline.rs:2726-2762)" {
+    let toks = bsculpta.tokenize("assert 1 == 1")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let e: str = try { bsculpta.Parser.parse_stmt(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "parse_pipe_impl: TODO(WP-06) expression parser (pipeline.rs :2966+) not ported"
+}
