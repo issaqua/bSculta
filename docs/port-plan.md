@@ -280,11 +280,21 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   interp/steps clamps)) + loud tail narrowed to :5566-6357 + 2
   slice-E3b tests (pinned counts 66/96, 16/10, 128/128, 8/6, 108/98 +
   6 error texts). Commit 60a1483; container gate: check ok,
-  native 496/496. The plan's
+  native 496/496. Parser slice E3c1 landed — eval_call_inner
+  sheet/facets/thread|helix/sweep arms (pipeline.rs :5650-5905:
+  sheet grid+open/wrap_u guards, facets corner/face-index parse with
+  integer check, thread canonical+metric #859 forms with ISO 68-1
+  derived minor + ring-budget warning, sweep profile/path+cap/scales/
+  twist/up dispatch; helpers ec_parse_opt_scales/ec_parse_sweep_cap/
+  ec_parse_dir_vec from :8806-8835, tube arm refactored onto them) +
+  loud tail narrowed to :5906-6289 + 2 slice-E3c1 tests (pinned counts
+  8/6, 8/6, 476/450, 6/5 + 5 error texts). Commit 4c9fc36; container
+  gate: check ok, native 498/498. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
   foundation). Remaining: pipeline.rs eval_call_inner E3c+ arms
-  (:5566-6357 minus ellipsoid/capsule/revolve/arc_tube/tube/pipe/loft —
-  extrude2d/sheet/facets/thread/sweep/text3d/gear/… loud tail) +
+  (:5906-6289 — text3d/gear/bevel_gear/worm/heightfield/conform/merge/
+  hull/nurbs_surface/load family loud tail) + extrude2d dispatch
+  (eval_extrude2d_call :9091) +
   apply_pipe_op*/apply_sketch_pipe_op/mesh_or_union family (:6690-9459 op dispatch),
   compact.rs (609), lib.rs spec (663).
 - **Acceptance criteria**:
