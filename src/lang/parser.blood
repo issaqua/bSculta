@@ -7455,8 +7455,164 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
                 fail LangErr { msg: "${ctx}: ${em3}" };
             }
             return imp_r.0.unwrap_or(mesh.clone());
+        } else if op_name == "mat" || op_name == "material" {
+            // pipeline.rs:7855-7968 verbatim port (slice E4b-2l). The pipe-form mat arm:
+            // the has_tex routing at :5295-5310 sends texture-bearing mat calls here;
+            // the no-texture form goes to apply_mat_op_fast (:7283-7532, landed E4b-2d).
+            // kw-first scalar resolution in rust order (name kw>pos[0], color kw>pos[1],
+            // metallic kw-chain>pos[2], roughness kw-chain>pos[3], alpha kw-chain>pos[4]
+            // overrides rgba[3]), warns in rust order (rgba unit incl. alpha, metallic,
+            // roughness), per-channel clamps, emissive Vec3 warn+clamp, emissive_strength
+            // range warn (0..INF, no clamp; construction .max(0.0)), transmission unit
+            // warn+clamp, ior range warn+clamp, double_sided as_bool, tag_filter kw
+            // faces/tag as_str. name-only registration: rust entry().or_insert_with() ==
+            // contains-guard + insert (fast-path idiom :5687-5691). assign_material via
+            // the D27 swallow idiom (:6569 — rust returns () and never surfaces errors).
+            // TEXTURE PATH (rust :7929-7941): D20 asset-loader family — the call chain
+            // mirrors load_csv's gate (:3699-3706): read_sandboxed_asset_bytes stub fires
+            // with the rust-identical "${ctx}: ${e}" wrap; the body TODO is unreachable
+            // until the loader lands. ImageFormat/ImageData + Texture schema unification
+            // belong to the asset-loader slice (blood Texture carries name/mime/data/
+            // sampler, not rust's path/image).
+            let nm_o: Option<Val> = KwArgs.get(kw, "name");
+            let nm_o2: Option<Val> = pl_pos_get(pos, 0);
+            let nm_val: Option<Val> = if nm_o is .Some(_) { nm_o.clone() } else { nm_o2 };
+            let mname: str = "mat";
+            if nm_val is .Some(nv) {
+                mname = Val.as_str(nv, ctx)?;
+            }
+            let col_o: Option<Val> = KwArgs.get(kw, "color");
+            let col_o2: Option<Val> = pl_pos_get(pos, 1);
+            let col_val: Option<Val> = if col_o is .Some(_) { col_o.clone() } else { col_o2 };
+            let rgba: [f32; 4] = [0.78, 0.80, 0.84, 1.0];
+            if col_val is .Some(cv) {
+                rgba = Val.as_rgba(cv, ctx)?;
+            }
+            let met_o: Option<Val> = KwArgs.get_any(kw, ["metallic", "m"].to_vec());
+            let met_o2: Option<Val> = pl_pos_get(pos, 2);
+            let met_val: Option<Val> = if met_o is .Some(_) { met_o.clone() } else { met_o2 };
+            let metallic: f32 = 0.0;
+            if met_val is .Some(mv) {
+                metallic = Val.as_num(mv, ctx)?.to_f32();
+            }
+            let rgh_o: Option<Val> = KwArgs.get_any(kw, ["roughness", "r"].to_vec());
+            let rgh_o2: Option<Val> = pl_pos_get(pos, 3);
+            let rgh_val: Option<Val> = if rgh_o is .Some(_) { rgh_o.clone() } else { rgh_o2 };
+            let roughness: f32 = 0.5;
+            if rgh_val is .Some(rv) {
+                roughness = Val.as_num(rv, ctx)?.to_f32();
+            }
+            let al_o: Option<Val> = KwArgs.get_any(kw, ["alpha", "opacity", "a"].to_vec());
+            let al_o2: Option<Val> = pl_pos_get(pos, 4);
+            let al_val: Option<Val> = if al_o is .Some(_) { al_o.clone() } else { al_o2 };
+            if al_val is .Some(av) {
+                rgba[3] = Val.as_num(av, ctx)?.to_f32();
+            }
+            // :7901-7903 warns (rust order; rgba includes the alpha channel).
+            warn_if_rgba_outside_unit(mut p.scene, ctx, "color", rgba);
+            warn_if_outside_unit(mut p.scene, ctx, "metallic", [metallic].to_vec());
+            warn_if_outside_unit(mut p.scene, ctx, "roughness", [roughness].to_vec());
+            // :7905-7908 per-channel clamps.
+            rgba = [pl_clamp32(rgba[0], 0.0, 1.0), pl_clamp32(rgba[1], 0.0, 1.0), pl_clamp32(rgba[2], 0.0, 1.0), pl_clamp32(rgba[3], 0.0, 1.0)];
+            // :7912-7915 emissive Vec3 (kw only, no positional fallback).
+            let emissive: [f32; 3] = [0.0, 0.0, 0.0];
+            let em_o: Option<Val> = KwArgs.get(kw, "emissive");
+            if em_o is .Some(ev) {
+                let ev3: Vec3 = Val.as_vec3(ev, ctx)?;
+                emissive = [ev3.x.to_f32(), ev3.y.to_f32(), ev3.z.to_f32()];
+                warn_if_outside_unit(mut p.scene, ctx, "emissive", emissive.to_vec());
+                emissive = [pl_clamp32(emissive[0], 0.0, 1.0), pl_clamp32(emissive[1], 0.0, 1.0), pl_clamp32(emissive[2], 0.0, 1.0)];
+            }
+            // :7917-7921 emissive_strength (range warn 0..INF; construction .max(0.0)).
+            let emissive_strength: f32 = 1.0;
+            let es_o: Option<Val> = KwArgs.get(kw, "emissive_strength");
+            if es_o is .Some(sv) {
+                emissive_strength = Val.as_num(sv, ctx)?.to_f32();
+                warn_if_outside_range(mut p.scene, ctx, "emissive_strength", [emissive_strength].to_vec(), 0.0, std.f32.INFINITY, "");
+            }
+            // :7924-7926 transmission (unit warn + clamp).
+            let transmission: f32 = 0.0;
+            let tr_o: Option<Val> = KwArgs.get(kw, "transmission");
+            if tr_o is .Some(tv) {
+                transmission = Val.as_num(tv, ctx)?.to_f32();
+                warn_if_outside_unit(mut p.scene, ctx, "transmission", [transmission].to_vec());
+                transmission = pl_clamp32(transmission, 0.0, 1.0);
+            }
+            // :7928-7932 ior (range warn 1..3 + clamp).
+            let ior: f32 = 1.5;
+            let ior_o: Option<Val> = KwArgs.get(kw, "ior");
+            if ior_o is .Some(iv) {
+                ior = Val.as_num(iv, ctx)?.to_f32();
+                warn_if_outside_range(mut p.scene, ctx, "ior", [ior].to_vec(), 1.0, 3.0, "");
+                ior = pl_clamp32(ior, 1.0, 3.0);
+            }
+            let double_sided: bool = false;
+            let ds_o: Option<Val> = KwArgs.get(kw, "double_sided");
+            if ds_o is .Some(dv) {
+                double_sided = Val.as_bool(dv, ctx)?;
+            }
+            // :7934-7941 tag_filter + texture paths (rust order: base_color_tex first).
+            let tag_filter: Option<str> = .None;
+            let tf_o: Option<Val> = KwArgs.get_any(kw, ["faces", "tag"].to_vec());
+            if tf_o is .Some(tfv) {
+                tag_filter = .Some(Val.as_str(tfv, ctx)?);
+            }
+            if KwArgs.get_any(kw, ["texture", "map", "base_color_texture"].to_vec()) is .Some(tf1) {
+                let tpath: str = Val.as_str(tf1, ctx)?;
+                let ar_r: (Option<bool>, Option<SceneError>) = try { Scene.read_sandboxed_asset_bytes(p.scene, tpath)?; (.Some(true), .None) } catch { e => (.None, .Some(e)) };
+                if ar_r.1 is .Some(se) {
+                    fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+                }
+                fail LangErr { msg: "${ctx}: TODO(WP-05) load_texture_asset body (pipeline.rs :7931-7935) not ported — ImageData/ImageFormat + Texture schema unification pending (D20 asset loader)" };
+            }
+            if KwArgs.get_any(kw, ["emissive_texture", "emissive_map"].to_vec()) is .Some(tf2) {
+                let epath: str = Val.as_str(tf2, ctx)?;
+                let ar_r2: (Option<bool>, Option<SceneError>) = try { Scene.read_sandboxed_asset_bytes(p.scene, epath)?; (.Some(true), .None) } catch { e => (.None, .Some(e)) };
+                if ar_r2.1 is .Some(se2) {
+                    fail LangErr { msg: "${ctx}: ${SceneError.message(se2)}" };
+                }
+                fail LangErr { msg: "${ctx}: TODO(WP-05) load_texture_asset body (pipeline.rs :7939-7941) not ported — ImageData/ImageFormat + Texture schema unification pending (D20 asset loader)" };
+            }
+            // :7943-7960 Material construction (rust clamps again at construction after
+            // the earlier per-channel clamps — idempotent, kept verbatim via fast-path form).
+            let mat: Material = Material.default();
+            mat.name = mname.clone();
+            mat.color = [pl_clamp32(rgba[0], 0.0, 1.0), pl_clamp32(rgba[1], 0.0, 1.0), pl_clamp32(rgba[2], 0.0, 1.0), pl_clamp32(rgba[3], 0.0, 1.0)];
+            mat.metallic = pl_clamp32(metallic, 0.0, 1.0);
+            mat.roughness = pl_clamp32(roughness, 0.0, 1.0);
+            mat.emissive = emissive.clone();
+            mat.emissive_strength = if emissive_strength < 0.0 { 0.0 } else { emissive_strength };
+            mat.transmission = pl_clamp32(transmission, 0.0, 1.0);
+            mat.ior = pl_clamp32(ior, 1.0, 3.0);
+            mat.double_sided = double_sided;
+            // :7944-7966 name-only registration (insert-if-absent == entry().or_insert_with()).
+            let pos0_only: bool = pos.len() == 1;
+            let kw_only: bool = pos.len() == 0 && KwArgs.contains_key(kw, "name");
+            let keys_ok: bool = true;
+            let ki2: u64 = 0;
+            while ki2 < KwArgs.len(kw) {
+                let k_str: str = kw.pairs[ki2].0;
+                if k_str == "name" || k_str == "faces" || k_str == "tag" {
+                    // allowed key — rust matches!(k, "name"|"faces"|"tag")
+                } else {
+                    keys_ok = false;
+                }
+                ki2 = ki2 + 1;
+            }
+            if (pos0_only || kw_only) && keys_ok {
+                if std.Map.contains(p.name_only_mats, mname.clone()) {
+                    // rust entry().or_insert_with(): existing key keeps its first value
+                } else {
+                    std.Map.insert(mut p.name_only_mats, mname.clone(), NameOnlyMaterial { line: line, material: mat.clone(), used: false, other_owner: .None });
+                }
+            }
+            // :7968 assign + return — rust returns () and never surfaces errors; blood's
+            // assign_material fails { MeshErr }, swallowed via the D27 idiom (:6569).
+            // (mesh is a read-borrow param — result goes through a typed local.)
+            let mesh_r: PolyMesh = try { PolyMesh.assign_material(mesh.clone(), mat, tag_filter)? } catch { MeshErr { .. } => mesh.clone() };
+            return mesh_r;
         }
-    // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c/d/f/h/i) — the text is
+    // Loud fallback: arms not yet ported stay stub-loud (E4b-2 series) — the text is
     // the pinned stub text, so unported-op pins keep passing unchanged.
     fail LangErr { msg: "apply_pipe_op_inner('${op_name}'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2)" };
     return mesh;

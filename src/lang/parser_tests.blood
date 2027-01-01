@@ -1167,3 +1167,27 @@ test "parser: E4b-2k imprint arms real dispatch" {
         assert false
     }
 }
+
+test "parser: E4b-2l mat pipe arm (pipeline.rs:7855-7968) texture gate + routing" {
+    // texture kw routes has_tex -> apply_pipe_op_inner mat arm; the load gate
+    // mirrors load_csv (:3699-3706, pin :492): the read_sandboxed_asset_bytes
+    // stub fires with the rust-identical "${ctx}: ${e}" wrap.
+    assert e2_err("box(6, 6, 6) | mat(texture=\"t.png\")") == "line 1: | mat(): operation failed: read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported"
+    // map alias reaches the same gate (rust :7929 get_any order).
+    assert e2_err("box(6, 6, 6) | mat(map=\"m.png\")") == "line 1: | mat(): operation failed: read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported"
+    // emissive_texture only: base_color_tex gate (:7929) does not fire, the
+    // emissive gate (:7937) does — identical stub text.
+    assert e2_err("box(6, 6, 6) | mat(emissive_texture=\"e.png\")") == "line 1: | mat(): operation failed: read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported"
+    // name positional + texture: name parses first (:7866-7873, never fails on
+    // a Str), then the texture gate fires before name-only registration
+    // (:7944 runs after :7929 in rust).
+    assert e2_err("box(6, 6, 6) | mat(\"steel\", texture=\"t.png\")") == "line 1: | mat(): operation failed: read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported"
+    // no-texture form still routes to apply_mat_op_fast (E4b-2d) — success,
+    // mesh preserved (routing pin, not arm parity).
+    let mt_v = e2_eval("box(6, 6, 6) | mat(color=(1.0, 0.0, 0.0))")?
+    if mt_v is .Mesh(mt_m) {
+        assert mt_m.verts.len() == 8
+    } else {
+        assert false
+    }
+}
