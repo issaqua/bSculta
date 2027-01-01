@@ -2361,6 +2361,65 @@ priv fn ec_unknown_name_hint(name: str, known: Vec<str>) -> str {
     return "${suggestion}; accepted: ${std.text.join(known, ", ")}"
 }
 
+// pipeline.rs:9153-9212 parity (parse_extrude2d_plane_and_bounds).
+priv fn ec_parse_extrude2d_plane_and_bounds(pos: Vec<Val>, d0_idx: u64, kw: KwArgs, ctx: str) -> (SketchPlane, f64, f64) fails { LangErr } {
+    let plane_o: Option<Val> = KwArgs.get(kw, "plane");
+    let plane: SketchPlane = SketchPlane.Xy;
+    if plane_o is .Some(pv) {
+        let ps: str = Val.as_str(pv, ctx)?;
+        let sp_r: (Option<SketchPlane>, Option<str>) = try { (.Some(sketch_plane_parse(ps)?), .None) } catch { e => (.None, .Some(e.msg)) };
+        if sp_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        plane = sp_r.0.unwrap_or(SketchPlane.Xy);
+    }
+    if plane is SketchPlane.Xy {
+        for k in ["x0", "x1", "y0", "y1"] {
+            if KwArgs.contains_key(kw, k) {
+                fail LangErr { msg: "${ctx}: x0/x1 require plane=\"yz\" and y0/y1 require plane=\"xz\" (use z0/z1 or d0/d1 for default XY plane)" };
+            }
+        }
+    } else if plane is SketchPlane.Xz {
+        for k in ["x0", "x1"] {
+            if KwArgs.contains_key(kw, k) {
+                fail LangErr { msg: "${ctx}: x0/x1 require plane=\"yz\" (plane=\"xz\" extrudes along Y: use positional args, y0/y1, or d0/d1)" };
+            }
+        }
+    } else if plane is SketchPlane.Yz {
+        for k in ["y0", "y1"] {
+            if KwArgs.contains_key(kw, k) {
+                fail LangErr { msg: "${ctx}: y0/y1 require plane=\"xz\" (plane=\"yz\" extrudes along X: use positional args, x0/x1, or d0/d1)" };
+            }
+        }
+    }
+    let d0_keys: Vec<str> = ["z0", "d0"];
+    let d1_keys: Vec<str> = ["z1", "d1"];
+    if plane is SketchPlane.Xz {
+        d0_keys = ["y0", "d0", "z0"];
+        d1_keys = ["y1", "d1", "z1"];
+    } else if plane is SketchPlane.Yz {
+        d0_keys = ["x0", "d0", "z0"];
+        d1_keys = ["x1", "d1", "z1"];
+    }
+    let d0_any: Option<Val> = KwArgs.get_any(kw, d0_keys);
+    if d0_any is .None && pos.len() > d0_idx {
+        d0_any = .Some(pos[d0_idx].clone());
+    }
+    let d1_any: Option<Val> = KwArgs.get_any(kw, d1_keys);
+    if d1_any is .None && pos.len() > d0_idx + 1 {
+        d1_any = .Some(pos[d0_idx + 1].clone());
+    }
+    let d0: f64 = 0.0;
+    let d1: f64 = 1.0;
+    if d0_any is .Some(dv) {
+        d0 = Val.as_num(dv, ctx)?;
+    }
+    if d1_any is .Some(dv1) {
+        d1 = Val.as_num(dv1, ctx)?;
+    }
+    return (plane, d0, d1);
+}
+
 pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move kw: KwArgs, arg_names: ArgNames, line: u64) -> Val fails { LangErr } {
     let defer_stamp: bool = p.bool_read_depth == 0 && (Parser.peek(p) is .Pipe);
     if KwArgs.is_empty(kw) && name == "box" && pos.len() == 3 {
@@ -4621,6 +4680,50 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         } else {
             ((.Some(mesh0), .None))
         }
+    } else if name == "extrude2d" {
+        // pipeline.rs:9091 eval_extrude2d_call
+        let prof_o: Option<Val> = KwArgs.get_any(kw, ["points", "pts"].to_vec());
+        if prof_o is .None && pos.len() == 0 {
+            fail LangErr { msg: "${ctx}: missing points" };
+        }
+        let prof_v: Val = if prof_o is .Some(pv) { pv } else { pos[0].clone() };
+        let loops: Vec<Vec<(f64, f64)>> = Val.as_region_2d(prof_v, ctx)?;
+        let explicit_holes: Vec<Vec<(f64, f64)>> = Vec.new();
+        let holes_o: Option<Val> = KwArgs.get(kw, "holes");
+        if holes_o is .Some(hv) {
+            if hv is .List(items) {
+                for h in items {
+                    explicit_holes.push(Val.as_vec2_list(h, ctx)?);
+                }
+            } else {
+                fail LangErr { msg: "${ctx}: holes must be list of 2D polygons" };
+            }
+        }
+        let (plane, d0, d1): (SketchPlane, f64, f64) = ec_parse_extrude2d_plane_and_bounds(pos, 1, kw, ctx)?;
+        let mesh: PolyMesh = if loops.len() == 1 && explicit_holes.len() == 0 {
+            let ex_r: Result<PolyMesh, MeshErr> = try { make_extrude_2d(loops[0], d0, d1, op_id)? };
+            match ex_r {
+                Result.Ok(mm) => mm,
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        } else if loops.len() == 1 {
+            let eh_r: Result<PolyMesh, MeshErr> = try { make_extrude_2d_with_holes(loops[0], explicit_holes, d0, d1, op_id)? };
+            match eh_r {
+                Result.Ok(mm) => mm,
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        } else {
+            let all: Vec<Vec<(f64, f64)>> = loops;
+            for h in explicit_holes {
+                all.push(h.clone());
+            }
+            let er_r: Result<PolyMesh, MeshErr> = try { extrude_region_2d(all, d0, d1, op_id)? };
+            match er_r {
+                Result.Ok(mm) => mm,
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        };
+        ((.Some(orient_extrude_2d_plane(mesh, plane)), .None))
     } else {
         (.None, .None)
     };

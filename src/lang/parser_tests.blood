@@ -678,3 +678,24 @@ test "parser: E3c3 heightfield/conform/merge/nurbs_surface arm error texts (pipe
     assert e2_err("merge()") == "line 1: merge(): merge() requires at least one mesh"
     assert e2_err("nurbs_surface()") == "line 1: nurbs_surface(): missing control point grid"
 }
+
+// ---- slice E3d: extrude2d dispatch (pipeline.rs :9091-9212) ----
+
+test "parser: E3d extrude2d arm produces meshes (pipeline.rs:9091-9212)" {
+    let out: str = ""
+    let m1: str = try { let v = e2_eval("extrude2d([(0, 0), (2, 0), (2, 2), (0, 2)])") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m1}\n"
+    let m2: str = try { let v = e2_eval("extrude2d([(0, 0), (4, 0), (4, 4), (0, 4)], holes=[[(1, 1), (2, 1), (1, 2)]])") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m2}\n"
+    let m3: str = try { let v = e2_eval("extrude2d([(0, 0), (1, 0), (0, 1)], plane=\"yz\")") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m3}\n"
+    // pinned 2027-01-01: square profile z0=0 d1=1 -> box 8/6; square+tri hole -> 14/21;
+    // plane="yz" triangle -> 6/5 (extruded along X, orient_extrude_2d_plane).
+    assert out == "8/6\n14/21\n6/5\n"
+}
+
+test "parser: E3d extrude2d arm error texts (pipeline.rs:9091-9212)" {
+    assert e2_err("extrude2d()") == "line 1: extrude2d(): missing points"
+    assert e2_err("extrude2d([(0, 0), (3, 0), (0, 3)], holes=5)") == "line 1: extrude2d(): holes must be list of 2D polygons"
+    assert e2_err("extrude2d([(0, 0), (1, 0), (0, 1)], x0=0)") == "line 1: extrude2d(): x0/x1 require plane=\"yz\" and y0/y1 require plane=\"xz\" (use z0/z1 or d0/d1 for default XY plane)"
+}
