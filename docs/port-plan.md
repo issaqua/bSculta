@@ -471,7 +471,20 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   in blood, so the catch arm fails directly with the ctx text. 11 pins exact
   incl. success path + Tag-0-faces text; literal classification note: 3-num
   tuples parse as Num3, 4-tuples as List (pins adjusted to rust-identical
-  dispatch). Commit 86c616f; container gate: check ok, native 520/520. Remaining:
+  dispatch. Commit 86c616f; container gate: check ok, native 520/520.
+  Parser slice E4b-2l landed — mat pipe arm (:7855-7968) verbatim in
+  apply_pipe_op_inner (has_tex routing :5295-5310 sends texture-bearing mat
+  calls here; no-texture form stays on apply_mat_op_fast E4b-2d): kw-first
+  scalar resolution in rust order, warns in rust order (rgba unit incl.
+  alpha, metallic, roughness), per-channel clamps, emissive/emissive_strength/
+  transmission/ior warn+clamp, double_sided, tag_filter; name-only
+  registration insert-if-absent (entry().or_insert_with == contains-guard);
+  assign_material via D27 swallow idiom; texture paths gated D20 asset-loader
+  family mirroring load_csv (:3699-3706) — read_sandboxed_asset_bytes stub
+  fires with rust-identical ctx wrap, body TODO unreachable until the loader
+  lands (ImageData/ImageFormat + Texture schema unification pending). 5 pins
+  (exact stub texts + fast-path routing pin). Commit 38a0a95; container gate:
+  check ok, native 521/521. Remaining:
   apply_pipe_op_inner arms not yet ported — box_uv (:7556, uv::
   box_uv_project_ex confirmed ABSENT blood-side), move|translate inner arm (:7744 —
   certified fast path already live at parser :5250), align (:7825) +
@@ -486,7 +499,11 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   grid_on+group E4b-2g, imprint+parse helpers E4b-2k) + helper parses
   (:8806-9356; eval_extrude2d_call/parse_extrude2d_plane_and_bounds landed
   E3d, parse_dir_vec landed E4b-2f),
-  json_to_val (:9245) + load_texture_asset (:9276),
+  json_to_val (:9245) — D20 asset-loader deferral (load_csv/load_json stub
+  fails first, unreachable at runtime); load_texture_asset (:9276) — gated
+  D20 family at the mat arm (:7929-7941, E4b-2l): read stub fires upstream,
+  body + ImageData/ImageFormat + Texture schema unification owned by the
+  asset-loader slice,
   compact.rs (609), lib.rs spec (663), load_scene var-removal tail
   (:4663), include nested-exec (:3487).
 - **Acceptance criteria**:
