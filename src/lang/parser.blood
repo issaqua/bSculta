@@ -6581,6 +6581,125 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
         }
         return rm_r.0.unwrap_or(PolyMesh.new());
     }
+    if op_name == "bisect" {
+        // pipeline.rs:8693-8707 — n kw normal/pos[0] as_vec3 def Vec3::Z;
+        // offset kw offset/pos[1] as_num def 0.0; clear_inner kw/pos[2] as_bool
+        // def false; bisect_mesh single-catch ctx wrap.
+        let n_o: Option<Val> = KwArgs.get(kw, "normal");
+        let n_o2: Option<Val> = pl_pos_get(pos, 0);
+        let n_val: Option<Val> = if n_o is .Some(_) { n_o.clone() } else { n_o2 };
+        let n: Vec3 = V3_Z;
+        if n_val is .Some(nv) {
+            n = Val.as_vec3(nv, ctx)?;
+        }
+        let off_o: Option<Val> = KwArgs.get(kw, "offset");
+        let off_o2: Option<Val> = pl_pos_get(pos, 1);
+        let off_val: Option<Val> = if off_o is .Some(_) { off_o.clone() } else { off_o2 };
+        let offset: f64 = 0.0;
+        if off_val is .Some(ov2) {
+            offset = Val.as_num(ov2, ctx)?;
+        }
+        let ci_o: Option<Val> = KwArgs.get(kw, "clear_inner");
+        let ci_o2: Option<Val> = pl_pos_get(pos, 2);
+        let ci_val: Option<Val> = if ci_o is .Some(_) { ci_o.clone() } else { ci_o2 };
+        let clear_inner: bool = false;
+        if ci_val is .Some(cv) {
+            clear_inner = Val.as_bool(cv, ctx)?;
+        }
+        let bs_r: (Option<PolyMesh>, Option<str>) = try { (.Some(bisect_mesh(mesh.clone(), n, offset, clear_inner, op_id)?), .None) } catch { MeshErr { msg: em } => (.None, .Some(em)) };
+        if bs_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        return bs_r.0.unwrap_or(PolyMesh.new());
+    }
+    if op_name == "grid_on" {
+        // pipeline.rs:8741-8782 — sel kw faces|face|sel|tag or pos[0] as_str
+        // required exact text; FaceSelector.parse_simple ctx-wrapped (same
+        // idiom as :2864); du/dv kw/pos optional; width kw w|width/pos[3] def
+        // 0.05; depth kw d|depth|t|thickness/pos[4] def 0.1; origin kw
+        // origin|at def Vec3::ZERO; offset kw offset only def 1.0 (rust has
+        // no pos fallback here); grid_on_faces single-catch ctx wrap.
+        let sel_o: Option<Val> = KwArgs.get_any(kw, ["faces", "face", "sel", "tag"].to_vec());
+        let sel_o2: Option<Val> = pl_pos_get(pos, 0);
+        let sel_val: Option<Val> = if sel_o is .Some(_) { sel_o.clone() } else { sel_o2 };
+        if sel_val is .None {
+            fail LangErr { msg: "${ctx}: missing face selector (e.g. | grid_on(front, du=1.5, dv=4.2, w=0.07, d=0.2))" };
+        }
+        let sel_s: str = Val.as_str(sel_val.unwrap_or(.Bool(false)), ctx)?;
+        let fs_r: (Option<FaceSelector>, Option<str>) = try { (.Some(FaceSelector.parse_simple(sel_s)?), .None) } catch { e => (.None, .Some(e.msg)) };
+        if fs_r.1 is .Some(sm) {
+            fail LangErr { msg: "${ctx}: ${sm}" };
+        }
+        // fs_r.0 is always .Some here (the None path failed above); the
+        // placeholder is never observed — blood Option has no expect().
+        let sel: FaceSelector = FaceSelector.Top;
+        if fs_r.0 is .Some(sv) {
+            sel = sv;
+        }
+        let du_o: Option<Val> = KwArgs.get_any(kw, ["du", "u"].to_vec());
+        let du_o2: Option<Val> = pl_pos_get(pos, 1);
+        let du_val: Option<Val> = if du_o is .Some(_) { du_o.clone() } else { du_o2 };
+        let du: Option<f64> = .None;
+        if du_val is .Some(dvv) {
+            du = .Some(Val.as_num(dvv, ctx)?);
+        }
+        let dv_o: Option<Val> = KwArgs.get_any(kw, ["dv", "v"].to_vec());
+        let dv_o2: Option<Val> = pl_pos_get(pos, 2);
+        let dv_val: Option<Val> = if dv_o is .Some(_) { dv_o.clone() } else { dv_o2 };
+        let dv: Option<f64> = .None;
+        if dv_val is .Some(dvv2) {
+            dv = .Some(Val.as_num(dvv2, ctx)?);
+        }
+        let w_o: Option<Val> = KwArgs.get_any(kw, ["w", "width"].to_vec());
+        let w_o2: Option<Val> = pl_pos_get(pos, 3);
+        let w_val: Option<Val> = if w_o is .Some(_) { w_o.clone() } else { w_o2 };
+        let width: f64 = 0.05;
+        if w_val is .Some(wv) {
+            width = Val.as_num(wv, ctx)?;
+        }
+        let d_o: Option<Val> = KwArgs.get_any(kw, ["d", "depth", "t", "thickness"].to_vec());
+        let d_o2: Option<Val> = pl_pos_get(pos, 4);
+        let d_val: Option<Val> = if d_o is .Some(_) { d_o.clone() } else { d_o2 };
+        let depth: f64 = 0.1;
+        if d_val is .Some(dv2) {
+            depth = Val.as_num(dv2, ctx)?;
+        }
+        let or_o: Option<Val> = KwArgs.get_any(kw, ["origin", "at"].to_vec());
+        let origin: Vec3 = V3_ZERO;
+        if or_o is .Some(ov3) {
+            origin = Val.as_vec3(ov3, ctx)?;
+        }
+        let off_o3: Option<Val> = KwArgs.get(kw, "offset");
+        let offset: f64 = 1.0;
+        if off_o3 is .Some(ov4) {
+            offset = Val.as_num(ov4, ctx)?;
+        }
+        let opts: FaceGridOptions = FaceGridOptions { du: du, dv: dv, width: width, depth: depth, origin: origin, offset: offset };
+        let go_r: (Option<PolyMesh>, Option<str>) = try { (.Some(grid_on_faces(mesh.clone(), sel, opts, op_id)?), .None) } catch { MeshErr { msg: em } => (.None, .Some(em)) };
+        if go_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        return go_r.0.unwrap_or(PolyMesh.new());
+    }
+    if op_name == "group" {
+        // pipeline.rs:8784-8795 — path kw path|name or pos[0] as_str required
+        // exact text; pivot kw pivot as_pivot optional; pending_group set for
+        // the pipe loop's take() consumer (:6853); mesh returned unchanged.
+        let gp_o: Option<Val> = KwArgs.get_any(kw, ["path", "name"].to_vec());
+        let gp_o2: Option<Val> = pl_pos_get(pos, 0);
+        let gp_val: Option<Val> = if gp_o is .Some(_) { gp_o.clone() } else { gp_o2 };
+        if gp_val is .None {
+            fail LangErr { msg: "${ctx}: missing group path (e.g. | group(\"pavilion/drum\"))" };
+        }
+        let path: str = Val.as_str(gp_val.unwrap_or(.Bool(false)), ctx)?;
+        let pv_o: Option<Val> = KwArgs.get(kw, "pivot");
+        let pivot: Option<Pivot> = .None;
+        if pv_o is .Some(pv) {
+            pivot = .Some(Val.as_pivot(pv, ctx)?);
+        }
+        p.pending_group = .Some((path, pivot));
+        return mesh.clone();
+    }
     // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c/d/f) — the text is
     // the pinned stub text, so unported-op pins keep passing unchanged.
     fail LangErr { msg: "apply_pipe_op_inner('${op_name}'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2)" };

@@ -997,3 +997,24 @@ test "parser: E4b-2f tangents+smooth_*+remesh arms real dispatch" {
     assert e2_err("box(6, 6, 6) | remesh(0.5)") == ""
     assert e2_err("box(6, 6, 6) | remesh(\"zz\")").contains("expected number")
 }
+
+// ---- slice E4b-2g (bisect + grid_on + group arms, pipeline.rs :8693-8795) ----
+test "parser: E4b-2g bisect+grid_on+group arms real dispatch" {
+    // bisect: defaults (Vec3::Z, offset 0.0, clear_inner false) success;
+    // kw form; as_vec3 exact text; as_num exact text; lib.rs:257 suffix.
+    assert e2_err("box(6, 6, 6) | bisect()") == ""
+    assert e2_err("box(6, 6, 6) | bisect(normal=(0, 1, 0), offset=1.0, clear_inner=true)") == ""
+    assert e2_err("box(6, 6, 6) | bisect(normal=\"zz\")") == "line 1: | bisect(): expected 3-tuple (x, y, z) (usage: bisect(normal=(0,0,1), offset=0.0, clear_inner=false))"
+    assert e2_err("box(6, 6, 6) | bisect(offset=\"zz\")").contains("expected number")
+    // grid_on: missing-selector exact text (NO lib.rs usage entry for grid_on);
+    // bare form fails the CORE validation identically to rust ops.rs:6290
+    // ("specify at least one spacing") — parity proven verbatim; success on
+    // the documented-example kw form.
+    assert e2_err("box(6, 6, 6) | grid_on()") == "line 1: | grid_on(): missing face selector (e.g. | grid_on(front, du=1.5, dv=4.2, w=0.07, d=0.2))"
+    assert e2_err("box(6, 6, 6) | grid_on(\"front\")") == "line 1: | grid_on(): grid_on: specify at least one spacing ('du' and/or 'dv')"
+    assert e2_err("box(6, 6, 6) | grid_on(front, du=1.5, dv=4.2, w=0.07, d=0.2, offset=-0.5)") == ""
+    // group: missing-path exact text with lib.rs:264 suffix; success sets
+    // pending_group (consumed identically to rust pipeline.rs:2439).
+    assert e2_err("box(6, 6, 6) | group()") == "line 1: | group(): missing group path (e.g. | group(\"pavilion/drum\")) (usage: group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"]))"
+    assert e2_err("box(6, 6, 6) | group(\"pavilion/drum\")") == ""
+}
