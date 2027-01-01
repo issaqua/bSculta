@@ -202,9 +202,21 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   costly/sketch/refinement name tables, is_remembered_call, describe_args, eval_comparison
   with Rust `{a:.6}`/`{:+.6}` detail-text parity; deviations D1-D9 in header) +
   `src/lang/pipe_helpers_tests.blood` (18 parity tests). Commit 66bc2f1; container gate:
-  check ok, native 450/450. The plan's
+  check ok, native 450/450. Parser slice A landed — `src/lang/parser.blood`
+  (pipeline.rs :1685-1719 Parser struct + :9311-9349 construction seeding +
+  :2193-2356 enter/leave/peek/line/advance/bump/expect/warn_name_only_mats/
+  map_scene_err; lib.rs :31-48/:202-204 LangError::from_scene +
+  is_invariant_violation(_err) on LangErr per val.blood D4 collapse; deviations
+  D1-D7 in header) + `src/lang/parser_tests.blood` (4 parity tests; enter/leave
+  test pins the Rust no-rollback-on-Err depth semantics). Commit 2e07829;
+  container gate: check ok, native 454/454. Sync note: the CTAR_EXCLUDE set now
+  also excludes tests/parity/expected + tests/harness + tests/tools (the root
+  `blood check`/`blood test` gate consumes none of them; package.blood's
+  unloaded glob needs fixtures/scripts present) — payload back under the 1 MB
+  ConfigMap cap. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
-  foundation). Remaining: pipeline.rs Parser struct + methods (:1685-1719, :2193-9459),
+  foundation). Remaining: pipeline.rs run_stmts/run (:2245-2291) + parse_stmt
+  dispatch/expr parser/eval_call/apply_pipe_op families (:2358-9459),
   compact.rs (609), repair.rs (894), lib.rs spec (663).
 - **Acceptance criteria**:
   1. Spec parity: `spec` output (pipe, compact, 8 topics, usage hints) byte-identical to
