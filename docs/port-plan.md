@@ -508,28 +508,38 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   escape semantics incl. backslash-newline continuations, emits blood
   literals, re-extracts and compares; BYTE-IDENTITY PASS on all 11
   literals). Commit 665d1ad; container gate: check ok, native 539/539.
-  Remaining:
-  apply_pipe_op_inner arms not yet ported — box_uv (:7556, uv::
-  box_uv_project_ex confirmed ABSENT blood-side), move|translate inner arm (:7744 —
+  Tail slice landed — include arm full port (pipeline.rs:5165-5196: cycle
+  detection on canonical key, tokenize + "in <path>:" wrap, toks/pos/dir
+  swap + nested Parser.run_stmts + restore + pop, nested-error wrap,
+  Bool(true) return; **D19 DISPROVEN** — blood plain/mut params are views,
+  only explicit `move` transfers, proven by Parser.run using p after
+  run_stmts(mut p) at parser.blood:7796) + load_scene var-removal tail
+  (pipeline.rs:6226-6235: std.Map.remove loop over imported names +
+  Bool(true); warning push rides the D2-analogous placeholder path) + 2
+  gate pins (load_scene/load_solid exact wrap incl. op_usage_hint suffixes
+  — rust lib.rs:226-268 covers both names, not include, so the include
+  pin stays suffix-free). Commit c859212; container gate: check ok,
+  native 539/539.
+  **WP-06 status: COMPLETE — every plan module landed** (parser E1-E4b-2l,
+  lex, compact, spec, tails). The Remaining items below are recorded loud
+  stubs with gap ids per card criterion 3 — owned by later slices, not
+  WP-06 scope:
+  apply_pipe_op_inner arms — box_uv (:7556, uv::box_uv_project_ex confirmed
+  ABSENT blood-side — uv module absent), move|translate inner arm (:7744 —
   certified fast path already live at parser :5250), align (:7825) +
-  on|place_on (:7844) — sculta_core::spatial align_mesh/place_on_mesh not
-  ported, decimate|lod (:8094 —
-  WP-07 deferral per WP-04 ruling), unwrap|uv bare path (:8357 — fn= landed
-  E4b-2i; bare loud stub, uv module absent), decal_anchor|anchor
-  (:8474 — parse_decal_anchor_val unported, D21), vcolor|bake_color bare
-  op_vcolor call (:8479+ — fn= path + full kw validation landed E4b-2j;
-  ops.rs:5118 absent blood-side, loud stub),
-  bisect/imprint/grid_on/group (:8662-8805 ALL landed — remesh E4b-2f, bisect+
-  grid_on+group E4b-2g, imprint+parse helpers E4b-2k) + helper parses
-  (:8806-9356; eval_extrude2d_call/parse_extrude2d_plane_and_bounds landed
-  E3d, parse_dir_vec landed E4b-2f),
-  json_to_val (:9245) — D20 asset-loader deferral (load_csv/load_json stub
-  fails first, unreachable at runtime); load_texture_asset (:9276) — gated
-  D20 family at the mat arm (:7929-7941, E4b-2l): read stub fires upstream,
-  body + ImageData/ImageFormat + Texture schema unification owned by the
-  asset-loader slice,
-  load_scene var-removal tail
-  (:4663), include nested-exec (:3487).
+  on|place_on (:7844 — sculta_core::spatial align_mesh/place_on_mesh not
+  ported — WP-07 spatial owner), decimate|lod (:8094 — WP-07 deferral per
+  WP-04 ruling), unwrap|uv bare path (:8357 — fn= landed E4b-2i; bare loud
+  stub, uv module absent — D29), decal_anchor|anchor (:8474 — parse_decal_
+  anchor_val unported, D21), vcolor|bake_color bare op_vcolor (:8479+ —
+  fn= path + full kw validation landed E4b-2j; ops.rs:5118 absent
+  blood-side, D30 loud stub), json_to_val (:9245 — D20 asset-loader
+  deferral; load_csv/load_json stub fails first, unreachable at runtime),
+  load_texture_asset (:9276 — D20 family gated at the mat arm, E4b-2l;
+  ImageData/ImageFormat + Texture schema unification owned by the
+  asset-loader slice). Scene import entry points (scene.blood:3664-3697)
+  remain loud WP-05 stubs — the asset-loader slice replaces them and the
+  include/load_scene arms then execute end-to-end without further changes.
 - **Acceptance criteria**:
   1. Spec parity: `spec` output (pipe, compact, 8 topics, usage hints) byte-identical to
      sculta golden; `--gbnf` byte-identical to asset. BH-LANG-11.
