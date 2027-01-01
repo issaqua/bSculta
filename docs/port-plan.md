@@ -411,7 +411,16 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   voxel_size def 0.0, SmoothBoolOp by name, single-catch ctx wrap) + remesh (:8685-8690
   verbatim: voxel_size kw voxel_size|size or pos[0] def 0.0, single-catch ctx wrap);
   usage suffixes verified exact vs lib.rs:235/239/241; 22 pins exact first-run.
-  Commit 288162a; container gate: check ok, native 515/515. Remaining:
+  Commit 288162a; container gate: check ok, native 515/515. Parser slice E4b-2g
+  landed — bisect (:8693-8707 verbatim: n kw normal/pos[0] def Vec3::Z, offset
+  kw/pos[1] def 0.0, clear_inner kw/pos[2] def false, single-catch ctx wrap) +
+  grid_on (:8741-8782 verbatim: sel required exact text, parse_simple
+  ctx-wrapped, du/dv optional, width def 0.05, depth def 0.1, origin def
+  Vec3::ZERO, offset kw-only def 1.0) + group (:8784-8795 verbatim: path
+  required exact text + lib.rs:264 suffix, pivot kw, pending_group set for the
+  :2439 consumer); grid_on bare-form failure proven verbatim vs ops.rs:6290
+  ('specify at least one spacing'); usage suffixes verified vs lib.rs:257/264;
+  11 pins exact. Commit 08af823; container gate: check ok, native 516/516. Remaining:
   apply_pipe_op_inner arms not yet ported — box_uv (:7556, uv::
   box_uv_project_ex confirmed ABSENT blood-side), move|translate inner arm (:7744 —
   certified fast path already live at parser :5250), align (:7825) +
@@ -420,7 +429,9 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   WP-07 deferral per WP-04 ruling), deform (:8199-8355), map_surface
   (:8356), unwrap|uv (:8357), decal_anchor|anchor
   (:8474 — parse_decal_anchor_val unported, D21), vcolor|bake_color (:8479),
-  bisect/imprint/grid_on/group (:8662-8805; remesh landed E4b-2f) + helper parses
+  bisect/imprint/grid_on/group (:8662-8805; remesh landed E4b-2f, bisect+grid_on+group
+  landed E4b-2g; imprint :8708-8740 remains — parse_imprint_curves/
+  parse_single_imprint_polyline unported, core deps ported ops.blood) + helper parses
   (:8806-9356; eval_extrude2d_call/parse_extrude2d_plane_and_bounds landed
   E3d, parse_dir_vec landed E4b-2f),
   json_to_val (:9245) + load_texture_asset (:9276),

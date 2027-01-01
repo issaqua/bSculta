@@ -210,7 +210,14 @@
 //       exact text), smooth_* family (:8633, other pos[0]/kw other|b with
 //       List->mesh_or_union, at= translate, r required exact text, voxel_size
 //       def 0.0, SmoothBoolOp by name), remesh (:8685, voxel_size kw
-//       voxel_size|size or pos[0] def 0.0). STAY
+//       voxel_size|size or pos[0] def 0.0), bisect (:8693, n/offset/clear_inner
+//       kw-or-pos with defaults, single-catch ctx wrap), grid_on (:8741, sel
+//       required exact text + parse_simple ctx-wrap idiom :2864, du/dv
+//       optional, width 0.05/depth 0.1/origin V3_ZERO/offset kw-only 1.0
+//       defaults; bare-form core-validation text proven verbatim vs ops.rs:
+//       6290), group (:8784, path required exact text + lib.rs:264 suffix,
+//       pivot kw, pending_group set for the :6972 consumer; return mesh.clone()
+//       per blood moved_read_param rule). STAY
 //       LOUD (deferred, deps missing or out of slice): box_uv (:7556, uv::
 //       box_uv_project_ex verified ABSENT blood-side), move|translate inner arm
 //       (:7744 — the certified fast path :5250 covers the pipe route), align
@@ -220,7 +227,8 @@
 //       decimate|lod (:8094 —
 //       WP-07 deferral per port-plan WP-04), deform (:8199-8355), map_surface
 //       (:8356), unwrap|uv (:8357), vcolor|bake_color (:8479),
-//       bisect/imprint/grid_on/group (:8662-8805; remesh landed E4b-2f).
+//       imprint (:8708-8740 — parse_imprint_curves/parse_single_imprint_polyline
+//       unported; core deps ported ops.blood:3425/3688/4279).
 //       Loud-fallback text is the pinned stub text, so unported-op pins keep
 //       passing unchanged slice by slice.
 
