@@ -904,3 +904,41 @@ test "parser: E4a sketch2d pipe ops (pipeline.rs:6690-6785)" {
     // offset2d miter square -> 4; cut2d -> 2 loops (outer+hole); error texts sketch2d.rs:42 + pipeline.rs:6748.
     assert out == "LOOPL:20\nLOOPL:8\nLOOPL:4\nLOOPL:2\nline 1: | union2d(): missing second 2D profile\nline 1: | offset2d(): offset2d: unknown join 'bogus' (expected \"miter\" or \"round\")\n"
 }
+
+// ---- slice E4b-2d (solidify + color arms, pipeline.rs :7971-8020 / :8184-8198) ----
+priv fn pipe_warnings(src: str) -> str fails { bsculpta.LangErr } {
+    let toks = bsculpta.tokenize(src)?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let _v: bsculpta.Val = bsculpta.Parser.parse_pipe(mut p)?
+    let out: str = ""
+    for w in p.scene.eval_warnings {
+        out = "${out}${w}\n"
+    }
+    return out
+}
+
+priv fn pipe_mat_name(src: str) -> str fails { bsculpta.LangErr } {
+    let toks = bsculpta.tokenize(src)?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let v: bsculpta.Val = bsculpta.Parser.parse_pipe(mut p)?
+    if v is .Mesh(mm) {
+        if mm.materials.len() > 0 {
+            return mm.materials[0].name.clone()
+        }
+    }
+    return "NO_MAT"
+}
+
+test "parser: E4b-2d solidify+color arms real dispatch (pipeline.rs:7971-8020, 8184-8198)" {
+    // warning persistence via mut p.scene (rust &mut self.scene parity)
+    assert pipe_warnings("box(6, 6, 6) | smooth(300)")?.contains("clamped")
+    assert pipe_warnings("box(6, 6, 6) | color(2.0, 0.5, 0.5)")?.contains("color")
+    // exact error texts (solidify carries the lib.rs:228 usage suffix)
+    assert e2_err("box(6, 6, 6) | color()") == "line 1: | color(): missing r"
+    assert e2_err("box(6, 6, 6) | solidify()") == "line 1: | solidify(): missing thickness (usage: solidify(t, offset=-1.0, open_top=false))"
+    assert e2_err("box(6, 6, 6) | solidify(0.0)").contains("solidify thickness must be non-zero")
+    // material name formats: rust {:.2} round-half-to-even via fmt2_f32 (D26)
+    assert pipe_mat_name("box(6, 6, 6) | color(0.5, 0.25, 0.125)")? == "rgb_0.50_0.25_0.12"
+    assert pipe_mat_name("box(6, 6, 6) | color(0.5, 0.5, 0.5, 0.5)")? == "rgba_0.50_0.50_0.50_0.50"
+    assert pipe_mat_name("box(6, 6, 6) | color(0.5, 0.5, 0.5, alpha=0.9)")? == "rgba_0.50_0.50_0.50_0.90"
+}

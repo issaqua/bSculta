@@ -175,6 +175,14 @@
 //       identical to rust for single-char input; degenerate multi-char axis
 //       strings differ only in the quoted token (rust quotes the first char).
 //       radial maps the axis_letter code with the same if-chain (default 'z').
+//   D26 (slice E4b-2d) fmt2_f32: rust `format!("{:.2}", f32)` reimplemented as
+//       exact floor/fraction round-half-to-even on the f64-scaled value (f32->f64
+//       and *100 are exact). Degenerate divergence: literal -0.0 channel prints
+//       "0.00" vs rust "-0.00" (sign-bit only; not pinned).
+//   D27 (slice E4b-2d) color arm: rust Mesh::assign_material returns () and can
+//       never surface an error; blood's port fails { MeshErr }, so the arm
+//       swallows it (returns the unassigned mesh) — observable behaviour matches
+//       rust exactly (rust continues to Ok(mesh) regardless).
 //   E4b-2 arm ledger (pipeline.rs:7533-8805). LANDED real: head guards
 //       (:7542-7551), hull (:7553), merge (:7555), offset (:7589), bevel (:7599,
 //       #859 positional shift + current_target warning loc), shell (:7641,
@@ -186,13 +194,20 @@
 //       no is_valid method), mirror (:8021, mirror_mesh), pattern_linear|array
 //       (:8035, array_linear_bounded), pattern_radial|radial (:8059,
 //       array_radial_ex_bounded), smooth (:8113, clamp warning via ec_f64_disp
-//       Display parity), flat (:8134), pivot (:8140, Val.as_pivot). STAY LOUD
+//       Display parity), flat (:8134), pivot (:8140, Val.as_pivot), solidify
+//       (:8184, deform.blood:71 solidify_mesh; open_top default FALSE — unlike
+//       shell's true), color (:7971, full rgba pipeline: as_rgba single-arg /
+//       r-g-b-required paths, alpha|opacity|a kw override, warn_if_rgba_outside_unit
+//       on the UNCLAMPED value then clamp, tag_filter kw faces|tag, material name
+//       via fmt2_f32 (D26), Material.default() field-overwrite for rust's
+//       ..Default::default(), assign_material MeshErr swallowed (D27 — rust's
+//       assign_material returns () and never surfaces errors)). STAY LOUD
 //       (deferred, deps missing or out of slice): box_uv (:7556, uv::
-//       box_uv_project_ex unverified), move|translate inner arm (:7744 — the
-//       certified fast path :5250 covers the pipe route), align (:7825 + on|
-//       place_on :7844 — sculta_core::spatial align_mesh/place_on_mesh not
-//       ported), mat inner arm (:7855 — certified fast path covers), color
-//       (:7971), intent (:8148, scene-level labels), decimate|lod (:8094 —
+//       box_uv_project_ex verified ABSENT blood-side), move|translate inner arm
+//       (:7744 — the certified fast path :5250 covers the pipe route), align
+//       (:7825 + on|place_on :7844 — sculta_core::spatial align_mesh/place_on_mesh
+//       not ported), mat inner arm (:7855 — certified fast path covers), intent
+//       (:8148, scene-level labels), decimate|lod (:8094 —
 //       WP-07 deferral per port-plan WP-04), deform (:8199-8355), map_surface
 //       (:8356), unwrap|uv (:8357), tangents (:8429), decal_anchor|anchor
 //       (:8474), vcolor|bake_color (:8479), smooth_* family (:8633, sdf_blend),
@@ -2111,6 +2126,28 @@ priv fn ec_f64_disp(v: f64) -> str {
     let out: str = ""
     std.text.push_f64_shortest_compact(mut out, v)
     return out
+}
+
+// D26: rust `format!("{:.2}", f32)` parity — exact decimal expansion of the
+// f32 value with round-half-to-even at 2 decimals. f32->f64 is exact and the
+// *100.0 product is exact in f64 (24-bit mantissa x 7-bit 100), so the
+// floor/fraction comparison is exact and ties go to the even integer.
+// Degenerate divergence: -0.0 prints "0.00" here vs rust "-0.00" (sign-bit
+// only; unreachable for clamped 0..1 channels unless the input is literal
+// "-0.0" — recorded, not pinned).
+priv fn fmt2_f32(v: f32) -> str {
+    let scaled: f64 = v.to_f64() * 100.0;
+    let fl: f64 = scaled.floor();
+    let frac: f64 = scaled - fl;
+    let fl_i: i64 = fl.to_i64();
+    let r_i: i64 = if frac > 0.5 { fl_i + 1 } else if frac < 0.5 { fl_i } else { if fl_i % 2 == 0 { fl_i } else { fl_i + 1 } };
+    let neg: bool = r_i < 0;
+    let ar: i64 = if neg { -r_i } else { r_i };
+    let int_part: i64 = ar / 100;
+    let frac2: i64 = ar % 100;
+    let sign: str = if neg { "-" } else { "" };
+    let pad: str = if frac2 < 10 { "0" } else { "" };
+    return "${sign}${int_part}.${pad}${frac2}";
 }
 
 // pipeline.rs:8806 — parse_opt_scales (owned Val variant; same error text)
@@ -6227,7 +6264,101 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
         m2.pivot = .Some(piv);
         return m2;
     }
-    // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c) — the text is
+    if op_name == "solidify" {
+        // pipeline.rs:8184-8198 — t (kw t|thickness, then pos[0]) required
+        // "missing thickness"; offset (kw offset, then pos[1]) default -1.0;
+        // open_top (kw open_top, then pos[2]) default false (NOTE: false here,
+        // true in shell); deform::solidify_mesh single-type catch -> ctx wrap.
+        let t_o: Option<Val> = KwArgs.get_any(kw, ["t", "thickness"].to_vec());
+        let t_o2: Option<Val> = pl_pos_get(pos, 0);
+        let t_val: Option<Val> = if t_o is .Some(_) { t_o.clone() } else { t_o2 };
+        if t_val is .None {
+            fail LangErr { msg: "${ctx}: missing thickness" };
+        }
+        let t: f64 = Val.as_num(t_val.unwrap_or(.Bool(false)), ctx)?;
+        let off_o: Option<Val> = KwArgs.get(kw, "offset");
+        let off_o2: Option<Val> = pl_pos_get(pos, 1);
+        let off_val: Option<Val> = if off_o is .Some(_) { off_o.clone() } else { off_o2 };
+        let offset: f64 = -1.0;
+        if off_val is .Some(ov) {
+            offset = Val.as_num(ov, ctx)?;
+        }
+        let ot_o: Option<Val> = KwArgs.get(kw, "open_top");
+        let ot_o2: Option<Val> = pl_pos_get(pos, 2);
+        let ot_val: Option<Val> = if ot_o is .Some(_) { ot_o.clone() } else { ot_o2 };
+        let open_top: bool = false;
+        if ot_val is .Some(tv) {
+            open_top = Val.as_bool(tv, ctx)?;
+        }
+        let sol_r: (Option<PolyMesh>, Option<str>) = try { (.Some(solidify_mesh(mesh.clone(), t, offset, open_top, op_id)?), .None) } catch { MeshErr { msg: em } => (.None, .Some(em)) };
+        if sol_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        return sol_r.0.unwrap_or(PolyMesh.new());
+    }
+    if op_name == "color" {
+        // pipeline.rs:7971-8020 — pos[0] as_rgba when single arg, else r/g/b
+        // required + a default 1.0; kw alpha|opacity|a overrides a; warn on
+        // unclamped rgba; clamp channels to 0..1; tag_filter kw faces|tag;
+        // material name rgba_%.2_... when alpha < 1-1e-4 else rgb_%.2_...
+        // (fmt2_f32 = rust {:.2} parity, D26); Material{..Default::default()}
+        // -> Material.default() field-overwrite (blood has no struct update).
+        // rust assign_material returns () and never surfaces errors — blood
+        // swallows MeshErr to match (D27).
+        let rgba: [f32; 4] = if pos.len() == 1u64 {
+            Val.as_rgba(pos[0], ctx)?
+        } else {
+            let r_o: Option<Val> = pl_pos_get(pos, 0);
+            if r_o is .None {
+                fail LangErr { msg: "${ctx}: missing r" };
+            }
+            let r: f32 = Val.as_num(r_o.unwrap_or(.Bool(false)), ctx)?.to_f32();
+            let g_o: Option<Val> = pl_pos_get(pos, 1);
+            if g_o is .None {
+                fail LangErr { msg: "${ctx}: missing g" };
+            }
+            let g: f32 = Val.as_num(g_o.unwrap_or(.Bool(false)), ctx)?.to_f32();
+            let b_o: Option<Val> = pl_pos_get(pos, 2);
+            if b_o is .None {
+                fail LangErr { msg: "${ctx}: missing b" };
+            }
+            let b: f32 = Val.as_num(b_o.unwrap_or(.Bool(false)), ctx)?.to_f32();
+            let a_o: Option<Val> = pl_pos_get(pos, 3);
+            let a: f32 = if a_o is .Some(_) { Val.as_num(a_o.unwrap_or(.Bool(false)), ctx)?.to_f32() } else { 1.0f32 };
+            [r, g, b, a]
+        };
+        let al_o: Option<Val> = KwArgs.get_any(kw, ["alpha", "opacity", "a"].to_vec());
+        let rgba3: [f32; 4] = if al_o is .Some(av) {
+            [rgba[0], rgba[1], rgba[2], Val.as_num(av, ctx)?.to_f32()]
+        } else {
+            rgba
+        };
+        warn_if_rgba_outside_unit(mut p.scene, ctx, "color", rgba3);
+        let rgba2: [f32; 4] = [
+            if rgba3[0] < 0.0f32 { 0.0f32 } else if rgba3[0] > 1.0f32 { 1.0f32 } else { rgba3[0] },
+            if rgba3[1] < 0.0f32 { 0.0f32 } else if rgba3[1] > 1.0f32 { 1.0f32 } else { rgba3[1] },
+            if rgba3[2] < 0.0f32 { 0.0f32 } else if rgba3[2] > 1.0f32 { 1.0f32 } else { rgba3[2] },
+            if rgba3[3] < 0.0f32 { 0.0f32 } else if rgba3[3] > 1.0f32 { 1.0f32 } else { rgba3[3] },
+        ];
+        let tf_o: Option<Val> = KwArgs.get_any(kw, ["faces", "tag"].to_vec());
+        let tag_filter: Option<str> = .None;
+        if tf_o is .Some(tv) {
+            tag_filter = .Some(Val.as_str(tv, ctx)?);
+        }
+        let name: str = if rgba2[3] < 1.0f32 - 1e-4f32 {
+            "rgba_${fmt2_f32(rgba2[0])}_${fmt2_f32(rgba2[1])}_${fmt2_f32(rgba2[2])}_${fmt2_f32(rgba2[3])}"
+        } else {
+            "rgb_${fmt2_f32(rgba2[0])}_${fmt2_f32(rgba2[1])}_${fmt2_f32(rgba2[2])}"
+        };
+        let mat: Material = Material.default();
+        mat.name = name;
+        mat.color = rgba2;
+        mat.metallic = 0.0f32;
+        mat.roughness = 0.5f32;
+        let m3: PolyMesh = try { PolyMesh.assign_material(mesh.clone(), mat, tag_filter)? } catch { MeshErr { .. } => mesh.clone() };
+        return m3;
+    }
+    // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c/d) — the text is
     // the pinned stub text, so unported-op pins keep passing unchanged.
     fail LangErr { msg: "apply_pipe_op_inner('${op_name}'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2)" };
     return mesh;
