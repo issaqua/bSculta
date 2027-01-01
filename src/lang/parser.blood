@@ -192,10 +192,11 @@
 //   D28c (slice E4b-2h) shear slope: rust `angle_deg.to_radians().tan()` uses the
 //       blood identity angle * (std.f64.PI / 180) then .tan() (math.blood:25-27);
 //       sub-ulp tan divergence is geometry-only, parity-harness class, not pinned.
-//   D29 (slice E4b-2i) unwrap bare path: rust parses angle/margin before
-//       unwrap_lscm fails; the blood loud stub fires first, so degenerate
-//       bad-angle + bare-unwrap input orders differently (unreachable in
-//       parity scope — the bare path has no real implementation blood-side).
+//   D29 (slice E4b-2i, RESOLVED in E4b-2m): the unwrap bare path was a loud
+//       stub while uv.rs was unported; uv_unwrap_lscm (uv.blood:4874) landed
+//       with uv.rs slice 3 and the bare path is now verbatim (pipeline.rs:
+//       8417-8433) — angle/margin parse order matches rust exactly, no
+//       observable deviation remains.
 //       Also perf-only: face_normal takes PolyMesh by value -> mesh.clone()
 //       per face, and LambdaDef has no Clone -> owned field rebuild per
 //       corner (:1358 idiom); no observable divergence.
@@ -268,16 +269,17 @@
 //       validation order preserved, D30), imprint (:8709-8740 + parse
 //       helpers :8909-8985/:9187-9245, E4b-2k verbatim; fail-in-catch
 //       MeshErr->LangErr idiom, D31), mat (:7855-7968, E4b-2l: verbatim;
-//       texture gate D20 family, D32). STAY
-//       LOUD (deferred, deps missing or out of slice): box_uv (:7556, uv::
-//       box_uv_project_ex verified ABSENT blood-side), move|translate inner arm
+//       texture gate D20 family, D32), box_uv (:7556-7588, E4b-2m verbatim —
+//       uv_box_uv_project_ex uv.blood:5112 landed with uv.rs slice 3) + unwrap
+//       bare path (:8417-8433, E4b-2m; D29 resolved). STAY
+//       LOUD (deferred, deps missing or out of slice): move|translate inner arm
 //       (:7744 — the certified fast path :5250 covers the pipe route), align
-//       (:7825 + on|place_on :7844 — sculta_core::spatial align_mesh/place_on_mesh
-//       not ported), mat inner arm (:7855 — certified fast path covers),
+//       (:7825 + on|place_on :7844 — PORTED in the spatial tail slice e6fdf38;
+//       this list entry was stale, corrected in E4b-2m), mat inner arm
+//       (:7855 — certified fast path covers),
 //       decal_anchor|anchor (:8474 — parse_decal_anchor_val unported, D21),
 //       decimate|lod (:8094 —
-//       WP-07 deferral per port-plan WP-04), unwrap|uv bare path (:8357 —
-//       uv::unwrap_lscm ABSENT blood-side, D29), vcolor|bake_color bare
+//       WP-07 deferral per port-plan WP-04), vcolor|bake_color bare
 //       op_vcolor call (:8479+ — kw validation landed E4b-2j, ops.rs:5118
 //       absent, D30),
 //       imprint (:8709-8740 — LANDED E4b-2k; parse helpers
@@ -7558,6 +7560,54 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
                 fail LangErr { msg: "${ctx}: ${em6}" };
             }
             return mp_r.0.unwrap_or(PolyMesh.new());
+        } else if op_name == "box_uv" {
+            // pipeline.rs:7556-7588 verbatim (slice E4b-2m): scale from
+            // scale=|s=|pos[0] def 1.0; axis from axis= first char code point
+            // (D25 decode_char idiom, parser.blood:4254 precedent); rect from
+            // rect=|atlas=|pos[1] as 4-tuple of nums else exact loud text;
+            // uv_box_uv_project_ex (uv.blood:5112, D24 Option<str> None=Ok)
+            // wrapped "{ctx}: {e}". No usage suffix: box_uv is absent from
+            // op_usage_hint lib.rs:226-268 (parity-faithful).
+            let sc_o: Option<Val> = KwArgs.get_any(kw, ["scale", "s"].to_vec());
+            let sc_v: Option<Val> = if sc_o.is_some() { sc_o } else { pl_pos_get(pos.clone(), 0) };
+            let scale: f64 = 1.0;
+            if sc_v is .Some(scv) {
+                scale = Val.as_num(scv, ctx)?;
+            }
+            let axis: Option<u32> = .None;
+            let ax_o: Option<Val> = KwArgs.get(kw, "axis");
+            if ax_o is .Some(axv) {
+                let ax_s: str = Val.as_str(axv, ctx)?;
+                if ax_s.len() > 0 {
+                    let d: std.text.Decoded = std.text.decode_char(ax_s, 0);
+                    let c32: u32 = d.c;
+                    axis = .Some(c32);
+                }
+            }
+            let rc_o: Option<Val> = KwArgs.get_any(kw, ["rect", "atlas"].to_vec());
+            let rc_v: Option<Val> = if rc_o.is_some() { rc_o } else { pl_pos_get(pos.clone(), 1) };
+            let rect: Option<[f64; 4]> = .None;
+            if rc_v is .Some(rcv) {
+                if rcv is .List(rv) {
+                    if rv.len() == 4 {
+                        let u0: f64 = Val.as_num(rv[0], ctx)?;
+                        let u1: f64 = Val.as_num(rv[1], ctx)?;
+                        let u2: f64 = Val.as_num(rv[2], ctx)?;
+                        let u3: f64 = Val.as_num(rv[3], ctx)?;
+                        rect = .Some([u0, u1, u2, u3]);
+                    } else {
+                        fail LangErr { msg: "${ctx}: rect must be a 4-tuple (u0, v0, u1, v1)" };
+                    }
+                } else {
+                    fail LangErr { msg: "${ctx}: rect must be a 4-tuple (u0, v0, u1, v1)" };
+                }
+            }
+            let work: PolyMesh = mesh.clone();
+            let br: Option<str> = uv_box_uv_project_ex(mut work, scale, axis, rect);
+            if br is .Some(em) {
+                fail LangErr { msg: "${ctx}: ${em}" };
+            }
+            return work;
         } else if op_name == "unwrap" || op_name == "uv" {
             // pipeline.rs:8357-8427. The fn= path is ported verbatim (resolve_
             // callable/eval_lambda parser.blood:1908/1935, compute_corner_
@@ -7566,10 +7616,11 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
             // lex.blood:29). LambdaDef has no Clone derive -> owned field
             // rebuild per corner (parser.blood:1358 idiom); face_normal takes
             // PolyMesh by value -> mesh.clone() per face (perf-only). The bare
-            // path needs sculta_core::uv::unwrap_lscm — ABSENT blood-side (no
-            // uv module; gap register) -> loud stub. Rust parses angle/margin
-            // before unwrap_lscm fails; the stub fires first (degenerate
-            // bad-angle input differs, unreachable in parity scope).
+            // path: ported in E4b-2m once uv.rs slice 3 landed — uv_unwrap_lscm
+            // (uv.blood:4874) + verbatim bare path (pipeline.rs:8417-8433):
+            // angle=|pos[0] def 45.0, margin=|pos[1] def 0.01 (f64 -> f32 as
+            // rust's `as f32`), "{ctx}: {e}" wrap, push_note via
+            // push_f64_ties_even for {:.1}/{:.3} (D29 resolved).
             let fn_o: Option<Val> = KwArgs.get(kw, "fn");
             if fn_o is .Some(fn_val) {
                 let work: PolyMesh = mesh.clone();
@@ -7639,7 +7690,35 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
                 }
                 return work;
             }
-            fail LangErr { msg: "${ctx}: TODO(WP-06) sculta_core::uv::unwrap_lscm not ported (no uv module blood-side; slice E4b-2i)" };
+            let an_o: Option<Val> = KwArgs.get(kw, "angle");
+            let an_v: Option<Val> = if an_o.is_some() { an_o } else { pl_pos_get(pos.clone(), 0) };
+            let angle_f: f64 = 45.0;
+            if an_v is .Some(anv) {
+                angle_f = Val.as_num(anv, ctx)?;
+            }
+            let mg_o: Option<Val> = KwArgs.get(kw, "margin");
+            let mg_v: Option<Val> = if mg_o.is_some() { mg_o } else { pl_pos_get(pos.clone(), 1) };
+            let margin_f: f64 = 0.01;
+            if mg_v is .Some(mgv) {
+                margin_f = Val.as_num(mgv, ctx)?;
+            }
+            let work: PolyMesh = mesh.clone();
+            let ur: (Option<UvStats>, Option<str>) = uv_unwrap_lscm(mut work, angle_f, margin_f.to_f32());
+            if ur.1 is .Some(em) {
+                fail LangErr { msg: "${ctx}: ${em}" };
+            }
+            if ur.0 is .Some(st) {
+                let note: str = "uv: charts=";
+                std.text.push_u64(mut note, st.charts);
+                std.text.push(mut note, " util=");
+                std.text.push_f64_ties_even(mut note, st.utilization * 100.0, 1);
+                std.text.push(mut note, "% stretch=");
+                std.text.push_f64_ties_even(mut note, st.mean_stretch, 3);
+                std.text.push(mut note, " inv=");
+                std.text.push_u64(mut note, st.inverted_tris);
+                Scene.push_note(mut p.scene, note);
+            }
+            return work;
         } else if op_name == "vcolor" || op_name == "bake_color" {
             // pipeline.rs:8479-8632. fn= path (:8480-8549) verbatim — same
             // dependency set as the unwrap fn= path (D29 idioms apply: work

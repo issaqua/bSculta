@@ -1066,8 +1066,8 @@ test "parser: E4b-2h deform arm real dispatch" {
 }
 
 // ---- slice E4b-2i (map_surface arm pipeline.rs:8356 + eval_map_surface_pipe_op
-//      :9025-9092; unwrap|uv fn= path :8357-8427, bare path loud stub — uv
-//      module absent blood-side) ----
+//      :9025-9092; unwrap|uv fn= path :8357-8427; bare path was a loud stub
+//      here — ported in E4b-2m once uv.rs slice 3 landed) ----
 test "parser: E4b-2i map_surface + unwrap arms real dispatch" {
     let msuf: str = " (usage: map_surface(target, mode=\"project\"|\"wrap\"|\"radial\", dir=\"top\"|(x,y,z), axis=z, offset=0.0, anchor=\"base\"|\"center\"|\"top\", angle=0, span=0, subdivs=0))";
     let usuf: str = " (usage: unwrap(angle=45, margin=0.01))";
@@ -1083,10 +1083,11 @@ test "parser: E4b-2i map_surface + unwrap arms real dispatch" {
     assert e2_err("box(6, 6, 6) | map_surface(box(2, 2, 2), mode=\"wrap\", anchor=\"bogus\")") == "line 1: | map_surface(): map_surface: unknown anchor 'bogus' (expected \"base\", \"center\", or \"top\")${msuf}"
     // map_surface: success through project mode (core deform.blood:2622 verbatim).
     assert e2_err("box(6, 6, 6) | map_surface(box(2, 2, 2), mode=\"project\")") == ""
-    // unwrap bare: loud stub (uv::unwrap_lscm absent blood-side, gap register).
-    assert e2_err("box(6, 6, 6) | unwrap()") == "line 1: | unwrap(): TODO(WP-06) sculta_core::uv::unwrap_lscm not ported (no uv module blood-side; slice E4b-2i)${usuf}"
-    // uv alias hits the same arm + stub text.
-    assert e2_err("box(6, 6, 6) | uv()") == "line 1: | uv(): TODO(WP-06) sculta_core::uv::unwrap_lscm not ported (no uv module blood-side; slice E4b-2i)${usuf}"
+    // unwrap bare: ported in E4b-2m (uv_unwrap_lscm uv.blood:4874) — box
+    // unwraps clean; the "uv: charts=..." note rides Scene.push_note.
+    assert e2_err("box(6, 6, 6) | unwrap()") == ""
+    // uv alias hits the same arm.
+    assert e2_err("box(6, 6, 6) | uv()") == ""
     // unwrap fn=: non-callable exact text (resolve_callable parser.blood:1942).
     assert e2_err("box(6, 6, 6) | unwrap(fn=42)") == "line 1: | unwrap(): fn= expects a lambda like `(p, n) -> ...` or a `def` function name${usuf}"
     // unwrap fn=: lambda returning a non-2-tuple -> as_vec2 (val.blood:367) text.
@@ -1103,6 +1104,37 @@ test "parser: E4b-2i map_surface + unwrap arms real dispatch" {
     } else {
         assert false
     }
+}
+
+// ---- slice E4b-2m (box_uv arm pipeline.rs:7556-7588 verbatim — uv_box_uv_
+//      project_ex uv.blood:5112 landed with uv.rs slice 3; unwrap bare path
+//      pipeline.rs:8417-8433 verbatim, D29 resolved) ----
+test "parser: E4b-2m box_uv + unwrap bare arms real dispatch" {
+    // box_uv success: every face gets one UV per corner vertex.
+    let bu_v = e2_eval("box(6, 6, 6) | box_uv(scale=2)")?
+    if bu_v is .Mesh(bm) {
+        assert bm.faces.len() == 6
+        let bi: u64 = 0
+        while bi < bm.faces.len() {
+            assert bm.faces[bi].uvs.len() == bm.faces[bi].verts.len()
+            bi = bi + 1
+        }
+    } else {
+        assert false
+    }
+    // axis grain path (project_ex x..z range check uv.blood:5132).
+    assert e2_err("box(6, 6, 6) | box_uv(axis=\"x\", scale=1.5)") == ""
+    // atlas rect path.
+    assert e2_err("box(6, 6, 6) | box_uv(rect=[0.0, 0.0, 1.0, 1.0])") == ""
+    // axis error exact text (project_ex uv.blood:5135; no usage suffix —
+    // box_uv is absent from op_usage_hint lib.rs:226-268).
+    assert e2_err("box(6, 6, 6) | box_uv(axis=\"q\")") == "line 1: | box_uv(): box_uv: axis must be x, y, or z (got 'q')"
+    // rect non-4-tuple exact text (pipeline.rs:7579).
+    assert e2_err("box(6, 6, 6) | box_uv(rect=[1, 2])") == "line 1: | box_uv(): rect must be a 4-tuple (u0, v0, u1, v1)"
+    // rect non-list exact text (same arm, `_ =>` branch).
+    assert e2_err("box(6, 6, 6) | box_uv(rect=42)") == "line 1: | box_uv(): rect must be a 4-tuple (u0, v0, u1, v1)"
+    // unwrap bare positional args (angle=30, margin=0.02 via pos[0]/pos[1]).
+    assert e2_err("box(6, 6, 6) | unwrap(30, 0.02)") == ""
 }
 
 // ---- slice E4b-2j (vcolor|bake_color arm, pipeline.rs:8479-8632: fn= path
