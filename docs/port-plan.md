@@ -246,9 +246,16 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   scan_comp_filter_end/parse_comp_names/eval_clauses/parse_list_comp/eval_macro_call/
   resolve_callable/eval_lambda/CompClause + eval_call macro-first dispatch :4218;
   deviations D14 superseded/D15/D16) + 8 slice-D parity tests. Commit d58a553;
-  container gate: check ok, native 478/478. The plan's
+  container gate: check ok, native 478/478. Parser slice E1 landed —
+  eval_call_inner head (pipeline.rs :4208-4603: box/cyl/prism fast paths with
+  defer_stamp/last_fresh_certs/buffer recycling, kwarg+positional preamble,
+  scalar/list/curve arms sqrt..sum + bezier/nurbs/bspline/spline/curve; D17
+  closures→module fns + ec_f64_disp Display parity + SelErr/MeshErr→LangErr
+  tuple try/catch) + 5 slice-E1 tests. Commit 1313aee; container gate: check ok,
+  native 483/483. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
-  foundation). Remaining: pipeline.rs eval_call_inner (:4208-6357 builtin dispatch) +
+  foundation). Remaining: pipeline.rs eval_call_inner E2 scene arms (:4604-5337) +
+  E3 primitive arms (:5338-6357) +
   apply_pipe_op*/apply_sketch_pipe_op/mesh_or_union family (:6690-9459 op dispatch),
   compact.rs (609), lib.rs spec (663).
 - **Acceptance criteria**:
