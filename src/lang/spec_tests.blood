@@ -1,0 +1,54 @@
+// spec_tests.blood — parity pins for the spec surface (WP-06 spec slice,
+// developer@task/t_d5b1e45e). Byte-identity of the literals themselves is
+// proven by docs/tools/gen_spec_literals.py (host evidence tool, not a build
+// step); these pins test spec_topic behaviour: exact texts, trim/case
+// normalisation, aliases, non-emptiness. The lib.rs eval_script integration
+// tests (:383-662) belong to the parser/compact slices (pins landed there).
+
+fn spec_topic_str(topic: str) -> str fails { bsculpta.LangErr } {
+    let r: Result<str, str> = spec_topic(topic)
+    let out: str = ""
+    match r {
+        Result.Ok(v) => { out = v }
+        Result.Err(e) => fail bsculpta.LangErr { msg: e }
+    }
+    return out
+}
+
+test "spec_topic limits exact string" {
+    let lim: str = spec_topic_str("limits")?;
+    assert(lim == "Sculta-Pipe // Script, Geometry & Import Limits:\n- Statements per eval: 4,096 default (1,024 in sculta-server); split across eval calls or use comprehensions/at=[]/inst()\n- Faces per part / prototype: 200,000 max (`subsurf` levels capped at 4; `icosphere` subdiv 0..5 = 20..20,480 faces)\n- Lists, `range()`, `at=[...]`, and boolean batches: 512 items max per call (multi-tool boolean: `tools * placements <= 512`); 8,192 total comprehension steps/eval\n- Patterns: `array()` / `radial()` max 256 copies (64 overlapping CSG unions); use `inst(proto, at=[...])` for larger counts\n- Macros & nesting: 16 call depth, 2,048 macro calls/eval, 128 parser levels (~63 nested parens/brackets), 16 MiB string joins/eval\n- Segment ranges: `bevel` segs 1..8; `revolve`/`pipe` segs 3..128; `loft` segs 8..128; `torus` segs 3..96, rings 3..48; `sphere` rings 3..48\n- Imports (`load`/`load_scene`): 32 MB file size, 200,000 faces, 4,096 instances, 16,384 node visits; MCP frame limit 16 MiB")
+}
+
+test "spec_topic unknown exact error text" {
+    let r: Result<str, str> = spec_topic("bogus")
+    match r {
+        Result.Ok(_) => fail bsculpta.LangErr { msg: "spec_topic('bogus') must fail" }
+        Result.Err(e) => assert(e == "unknown spec topic 'bogus' (valid: patterns, deform, curves, uv, remesh, scene, stdlib, limits)")
+    }
+}
+
+test "spec_topic trims and lowercases input" {
+    assert(spec_topic_str(" LIMITS ")? == spec_topic_str("limits")?)
+    assert(spec_topic_str("PaTtErNs")? == spec_topic_str("patterns")?)
+}
+
+test "spec_topic aliases resolve identically" {
+    assert(spec_topic_str("uv")? == spec_topic_str("normals")?)
+    assert(spec_topic_str("stdlib")? == spec_topic_str("lib")?)
+    assert(spec_topic_str("stdlib")? == spec_topic_str("library")?)
+    assert(spec_topic_str("stdlib")? == spec_topic_str("hardware")?)
+    assert(spec_topic_str("stdlib")? == spec_topic_str("macros")?)
+    assert(spec_topic_str("stdlib")? == spec_topic_str("idioms")?)
+}
+
+test "spec_topic every topic returns non-empty text" {
+    for op in ["patterns", "deform", "curves", "uv", "normals", "remesh", "scene", "stdlib", "limits"] {
+        assert(spec_topic_str(op)? != "")
+    }
+}
+
+test "spec constants are non-empty" {
+    assert(SPEC_PIPE != "")
+    assert(SPEC_COMPACT != "")
+}
