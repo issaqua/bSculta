@@ -1221,6 +1221,195 @@ fn run_eval_like(args: Vec<str>, cmd: str) -> u8 needs { std.sys.Stdio, std.sys.
 // top-level dispatch (main.rs:150-176)
 // ---------------------------------------------------------------------------
 
+/// main.rs:112-119 option_value — a following flag cannot be an option value;
+/// leave "-" alone and negative numbers ("-<digit>") alone, reject "-<alpha>".
+priv fn ledger_opt_value(args: Vec<str>, i: u64) -> Option<str> {
+    if i + 1 >= args.len() {
+        return .None;
+    }
+    let value: str = args[i + 1].clone();
+    if value.len() >= 2 && value[0..2] == "--" {
+        return .None;
+    }
+    if value.len() >= 2 && value[0..1] == "-" && ledger_is_ascii_alpha(value[1..2]) {
+        return .None;
+    }
+    return .Some(value);
+}
+
+priv fn ledger_is_ascii_alpha(c: str) -> bool {
+    let lower: bool = !(c < "a") && !(c > "z");
+    let upper: bool = !(c < "A") && !(c > "Z");
+    return lower || upper;
+}
+
+/// main.rs:453-460 stdin branch — read to EOF; fail-closed texts.
+fn ledger_read_stdin_text() -> Result<str, str> needs { std.sys.Stdio } {
+    let all: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Stdio.read_all_bytes(std.u64.MAX);
+    match all {
+        .Ok(b) => {
+            let src: str = try { std.text.from_utf8_slice(b)? } catch { _ => return .Err("ERR: stdin read failed: utf8 decode") };
+            return .Ok(src);
+        },
+        .Err(_) => return .Err("ERR: stdin read failed: io error"),
+    }
+}
+
+/// main.rs:461-467 file branch — read_to_string; fail-closed texts.
+fn ledger_read_file_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let bytes: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone());
+    match bytes {
+        .Ok(b) => {
+            let src: str = try { std.text.from_utf8(b)? } catch { _ => return .Err("ERR: cannot read '${path}': utf8 decode") };
+            return .Ok(src);
+        },
+        .Err(e) => return .Err("ERR: cannot read '${path}': ${e}"),
+    }
+}
+
+/// main.rs:392-487 ledger dispatch — flag ladder, input read, analyze + report.
+fn run_ledger(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let as_json: bool = false;
+    let schema_tokens: u64 = LEDGER_DEFAULT_MCP_SCHEMA_TOKENS;
+    let vision_override: Option<u64> = .None;
+    let skill_files: Vec<str> = Vec.new();
+    let transcript_files: Vec<str> = Vec.new();
+    let in_file: Option<str> = .None;
+    let i: u64 = 1;
+    while i < args.len() {
+        let arg: str = args[i].clone();
+        if arg == "--json" {
+            as_json = true;
+            i += 1;
+        } else if arg == "--schema-tokens" {
+            let val_o: Option<str> = ledger_opt_value(args, i);
+            match val_o {
+                .None => {
+                    let _ = err_line("ERR: --schema-tokens requires a non-negative integer");
+                    return 2;
+                },
+                .Some(val) => {
+                    let parsed: Option<u64> = try { .Some(std.num.parse_u64(val.clone())?) } catch { _ => .None };
+                    match parsed {
+                        .None => {
+                            let _ = err_line("ERR: invalid --schema-tokens '${val}' (expected integer >= 0)");
+                            return 2;
+                        },
+                        .Some(n) => {
+                            schema_tokens = n;
+                            i += 2;
+                        },
+                    }
+                },
+            }
+        } else if arg == "--skill-file" {
+            let val_o: Option<str> = ledger_opt_value(args, i);
+            match val_o {
+                .None => {
+                    let _ = err_line("ERR: --skill-file requires a file path");
+                    return 2;
+                },
+                .Some(val) => {
+                    skill_files.push(val);
+                    i += 2;
+                },
+            }
+        } else if arg == "--transcript" {
+            let val_o: Option<str> = ledger_opt_value(args, i);
+            match val_o {
+                .None => {
+                    let _ = err_line("ERR: --transcript requires a host agent JSONL transcript path");
+                    return 2;
+                },
+                .Some(val) => {
+                    transcript_files.push(val);
+                    i += 2;
+                },
+            }
+        } else if arg == "--vision-tokens-per-image" {
+            let val_o: Option<str> = ledger_opt_value(args, i);
+            match val_o {
+                .None => {
+                    let _ = err_line("ERR: --vision-tokens-per-image requires a non-negative integer");
+                    return 2;
+                },
+                .Some(val) => {
+                    let parsed: Option<u64> = try { .Some(std.num.parse_u64(val.clone())?) } catch { _ => .None };
+                    match parsed {
+                        .None => {
+                            let _ = err_line("ERR: invalid --vision-tokens-per-image '${val}' (expected integer >= 0)");
+                            return 2;
+                        },
+                        .Some(n) => {
+                            vision_override = .Some(n);
+                            i += 2;
+                        },
+                    }
+                },
+            }
+        } else if arg.len() >= 1 && arg[0..1] == "-" && arg != "-" {
+            // main.rs:442-445 unknown flag catch-all.
+            let _ = err_line("ERR: unknown flag '${arg}' for `sculta ledger`. Run `sculta help ledger`.");
+            return 2;
+        } else {
+            // main.rs:446-449 set_input_file — a second positional is a usage error.
+            match in_file {
+                .Some(_) => {
+                    let _ = err_line("ERR: unexpected extra input file '${arg}' (only one script file is accepted)");
+                    return 2;
+                },
+                .None => {
+                    in_file = .Some(arg);
+                    i += 1;
+                },
+            }
+        }
+    }
+    // D2 deviation: host transcript ingestion (ledger.rs:245-353) not ported;
+    // loud stub per port-plan rule 3 (no parity row passes --transcript).
+    if transcript_files.len() > 0 {
+        let _ = err_line("TODO(WP-09): sculta ledger --transcript ingestion not ported");
+        return 1;
+    }
+    // main.rs:452-468 input read — stdin for "-" / missing, else the file.
+    // (nested match avoids the OR-pattern-with-guard the toolchain rejects.)
+    let read_res: Result<str, str> = match in_file {
+        .None => ledger_read_stdin_text(),
+        .Some(f) => if f == "-" {
+            ledger_read_stdin_text()
+        } else {
+            ledger_read_file_text(f)
+        },
+    };
+    let raw: str = match read_res {
+        .Ok(s) => s,
+        .Err(line) => {
+            let _ = err_line(line);
+            return 1;
+        },
+    };
+    let analyze_res: Result<LedgerReport, str> = ledger_analyze_jsonl(raw, schema_tokens, vision_override, skill_files);
+    match analyze_res {
+        .Ok(report) => {
+            let text: str = if as_json { ledger_report_json(report) } else { ledger_format_text(report) };
+            let _ = out_line(text);
+            return 0;
+        },
+        .Err(e) => {
+            if as_json {
+                // main.rs:478-479 json!({ "ok": false, "error": e }) — BTreeMap alphabetical.
+                let o: std.json.ObjectBuilder = std.json.object();
+                o.push("error", .Str { value: e });
+                o.push("ok", .Bool { value: false });
+                let _ = out_line(std.json.Value.encode(std.json.ObjectBuilder.finish(o)));
+            } else {
+                let _ = err_line("ERR: ${e}");
+            }
+            return 1;
+        },
+    }
+}
+
 pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env } fails { LangErr } {
     // blood std.os.args()[0] is the first argument, not the program name
     // (blood-ref SKILL.md gotcha table) — rust's .skip(1) has no blood analogue.
@@ -1275,6 +1464,10 @@ pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clo
         // WP-08 slice A landed: shared eval-like ladder + render/draw export arms
         // (rust main.rs:688-1251 single ladder for all four commands).
         return run_eval_like(args, cmd)?
+    }
+    if cmd == "ledger" {
+        // WP-09 cont.B landed: session token ledger report (CLI-18/18b).
+        return run_ledger(args)
     }
     if cmd == "inspect" || cmd == "convert" {
         // Deferred: inspect JSON report shape + drawio exporter not landed; loud

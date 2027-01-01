@@ -1,0 +1,773 @@
+/// Stamp: developer@task/t_034f58e1
+/// WP-09 cont.B — the `sculta ledger` session token report, ported from
+/// sculta-cli ledger.rs @ 36d0cfe (analyze_jsonl :129-560, classify_error :168,
+/// estimate_text_tokens :148, estimate_image_tokens :159, compute_record_image_tokens :604,
+/// split_eval_response_lines :633, split_export_response_lines :652, LedgerReport
+/// to_json_value :668, format_text :731).
+///
+/// Parity contract (pinned by tests/parity/expected/CLI-18{,b}.stdout):
+/// - five buckets; fixed entries order for text (ledger.rs:74-82), alphabetical for
+///   JSON (json! macro = BTreeMap; blood ObjectBuilder keeps insertion order -> push
+///   sorted explicitly, port rule 20).
+/// - text bucket line is literally `  {name:<22} {toks:>7} tok ({pct:5.1}%)`
+///   (ledger.rs:757): name right-padded to 22, number left-padded to 7, pct
+///   left-padded to 5 with exactly one decimal (push_f64_ties_even = rust {:.1}).
+/// - largest_bucket_pct = round((largest/total)*1000)/10 (ledger.rs:570) — rust
+///   round is half-away-from-zero; blood has no f64.round, so the rounding is done
+///   in exact integer arithmetic: r = (largest*2000 + total) / (total*2) (floor of
+///   largest*1000/total + 0.5), pct = r/10.0; put_f64 shortest form renders 99.7.
+/// - estimated_cached_effective_tokens = total + cached_prefix_replay.div_ceil(10).
+/// - strict_verified formula verbatim (ledger.rs:563-568); tokens_per_verified_result
+///   = strict_verified.then_some(total_direct) -> null in JSON when false.
+/// - tool_counts/error_taxonomy are BTreeMap in rust -> keys sorted for text+JSON.
+/// - servers default per record: rec.server or "sculta-mcp"; BTreeSet -> sorted unique.
+/// - args_json = serde_json::to_string(args): Value::Null -> "null" (4 bytes -> 1
+///   token); blood std.json.Value.encode is the compact form.
+/// - estimate_text_tokens = utf8 byte len div_ceil(4), exact 0 for empty.
+/// - largest_bucket max_by_key tie semantics: LAST max wins (>= scan over entries).
+///
+/// Deviations registered in docs/port-plan.md §WP-09-cont.B:
+/// - D1: telemetry.image_dims pair-walk not ported (compute_record_image_tokens falls
+///   back to images * DEFAULT_VISION_TOKENS_PER_IMAGE). No parity row carries images.
+/// - D2: --transcript ingestion not ported: the flag is accepted but analyzing a
+///   transcript fails loud per port-plan rule 3 (no parity row passes one).
+/// - D3: --skill-file read errors use blood IoError display, not rust io::Error text.
+namespace bsculpta
+
+pub const LEDGER_DEFAULT_MCP_SCHEMA_TOKENS: u64 = 900
+pub const LEDGER_DEFAULT_VISION_TOKENS_PER_IMAGE: u64 = 350
+pub const LEDGER_TOKEN_ESTIMATOR: str = "utf8_bytes_div_4_plus_png_area_750"
+
+/// sculta ledger.rs :55-92 TokenBuckets — five canonical session buckets.
+pub struct LedgerBuckets {
+    pub skill_docs: u64,
+    pub script_source: u64,
+    pub retries_after_errors: u64,
+    pub diagnostics_renders: u64,
+    pub exports: u64,
+}
+
+pub fn LedgerBuckets.zero() -> LedgerBuckets {
+    return LedgerBuckets {
+        skill_docs: 0,
+        script_source: 0,
+        retries_after_errors: 0,
+        diagnostics_renders: 0,
+        exports: 0,
+    };
+}
+
+pub fn LedgerBuckets.total(b: LedgerBuckets) -> u64 {
+    return b.skill_docs + b.script_source + b.retries_after_errors + b.diagnostics_renders + b.exports;
+}
+
+/// rust entries() :74-82 — fixed declaration order for text reporting.
+pub fn ledger_bucket_entries(b: LedgerBuckets) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = Vec.new()
+    out.push(("skill_docs", b.skill_docs))
+    out.push(("script_source", b.script_source))
+    out.push(("retries_after_errors", b.retries_after_errors))
+    out.push(("diagnostics_renders", b.diagnostics_renders))
+    out.push(("exports", b.exports))
+    return out;
+}
+
+/// rust largest() :85-91 — max_by_key over entries order; ties resolve to the LAST
+/// max (>= scan), zero-count buckets excluded, "none" when all empty.
+pub fn ledger_largest_bucket(b: LedgerBuckets) -> (str, u64) {
+    let entries: Vec<(str, u64)> = ledger_bucket_entries(b)
+    let best_name: str = "none"
+    let best_val: u64 = 0
+    let i: u64 = 0
+    while i < entries.len() {
+        let name: str = entries[i].0.clone()
+        let toks: u64 = entries[i].1
+        if toks >= best_val && toks > 0 {
+            best_name = name
+            best_val = toks
+        }
+        i += 1
+    }
+    if best_val == 0 {
+        return ("none", 0)
+    }
+    return (best_name, best_val);
+}
+
+/// sculta ledger.rs :148-155 — utf8 bytes div_ceil(4), exact 0 for empty.
+pub fn ledger_estimate_text_tokens(text: str) -> u64 {
+    let bytes: u64 = std.text.len(text)
+    if bytes == 0 {
+        return 0
+    }
+    return (bytes + 3) / 4;
+}
+
+/// sculta ledger.rs :159-165 — ceil((w*h)/750), floored at 85; 0 pixels -> default.
+pub fn ledger_estimate_image_tokens(width: u64, height: u64) -> u64 {
+    let pixels: u64 = width * height
+    if pixels == 0 {
+        return LEDGER_DEFAULT_VISION_TOKENS_PER_IMAGE;
+    }
+    let raw: u64 = (pixels + 749) / 750
+    if raw < 85 {
+        return 85;
+    }
+    return raw;
+}
+
+/// sculta ledger.rs :168-209 classify_error — first match wins, order verbatim.
+pub fn ledger_classify_error(tool: str, text: str) -> str {
+    let lower: str = std.text.ascii_lower_str(text)
+    if lower.contains("exceeds limit")
+        || lower.contains("exceeded face limit")
+        || lower.contains("exceeding safety budget")
+        || lower.contains("exceeding max_faces_per_part")
+        || lower.contains("exceeds max subdiv")
+        || lower.contains("statement limit")
+        || (lower.contains("exceeds ") && lower.contains("limit")) {
+        return "limit_hit";
+    }
+    if lower.contains("invariant violation")
+        || lower.contains("sculta_boolean_approximate")
+        || lower.contains("non-manifold")
+        || lower.contains("watertight") {
+        return "strict_manifold";
+    }
+    if tool == "export" || tool == "print_export"
+        || lower.contains("export '")
+        || lower.contains("failed writing")
+        || lower.contains("outside the allowed --root") {
+        return "export_error";
+    }
+    if lower.contains("line ")
+        || lower.contains("unknown argument")
+        || lower.contains("unknown keyword")
+        || lower.contains("unknown identifier")
+        || lower.contains("expected ")
+        || lower.contains("unexpected ")
+        || lower.contains("missing ")
+        || lower.contains("must be ")
+        || lower.contains("parse error") {
+        return "syntax_error";
+    }
+    return "other_error";
+}
+
+// ---- Value navigation helpers (rust .and_then(Value::as_*) with defaults) ----
+// sj_get idiom (scene.blood) — pattern-match .Object { keys, values }; no raises.
+
+priv fn lj_get(o: Option<std.json.Value>, key: str) -> Option<std.json.Value> {
+    match o {
+        .None => .None,
+        .Some(v) => match v {
+            .Object { keys, values } => {
+                let i: u64 = 0;
+                let found: Option<std.json.Value> = .None;
+                while i < keys.len() && found is .None {
+                    if keys[i] == key {
+                        found = .Some(values[i].clone());
+                    }
+                    i += 1;
+                }
+                found
+            },
+            _ => .None,
+        },
+    }
+}
+
+priv fn lj_str(o: Option<std.json.Value>) -> str {
+    match o {
+        .Some(v) => v.as_str().unwrap_or(""),
+        .None => "",
+    }
+}
+
+/// rust unwrap_or(default) semantics for bool fields (sj_boolo pattern).
+priv fn lj_bool(o: Option<std.json.Value>, default: bool) -> bool {
+    match o {
+        .Some(x) => match x { .Bool { value } => value, _ => default },
+        .None => default,
+    }
+}
+
+priv fn lj_u64(o: Option<std.json.Value>) -> u64 {
+    match o {
+        .Some(v) => v.as_u64().unwrap_or(0),
+        .None => 0,
+    }
+}
+
+/// rust compute_record_image_tokens :604-631 (deviation D1: image_dims pair-walk
+/// not ported — fallback is images * DEFAULT_VISION_TOKENS_PER_IMAGE).
+priv fn ledger_record_image_tokens(rec: std.json.Value, images: u64, override_per_image: Option<u64>) -> u64 {
+    if images == 0 {
+        return 0;
+    }
+    match override_per_image {
+        .Some(fixed) => return images * fixed,
+        .None => {},
+    }
+    return images * LEDGER_DEFAULT_VISION_TOKENS_PER_IMAGE;
+}
+
+/// rust split_eval_response_lines :633-650 — export-receipt prefixes vs diagnostics.
+priv fn ledger_split_eval_lines(text: str) -> (u64, u64) {
+    let diag: str = ""
+    let exp: str = ""
+    let lines: Vec<str> = std.text.split(text, "\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        if str_starts_with(line, "OK exported ")
+            || str_starts_with(line, "OK drew ")
+            || str_starts_with(line, "NOTE: exported last part")
+            || str_starts_with(line, "note: scene includes ") {
+            std.text.push(mut exp, line)
+            std.text.push(mut exp, "\n")
+        } else {
+            std.text.push(mut diag, line)
+            std.text.push(mut diag, "\n")
+        }
+        i += 1
+    }
+    return (ledger_estimate_text_tokens(diag), ledger_estimate_text_tokens(exp));
+}
+
+/// rust split_export_response_lines :652-663 — "OK rendered " -> render bucket.
+priv fn ledger_split_export_lines(text: str) -> (u64, u64) {
+    let render: str = ""
+    let exp: str = ""
+    let lines: Vec<str> = std.text.split(text, "\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        if str_starts_with(line, "OK rendered ") {
+            std.text.push(mut render, line)
+            std.text.push(mut render, "\n")
+        } else {
+            std.text.push(mut exp, line)
+            std.text.push(mut exp, "\n")
+        }
+        i += 1
+    }
+    return (ledger_estimate_text_tokens(render), ledger_estimate_text_tokens(exp));
+}
+
+/// Literal prefix test (no std.text.starts_with in the std surface; slice compare).
+priv fn str_starts_with(s: str, prefix: str) -> bool {
+    let pl: u64 = std.text.len(prefix)
+    if std.text.len(s) < pl {
+        return false
+    }
+    return s[0..pl] == prefix;
+}
+
+/// Full per-session ledger report (rust LedgerReport :115-142).
+pub struct LedgerReport {
+    pub records: u64,
+    pub strict_verified: bool,
+    pub errors: u64,
+    pub retries: u64,
+    pub lint_fix_turns: u64,
+    pub inline_images: u64,
+    pub stale_render_end: bool,
+    pub stale_export_end: bool,
+    pub buckets: LedgerBuckets,
+    pub total_direct_tokens: u64,
+    pub estimated_cumulative_tokens: u64,
+    pub cached_prefix_replay_tokens: u64,
+    pub estimated_cached_effective_tokens: u64,
+    pub largest_bucket: str,
+    pub largest_bucket_pct: f64,
+    pub tokens_per_verified_result: Option<u64>,
+    pub cumulative_tokens_per_verified_result: Option<u64>,
+    pub tool_counts: Map<str, u64>,
+    pub error_taxonomy: Map<str, u64>,
+    pub servers: Vec<str>,
+    pub skill_files_paths: Vec<str>,
+    pub skill_files_bytes: Vec<u64>,
+    pub skill_files_tokens: Vec<u64>,
+}
+
+/// sculta ledger.rs analyze_jsonl :129-560 — the whole session walk.
+/// Parse failures surface as "invalid JSON on journal line N: ..." (rust :188-189;
+/// no parity row feeds invalid JSON — exact io::Error text unportable, D1-family).
+pub fn ledger_analyze_jsonl(
+    jsonl: str,
+    schema_tokens: u64,
+    vision_override: Option<u64>,
+    skill_files_paths: Vec<str>,
+) -> Result<LedgerReport, str> needs { std.sys.Fs } {
+    let buckets: LedgerBuckets = LedgerBuckets.zero();
+    buckets.skill_docs = schema_tokens;
+
+    let skill_paths: Vec<str> = Vec.new();
+    let skill_bytes_list: Vec<u64> = Vec.new();
+    let skill_tokens_list: Vec<u64> = Vec.new();
+    let si: u64 = 0
+    while si < skill_files_paths.len() {
+        let path: str = skill_files_paths[si].clone();
+        // scene.blood:4268 proven pattern — Fs.read returns Result<Vec<u8>, IoError>.
+        let br: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone());
+        let content_bytes: Vec<u8> = match br {
+            .Ok(b) => b,
+            .Err(_) => return .Err("cannot read skill file: io error"),
+        };
+        // rust estimates tokens over the utf8 bytes of the file content; the
+        // estimator is byte-length based, so the str decode is skipped (D3).
+        let n_bytes: u64 = content_bytes.len();
+        let toks: u64 = if n_bytes == 0 {
+            0
+        } else {
+            (n_bytes + 3) / 4
+        };
+        buckets.skill_docs += toks;
+        skill_paths.push(path);
+        skill_bytes_list.push(n_bytes);
+        skill_tokens_list.push(toks);
+        si += 1;
+    }
+
+    let records: u64 = 0
+    let errors: u64 = 0
+    let retries: u64 = 0
+    let lint_fix_turns: u64 = 0
+    let inline_images: u64 = 0
+    let stale_render_end: bool = false
+    let stale_export_end: bool = false
+    let saw_strict_eval_ok: bool = false
+    let saw_non_strict_eval: bool = false
+    let saw_non_core_ok: bool = false
+    let final_watertight_bad: bool = false
+    let tool_counts: Map<str, u64> = Map.new();
+    let error_taxonomy: Map<str, u64> = Map.new();
+    let servers_vec: Vec<str> = Vec.new();
+
+    let context_so_far: u64 = buckets.skill_docs;
+    let estimated_cumulative_tokens: u64 = buckets.skill_docs;
+    let cached_prefix_replay_tokens: u64 = 0;
+    let prev_call_failed: bool = false;
+    let prev_eval_had_lint_warn: bool = false;
+
+    let lines: Vec<str> = std.text.split(jsonl, "\n");
+    let li: u64 = 0
+    while li < lines.len() {
+        let trimmed: str = std.text.trim(lines[li].clone());
+        if trimmed.len() > 0 {
+            let rec: std.json.Value = try { std.json.Value.parse(trimmed.clone())? } catch { std.json.Bad { .. } => return .Err("invalid JSON on journal line: malformed") };
+            records += 1
+
+            let server: str = lj_str(lj_get(.Some(rec.clone()), "server"));
+            let server_use: str = if std.text.len(server) == 0 { "sculta-mcp" } else { server.clone() };
+            if !ledger_vec_contains(servers_vec, server_use.clone()) {
+                servers_vec.push(server_use.clone());
+            }
+
+            let tool_raw: str = lj_str(lj_get(.Some(rec.clone()), "tool"));
+            let tool: str = if std.text.len(tool_raw) == 0 { "unknown" } else { tool_raw.clone() };
+            let tc: u64 = std.Map.lookup(tool_counts, tool.clone()).unwrap_or(0);
+            std.Map.insert(mut tool_counts, tool.clone(), tc + 1);
+
+            let ok_bool: bool = lj_bool(lj_get(.Some(rec.clone()), "ok"), true);
+            let args_val: std.json.Value = match lj_get(.Some(rec.clone()), "args") {
+                .Some(x) => x,
+                .None => .Null,
+            };
+            let text_val: str = lj_str(lj_get(.Some(rec.clone()), "text"));
+            let images: u64 = lj_u64(lj_get(.Some(rec.clone()), "images"));
+            stale_render_end = lj_bool(lj_get(.Some(rec.clone()), "stale_render"), false);
+            stale_export_end = lj_bool(lj_get(.Some(rec.clone()), "stale_export"), false);
+
+            let args_json: str = std.json.Value.encode(args_val.clone());
+            let args_toks: u64 = ledger_estimate_text_tokens(args_json);
+            let text_toks: u64 = ledger_estimate_text_tokens(text_val);
+            let image_toks: u64 = ledger_record_image_tokens(rec.clone(), images, vision_override);
+            inline_images += images;
+
+            let call_delta: u64 = args_toks + text_toks + image_toks;
+            cached_prefix_replay_tokens += context_so_far;
+            estimated_cumulative_tokens += context_so_far + call_delta;
+            context_so_far += call_delta;
+
+            let is_retry_flag: bool = lj_bool(lj_get(lj_get(.Some(rec.clone()), "telemetry"), "is_retry"), false);
+
+            if ok_bool {
+                if prev_call_failed || is_retry_flag {
+                    retries += 1;
+                }
+                prev_call_failed = false;
+
+                if tool == "eval" {
+                    let strict: bool = lj_bool(lj_get(.Some(args_val.clone()), "strict"), true);
+                    if strict {
+                        saw_strict_eval_ok = true;
+                    } else {
+                        saw_non_strict_eval = true;
+                    }
+                    final_watertight_bad = text_val.contains("WT=BAD") || text_val.contains("ERR [");
+
+                    let is_lint_fix: bool = prev_eval_had_lint_warn;
+                    if is_lint_fix {
+                        lint_fix_turns += 1;
+                        let lt: u64 = std.Map.lookup(error_taxonomy, "lint_fix").unwrap_or(0);
+                        std.Map.insert(mut error_taxonomy, "lint_fix", lt + 1);
+                    }
+                    prev_eval_had_lint_warn = text_val.contains("lint[WARN|");
+
+                    let code: str = lj_str(lj_get(.Some(args_val.clone()), "code"));
+                    let code_toks: u64 = ledger_estimate_text_tokens(code);
+                    let out_val_opt: Option<std.json.Value> = lj_get(.Some(args_val.clone()), "out");
+                    let out_arg_toks: u64 = match out_val_opt {
+                        .Some(ov) => ledger_estimate_text_tokens(std.json.Value.encode(ov)),
+                        .None => 0,
+                    };
+                    let other_arg_toks: u64 = if args_toks > code_toks + out_arg_toks {
+                        args_toks - code_toks - out_arg_toks
+                    } else {
+                        0
+                    };
+
+                    if is_lint_fix {
+                        buckets.retries_after_errors += code_toks + other_arg_toks;
+                    } else {
+                        buckets.script_source += code_toks + other_arg_toks;
+                    }
+                    buckets.exports += out_arg_toks;
+
+                    let split: (u64, u64) = ledger_split_eval_lines(text_val);
+                    buckets.diagnostics_renders += split.0 + image_toks;
+                    buckets.exports += split.1;
+                } else if tool == "inspect" {
+                    let topic_trimmed: str = std.text.trim(lj_str(lj_get(.Some(args_val.clone()), "topic")));
+                    if std.text.len(topic_trimmed) > 0 {
+                        buckets.skill_docs += args_toks + text_toks;
+                    } else {
+                        if text_val.contains("WT=BAD") || text_val.contains("ERR [") {
+                            final_watertight_bad = true;
+                        }
+                        buckets.diagnostics_renders += args_toks + text_toks + image_toks;
+                    }
+                } else if tool == "export" || tool == "print_export" {
+                    if tool == "print_export" {
+                        saw_non_core_ok = true;
+                    }
+                    let split: (u64, u64) = ledger_split_export_lines(text_val);
+                    buckets.exports += args_toks + split.1;
+                    buckets.diagnostics_renders += split.0 + image_toks;
+                } else if tool == "print_profiles" || tool == "cad_iso_fit" {
+                    saw_non_core_ok = true;
+                    buckets.skill_docs += args_toks + text_toks;
+                } else if tool == "print_check" || tool == "print_prep" || tool == "cad_cnc_check"
+                    || tool == "cad_inspect_step" || tool == "cad_import_step" || tool == "cad_params"
+                    || tool == "cad_probe" {
+                    saw_non_core_ok = true;
+                    let out_val_opt: Option<std.json.Value> = lj_get(.Some(args_val.clone()), "out");
+                    match out_val_opt {
+                        .Some(ov) => {
+                            let out_str: str = lj_str(.Some(ov));
+                            let out_toks: u64 = ledger_estimate_text_tokens(out_str);
+                            buckets.exports += out_toks;
+                            let rem: u64 = if args_toks > out_toks { args_toks - out_toks } else { 0 };
+                            buckets.diagnostics_renders += rem + text_toks + image_toks;
+                        },
+                        .None => {
+                            buckets.diagnostics_renders += args_toks + text_toks + image_toks;
+                        },
+                    }
+                } else if tool == "tx" {
+                    buckets.diagnostics_renders += args_toks + text_toks;
+                } else {
+                    buckets.diagnostics_renders += args_toks + text_toks + image_toks;
+                }
+            } else {
+                errors += 1;
+                let cat: str = ledger_classify_error(tool.clone(), text_val.clone());
+                let ct: u64 = std.Map.lookup(error_taxonomy, cat.clone()).unwrap_or(0);
+                std.Map.insert(mut error_taxonomy, cat, ct + 1);
+                buckets.retries_after_errors += args_toks + text_toks;
+                prev_call_failed = true;
+            }
+        }
+        li += 1
+    }
+    servers_vec.sort();
+
+    let strict_verified: bool = (saw_strict_eval_ok || (!saw_non_strict_eval && saw_non_core_ok))
+        && !saw_non_strict_eval
+        && !final_watertight_bad
+        && !stale_render_end
+        && !stale_export_end;
+    let total_direct_tokens: u64 = LedgerBuckets.total(buckets);
+    let estimated_cached_effective_tokens: u64 = total_direct_tokens + (cached_prefix_replay_tokens + 9) / 10;
+    let (largest_name, largest_val): (str, u64) = ledger_largest_bucket(buckets);
+    // rust round((largest/total)*1000)/10 — half-away-from-zero via exact integer
+    // arithmetic: r = floor((largest*2000 + total) / (total*2)); pct = r/10.0.
+    let largest_bucket_pct: f64 = if total_direct_tokens > 0 {
+        let r: u64 = (largest_val * 2000 + total_direct_tokens) / (total_direct_tokens * 2);
+        r.to_f64() / 10.0
+    } else {
+        0.0
+    };
+
+    return .Ok(LedgerReport {
+        records,
+        strict_verified,
+        errors,
+        retries,
+        lint_fix_turns,
+        inline_images,
+        stale_render_end,
+        stale_export_end,
+        buckets,
+        total_direct_tokens,
+        estimated_cumulative_tokens,
+        cached_prefix_replay_tokens,
+        estimated_cached_effective_tokens,
+        largest_bucket: largest_name,
+        largest_bucket_pct,
+        tokens_per_verified_result: if strict_verified { .Some(total_direct_tokens) } else { .None },
+        cumulative_tokens_per_verified_result: if strict_verified { .Some(estimated_cumulative_tokens) } else { .None },
+        tool_counts,
+        error_taxonomy,
+        servers: servers_vec,
+        skill_files_paths: skill_paths,
+        skill_files_bytes: skill_bytes_list,
+        skill_files_tokens: skill_tokens_list,
+    });
+}
+
+priv fn ledger_vec_contains(v: Vec<str>, s: str) -> bool {
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] == s {
+            return true
+        }
+        i += 1
+    }
+    return false;
+}
+
+// ---- text formatting (rust format_text :731-790) ----
+
+priv fn ledger_pad_right(mut s: str, width: u64) {
+    while std.text.len(s) < width {
+        std.text.push(mut s, " ");
+    }
+}
+
+priv fn ledger_pad_left(mut s: str, width: u64) {
+    let missing: u64 = if width > std.text.len(s) { width - std.text.len(s) } else { 0 };
+    let pre: str = "";
+    let mi: u64 = 0
+    while mi < missing {
+        std.text.push(mut pre, " ");
+        mi += 1;
+    }
+    s = std.text.concat(pre, s);
+}
+
+priv fn ledger_pct_5_1(pct: f64) -> str {
+    let s: str = "";
+    std.text.push_f64_ties_even(mut s, pct, 1u8);
+    ledger_pad_left(mut s, 5u64);
+    return s;
+}
+
+/// str sort comparator — BTreeMap byte-order parity (obs_json str_lt idiom).
+priv fn ledger_str_lt(a: str, b: str) -> std.Ordering {
+    if a < b {
+        return .Less
+    }
+    if a > b {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn ledger_sorted_map_keys(m: Map<str, u64>) -> Vec<str> {
+    let keys: Vec<str> = std.Map.keys(m)
+    keys.sort_by(|a: str, b: str| -> std.Ordering { ledger_str_lt(a, b) })
+    return keys
+}
+
+pub fn ledger_format_text(r: LedgerReport) -> str {
+    let verified: str = if r.strict_verified { "PASS" } else { "FAIL" };
+    let out: str = "";
+    std.text.push(mut out, "TOKEN LEDGER | calls=");
+    scene_push_usize_str(mut out, r.records);
+    std.text.push(mut out, " errors=");
+    scene_push_usize_str(mut out, r.errors);
+    std.text.push(mut out, " retries=");
+    scene_push_usize_str(mut out, r.retries);
+    std.text.push(mut out, " lint_fixes=");
+    scene_push_usize_str(mut out, r.lint_fix_turns);
+    std.text.push(mut out, " images=");
+    scene_push_usize_str(mut out, r.inline_images);
+    std.text.push(mut out, " strict_verified=");
+    std.text.push(mut out, verified);
+    std.text.push(mut out, "\nTOTAL: direct=");
+    scene_push_usize_str(mut out, r.total_direct_tokens);
+    std.text.push(mut out, " tok | est_cumulative=");
+    scene_push_usize_str(mut out, r.estimated_cumulative_tokens);
+    std.text.push(mut out, " tok (cached_90pct=");
+    scene_push_usize_str(mut out, r.estimated_cached_effective_tokens);
+    std.text.push(mut out, " tok) | largest=");
+    std.text.push(mut out, r.largest_bucket);
+    std.text.push(mut out, " (");
+    std.text.push_f64_ties_even(mut out, r.largest_bucket_pct, 1u8);
+    std.text.push(mut out, "%)");
+
+    let entries: Vec<(str, u64)> = ledger_bucket_entries(r.buckets);
+    let i: u64 = 0
+    while i < entries.len() {
+        let name: str = entries[i].0.clone();
+        let toks: u64 = entries[i].1;
+        let pct: f64 = if r.total_direct_tokens > 0 {
+            (toks.to_f64() / r.total_direct_tokens.to_f64()) * 100.0
+        } else {
+            0.0
+        };
+        std.text.push(mut out, "\n  ");
+        let name_s: str = name;
+        ledger_pad_right(mut name_s, 22u64);
+        std.text.push(mut out, name_s);
+        std.text.push(mut out, " ");
+        let toks_s: str = "";
+        scene_push_usize_str(mut toks_s, toks);
+        ledger_pad_left(mut toks_s, 7u64);
+        std.text.push(mut out, toks_s);
+        std.text.push(mut out, " tok (");
+        std.text.push(mut out, ledger_pct_5_1(pct));
+        std.text.push(mut out, "%)");
+        i += 1;
+    }
+
+    let tax_keys: Vec<str> = ledger_sorted_map_keys(r.error_taxonomy);
+    if tax_keys.len() > 0 {
+        std.text.push(mut out, "\nerror_taxonomy: ");
+        let ki: u64 = 0
+        while ki < tax_keys.len() {
+            if ki > 0 {
+                std.text.push(mut out, " ");
+            }
+            std.text.push(mut out, tax_keys[ki]);
+            std.text.push(mut out, "=");
+            scene_push_usize_str(mut out, std.Map.lookup(r.error_taxonomy, tax_keys[ki].clone()).unwrap_or(0));
+            ki += 1;
+        }
+    }
+
+    if r.skill_files_paths.len() > 0 {
+        std.text.push(mut out, "\nskill_files: ");
+        let fi: u64 = 0
+        while fi < r.skill_files_paths.len() {
+            if fi > 0 {
+                std.text.push(mut out, ", ");
+            }
+            std.text.push(mut out, r.skill_files_paths[fi]);
+            std.text.push(mut out, " (");
+            scene_push_usize_str(mut out, r.skill_files_tokens[fi]);
+            std.text.push(mut out, " tok)");
+            fi += 1;
+        }
+    }
+
+    let tool_keys: Vec<str> = ledger_sorted_map_keys(r.tool_counts);
+    if tool_keys.len() > 0 {
+        std.text.push(mut out, "\ntools: ");
+        let ki: u64 = 0
+        while ki < tool_keys.len() {
+            if ki > 0 {
+                std.text.push(mut out, " ");
+            }
+            std.text.push(mut out, tool_keys[ki]);
+            std.text.push(mut out, "=");
+            scene_push_usize_str(mut out, std.Map.lookup(r.tool_counts, tool_keys[ki].clone()).unwrap_or(0));
+            ki += 1;
+        }
+    }
+    return out;
+}
+
+// ---- JSON encoding (rust to_json_value :668-729; json! macro = BTreeMap -> alphabetical) ----
+
+priv fn ledger_map_json_sorted(m: Map<str, u64>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object();
+    let keys: Vec<str> = ledger_sorted_map_keys(m);
+    let ki: u64 = 0
+    while ki < keys.len() {
+        o.push(keys[ki].clone(), std.json.Value.from_u64(std.Map.lookup(m, keys[ki].clone()).unwrap_or(0)));
+        ki += 1;
+    }
+    return std.json.ObjectBuilder.finish(o);
+}
+
+priv fn ledger_buckets_json(b: LedgerBuckets) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object();
+    o.push("diagnostics_renders", std.json.Value.from_u64(b.diagnostics_renders));
+    o.push("exports", std.json.Value.from_u64(b.exports));
+    o.push("retries_after_errors", std.json.Value.from_u64(b.retries_after_errors));
+    o.push("script_source", std.json.Value.from_u64(b.script_source));
+    o.push("skill_docs", std.json.Value.from_u64(b.skill_docs));
+    return std.json.ObjectBuilder.finish(o);
+}
+
+priv fn ledger_str_list_json(items: Vec<str>) -> std.json.Value {
+    let buf: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    let i: u64 = 0
+    while i < items.len() {
+        buf.push(.Str { value: items[i].clone() });
+        i += 1;
+    }
+    return .List { items: buf };
+}
+
+pub fn ledger_report_json(r: LedgerReport) -> str {
+    let root: std.json.ObjectBuilder = std.json.object();
+    // alphabetical top level (json! macro / BTreeMap parity):
+    root.push("buckets", ledger_buckets_json(r.buckets));
+    root.push("cached_prefix_replay_tokens", std.json.Value.from_u64(r.cached_prefix_replay_tokens));
+    match r.cumulative_tokens_per_verified_result {
+        .Some(v) => root.push("cumulative_tokens_per_verified_result", std.json.Value.from_u64(v)),
+        .None => root.push("cumulative_tokens_per_verified_result", .Null),
+    }
+    root.push("error_taxonomy", ledger_map_json_sorted(r.error_taxonomy));
+    root.push("errors", std.json.Value.from_u64(r.errors));
+    root.push("estimated_cached_effective_tokens", std.json.Value.from_u64(r.estimated_cached_effective_tokens));
+    root.push("estimated_cumulative_tokens", std.json.Value.from_u64(r.estimated_cumulative_tokens));
+    root.push("inline_images", std.json.Value.from_u64(r.inline_images));
+    root.push("largest_bucket", .Str { value: r.largest_bucket.clone() });
+    root.push("largest_bucket_pct", std.json.Value.from_f64(r.largest_bucket_pct));
+    root.push("lint_fix_turns", std.json.Value.from_u64(r.lint_fix_turns));
+    root.push("records", std.json.Value.from_u64(r.records));
+    root.push("retries", std.json.Value.from_u64(r.retries));
+    root.push("servers", ledger_str_list_json(r.servers));
+    root.push("skill_files", ledger_skill_files_json(r.skill_files_paths, r.skill_files_bytes, r.skill_files_tokens));
+    root.push("stale_export_end", .Bool { value: r.stale_export_end });
+    root.push("stale_render_end", .Bool { value: r.stale_render_end });
+    root.push("strict_verified", .Bool { value: r.strict_verified });
+    root.push("token_estimator", .Str { value: LEDGER_TOKEN_ESTIMATOR });
+    match r.tokens_per_verified_result {
+        .Some(v) => root.push("tokens_per_verified_result", std.json.Value.from_u64(v)),
+        .None => root.push("tokens_per_verified_result", .Null),
+    }
+    root.push("tool_counts", ledger_map_json_sorted(r.tool_counts));
+    root.push("total_direct_tokens", std.json.Value.from_u64(r.total_direct_tokens));
+    return std.json.Value.encode(std.json.ObjectBuilder.finish(root));
+}
+
+priv fn ledger_skill_files_json(paths: Vec<str>, bytes_list: Vec<u64>, toks_list: Vec<u64>) -> std.json.Value {
+    let buf: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    let i: u64 = 0
+    while i < paths.len() {
+        let o: std.json.ObjectBuilder = std.json.object();
+        o.push("bytes", std.json.Value.from_u64(bytes_list[i]));
+        o.push("path", .Str { value: paths[i].clone() });
+        o.push("tokens", std.json.Value.from_u64(toks_list[i]));
+        buf.push(std.json.ObjectBuilder.finish(o));
+        i += 1;
+    }
+    return .List { items: buf };
+}
