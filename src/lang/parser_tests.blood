@@ -545,8 +545,13 @@ test "parser: E3a primitive arm error texts (pipeline.rs:5340-5477)" {
     assert e2_err("icosphere(1, 99)") == "line 1: icosphere(): icosphere subdiv=99 (18446744073709551615 faces) exceeds max subdiv 5 (20480 faces)"
     assert e2_err("icosphere(1, 2.5)") == "line 1: icosphere(): icosphere subdivision levels must be whole numbers >= 0 and at most 1e9 (got 2.5)"
     assert e2_err("torus(1, 3)") == "line 1: torus(): torus minor radius (r=3) must be less than the major radius (R=1)"
-    // unknown name falls through to the loud unknown-function tail (pipeline.rs :6262-6289)
-    assert e2_err("zzz(1)") == "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :6262-6289 unknown-function tail: unknown_name_hint (:1362, repair::synonym + RENDER/LEAN/DEFORM name-set hints) not ported"
+    // unknown-name tail (pipeline.rs:6262-6272): hint paths pinned by substring
+    // (camera() is a real ported command — use lamp() for the render-scene hint)
+    assert std.text.contains(e2_err("lamp()"), "sculta render --camera frame.json")
+    assert std.text.contains(e2_err("lean()"), "deform(\"shear\", axis=z, angle=15")
+    assert std.text.contains(e2_err("bend()"), "inspect(topic=\"deform\")")
+    assert std.text.contains(e2_err("cube()"), "did you mean 'box'?")
+    assert std.text.contains(e2_err("zzz()"), "; accepted: ")
 }
 
 // ---- slice E3b: revolve/arc_tube/tube/pipe/loft arms (pipeline.rs :5481-5650) ----

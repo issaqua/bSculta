@@ -2317,6 +2317,50 @@ priv fn ec_finish_placement(name: str, mesh: PolyMesh, prim_certs: Option<(bool,
     return (m, certs);
 }
 
+// pipeline.rs:1346-1391 parity. Meaning beats spelling: synonym first, then
+// the render/lean/deform name-set hints (sets + hint constants live in
+// argcheck.blood), then edit distance (ties to the alphabetically first
+// name; cutoff distance <= (name.len()/3).max(2)).
+priv fn ec_unknown_name_hint(name: str, known: Vec<str>) -> str {
+    let syn: Option<Synonym> = synonym(name);
+    if syn is .Some(Synonym.Rename(k)) {
+        return " (did you mean '${k}'?); accepted: ${std.text.join(known, ", ")}"
+    }
+    if syn is .Some(Synonym.Hint(h)) {
+        return " (${h})"
+    }
+    let lower: str = std.text.ascii_lower_str(name);
+    let suggestion: str = "";
+    if render_scene_names().contains(lower) {
+        suggestion = RENDER_SCENE_HINT
+    } else if lean_transform_names().contains(lower) {
+        suggestion = LEAN_TRANSFORM_HINT
+    } else if deform_mode_names().contains(lower) {
+        suggestion = " (use | deform(\"${lower}\", axis=z, ...); run inspect(topic=\"deform\") for options)"
+    } else {
+        // Ties go to the alphabetically first name (Rust min over (distance, k)).
+        let best_d: u64 = 18446744073709551615;
+        let best_k: str = "";
+        let found: bool = false;
+        for k in known {
+            let d: u64 = edit_distance(lower, k);
+            if !found || d < best_d || (d == best_d && k < best_k) {
+                best_d = d;
+                best_k = k.clone();
+                found = true;
+            }
+        }
+        let cutoff: u64 = name.len() / 3;
+        if cutoff < 2 {
+            cutoff = 2;
+        }
+        if found && best_d <= cutoff {
+            suggestion = " (did you mean '${best_k}'?)"
+        }
+    }
+    return "${suggestion}; accepted: ${std.text.join(known, ", ")}"
+}
+
 pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move kw: KwArgs, arg_names: ArgNames, line: u64) -> Val fails { LangErr } {
     let defer_stamp: bool = p.bool_read_depth == 0 && (Parser.peek(p) is .Pipe);
     if KwArgs.is_empty(kw) && name == "box" && pos.len() == 3 {
@@ -4586,7 +4630,14 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         p.last_fresh_certs = fin.1;
         return Val.Mesh(fin.0);
     }
-    fail LangErr { msg: "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :6262-6289 unknown-function tail: unknown_name_hint (:1362, repair::synonym + RENDER/LEAN/DEFORM name-set hints) not ported" };
+    // pipeline.rs:6262-6272 — unknown function tail (known = CALL_NAMES + pipe ops not in CALL_NAMES)
+    let known: Vec<str> = call_names();
+    for op in pipe_op_names() {
+        if !known.contains(op) {
+            known.push(op.clone());
+        }
+    }
+    fail LangErr { msg: "${ctx}: unknown function '${name}'${ec_unknown_name_hint(name, known)}" };
 }
 
 // pipeline.rs:6690 — loud stub (D14): replaced by the sketch-op slice.
