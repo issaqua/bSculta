@@ -196,6 +196,10 @@
 //       Also perf-only: face_normal takes PolyMesh by value -> mesh.clone()
 //       per face, and LambdaDef has no Clone -> owned field rebuild per
 //       corner (:1358 idiom); no observable divergence.
+//   D30 (slice E4b-2j) vcolor bare path: rust's full kw parse+validation
+//       order is preserved (all validation texts + scene warnings parity-
+//       exact), then the op_vcolor call stubs loud — only op_vcolor's own
+//       errors are unreachable. fn= path shares D29's perf-only idioms.
 //   E4b-2 arm ledger (pipeline.rs:7533-8805). LANDED real: head guards
 //       (:7542-7551), hull (:7553), merge (:7555), offset (:7589), bevel (:7599,
 //       #859 positional shift + current_target warning loc), shell (:7641,
@@ -236,7 +240,9 @@
 //       divergence; curve/lattice/shear/noise branches + fallback verbatim,
 //       D28b/D28c documented above), map_surface (:8356 + eval_map_surface_
 //       pipe_op :9025-9092, E4b-2i verbatim), unwrap|uv fn= path (:8357-8427,
-//       E4b-2i verbatim; D29 perf-only clones + bare-path stub ordering). STAY
+//       E4b-2i verbatim; D29 perf-only clones + bare-path stub ordering),
+//       vcolor|bake_color (:8479-8632, E4b-2j: fn= verbatim + full kw
+//       validation order preserved, D30). STAY
 //       LOUD (deferred, deps missing or out of slice): box_uv (:7556, uv::
 //       box_uv_project_ex verified ABSENT blood-side), move|translate inner arm
 //       (:7744 — the certified fast path :5250 covers the pipe route), align
@@ -245,7 +251,9 @@
 //       decal_anchor|anchor (:8474 — parse_decal_anchor_val unported, D21),
 //       decimate|lod (:8094 —
 //       WP-07 deferral per port-plan WP-04), unwrap|uv bare path (:8357 —
-//       uv::unwrap_lscm ABSENT blood-side, D29), vcolor|bake_color (:8479),
+//       uv::unwrap_lscm ABSENT blood-side, D29), vcolor|bake_color bare
+//       op_vcolor call (:8479+ — kw validation landed E4b-2j, ops.rs:5118
+//       absent, D30),
 //       imprint (:8708-8740 — parse_imprint_curves/parse_single_imprint_polyline
 //       unported; core deps ported ops.blood:3425/3688/4279).
 //       Loud-fallback text is the pinned stub text, so unported-op pins keep

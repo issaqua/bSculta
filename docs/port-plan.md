@@ -448,7 +448,17 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   module; stub fires before rust's angle/margin parse, degenerate ordering
   diff documented in arm); 10 pins exact incl. lib.rs:230/234 usage suffixes;
   brace-chain fix during landing (deform inner-else close dedup + chain
-  closer). Commit 8953b23; container gate: check ok, native 518/518. Remaining:
+  closer). Commit 8953b23; container gate: check ok, native 518/518. Parser
+  slice E4b-2j landed — vcolor|bake_color (:8479-8632): fn= path verbatim
+  (:8480-8549, D29 idioms; channel clamp 0..1 + multiply-vs-existing product
+  on Face.colors mesh.blood:508); bare path keeps rust's FULL kw
+  parse+validation order (:8550-8631 — color kw|pos[0], low/high gradient
+  exclusivity, ramp shape + pair-len texts, axis range, sun/shadow/ambient/
+  steps/ao/faces/multiply parses, warn_if_rgba_outside_unit scene warnings
+  pushed as rust does), only the op_vcolor call (ops.rs:5118, absent
+  blood-side) stubs loud — so all validation texts + warnings are parity-
+  exact and only op_vcolor's own errors are unreachable; 10 pins exact incl.
+  lib.rs:237 suffix. Commit 696f3b4; container gate: check ok, native 519/519. Remaining:
   apply_pipe_op_inner arms not yet ported — box_uv (:7556, uv::
   box_uv_project_ex confirmed ABSENT blood-side), move|translate inner arm (:7744 —
   certified fast path already live at parser :5250), align (:7825) +
@@ -456,7 +466,9 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   ported, decimate|lod (:8094 —
   WP-07 deferral per WP-04 ruling), unwrap|uv bare path (:8357 — fn= landed
   E4b-2i; bare loud stub, uv module absent), decal_anchor|anchor
-  (:8474 — parse_decal_anchor_val unported, D21), vcolor|bake_color (:8479),
+  (:8474 — parse_decal_anchor_val unported, D21), vcolor|bake_color bare
+  op_vcolor call (:8479+ — fn= path + full kw validation landed E4b-2j;
+  ops.rs:5118 absent blood-side, loud stub),
   bisect/imprint/grid_on/group (:8662-8805; remesh landed E4b-2f, bisect+grid_on+group
   landed E4b-2g; imprint :8708-8740 remains — parse_imprint_curves/
   parse_single_imprint_polyline unported, core deps ported ops.blood) + helper parses
