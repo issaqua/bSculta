@@ -55,7 +55,7 @@ Phase 2 (ruled deferred, §12.2): print + cad — not scheduled here.
 | WP-06 lang | COMPLETE | `751cf96`..`c859212` (slice chain in the WP-06 progress note) + parser wiring `1701cc3` |
 | WP-07 diagnostics | COMPLETE | uv `ca604ba`/`cc8ac23`/`1c0ab14`, uv_policy `3ccd923`, lint `d4a5d78`, features `cdcd58e`, spatial `e484295`/`e44195f`/`e6fdf38`, parser wiring `1701cc3`, stamp `30dc073` |
 | WP-08 render + blueprint | **NOT PORTED** | — (no `src/render/` on trunk; routed to overall-parity Phase 1, §12 ruling 1) |
-| WP-09 cli | **PARTIAL** | config `3cdfb55` (gate 330/330); dispatch `fce311a` (harness 60/96); ledger + NEW defects open |
+| WP-09 cli | **PARTIAL** | config `3cdfb55` (gate 330/330); dispatch `fce311a`; cert-defect fixes `e30e307` (harness 64/96); residual ledger open |
 | WP-10 mcp | **NOT PORTED** | — (MCP rows bin-env red; round-9 routing flagged) |
 | WP-11 server | **NOT PORTED** | — (SRV rows bin-env red; same routing) |
 | WP-12 satellites sheet+fem | COMPLETE (phase-1) | sheet `0b2b508` (+STEP writer `1da04f6`), fem `f8db9b4`; stamps `d2d63d2`/`8862437`; gate 585/585 |
@@ -65,6 +65,13 @@ Phase 2 (ruled deferred, §12.2): print + cad — not scheduled here.
 Certification verdict at `fce311a` (docs/certification/bscult-parity-cert-2027-01-02.md):
 **SUITE VERIFIED · PORT CERTIFICATION BLOCKED** — 3 open port defects (NEW-1/2/3),
 33 ledgered reds, 12 bin-env reds, 7 exempt, 62 green of 117. Ledger: §Residual gaps below.
+
+**Cert-defect fixes landed `e30e307` (developer, 2027-01-02):** NEW-1/2/3 + the CLI-21 env
+twin fixed and container-verified at estate k3s — harness **60/96 → 64/96** (root native
+592/592, 0 failed; pins 13/13 intact; suite bytes untouched). The 4 fixed rows (CLI-14a/15a/
+15b/21) are green; the remaining 32 harness reds are the ledgered categories below (core-card
+dependency, export slice, loud stubs) + 12 MCP/SRV bin-env reds (round-9 routing). Re-
+certification requested at `e30e307` (quality-engineer, D-058 independent acceptance).
 
 **Discrepancy flags — measured 2027-01-02 (documenter card t_e5633b22; flagged, not fixed; routed):**
 
@@ -757,7 +764,8 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   commands: help/version byte-exact (CLI-01/01b/02a/02c; gen_help.py regenerates from golden),
   spec topics + `--gbnf` embedded byte-exact from CLI-03d golden (gen_gbnf.py), eval/lint flag
   ladder complete (golden usage list; `--out` comma-list with extension validation — CLI-06b
-  exact text exit 1; `--unit` via Unit.parse + header `unit=<sym>` echo — CLI-14a; `--chord-tol`
+  exact text exit 1; `--unit` via Unit.parse + header `unit=<sym>` echo — CLI-14a (tail-append
+  later removed at `e30e307`: scene.report() already emits the symbol once; cert NEW-1); `--chord-tol`
   negative guard — CLI-14b exact; `--no-fs`/`--smooth`/`--pivot`/`--contact-tolerance`/`--fit`/
   `--size`/`--view`/`--mode`/`--render`/`--draw`/`--fs-root`/`--allow-import-dir`/`--callouts`/
   `--report-disjoint`/`--raw-box`/`--aa` accepted), unknown-flag exit-2 exact, observation JSON
@@ -855,23 +863,29 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
 
 Every outstanding gap by id, what it blocks, and whether a workaround or a loud stub is in
 place. Row-level evidence: docs/certification/bscult-parity-cert-2027-01-02.md §5–§6.
-Expressibility register: docs/gap-register.md (G-01..G-15). Counts at certified bytes:
-62 green · 33 ledgered · 3 NEW defects · 12 bin-env · 7 exempt = 117 rows.
+Expressibility register: docs/gap-register.md (G-01..G-15). Counts at certified bytes
+fce311a: 62 green · 33 ledgered · 3 NEW defects · 12 bin-env · 7 exempt = 117 rows.
+Post-fix at `e30e307`: **66 green · 32 ledgered · 0 NEW** · 12 bin-env · 7 exempt (NEW-1/2/3
++ CLI-21 discharged → green; harness 64/96).
 
-### Open port defects (NEW per cert §6.1 — block certification; routed to developer via root task t_d5b1e45e)
+### Port defects — FIXED at `e30e307` (cert §6.1; routed to developer via root task t_d5b1e45e, all landed + container-verified)
 
-| id | row | defect | expected vs measured | workaround/stub status |
+| id | row | defect | expected vs measured | resolution at `e30e307` |
 |---|---|---|---|---|
-| NEW-1 | CLI-14a | observation header emits the unit symbol twice | golden `OK [T] parts=1 unit=mm`; port `unit=mm mm` (timing mask does not cover the duplicate) | none — contract break; fix = emit unit exactly once. Reproduced in-pod at HEAD 2027-01-02 |
-| NEW-2 | CLI-15a | `--no-fs` accepted but not enforced | expected exit 1 + sandbox-rejection text; port exit 0 + import executed | none — security-adjacent containment control silently bypassed; louder than a stub would be, fix mandatory |
-| NEW-3 | CLI-15b | `--max-faces` rejected as unknown flag | expected exit 1 + budget text; port exit 2 usage text | none — wrong exit class + text; flag-side twin of ledgered CLI-21, fix together |
+| NEW-1 | CLI-14a | observation header emits the unit symbol twice | golden `OK [T] parts=1 unit=mm`; port `unit=mm mm` (timing mask does not cover the duplicate) | **FIXED** — removed the CLI tail-append; scene.report() already emits `unit=<sym>` once (scene.rs:4177-4179). Golden byte-matches. |
+| NEW-2 | CLI-15a | `--no-fs` accepted but not enforced | expected exit 1 + sandbox-rejection text; port exit 0 + import executed | **FIXED** — set `scene0.allow_fs_import=false` on `--no-fs` (fires resolve_import_path sandbox gate) + load-arm raw-text wrap via `pl_asset_raw_msg` (no `operation failed:` prefix). Golden byte-matches (exit 1). Security-adjacent; closed. |
+| NEW-3 | CLI-15b | `--max-faces` rejected as unknown flag | expected exit 1 + budget text; port exit 2 usage text | **FIXED** — added the `--max-faces` flag arm + threaded `cfg_resolve_limits` into `scene0.max_faces_per_part`. Golden byte-matches (exit 1 + budget text). |
+
+**CLI-21 twin (SCULTA_MAX_FACES env limit)** — discharged by the same `e30e307` change: the
+env path now reaches `cfg_resolve_limits` → `max_faces_per_part` (defaults < env < flags).
+Removed from the core-card dependency row below.
 
 ### Ledgered reds (33 harness rows — recorded causes, loud not silent; cert §6.2)
 
 | group | rows | cause | workaround/stub status | unblocks on |
 |---|---|---|---|---|
 | export slice unmerged | CLI-06a, CLI-07, CLI-08, IO-02 | sibling-workspace export slice untracked (see D-C: trunk export.blood is tracked since 3f8482c; the unmerged slice carries the non-GLB writers + NOTE wiring these rows grade) | loud TODO stubs where writers unported (convert.blood loud arms); NOTE-1 line itself implemented at fce311a | merge/routing decision (orchestrator, round-9 flag stands) |
-| core-card dependency | CLI-05c, CLI-05d, LANG-02d, CLI-09a, CLI-09b, LANG-11, CLI-21 | strict InvariantViolation / boolean-approximate / pipe-op dispatch / face-safety budget absent from the trunk tree | t_9e14cfde patch COMPLETE (golden texts proven byte-exact at parser level via full Parser.run); trunk still downgrades to observation warnings | patch merge (owner, after review) + facade exit-3/JSON wiring |
+| core-card dependency | CLI-05c, CLI-05d, LANG-02d, CLI-09a, CLI-09b, LANG-11 | strict InvariantViolation / boolean-approximate / pipe-op dispatch absent from the trunk tree | t_9e14cfde patch COMPLETE (golden texts proven byte-exact at parser level via full Parser.run); trunk still downgrades to observation warnings | patch merge (owner, after review) + facade exit-3/JSON wiring |
 | WP-08 render unported | CLI-12a–f, CLI-13a–c, REN-01, REN-02a, REN-02b, REN-04 | render/draw surface absent (no src/render/) | loud TODO stubs per port-plan rule 3 | overall-parity Phase 1 (§12 ruling 1) |
 | WP-09 slices unported | CLI-16a–d, CLI-17, CLI-18, CLI-18b, IO-06a, IO-06b | inspect/convert/ledger/doctor slices absent from trunk | loud TODO stubs per rule 3 | WP-09 completion slices |
 
