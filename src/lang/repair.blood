@@ -1,0 +1,1232 @@
+// ============================================================================
+// repair.blood — error-path repair for Sculta-Pipe (repair.rs verbatim-port).
+//
+// Port map (sculta/crates/sculta-lang/src/repair.rs, 894 ln):
+//  - Synonym enum + synonym table            (repair.rs:14-55)
+//  - constants MAX_ROUNDS/MAX_FIXED_LINES/
+//    MAX_SRC_BYTES/MAX_VERIFY_EVALS          (repair.rs:57-61)
+//  - annotate                                (repair.rs:63-159)
+//  - find_fix                                (repair.rs:161-200)
+//  - error_line                              (repair.rs:202-206)
+//  - strip_accepted_list                     (repair.rs:208-218)
+//  - line_hint                               (repair.rs:220-236)
+//  - rewrite + 10 rule fns                   (repair.rs:238-525)
+//  - text helpers (byte offsets)             (repair.rs:527-762)
+//
+// Deviations (recorded per port-plan standing rules):
+//  - D1: usize -> u64, i32 depth -> i64 (repo convention from convert.blood).
+//  - D2: Rust's captured `impl FnMut(&str) -> Result<(), String>` try_eval has
+//    no stored-closure equivalent in blood (closures with captures cannot be
+//    stored). annotate/find_fix take a callback-typed parameter
+//    `(str) -> Result<(), str>` and thread the verification counter explicitly
+//    through `budgeted_eval` — same call semantics, same 12-eval budget,
+//    counter visible to the caller instead of captured.
+//  - D3: Rust's `[fn(&str, &str) -> Option<Rewrite>; 10]` rule table becomes
+//    sequential dispatch in the same order; `find_map(...filter(next != line))`
+//    semantics preserved (first rule whose result differs from the input line
+//    wins, a no-op rule falls through to the next).
+//  - D4: Rust char APIs -> byte loops (`let tb: [u8] = s`); string_mask over
+//    bytes. Every slice point in this module sits on an ASCII byte (quotes,
+//    commas, parens, `+`/`-`, `//`, kwarg spans), which is a valid UTF-8
+//    boundary, so `s[a..b]` cannot trap on valid UTF-8 input.
+//  - D5: `&'static str` notes -> owned str (blood str: <=23B inline).
+//  - D6: trim_end/trim_start reimplemented byte-wise (rp_trim_end /
+//    rp_trim_start / rp_trim_cr) to match Rust's trim_end_matches / trim_start
+//    exactly; blood's `.trim()` is used only where Rust calls `.trim()`.
+// ============================================================================
+
+pub const MAX_ROUNDS: u64 = 4
+pub const MAX_FIXED_LINES: u64 = 5
+pub const MAX_SRC_BYTES: u64 = 65536
+/// Verification evals per failed script, across all lines (each one re-runs the script).
+pub const MAX_VERIFY_EVALS: u64 = 12
+
+/// What a known-but-foreign name maps to.
+pub enum Synonym {
+    /// Same meaning under a Sculta name; the rename is offered as the fix.
+    Rename(str),
+    /// No direct equivalent; a short pointer to the Sculta way.
+    Hint(str),
+}
+
+/// Names agents bring from OpenSCAD, CadQuery, build123d and bpy that edit distance gets
+/// wrong (`cube` is closest to `tube`, `hole` to `move`).
+pub fn synonym(name: str) -> Option<Synonym> {
+    let s: str = std.text.ascii_lower_str(name)
+    if s == "cube" || s == "cuboid" || s == "block" {
+        return .Some(.Rename("box"))
+    }
+    if s == "ball" {
+        return .Some(.Rename("sphere"))
+    }
+    if s == "donut" || s == "doughnut" {
+        return .Some(.Rename("torus"))
+    }
+    if s == "difference" || s == "subtract" || s == "minus" {
+        return .Some(.Rename("cut"))
+    }
+    if s == "intersection" {
+        return .Some(.Rename("intersect"))
+    }
+    if s == "fuse" || s == "join" || s == "merge" || s == "combine" {
+        return .Some(.Rename("add"))
+    }
+    if s == "translated" || s == "moved" {
+        return .Some(.Rename("move"))
+    }
+    if s == "rotated" {
+        return .Some(.Rename("rot"))
+    }
+    if s == "scaled" {
+        return .Some(.Rename("scale"))
+    }
+    if s == "mirrored" {
+        return .Some(.Rename("mirror"))
+    }
+    if s == "fillet" || s == "chamfer" {
+        return .Some(.Rename("bevel"))
+    }
+    if s == "hollow" {
+        return .Some(.Rename("shell"))
+    }
+    if s == "subdivide" {
+        return .Some(.Rename("subsurf"))
+    }
+    if s == "colour" {
+        return .Some(.Rename("color"))
+    }
+    if s == "linear_pattern" {
+        return .Some(.Rename("array"))
+    }
+    if s == "polar_pattern" || s == "circular_pattern" || s == "polar_array" {
+        return .Some(.Rename("radial"))
+    }
+    if s == "hole" || s == "cbore_hole" || s == "csk_hole" || s == "cborehole" || s == "cskhole" {
+        return .Some(.Hint("no hole op: | cut(cyl(r, h)) with h taller than the part"))
+    }
+    if s == "linear_extrude" || s == "polygon" || s == "polyline" {
+        return .Some(.Hint("use extrude2d([(x,y),...], z0, z1)"))
+    }
+    if s == "rotate_extrude" {
+        return .Some(.Hint("use revolve([(r,z),...])"))
+    }
+    if s == "hull" {
+        return .Some(.Hint("no hull op; use loft([(z,[(x,y),...]),...]) or revolve(...)"))
+    }
+    if s == "minkowski" {
+        return .Some(.Hint("no minkowski op; use bevel(edges, w, segs=3) or shell(t)"))
+    }
+    if s == "workplane" {
+        return .Some(.Hint("no workplanes: name = box(...) | cut(...)"))
+    }
+    return .None
+}
+
+// ---- rp_* text helpers (D4/D6: byte-level, exact Rust trim semantics) ----
+
+priv fn rp_is_ws_byte(b: u8) -> bool {
+    return (b >= 9 && b <= 13) || b == 32
+}
+
+priv fn rp_is_ascii_alpha(b: u8) -> bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+}
+
+priv fn rp_is_ascii_digit(b: u8) -> bool {
+    return b >= 48 && b <= 57
+}
+
+/// Rust `is_ident_byte`: ascii alphanumeric or `_`.
+priv fn rp_is_ident_byte(b: u8) -> bool {
+    return rp_is_ascii_alpha(b) || rp_is_ascii_digit(b) || b == 95
+}
+
+/// Rust `str::is_ascii`.
+priv fn rp_is_ascii(s: str) -> bool {
+    let tb: [u8] = s
+    let i: u64 = 0
+    while i < tb.len() {
+        if tb[i] > 127 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/// Rust `str::trim_end` (ASCII whitespace — Pipe source outside strings is ASCII).
+priv fn rp_trim_end(s: str) -> str {
+    let tb: [u8] = s
+    let n: u64 = tb.len()
+    let j: u64 = n
+    while j > 0 && rp_is_ws_byte(tb[j - 1]) {
+        j -= 1
+    }
+    return s[0..j].clone()
+}
+
+/// Rust `str::trim_start`.
+priv fn rp_trim_start(s: str) -> str {
+    let tb: [u8] = s
+    let n: u64 = tb.len()
+    let i: u64 = 0
+    while i < n && rp_is_ws_byte(tb[i]) {
+        i += 1
+    }
+    return s[i..].clone()
+}
+
+/// Rust `l.trim_end_matches('\r')`.
+priv fn rp_trim_cr(s: str) -> str {
+    let out: str = s.clone()
+    while out.ends_with("\r") {
+        let n: u64 = out.len()
+        out = out[0..n - 1].clone()
+    }
+    return out
+}
+
+/// Rust `quoted_after(s, prefix)`: text between `prefix` and the next `'`.
+priv fn rp_quoted_after(s: str, prefix: str) -> Option<str> {
+    let p_o: Option<u64> = fc_find_sub_from(s, prefix, 0)
+    if p_o is .None {
+        return .None
+    }
+    let p: u64 = p_o.unwrap_or(0)
+    let rest: str = s[p + prefix.len()..]
+    let q_o: Option<u64> = fc_find_sub_from(rest, "'", 0)
+    if q_o is .None {
+        return .None
+    }
+    let q: u64 = q_o.unwrap_or(0)
+    return .Some(rest[0..q].clone())
+}
+
+/// Rust `string_mask`: byte in a quoted region (quote bytes included).
+priv fn rp_string_mask(tb: [u8]) -> Vec<bool> {
+    let mask: Vec<bool> = Vec.filled(tb.len(), false)
+    let quote: Option<u8> = .None
+    let i: u64 = 0
+    while i < tb.len() {
+        let c: u8 = tb[i]
+        if quote is .Some(q) {
+            mask[i] = true
+            if c == q {
+                quote = .None
+            }
+        } else if c == 34 || c == 39 {
+            mask[i] = true
+            quote = .Some(c)
+        }
+        i += 1
+    }
+    return mask
+}
+
+/// Rust `matching_close`: index of the `)`/`]` closing the `(`/`[` at `open`.
+priv fn rp_matching_close(tb: [u8], open: u64) -> Option<u64> {
+    let depth: i64 = 0
+    let quote: Option<u8> = .None
+    let k: u64 = open
+    while k < tb.len() {
+        let c: u8 = tb[k]
+        if quote is .Some(q) {
+            if c == q {
+                quote = .None
+            }
+        } else if c == 34 || c == 39 {
+            quote = .Some(c)
+        } else if c == 40 || c == 91 {
+            depth += 1
+        } else if c == 41 || c == 93 {
+            depth -= 1
+            if depth == 0 {
+                return .Some(k)
+            }
+        }
+        k += 1
+    }
+    return .None
+}
+
+/// Rust `find_outside_strings`: first index of `pat` outside a quoted region.
+priv fn rp_find_outside_strings(line: str, pat: str) -> Option<u64> {
+    if !rp_is_ascii(line) {
+        return .None
+    }
+    let tb: [u8] = line
+    let mask: Vec<bool> = rp_string_mask(tb)
+    let i: u64 = 0
+    while i + pat.len() <= tb.len() {
+        let f_o: Option<u64> = fc_find_sub_from(line, pat, i)
+        if f_o is .None {
+            return .None
+        }
+        let f: u64 = f_o.unwrap_or(0)
+        if !mask[f] {
+            return .Some(f)
+        }
+        i = f + pat.len()
+    }
+    return .None
+}
+
+/// Rust `find_call`: (name start, '(' index, matching close) at a word boundary
+/// outside strings.
+priv fn rp_find_call(line: str, name: str) -> Option<(u64, u64, u64)> {
+    if !rp_is_ascii(line) {
+        return .None
+    }
+    let tb: [u8] = line
+    let mask: Vec<bool> = rp_string_mask(tb)
+    let i: u64 = 0
+    while i + name.len() <= tb.len() {
+        let f_o: Option<u64> = fc_find_sub_from(line, name, i)
+        if f_o is .None {
+            return .None
+        }
+        let f: u64 = f_o.unwrap_or(0)
+        let prev_ok: bool = f == 0 || !rp_is_ident_byte(tb[f - 1])
+        if !mask[f] && prev_ok {
+            let j: u64 = f + name.len()
+            while j < tb.len() && tb[j] == 32 {
+                j += 1
+            }
+            if j < tb.len() && tb[j] == 40 {
+                let close_o: Option<u64> = rp_matching_close(tb, j)
+                if close_o is .Some(c) {
+                    return .Some((f, j, c))
+                }
+                return .None
+            }
+        }
+        i = f + name.len()
+    }
+    return .None
+}
+
+/// Rust `rename_calls`: rename every call `from(` -> `to(`; .None when unchanged.
+priv fn rp_rename_calls(line: str, from: str, to: str) -> Option<str> {
+    let out: str = line.clone()
+    let changed: bool = false
+    loop {
+        let fc_o: Option<(u64, u64, u64)> = rp_find_call(out, from)
+        if fc_o is .None {
+            break
+        }
+        let st: u64 = fc_o.unwrap_or((0, 0, 0)).0
+        let next: str = "${out[0..st]}${to}${out[st + from.len()..]}"
+        out = next
+        changed = true
+    }
+    if changed {
+        return .Some(out)
+    }
+    return .None
+}
+
+/// Rust `find_kwarg`: byte index of keyword `name` used as `name=` (not `==`)
+/// at a word boundary, outside strings.
+priv fn rp_find_kwarg(line: str, name: str) -> Option<u64> {
+    if !rp_is_ascii(line) {
+        return .None
+    }
+    let tb: [u8] = line
+    let mask: Vec<bool> = rp_string_mask(tb)
+    let i: u64 = 0
+    while i + name.len() <= tb.len() {
+        let f_o: Option<u64> = fc_find_sub_from(line, name, i)
+        if f_o is .None {
+            return .None
+        }
+        let f: u64 = f_o.unwrap_or(0)
+        let prev_ok: bool = f == 0 || !rp_is_ident_byte(tb[f - 1])
+        let j: u64 = f + name.len()
+        let next_ok: bool = j >= tb.len() || !rp_is_ident_byte(tb[j])
+        if prev_ok && next_ok {
+            let j2: u64 = j
+            while j2 < tb.len() && tb[j2] == 32 {
+                j2 += 1
+            }
+            if j2 < tb.len() && tb[j2] == 61 {
+                let after: Option<u8> = if j2 + 1 < tb.len() { .Some(tb[j2 + 1]) } else { .None }
+                if after is .None || after.unwrap_or(0) != 61 {
+                    return .Some(f)
+                }
+            }
+        }
+        i = f + name.len()
+    }
+    return .None
+}
+
+/// Rust `kwarg_span`: span of a `, key=value` argument starting at `key_at`,
+/// including its separating comma.
+priv fn rp_kwarg_span(line: str, key_at: u64) -> Option<(u64, u64)> {
+    let tb: [u8] = line
+    let depth: i64 = 0
+    let end: u64 = key_at
+    while end < tb.len() {
+        let c: u8 = tb[end]
+        if c == 40 || c == 91 {
+            depth += 1
+        } else if (c == 41 || c == 93) && depth == 0 {
+            break
+        } else if c == 41 || c == 93 {
+            depth -= 1
+        } else if c == 44 && depth == 0 {
+            break
+        }
+        end += 1
+    }
+    let before: str = rp_trim_end(line[0..key_at])
+    if before.ends_with(",") {
+        // `f(a, key=v)` -> remove ", key=v"
+        return .Some((before.len() - 1, end))
+    }
+    if end < tb.len() && tb[end] == 44 {
+        // `f(key=v, a)` -> remove "key=v, "
+        let e: u64 = end + 1
+        while e < tb.len() && tb[e] == 32 {
+            e += 1
+        }
+        return .Some((key_at, e))
+    }
+    return .Some((key_at, end))
+}
+
+/// Rust `top_level_assign`: index of the `=` in `name = expr` at depth 0
+/// (not `==`, not a keyword argument).
+priv fn rp_top_level_assign(line: str) -> Option<u64> {
+    let f_o: Option<u64> = fc_find_sub_from(line, "=", 0)
+    if f_o is .None {
+        return .None
+    }
+    let i: u64 = f_o.unwrap_or(0)
+    let lhs: str = line[0..i].trim()
+    let tb: [u8] = line
+    let lb: [u8] = lhs
+    let all_ident: bool = lb.len() > 0
+    let k: u64 = 0
+    while k < lb.len() {
+        if !rp_is_ident_byte(lb[k]) {
+            all_ident = false
+        }
+        k += 1
+    }
+    let after: Option<u8> = if i + 1 < tb.len() { .Some(tb[i + 1]) } else { .None }
+    let not_eqeq: bool = after is .None || after.unwrap_or(0) != 61
+    if all_ident && not_eqeq {
+        return .Some(i)
+    }
+    return .None
+}
+
+/// Rust `split_top_level`: split on commas at nesting depth 0, outside strings.
+priv fn rp_split_top_level(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let tb: [u8] = s
+    let depth: i64 = 0
+    let start: u64 = 0
+    let quote: Option<u8> = .None
+    let i: u64 = 0
+    while i < tb.len() {
+        let c: u8 = tb[i]
+        if quote is .Some(q) {
+            if c == q {
+                quote = .None
+            }
+        } else if c == 34 || c == 39 {
+            quote = .Some(c)
+        } else if c == 40 || c == 91 {
+            depth += 1
+        } else if c == 41 || c == 93 {
+            depth -= 1
+        } else if c == 44 && depth == 0 {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if !s[start..].trim().is_empty() {
+        out.push(s[start..].clone())
+    }
+    return out
+}
+
+/// Rust `split_binary_plus_minus`: split `a - b + c` at depth-0 binary `+`/`-`
+/// (unary signs and exponents stay attached). Op is the ASCII code point.
+pub fn split_binary_plus_minus(s: str) -> Vec<(u8, str)> {
+    let out: Vec<(u8, str)> = Vec.new()
+    let tb: [u8] = s
+    let depth: i64 = 0
+    let start: u64 = 0
+    let op: u8 = 43 // '+'
+    let quote: Option<u8> = .None
+    let i: u64 = 0
+    while i < tb.len() {
+        let c: u8 = tb[i]
+        if quote is .Some(q) {
+            if c == q {
+                quote = .None
+            }
+        } else if c == 34 || c == 39 {
+            quote = .Some(c)
+        } else if c == 40 || c == 91 {
+            depth += 1
+        } else if c == 41 || c == 93 {
+            depth -= 1
+        } else if (c == 43 || c == 45) && depth == 0 {
+            let before: str = rp_trim_end(s[0..i])
+            let bb: [u8] = before
+            let prev: Option<u8> = if bb.len() > 0 { .Some(bb[bb.len() - 1]) } else { .None }
+            let pv: u8 = prev.unwrap_or(0)
+            let prev_ok: bool = prev is .Some(p) && (rp_is_ident_byte(pv) || pv == 41 || pv == 93)
+            let exp: bool = prev is .Some(p) && (pv == 101 || pv == 69) && i > 1 && rp_is_ascii_digit(tb[i - 2])
+            let binary: bool = prev_ok && !exp
+            if binary {
+                out.push((op, s[start..i].clone()))
+                op = c
+                start = i + 1
+            }
+        }
+        i += 1
+    }
+    out.push((op, s[start..].clone()))
+    return out
+}
+
+/// Rust `quoted_call_name`: `line 1: | rotate(): expected number` -> "rotate".
+pub fn quoted_call_name(err: str) -> Option<str> {
+    let close_o: Option<u64> = fc_find_sub_from(err, "():", 0)
+    if close_o is .None {
+        return .None
+    }
+    let close: u64 = close_o.unwrap_or(0)
+    let head: str = err[0..close]
+    let hb: [u8] = head
+    let j: u64 = hb.len()
+    while j > 0 && rp_is_ident_byte(hb[j - 1]) {
+        j -= 1
+    }
+    return .Some(head[j..].clone())
+}
+
+// ---- rewrite rules (D3: sequential dispatch, same order as the Rust table) ----
+
+/// Rust `rewrite`: first rule that matches the error and changes the line wins.
+pub fn rewrite(line: str, err: str) -> Option<(str, Option<str>)> {
+    let r: Option<(str, Option<str>)> = drop_import_line(line, err)
+    if r is .Some(t) && t.0 != line {
+        return .Some(t)
+    }
+    r = slash_comment(line, err)
+    if r is .Some(t) && t.0 != line {
+        return .Some(t)
+    }
+    r = openscad_fn(line, err)
+    if r is .Some(t) && t.0 != line {
+        return .Some(t)
+    }
+    r = method_chain(line, err)
+    if r is .Some(t) && t.0 != line {
+        return .Some(t)
+    }
+    r = unknown_kwarg(line, err)
+    if r is .Some(t) && t.0 != line {
+        return .Some(t)
+    }
+    r = unknown_name(line, err)
+    if r is .Some(t) && t.0 != line {
+        return .Some(t)
+    }
+    r = mesh_arithmetic(line, err)
+    if r is .Some(t) && t.0 != line {
+        return .Some(t)
+    }
+    r = unwrap_vector_arg(line, err)
+    if r is .Some(t) && t.0 != line {
+        return .Some(t)
+    }
+    r = named_color(line, err)
+    if r is .Some(t) && t.0 != line {
+        return .Some(t)
+    }
+    r = bool_center_kwarg(line, err)
+    if r is .Some(t) && t.0 != line {
+        return .Some(t)
+    }
+    return .None
+}
+
+/// `import cadquery as cq`, `from build123d import *` -> delete the line.
+priv fn drop_import_line(line: str, _err: str) -> Option<(str, Option<str>)> {
+    let t: str = rp_trim_start(line)
+    let is_import: bool = (t.starts_with("import ")
+        || t.starts_with("from ")
+        || t.starts_with("using ")
+        || t.starts_with("include <"))
+        && !t.contains("(")
+        && !t.contains("=")
+    if is_import {
+        return .Some(("", .None))
+    }
+    return .None
+}
+
+/// Trailing `// comment` -> `# comment` (skip floor-division syntax/arithmetic
+/// errors and lines where the parser already explained `//` vs `#`).
+priv fn slash_comment(line: str, err: str) -> Option<(str, Option<str>)> {
+    if err.contains("arithmetic:")
+        || err.contains("start comments with '#'")
+        || err.contains("unexpected '//")
+        || err.contains("unexpected end of input")
+    {
+        return .None
+    }
+    let i_o: Option<u64> = rp_find_outside_strings(line, "//")
+    if i_o is .None {
+        return .None
+    }
+    let i: u64 = i_o.unwrap_or(0)
+    if line[i + 2..].trim().is_empty() {
+        return .None
+    }
+    let out: str = line[0..i].clone()
+    out.push("#")
+    out.push(line[i + 2..].clone())
+    return .Some((out, .None))
+}
+
+/// OpenSCAD `$fn=64` -> `segs=64`.
+priv fn openscad_fn(line: str, err: str) -> Option<(str, Option<str>)> {
+    if !err.contains("unexpected character '$$'") {
+        return .None
+    }
+    let out: str = line.replace("$$fn", "segs")
+    let specials: Vec<str> = ["$$fa", "$$fs"]
+    for special in specials {
+        loop {
+            let i_o: Option<u64> = fc_find_sub_from(out, special, 0)
+            if i_o is .None {
+                break
+            }
+            let i: u64 = i_o.unwrap_or(0)
+            let span_o: Option<(u64, u64)> = rp_kwarg_span(out, i)
+            if span_o is .None {
+                return .None
+            }
+            let span: (u64, u64) = span_o.unwrap_or((0, 0))
+            let head: str = out[0..span.0].clone()
+            let tail: str = out[span.1..].clone()
+            out = head
+            out.push(tail)
+        }
+    }
+    return .Some((out, .None))
+}
+
+/// CadQuery/build123d/three.js chaining: `box(1,1,1).cut(x)` -> `box(1,1,1) | cut(x)`.
+priv fn method_chain(line: str, err: str) -> Option<(str, Option<str>)> {
+    if !err.contains("unexpected character '.'") {
+        return .None
+    }
+    let tb: [u8] = line
+    let in_str: Vec<bool> = rp_string_mask(tb)
+    let ob: std.bytes.Bytes = std.bytes.Bytes.new()
+    let changed: bool = false
+    let i: u64 = 0
+    while i < tb.len() {
+        let c: u8 = tb[i]
+        if c == 46 && !in_str[i] && rp_is_method_dot(tb, i) {
+            ob.push_str(" | ")
+            changed = true
+        } else {
+            ob.push_byte(c)
+        }
+        i += 1
+    }
+    if !changed {
+        return .None
+    }
+    let out_v: Vec<u8> = std.bytes.Bytes.into_vec(ob)
+    let out: str = try { std.text.from_utf8(out_v)? } catch { _ => line.clone() }
+    return .Some((out, .None))
+}
+
+/// Rust `is_method_dot`: a `.` joining an identifier token to a method name
+/// (not a decimal like `1.` in `1.e3`, not inside strings).
+priv fn rp_is_method_dot(tb: [u8], i: u64) -> bool {
+    let next: Option<u8> = if i + 1 < tb.len() { .Some(tb[i + 1]) } else { .None }
+    let nx: u8 = next.unwrap_or(0)
+    let next_ident: bool = next is .Some(c) && (rp_is_ascii_alpha(nx) || nx == 95)
+    if !next_ident || i == 0 {
+        return false
+    }
+    let prev: u8 = tb[i - 1]
+    if prev == 41 || prev == 93 {
+        return true
+    }
+    if !(rp_is_ascii_alpha(prev) || rp_is_ascii_digit(prev) || prev == 95) {
+        return false
+    }
+    // The token before the dot must be an identifier, not a number.
+    let j: u64 = i
+    while j > 0 && (rp_is_ascii_alpha(tb[j - 1]) || rp_is_ascii_digit(tb[j - 1]) || tb[j - 1] == 95) {
+        j -= 1
+    }
+    return rp_is_ascii_alpha(tb[j]) || tb[j] == 95
+}
+
+/// `unknown keyword argument 'widht' — did you mean 'width'?` -> rename the keyword.
+priv fn unknown_kwarg(line: str, err: str) -> Option<(str, Option<str>)> {
+    let bad_o: Option<str> = rp_quoted_after(err, "unknown keyword argument '")
+    if bad_o is .None {
+        return .None
+    }
+    let bad: str = bad_o.unwrap_or("")
+    let good_o: Option<str> = rp_quoted_after(err, "did you mean '")
+    if good_o is .None {
+        return .None
+    }
+    let good: str = good_o.unwrap_or("")
+    let i_o: Option<u64> = rp_find_kwarg(line, bad)
+    if i_o is .None {
+        return .None
+    }
+    let i: u64 = i_o.unwrap_or(0)
+    let out: str = line[0..i].clone()
+    out.push(good)
+    out.push(line[i + bad.len()..].clone())
+    return .Some((out, .None))
+}
+
+/// Unknown function/op: use the semantic synonym or the edit-distance suggestion.
+priv fn unknown_name(line: str, err: str) -> Option<(str, Option<str>)> {
+    let bad_o: Option<str> = rp_quoted_after(err, "unknown function '")
+    let bad: str = ""
+    if bad_o is .Some(s) {
+        bad = s
+    } else {
+        let alt_o: Option<str> = rp_quoted_after(err, "unknown pipeline op '")
+        if alt_o is .None {
+            return .None
+        }
+        bad = alt_o.unwrap_or("")
+    }
+    let lower: str = std.text.ascii_lower_str(bad)
+    if lower == "fillet" || lower == "chamfer" {
+        return fillet_to_bevel(line, bad, lower == "fillet")
+    }
+    let syn_o: Option<Synonym> = synonym(bad)
+    let good: str = ""
+    if syn_o is .Some(sy) {
+        if sy is .Rename(k) {
+            good = k
+        } else {
+            return .None
+        }
+    } else {
+        let d_o: Option<str> = rp_quoted_after(err, "did you mean '")
+        if d_o is .None {
+            return .None
+        }
+        good = d_o.unwrap_or("")
+    }
+    let note: Option<str> = .None
+    if lower == "cube" || lower == "cuboid" || lower == "block" {
+        note = .Some("box is centered on the origin; add | align(z, min, 0) to rest it on z=0")
+    }
+    let renamed_o: Option<str> = rp_rename_calls(line, bad, good)
+    if renamed_o is .None {
+        return .None
+    }
+    return .Some((renamed_o.unwrap_or(""), note))
+}
+
+/// `fillet(0.1)` -> `bevel(all, 0.1, segs=3)`; `chamfer(0.1)` -> `bevel(all, 0.1)`.
+priv fn fillet_to_bevel(line: str, name: str, round: bool) -> Option<(str, Option<str>)> {
+    let fc_o: Option<(u64, u64, u64)> = rp_find_call(line, name)
+    if fc_o is .None {
+        return .None
+    }
+    let fc: (u64, u64, u64) = fc_o.unwrap_or((0, 0, 0))
+    let start: u64 = fc.0
+    let open: u64 = fc.1
+    let close: u64 = fc.2
+    let inner: str = line[open + 1..close]
+    let args: Vec<str> = rp_split_top_level(inner)
+    let body: str = ""
+    if args.len() == 1 && !args[0].contains("=") {
+        let w: str = args[0].trim()
+        if round {
+            body = "bevel(all, ${w}, segs=3)"
+        } else {
+            body = "bevel(all, ${w})"
+        }
+    } else {
+        body = "bevel(${inner})"
+    }
+    let note: str = "bevel(all, ...) touches every sharp edge; use vertical, top_rim, bottom_rim or outer_rim to limit it"
+    let out: str = line[0..start].clone()
+    out.push(body)
+    out.push(line[close + 1..].clone())
+    return .Some((out, .Some(note)))
+}
+
+/// `p = a - b + c` on meshes -> `p = a | cut(b) | add(c)`.
+priv fn mesh_arithmetic(line: str, err: str) -> Option<(str, Option<str>)> {
+    if !err.contains("arithmetic") {
+        return .None
+    }
+    let eq_o: Option<u64> = rp_top_level_assign(line)
+    if eq_o is .None {
+        return .None
+    }
+    let eq: u64 = eq_o.unwrap_or(0)
+    let lhs: str = rp_trim_end(line[0..eq + 1])
+    let rhs: str = line[eq + 1..]
+    let terms: Vec<(u8, str)> = split_binary_plus_minus(rhs)
+    if terms.len() < 2 {
+        return .None
+    }
+    let out: str = lhs
+    out.push(" ")
+    out.push(terms[0].1.clone().trim())
+    let ti: u64 = 1
+    while ti < terms.len() {
+        let op: u8 = terms[ti].0
+        let term: str = terms[ti].1.clone().trim()
+        let f: str = ""
+        if op == 45 {
+            f = "cut"
+        } else {
+            f = "add"
+        }
+        out.push(" | ")
+        out.push(f)
+        out.push("(")
+        out.push(term)
+        out.push(")")
+        ti += 1
+    }
+    return .Some((out, .None))
+}
+
+/// OpenSCAD vectors: `rotate([0,0,45])`, `translate([1,0,0])`, `cube([4,2,1])` -> unwrap.
+priv fn unwrap_vector_arg(line: str, err: str) -> Option<(str, Option<str>)> {
+    if !err.contains("expected number") {
+        return .None
+    }
+    let name_o: Option<str> = quoted_call_name(err)
+    if name_o is .None {
+        return .None
+    }
+    let name: str = name_o.unwrap_or("")
+    let allowed: bool = name == "move" || name == "translate" || name == "rot" || name == "rotate" || name == "scale" || name == "box"
+    if !allowed {
+        return .None
+    }
+    let fc_o: Option<(u64, u64, u64)> = rp_find_call(line, name)
+    if fc_o is .None {
+        return .None
+    }
+    let open: u64 = fc_o.unwrap_or((0, 0, 0)).1
+    let close: u64 = fc_o.unwrap_or((0, 0, 0)).2
+    let args: Vec<str> = rp_split_top_level(line[open + 1..close])
+    if args.len() == 0 {
+        return .None
+    }
+    let first: str = args[0].trim()
+    if first.contains("=") {
+        return .None
+    }
+    let inner: str = ""
+    let found_inner: bool = false
+    if first.starts_with("[") && first.ends_with("]") {
+        inner = first[1..first.len() - 1]
+        found_inner = true
+    } else if first.starts_with("(") && first.ends_with(")") {
+        inner = first[1..first.len() - 1]
+        found_inner = true
+    }
+    if !found_inner {
+        return .None
+    }
+    let n: u64 = rp_split_top_level(inner).len()
+    if n < 2 || n > 3 {
+        return .None
+    }
+    let new_args: Vec<str> = [inner.clone().trim()]
+    let ai: u64 = 1
+    while ai < args.len() {
+        new_args.push(args[ai].trim())
+        ai += 1
+    }
+    let joined: str = std.text.join(new_args, ", ")
+    let out: str = line[0..open + 1].clone()
+    out.push(joined)
+    out.push(line[close..].clone())
+    return .Some((out, .None))
+}
+
+/// `color("red")` -> `color(1, 0, 0)`; `color="red"` -> `color=(1, 0, 0)`.
+priv fn named_color(line: str, err: str) -> Option<(str, Option<str>)> {
+    if !(err.contains("color") || err.contains("RGB")) {
+        return .None
+    }
+    let tb: [u8] = line
+    let i: u64 = 0
+    while i < tb.len() {
+        let q: u8 = tb[i]
+        if q == 34 || q == 39 {
+            // Rust `?` on the closing-quote search: unterminated quote -> None.
+            let end_o: Option<u64> = .None
+            let j: u64 = i + 1
+            while j < tb.len() {
+                if tb[j] == q {
+                    end_o = .Some(j)
+                    break
+                }
+                j += 1
+            }
+            if end_o is .None {
+                return .None
+            }
+            let end: u64 = end_o.unwrap_or(0)
+            let word: str = line[i + 1..end].clone()
+            let before: str = line[0..i].clone()
+            let before_t: str = rp_trim_end(before)
+            let rgb_o: Option<str> = color_rgb(word.clone().trim())
+            if rgb_o is .Some(rgb) {
+                let after: str = line[end + 1..].clone()
+                if before_t.ends_with("color(") {
+                    let out: str = before
+                    out.push(rgb.clone())
+                    out.push(after)
+                    return .Some((out, .None))
+                }
+                if before_t.ends_with("color=") {
+                    let out: str = before
+                    out.push("(")
+                    out.push(rgb.clone())
+                    out.push(")")
+                    out.push(after)
+                    return .Some((out, .None))
+                }
+            }
+            i = end + 1
+        } else {
+            i += 1
+        }
+    }
+    return .None
+}
+
+priv fn color_rgb(name: str) -> Option<str> {
+    let n: str = std.text.ascii_lower_str(name.clone().trim())
+    if n == "red" {
+        return .Some("1, 0, 0")
+    }
+    if n == "green" {
+        return .Some("0, 0.5, 0")
+    }
+    if n == "lime" {
+        return .Some("0, 1, 0")
+    }
+    if n == "blue" {
+        return .Some("0, 0, 1")
+    }
+    if n == "navy" {
+        return .Some("0, 0, 0.5")
+    }
+    if n == "white" {
+        return .Some("1, 1, 1")
+    }
+    if n == "black" {
+        return .Some("0, 0, 0")
+    }
+    if n == "gray" || n == "grey" {
+        return .Some("0.5, 0.5, 0.5")
+    }
+    if n == "silver" {
+        return .Some("0.75, 0.75, 0.75")
+    }
+    if n == "yellow" {
+        return .Some("1, 1, 0")
+    }
+    if n == "gold" {
+        return .Some("1, 0.84, 0")
+    }
+    if n == "orange" {
+        return .Some("1, 0.65, 0")
+    }
+    if n == "brown" {
+        return .Some("0.65, 0.16, 0.16")
+    }
+    if n == "purple" {
+        return .Some("0.5, 0, 0.5")
+    }
+    if n == "pink" {
+        return .Some("1, 0.75, 0.8")
+    }
+    if n == "cyan" {
+        return .Some("0, 1, 1")
+    }
+    if n == "magenta" {
+        return .Some("1, 0, 1")
+    }
+    return .None
+}
+
+/// OpenSCAD `center=true` -> drop it (primitives are already centered).
+priv fn bool_center_kwarg(line: str, _err: str) -> Option<(str, Option<str>)> {
+    let i_o: Option<u64> = rp_find_kwarg(line, "center")
+    if i_o is .None {
+        return .None
+    }
+    let i: u64 = i_o.unwrap_or(0)
+    let span_o: Option<(u64, u64)> = rp_kwarg_span(line, i)
+    if span_o is .None {
+        return .None
+    }
+    let span: (u64, u64) = span_o.unwrap_or((0, 0))
+    let seg: str = line[i..span.1]
+    let eq_o: Option<u64> = fc_find_sub_from(seg, "=", 0)
+    if eq_o is .None {
+        return .None
+    }
+    let value: str = std.text.ascii_lower_str(seg[eq_o.unwrap_or(0) + 1..].trim())
+    let note: Option<str> = .None
+    if value == "true" {
+        note = .None
+    } else if value == "false" {
+        note = .Some("primitives are centered on the origin; add | align(z, min, 0) to rest one on z=0")
+    } else {
+        return .None
+    }
+    let head: str = line[0..span.0].clone()
+    let tail: str = line[span.1..].clone()
+    let out: str = head
+    out.push(tail)
+    return .Some((out, note))
+}
+
+// ---- annotate / find_fix (D2: callback parameter + threaded eval counter) ----
+
+/// D2: budget wrapper around the caller's try_eval (Rust's counting closure).
+priv fn budgeted_eval(try_eval: (str) -> Result<(), str>, evals: u64, patched: str) -> (u64, Result<(), str>) {
+    let e2: u64 = evals + 1
+    if e2 > MAX_VERIFY_EVALS {
+        return (e2, .Err("repair budget spent"))
+    }
+    return (e2, try_eval(patched))
+}
+
+/// `line N: ...` -> N.
+pub fn error_line(err: str) -> Option<u64> {
+    if !err.starts_with("line ") {
+        return .None
+    }
+    let rest: str = err[5..]
+    let c_o: Option<u64> = fc_find_sub_from(rest, ":", 0)
+    if c_o is .None {
+        return .None
+    }
+    let num: str = rest[0..c_o.unwrap_or(0)].trim()
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(num)?) } catch { _ => .None }
+    return parsed
+}
+
+/// Drop the `; accepted: a, b, c, ...` list once a concrete fix makes it redundant.
+pub fn strip_accepted_list(err: str) -> str {
+    let start_o: Option<u64> = fc_find_sub_from(err, "; accepted: ", 0)
+    if start_o is .None {
+        return err.clone()
+    }
+    let start: u64 = start_o.unwrap_or(0)
+    let tail: str = err[start..]
+    let u_o: Option<u64> = fc_find_sub_from(tail, " (usage:", 0)
+    let out: str = err[0..start].clone()
+    if u_o is .Some(u) {
+        out.push(tail[u..].clone())
+    }
+    return out
+}
+
+/// Pointers for constructs that have no one-line rewrite.
+pub fn line_hint(line: str) -> Option<str> {
+    let t: str = line.clone().trim()
+    if t.starts_with("for ") && t.ends_with(":") {
+        return .Some("no for-blocks: build a list [expr for i in range(n)] and add/cut it, or use array(n, step) / radial(n, r=)")
+    }
+    if t.starts_with("with ") && t.ends_with(":") {
+        return .Some("no context managers: name = prim(...) | op(...)")
+    }
+    if t.starts_with("def ") && t.ends_with(":") {
+        return .Some("macros are one line: def name(a, b=1) = expr")
+    }
+    if t.starts_with("module ") || t.contains("{") {
+        return .Some("no { } blocks: name = box(...) | cut(cyl(...)) | move(x, y, z)")
+    }
+    return .None
+}
+
+/// Rewrite line `n` until the patched script gets past it. Returns the fixed
+/// line, any notes, and the next error further down the script (if the patched
+/// script still fails), plus the updated verification-eval counter (D2).
+priv fn find_fix(lines: [str], n: u64, orig: str, err: str, try_eval: (str) -> Result<(), str>, evals: u64) -> (Option<(str, Vec<str>, Option<str>)>, u64) {
+    let cur: str = orig.clone()
+    let cur_err: str = err.clone()
+    let notes: Vec<str> = Vec.new()
+    let ev: u64 = evals
+    let ri: u64 = 0
+    while ri < MAX_ROUNDS {
+        ri += 1
+        let rw_o: Option<(str, Option<str>)> = rewrite(cur, cur_err)
+        if rw_o is .None {
+            return (.None, ev)
+        }
+        let rw: (str, Option<str>) = rw_o.unwrap_or(("", .None))
+        let next: str = rw.0
+        if next == cur {
+            return (.None, ev)
+        }
+        if rw.1 is .Some(note) {
+            if !notes.contains(note) {
+                notes.push(note.clone())
+            }
+        }
+        cur = next
+        // Keep the line slot (even when deleting) so later line numbers stay comparable.
+        let patched_lines: Vec<str> = Vec.new()
+        let li: u64 = 0
+        while li < lines.len() {
+            if li + 1 == n {
+                patched_lines.push(cur.clone())
+            } else {
+                patched_lines.push(lines[li].clone())
+            }
+            li += 1
+        }
+        let patched_src: str = std.text.join(patched_lines, "\n")
+        let be: (u64, Result<(), str>) = budgeted_eval(try_eval, ev, patched_src)
+        ev = be.0
+        let r: Result<(), str> = be.1
+        if r.is_ok() {
+            return (.Some((cur, notes, .None)), ev)
+        }
+        let e: str = r.err().unwrap_or("")
+        let m_o: Option<u64> = error_line(e)
+        if m_o is .Some(m) && m > n {
+            return (.Some((cur, notes, .Some(e))), ev)
+        }
+        if m_o is .Some(m) && m == n && e != cur_err {
+            cur_err = e
+        } else {
+            return (.None, ev)
+        }
+    }
+    return (.None, ev)
+}
+
+/// Annotate a failed Pipe eval error with verified fixes (or a hint when none
+/// verifies). `try_eval` evaluates a patched script on a scratch copy of the
+/// pre-eval scene.
+///
+/// After fixing the failing line, repair continues down the script (up to
+/// MAX_FIXED_LINES lines) so one round trip covers several foreign lines.
+pub fn annotate(src: str, err: str, try_eval: (str) -> Result<(), str>) -> str {
+    if src.len() > MAX_SRC_BYTES {
+        return err.clone()
+    }
+    let raw_lines: Vec<str> = src.split("\n")
+    let clean_lines: Vec<str> = Vec.new()
+    for l in raw_lines {
+        clean_lines.push(rp_trim_cr(l))
+    }
+    let fixes: Vec<(u64, str)> = Vec.new()
+    let notes: Vec<str> = Vec.new()
+    let hint: Option<str> = .None
+    let remaining: Option<str> = .None
+    let cur_err: str = err.clone()
+    let evals: u64 = 0
+    while fixes.len() < MAX_FIXED_LINES {
+        let n_o: Option<u64> = error_line(cur_err)
+        if n_o is .None {
+            break
+        }
+        let n: u64 = n_o.unwrap_or(0)
+        if !fixes.is_empty() {
+            let last: (u64, str) = fixes[fixes.len() - 1]
+            if last.0 >= n {
+                break
+            }
+        }
+        let idx: u64 = if n > 0 { n - 1 } else { std.u64.MAX }
+        let orig_o: Option<str> = clean_lines.get_cloned(idx)
+        if orig_o is .None {
+            break
+        }
+        let orig: str = orig_o.unwrap_or("")
+        let ff: (Option<(str, Vec<str>, Option<str>)>, u64) = find_fix(clean_lines, n, orig, cur_err, try_eval, evals)
+        evals = ff.1
+        if ff.0 is .Some(t) {
+            let fixed: str = t.0
+            let line_notes: Vec<str> = t.1
+            let next_err: Option<str> = t.2
+            for note in line_notes {
+                if !notes.contains(note) {
+                    notes.push(note.clone())
+                }
+            }
+            clean_lines[n - 1] = fixed.clone()
+            fixes.push((n, fixed.clone()))
+            if next_err is .Some(e) {
+                remaining = .Some(e.clone())
+                cur_err = e
+            } else {
+                remaining = .None
+                break
+            }
+        } else {
+            if fixes.len() == 0 {
+                hint = line_hint(orig)
+            }
+            break
+        }
+    }
+    if fixes.len() == 0 {
+        if hint is .Some(h) && !err.contains(h) {
+            return "${err}; hint: ${h}"
+        }
+        return err.clone()
+    }
+    let out: str = strip_accepted_list(err)
+    for note in notes {
+        out.push("; note: ")
+        out.push(note.clone())
+    }
+    let single: bool = fixes.len() == 1
+    for f in fixes {
+        let n: u64 = f.0
+        let fixed: str = f.1
+        let label: str = ""
+        if single {
+            label = "fix"
+        } else {
+            label = "fix line ${n}"
+        }
+        if fixed.clone().trim().is_empty() {
+            out.push("; ${label}: delete line ${n} (not Sculta-Pipe)")
+        } else {
+            out.push("; ${label}: ${fixed.trim()}")
+        }
+    }
+    // The fixed script still fails further down: show that error now to save a round trip.
+    if remaining is .Some(next) {
+        out.push("; next: ")
+        out.push(strip_accepted_list(next))
+    }
+    return out
+}

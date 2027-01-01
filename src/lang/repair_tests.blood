@@ -1,0 +1,80 @@
+// ============================================================================
+// repair_tests.blood — parity tests for repair.blood.
+// Ports repair.rs #[cfg(test)] mod tests (:764-893) plus annotate coverage
+// (Rust has no unit tests for annotate; these pin the ported control flow).
+// ============================================================================
+
+priv fn rw_str(line: str, err: str) -> str {
+    let r: Option<(str, Option<str>)> = rewrite(line, err)
+    if r is .Some(t) {
+        return t.0
+    }
+    return "<none>"
+}
+
+test "repair: rewrite rules are targeted (repair.rs:774-870)" {
+    assert rw_str("p = box(4,2,0.4).cut(cyl(0.5,1))", "line 1: unexpected character '.'")
+        == "p = box(4,2,0.4) | cut(cyl(0.5,1))"
+    assert rw_str("p = q.cut(cyl(0.5, 1.5))", "line 1: unexpected character '.'")
+        == "p = q | cut(cyl(0.5, 1.5))"
+    assert rw_str("p = box(1,1,1) - cyl(0.5,2) + sphere(0.2)", "line 1: arithmetic: expected number")
+        == "p = box(1,1,1) | cut(cyl(0.5,2)) | add(sphere(0.2))"
+    assert rw_str("p = box(1,1,1) | rotate([0,0,45])", "line 1: | rotate(): expected number")
+        == "p = box(1,1,1) | rotate(0,0,45)"
+    assert rw_str("p = box([4,2,1], center=true)", "line 1: box(): expected number")
+        == "p = box(4,2,1, center=true)"
+    assert rw_str("p = box(1,1,1) | color(\"red\")", "line 1: | color(): expected RGB")
+        == "p = box(1,1,1) | color(1, 0, 0)"
+    assert rw_str("p = box(1,1,1, center=true)", "line 1: box(): expected (x,y,z)")
+        == "p = box(1,1,1)"
+    assert rw_str("p = cyl(1, 2, $$fn=64)", "line 1: unexpected character '$$'")
+        == "p = cyl(1, 2, segs=64)"
+    assert rw_str("import cadquery as cq", "line 1: unknown identifier 'import'") == ""
+    assert rw_str("p = box(1,1,1) // base", "line 1: unexpected '/'")
+        == "p = box(1,1,1) # base"
+    assert rw_str("p = box(1,1,1) | fillet(0.1)", "line 1: | fillet(): unknown pipeline op 'fillet'")
+        == "p = box(1,1,1) | bevel(all, 0.1, segs=3)"
+    assert rw_str("p = cube(1,2,3)", "line 1: cube(): unknown function 'cube' (did you mean 'box'?)")
+        == "p = box(1,2,3)"
+    // Decimals and string contents are left alone.
+    assert rw_str("p = text3d(\"a.b\", height=0.5)", "line 1: unexpected character '.'") == "<none>"
+    // A hint-only name never becomes a rename.
+    assert rw_str("p = box(1,1,1) | hole(0.5)", "line 1: | hole(): unknown pipeline op 'hole' (no hole op)")
+        == "<none>"
+}
+
+test "repair: helpers (repair.rs:872-893)" {
+    let e1: Option<u64> = error_line("line 12: x")
+    assert e1 is .Some(v) && v == 12
+    assert error_line("strict: invariant") is .None
+    assert strip_accepted_list("e (did you mean 'box'?); accepted: a, b")
+        == "e (did you mean 'box'?)"
+    assert strip_accepted_list("e; accepted: a, b (usage: x)") == "e (usage: x)"
+    let q1: Option<str> = quoted_call_name("line 1: | rotate(): expected number")
+    assert q1 is .Some(s) && s == "rotate"
+    assert split_binary_plus_minus("box(1,1,1) - cyl(-1, 2e-3)").len() == 2
+    assert split_binary_plus_minus("-2 * x").len() == 1
+}
+
+test "repair: annotate emits verified fix + note (repair.rs:63-159)" {
+    let src: str = "p = cube(1,2,3)"
+    let err: str = "line 1: cube(): unknown function 'cube' (did you mean 'box'?)"
+    let out: str = annotate(src, err, { (s: str) -> Result<(), str> => .Ok(()) })
+    let want: str = "${err}; note: box is centered on the origin; add | align(z, min, 0) to rest it on z=0; fix: p = box(1,2,3)"
+    assert out == want
+}
+
+test "repair: annotate hint for for-block (repair.rs:220-236)" {
+    let src: str = "for i in range(3):"
+    let err: str = "line 1: expected identifier"
+    let out: str = annotate(src, err, { (s: str) -> Result<(), str> => .Ok(()) })
+    let want: str = "${err}; hint: no for-blocks: build a list [expr for i in range(n)] and add/cut it, or use array(n, step) / radial(n, r=)"
+    assert out == want
+}
+
+test "repair: annotate returns err unchanged when no fix verifies" {
+    let src: str = "p = cube(1,2,3)"
+    let err: str = "line 1: cube(): unknown function 'cube' (did you mean 'box'?)"
+    let out: str = annotate(src, err, { (s: str) -> Result<(), str> => .Err("line 1: still broken") })
+    assert out == err
+}
