@@ -496,7 +496,19 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   `src/lang/compact_tests.blood` (12 parity pins: exact aabb after new/z0/
   mov, unknown-command/units/box-dims/undo exact texts, comment stripping
   line numbering, del SceneError wrap, boolean_parts loud stub wrap).
-  Commit 5a6de25; container gate: check ok, native 533/533. Remaining:
+  Commit 5a6de25; container gate: check ok, native 533/533. Spec slice
+  landed — `src/lang/spec.blood` (lib.rs spec surface: SPEC_PIPE :211-223 +
+  SPEC_COMPACT :365-377 verbatim raw constants, spec_topic :271-362 8 arms +
+  exact unknown-topic Err text; D1-D3 header — SPEC_PIPE_GBNF stays an asset
+  contract, bytes/sculta_pipe.gbnf sha256-identical to sculta/grammar/,
+  --gbnf output is WP-09 CLI scope) + `src/lang/spec_tests.blood` (6 pins:
+  limits exact string, unknown Err text, trim/lowercase normalisation, 6
+  aliases identical, non-empties) + `docs/tools/gen_spec_literals.py`
+  (generator + byte-identity verifier — extracts rust strings with full
+  escape semantics incl. backslash-newline continuations, emits blood
+  literals, re-extracts and compares; BYTE-IDENTITY PASS on all 11
+  literals). Commit 665d1ad; container gate: check ok, native 539/539.
+  Remaining:
   apply_pipe_op_inner arms not yet ported — box_uv (:7556, uv::
   box_uv_project_ex confirmed ABSENT blood-side), move|translate inner arm (:7744 —
   certified fast path already live at parser :5250), align (:7825) +
@@ -516,7 +528,7 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   D20 family at the mat arm (:7929-7941, E4b-2l): read stub fires upstream,
   body + ImageData/ImageFormat + Texture schema unification owned by the
   asset-loader slice,
-  lib.rs spec (663), load_scene var-removal tail
+  load_scene var-removal tail
   (:4663), include nested-exec (:3487).
 - **Acceptance criteria**:
   1. Spec parity: `spec` output (pipe, compact, 8 topics, usage hints) byte-identical to
