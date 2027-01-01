@@ -405,9 +405,99 @@ test "parser: E1 box/cyl fast paths (pipeline.rs:4224-4293)" {
     assert v3 is .Mesh(m3) && m3.verts.len() == 16
 }
 
-test "parser: E1 non-E1 arm stays loud (slice E2/E3 pending)" {
+test "parser: E1 non-E1 arm stays loud (slice E3 pending)" {
     let toks = bsculpta.tokenize("sphere(1)")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let e: str = try { bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
-    assert e == "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :4604-6357 scene/primitive arms) not ported"
+    assert e == "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5338-6357 primitive arms) not ported"
+}
+
+// ---- slice E2 (scene arms, pipeline.rs :4604-5337) ----
+
+priv fn e2_eval(src: str) -> bsculpta.Val fails { bsculpta.LangErr } {
+    let toks = bsculpta.tokenize(src)?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    return bsculpta.Parser.parse_pipe(mut p)?
+}
+
+priv fn e2_err(src: str) -> str {
+    let e: str = try { e2_eval(src)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    return e
+}
+
+test "parser: E2 range arm (pipeline.rs:4713-4720)" {
+    let v = e2_eval("range(5)")?
+    if v is .List(items) {
+        assert items.len() == 5
+        assert items[0] is .Num(a) && a == 0.0
+        assert items[4] is .Num(b) && b == 4.0
+    } else {
+        assert false
+    }
+    let v2 = e2_eval("range(0, 3)")?
+    if v2 is .List(items2) {
+        assert items2.len() == 3
+    } else {
+        assert false
+    }
+    assert e2_err("range(1, 2, 0)") == "line 1: range(): range() step must not be 0"
+}
+
+test "parser: E2 checkpoint/rollback texts (pipeline.rs:4747-4775)" {
+    assert e2_eval("checkpoint(\"a\")")? is .Bool(true)
+    let e = e2_err("rollback(\"zz\")")
+    assert e.contains("unknown checkpoint 'zz'")
+    assert e2_err("rollback()") == "line 1: rollback(): missing tag"
+}
+
+test "parser: E2 undo NothingToUndo text (pipeline.rs:4928-4942)" {
+    assert e2_err("undo()") == "line 1: undo(): nothing to undo. Undo reverts a whole earlier eval. Within this script, use checkpoint(\"x\") before editing and rollback(\"x\") to restore it."
+}
+
+test "parser: E2 chord_tol validation (pipeline.rs:4916-4927)" {
+    assert e2_eval("chord_tol(0.1)")? is .Bool(true)
+    assert e2_err("chord_tol(-1)") == "line 1: chord_tol(): chord_tol requires a positive finite tolerance (got -1)"
+    assert e2_err("chord_tol()") == "line 1: chord_tol(): missing chord error budget"
+}
+
+test "parser: E2 camera/light/units arms (pipeline.rs:4776-4915)" {
+    assert e2_eval("camera((0, 0, 5), (0, 0, 0))")? is .Bool(true)
+    assert e2_err("camera((0, 0, 5), (0, 0, 0), fov=200)") == "line 1: camera(): fov must be in (1, 179) degrees (got 200)"
+    assert e2_eval("light(\"point\", (1, 2, 3))")? is .Bool(true)
+    assert e2_err("light(\"bogus\")") == "line 1: light(): unknown light kind 'bogus' (expected directional, point, or spot)"
+    assert e2_eval("units(\"cm\")")? is .Bool(true)
+    assert e2_err("units(\"parsec\")") == "line 1: units(): unknown unit 'parsec' (valid: m, cm, mm, um, in, ft)"
+}
+
+test "parser: E2 pivot scene-wide (pipeline.rs:4956-4980)" {
+    assert e2_eval("pivot(\"center\")")? is .Bool(true)
+    assert e2_err("pivot()") == "line 1: pivot(): missing pivot mode (\"origin\", \"center\", \"base\")"
+    assert e2_err("pivot((1, 2, 3))") == "line 1: pivot(): a point pivot applies to one part: `part | pivot((x, y, z))`"
+}
+
+test "parser: E2 group unknown part (pipeline.rs:4981-5018)" {
+    assert e2_err("group(\"g\", \"nope\")") == "line 1: group(): unknown part 'nope' (existing parts: none)"
+    assert e2_err("group()") == "line 1: group(): missing group path (e.g. group(\"pavilion/drum\", [\"a\", \"b\"]))"
+}
+
+test "parser: E2 inst stub + del text (pipeline.rs:5019-5138, 4943-4955)" {
+    assert e2_err("inst(box(1, 1, 1), (0, 0, 0))") == "line 1: inst(): operation failed: add_instances: TODO(WP-02-sibling) invariants::MeshInvariants::compute not ported"
+    assert e2_err("del(\"nope\")") == "line 1: del(): unknown part 'nope' (existing parts: none)"
+}
+
+test "parser: E2 between/slope (pipeline.rs:5139-5164)" {
+    assert e2_eval("between(\"top\", \"sides\")")? is .Str("between:top,sides")
+    assert e2_err("slope()") == "line 1: slope(): missing min_deg (e.g. slope(55, 90))"
+}
+
+test "parser: E2 loud stubs for unported deps (WP-05/06/07 arms)" {
+    assert e2_err("section(box(1, 1, 1), 0.5)") == "line 1: section(): TODO(WP-07) spatial::section_z not ported (pipeline.rs :4668)"
+    assert e2_err("features(box(1, 1, 1))") == "line 1: features(): TODO(WP-07) features::extract_features not ported (pipeline.rs :4721)"
+    assert e2_err("volume(box(1, 1, 1))") == "line 1: volume(): TODO(WP-07) eval_spatial_query_call not ported (pipeline.rs :4657)"
+    assert e2_err("rect2d(2, 1)") == "line 1: rect2d(): TODO(WP-06) eval_sketch2d_prim_call not ported (pipeline.rs :4661)"
+    assert e2_err("include(\"x.sculta\")") == "line 1: include(): operation failed: load_include_text: TODO(WP-05) import/fs not ported"
+    assert e2_err("load_csv(\"x.csv\")") == "line 1: load_csv(): operation failed: read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported"
+    assert e2_err("decal_anchor()") == "line 1: decal_anchor(): TODO(WP-06) decal anchor parse (pipeline.rs :8853) not ported"
+    assert e2_err("cut()") == "line 1: cut(): requires target mesh as first argument (or use `mesh | cut(...)`)"
+    assert e2_err("cut(box(1, 1, 1))") == "mesh_or_union: TODO(WP-06) (pipeline.rs :6834+) not ported"
 }

@@ -112,6 +112,23 @@
 //       eval_call already dispatched macros, so it is an unobservable no-op.
 //       SelErr/MeshErr arms map to LangErr via tuple-returning try/catch
 //       ("${ctx}: ${msg}"), mirroring Rust's map_err(|e| "{ctx}: {e}").
+//   D18 (slice E2) inst/instance: instancing::Trs::from_translation_rot_deg_scale
+//       unported (WP-07) — transforms are SceneTrs.identity() placeholders; the
+//       add_instances scene stub (TODO WP-02-sibling) fails loudly before any
+//       transform is observed, so the placeholder is unobservable.
+//   D19 (slice E2) include: the cycle-check/tokenize/nested-run state swap is
+//       unportable — Parser.run_stmts moves the Parser (Rust borrows self), so
+//       toks/pos/current_dir cannot be restored after the nested call. The arm
+//       ports the depth check + load_include_text (loud WP-05 stub) and fails
+//       loudly for the nested-execution half.
+//   D20 (slice E2) load_csv/load_json: bodies are gated behind
+//       Scene.read_sandboxed_asset_bytes (loud WP-05 stub, fails first); the
+//       CSV/JSON parsing + json_to_val (pipeline.rs :9245, E4 region) defer to
+//       the asset-loader slice. Argument extraction is ported for parity.
+//   D21 (slice E2) op-call family + decal_anchor/anchor scene-wide: mesh_or_union
+//       /apply_pipe_op/parse_decal_anchor_val (:6834+/:5310+/:8853, E4 region)
+//       unported — arms fail loudly with the stubs' exact texts after the real
+//       empty-pos check; Rust's post-mesh_or_union logic is unreachable here.
 
 namespace bsculpta
 
@@ -2474,8 +2491,695 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
             smp = cr_r.0.0.unwrap_or(Vec.new());
         }
         return curve_points_to_val(smp, is_2d);
+    } else if name == "clearance" {
+        // pipeline.rs:4604-4656 — spatial::clearance unported (WP-07): arg
+        // extraction ported for parity; the spatial call fails loudly.
+        let av: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else { KwArgs.get(kw, "a") };
+        if av is .None {
+            fail LangErr { msg: "${ctx}: missing part a" };
+        }
+        let ma: PolyMesh = Val.as_mesh(av.unwrap_or(Val.Num(0.0)), ctx)?;
+        let bv: Option<Val> = if pos.len() > 1 { .Some(pos[1].clone()) } else { KwArgs.get(kw, "b") };
+        if bv is .None {
+            fail LangErr { msg: "${ctx}: missing part b" };
+        }
+        let mb: PolyMesh = Val.as_mesh(bv.unwrap_or(Val.Num(0.0)), ctx)?;
+        let analytic: bool = false;
+        let an_o: Option<Val> = KwArgs.get(kw, "analytic");
+        if an_o is .Some(anv) {
+            analytic = Val.as_bool(anv, ctx)?;
+        }
+        fail LangErr { msg: "${ctx}: TODO(WP-07) spatial::clearance not ported (pipeline.rs :4604)" };
+    } else if name == "swing_clear" || name == "slide_clear" || name == "grounded" || name == "connected" || name == "section_loops" || name == "section_area" || name == "volume" || name == "size_x" || name == "size_y" || name == "size_z" {
+        // pipeline.rs:4657 — eval_spatial_query_call unported (WP-07).
+        fail LangErr { msg: "${ctx}: TODO(WP-07) eval_spatial_query_call not ported (pipeline.rs :4657)" };
+    } else if name == "rect2d" || name == "rrect" || name == "circle2d" || name == "ellipse2d" || name == "ellipse" || name == "slot2d" || name == "regpoly2d" || name == "superellipse" || name == "lens" {
+        // pipeline.rs:4661 — eval_sketch2d_prim_call unported (WP-06 sketch slice).
+        fail LangErr { msg: "${ctx}: TODO(WP-06) eval_sketch2d_prim_call not ported (pipeline.rs :4661)" };
+    } else if name == "fillet2d" || name == "chamfer2d" || name == "offset2d" || name == "union2d" || name == "cut2d" || name == "intersect2d" {
+        // pipeline.rs:4665 — eval_sketch2d_op_call unported (WP-06 sketch slice).
+        fail LangErr { msg: "${ctx}: TODO(WP-06) eval_sketch2d_op_call not ported (pipeline.rs :4665)" };
+    } else if name == "section" {
+        // pipeline.rs:4668-4712 — spatial::section_z unported (WP-07).
+        let pv: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else if KwArgs.contains_key(kw, "part") { KwArgs.get(kw, "part") } else { KwArgs.get(kw, "p") };
+        if pv is .None {
+            fail LangErr { msg: "${ctx}: missing part" };
+        }
+        let sm: PolyMesh = Val.as_mesh(pv.unwrap_or(Val.Num(0.0)), ctx)?;
+        let zv: Option<Val> = if KwArgs.contains_key(kw, "z") { KwArgs.get(kw, "z") } else if pos.len() > 1 { .Some(pos[1].clone()) } else { .None };
+        if zv is .Some(iv) {
+            if iv is .List(zitems) {
+                if zitems.len() > MAX_COMP_ITERS {
+                    fail LangErr { msg: "${ctx}: height list length (${zitems.len()}) exceeds limit (${MAX_COMP_ITERS})" };
+                }
+                fail LangErr { msg: "${ctx}: TODO(WP-07) spatial::section_z not ported (pipeline.rs :4668)" };
+            }
+        }
+        let z: f64 = ec_get_num(pos, kw, ctx, 1, "z", .Some(0.0))?;
+        fail LangErr { msg: "${ctx}: TODO(WP-07) spatial::section_z not ported (pipeline.rs :4668)" };
+    } else if name == "range" {
+        // pipeline.rs:4713-4720 — full port (pipe_expand_range landed in slice E).
+        let has_kw: bool = !KwArgs.is_empty(kw);
+        Parser.recycle_kw_buf(mut p, kw);
+        return Val.List(pipe_expand_range(pos, has_kw, MAX_COMP_ITERS, ctx)?);
+    } else if name == "features" || name == "facts" {
+        // pipeline.rs:4721-4746 — features::extract_features unported (WP-07).
+        let fv: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else if KwArgs.contains_key(kw, "part") { KwArgs.get(kw, "part") } else { KwArgs.get(kw, "p") };
+        if fv is .None {
+            fail LangErr { msg: "${ctx}: missing part" };
+        }
+        let fm: PolyMesh = Val.as_mesh(fv.unwrap_or(Val.Num(0.0)), ctx)?;
+        fail LangErr { msg: "${ctx}: TODO(WP-07) features::extract_features not ported (pipeline.rs :4721)" };
+    } else if name == "checkpoint" {
+        // pipeline.rs:4747-4754 — full port.
+        let tv: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else { KwArgs.get_any(kw, ["name", "tag"].to_vec()) };
+        if tv is .None {
+            fail LangErr { msg: "${ctx}: missing tag" };
+        }
+        let tag: str = Val.as_str(tv.unwrap_or(Val.Num(0.0)), ctx)?;
+        Scene.checkpoint(mut p.scene, tag);
+        return Val.Bool(true);
+    } else if name == "rollback" {
+        // pipeline.rs:4755-4775 — full port (vars reseed from scene scalars).
+        let tv: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else { KwArgs.get_any(kw, ["name", "tag"].to_vec()) };
+        if tv is .None {
+            fail LangErr { msg: "${ctx}: missing tag" };
+        }
+        let tag: str = Val.as_str(tv.unwrap_or(Val.Num(0.0)), ctx)?;
+        let rb_r: (Option<bool>, Option<SceneError>) = try {
+            Scene.rollback(mut p.scene, tag.clone())?;
+            (.Some(true), .None)
+        } catch { e => (.None, .Some(e)) };
+        if rb_r.1 is .Some(se) {
+            fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+        }
+        p.vars = std.Map.new();
+        let scalars: std.Map<str, f64> = Scene.scalars(p.scene);
+        for e in std.Map.into_entries(scalars) {
+            std.Map.insert(mut p.vars, e.0.clone(), Val.Num(e.1));
+        }
+        return Val.Bool(true);
+    } else if name == "camera" {
+        // pipeline.rs:4776-4822 — full port.
+        let eye: Vec3 = Vec3.new(3.0, -4.0, 2.5);
+        let kw_ev: Option<Val> = KwArgs.get_any(kw, ["eye", "at", "pos"].to_vec());
+        if kw_ev is .Some(knv) {
+            eye = Val.as_vec3(knv, ctx)?;
+        } else if pos.len() > 0 {
+            eye = Val.as_vec3(pos[0].clone(), ctx)?;
+        }
+        let target: Vec3 = V3_ZERO;
+        let kw_tg: Option<Val> = KwArgs.get_any(kw, ["target", "look_at"].to_vec());
+        if kw_tg is .Some(tgv) {
+            target = Val.as_vec3(tgv, ctx)?;
+        } else if pos.len() > 1 {
+            target = Val.as_vec3(pos[1].clone(), ctx)?;
+        }
+        let up: Vec3 = V3_Z;
+        let kw_up: Option<Val> = KwArgs.get(kw, "up");
+        if kw_up is .Some(upv) {
+            up = Val.as_vec3(upv, ctx)?;
+        } else if pos.len() > 2 {
+            up = Val.as_vec3(pos[2].clone(), ctx)?;
+        }
+        let fov_deg: f64 = ec_get_num_any(pos, kw, ctx, 3, ["fov", "fov_deg"].to_vec(), .Some(35.0))?;
+        if !fov_deg.is_finite() || !(fov_deg > 1.0 && fov_deg < 179.0) {
+            fail LangErr { msg: "${ctx}: fov must be in (1, 179) degrees (got ${ec_f64_disp(fov_deg)})" };
+        }
+        let znear: f64 = 0.01;
+        let kw_zn: Option<Val> = KwArgs.get(kw, "znear");
+        if kw_zn is .Some(znv) {
+            znear = Val.as_num(znv, ctx)?;
+        }
+        let zfar: Option<f64> = .None;
+        let kw_zf: Option<Val> = KwArgs.get(kw, "zfar");
+        if kw_zf is .Some(zfv) {
+            zfar = .Some(Val.as_num(zfv, ctx)?);
+        }
+        let ncam: u64 = Scene.cameras(p.scene).len();
+        let cam_name: str = "camera_${ncam}";
+        let kw_nm: Option<Val> = KwArgs.get(kw, "name");
+        if kw_nm is .Some(nmv) {
+            cam_name = Val.as_str(nmv, ctx)?;
+        }
+        Scene.add_camera(mut p.scene, SceneCamera {
+            name: cam_name, eye: eye, target: target, up: up, fov_deg: fov_deg, znear: znear, zfar: zfar,
+        });
+        return Val.Bool(true);
+    } else if name == "light" || name == "sun" {
+        // pipeline.rs:4823-4906 — full port.
+        let lkind: SceneLightKind = SceneLightKind.Directional;
+        let pos_shift: u64 = 0;
+        if name != "sun" {
+            let kind_str: str = "directional";
+            let kk_o: Option<Val> = KwArgs.get_any(kw, ["kind", "type"].to_vec());
+            if kk_o is .Some(knv) {
+                kind_str = Val.as_str(knv, ctx)?;
+            } else if pos.len() > 0 {
+                kind_str = Val.as_str(pos[0].clone(), ctx)?;
+            }
+            let kl: str = std.text.ascii_lower_str(kind_str);
+            if kl == "directional" || kl == "sun" || kl == "dir" {
+                lkind = SceneLightKind.Directional;
+            } else if kl == "point" || kl == "omni" {
+                lkind = SceneLightKind.Point;
+            } else if kl == "spot" {
+                lkind = SceneLightKind.Spot;
+            } else {
+                fail LangErr { msg: "${ctx}: unknown light kind '${kl}' (expected directional, point, or spot)" };
+            }
+            if KwArgs.get_any(kw, ["kind", "type"].to_vec()).is_none() && pos.len() > 0 {
+                pos_shift = 1;
+            }
+        }
+        let lpos: Vec3 = Vec3.new(4.0, -4.0, 6.0);
+        let lp_o: Option<Val> = KwArgs.get_any(kw, ["at", "pos", "dir"].to_vec());
+        if lp_o is .Some(lpv) {
+            lpos = Val.as_vec3(lpv, ctx)?;
+        } else if pos.len() > pos_shift {
+            lpos = Val.as_vec3(pos[pos_shift].clone(), ctx)?;
+        }
+        let target: Vec3 = V3_ZERO;
+        let tg_o: Option<Val> = KwArgs.get_any(kw, ["target", "look_at"].to_vec());
+        if tg_o is .Some(tgv) {
+            target = Val.as_vec3(tgv, ctx)?;
+        } else if pos.len() > pos_shift + 1 {
+            target = Val.as_vec3(pos[pos_shift + 1].clone(), ctx)?;
+        }
+        let color: [f64; 3] = [1.0, 1.0, 1.0];
+        let cvv: Option<Val> = KwArgs.get(kw, "color");
+        if cvv is .None && pos.len() > pos_shift + 2 {
+            cvv = .Some(pos[pos_shift + 2].clone());
+        }
+        if cvv is .Some(cv) {
+            let v: Vec3 = Val.as_vec3(cv, ctx)?;
+            color = [v.x.clamp(0.0, 1.0), v.y.clamp(0.0, 1.0), v.z.clamp(0.0, 1.0)];
+        }
+        let intensity: f64 = 1.0;
+        let in_o: Option<Val> = KwArgs.get(kw, "intensity");
+        if in_o is .Some(inv) {
+            intensity = Val.as_num(inv, ctx)?;
+        } else if pos.len() > pos_shift + 3 {
+            intensity = Val.as_num(pos[pos_shift + 3].clone(), ctx)?;
+        }
+        if !intensity.is_finite() || intensity < 0.0 {
+            fail LangErr { msg: "${ctx}: intensity must be finite and >= 0" };
+        }
+        let inner_cone_deg: f64 = 15.0;
+        let ic_o: Option<Val> = KwArgs.get(kw, "inner_cone");
+        if ic_o is .Some(icv) {
+            inner_cone_deg = Val.as_num(icv, ctx)?;
+        }
+        inner_cone_deg = inner_cone_deg.clamp(0.0, 89.0);
+        let outer_cone_deg: f64 = 30.0;
+        let oc_o: Option<Val> = KwArgs.get(kw, "outer_cone");
+        if oc_o is .Some(ocv) {
+            outer_cone_deg = Val.as_num(ocv, ctx)?;
+        }
+        outer_cone_deg = outer_cone_deg.clamp(inner_cone_deg + 0.1, 89.9);
+        let nlights: u64 = Scene.lights(p.scene).len();
+        let kstr: str = SceneLightKind.as_str(lkind);
+        let lname: str = "${kstr}_${nlights}";
+        let ln_o: Option<Val> = KwArgs.get(kw, "name");
+        if ln_o is .Some(lnv) {
+            lname = Val.as_str(lnv, ctx)?;
+        }
+        Scene.add_light(mut p.scene, SceneLight {
+            name: lname, kind: lkind, color: color, intensity: intensity,
+            pos: lpos, target: target, inner_cone_deg: inner_cone_deg, outer_cone_deg: outer_cone_deg,
+        });
+        return Val.Bool(true);
+    } else if name == "units" || name == "unit" {
+        // pipeline.rs:4907-4915 — full port (units.blood landed).
+        let un_o: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else { KwArgs.get_any(kw, ["unit", "name"].to_vec()) };
+        if un_o is .None {
+            fail LangErr { msg: "${ctx}: missing unit name (m, cm, mm, um, in, ft)" };
+        }
+        let uname: str = Val.as_str(un_o.unwrap_or(Val.Num(0.0)), ctx)?;
+        let ur = Unit.parse(uname);
+        let pmsg: (Option<Unit>, Option<str>) = match ur {
+            .Ok(u) => (.Some(u), .None),
+            .Err(ue) => (.None, .Some(UnitError.message(ue))),
+        };
+        if pmsg.1 is .Some(ue) {
+            fail LangErr { msg: "${ctx}: ${ue}" };
+        }
+        let parsed: Unit = pmsg.0.unwrap_or(UNIT_DEFAULT);
+        let lpn: Option<str> = Scene.last_part_name(p.scene);
+        let has_parts: bool = lpn.is_some() || Scene.total_instance_count(p.scene) > 0;
+        if has_parts && p.scene.unit != parsed {
+            Scene.push_warning(mut p.scene, "units(\"${uname}\"): unit metadata changed after parts were created; existing geometry is not rescaled");
+        }
+        p.scene.unit = parsed;
+        return Val.Bool(true);
+    } else if name == "chord_tol" {
+        // pipeline.rs:4916-4927 — full port.
+        let ct_o: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else { KwArgs.get_any(kw, ["tol", "tolerance", "error"].to_vec()) };
+        if ct_o is .None {
+            fail LangErr { msg: "${ctx}: missing chord error budget" };
+        }
+        let tol: f64 = Val.as_num(ct_o.unwrap_or(Val.Num(0.0)), ctx)?;
+        if !tol.is_finite() || tol <= 0.0 {
+            fail LangErr { msg: "${ctx}: chord_tol requires a positive finite tolerance (got ${ec_f64_disp(tol)})" };
+        }
+        Scene.set_chord_tol(mut p.scene, .Some(tol));
+        return Val.Bool(true);
+    } else if name == "undo" {
+        // pipeline.rs:4928-4942 — full port (vars reseed from scene scalars).
+        let ud_r: (Option<bool>, Option<SceneError>) = try {
+            Scene.undo(mut p.scene)?;
+            (.Some(true), .None)
+        } catch { e => (.None, .Some(e)) };
+        if ud_r.1 is .Some(se) {
+            if se is SceneError.NothingToUndo {
+                fail LangErr { msg: "${ctx}: ${SceneError.message(se)}. Undo reverts a whole earlier eval. Within this script, use checkpoint(\"x\") before editing and rollback(\"x\") to restore it." };
+            }
+            fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+        }
+        p.vars = std.Map.new();
+        let scalars: std.Map<str, f64> = Scene.scalars(p.scene);
+        for e in std.Map.into_entries(scalars) {
+            std.Map.insert(mut p.vars, e.0.clone(), Val.Num(e.1));
+        }
+        return Val.Bool(true);
+    } else if name == "del" || name == "remove" {
+        // pipeline.rs:4943-4955 — full port.
+        let dv: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else { KwArgs.get_any(kw, ["name", "tag"].to_vec()) };
+        if dv is .None {
+            fail LangErr { msg: "${ctx}: missing part name" };
+        }
+        let target: str = Val.as_str(dv.unwrap_or(Val.Num(0.0)), ctx)?;
+        let dr_r: (Option<bool>, Option<SceneError>) = try {
+            Scene.remove_part(mut p.scene, target.clone())?;
+            (.Some(true), .None)
+        } catch { e => (.None, .Some(e)) };
+        if dr_r.1 is .Some(se) {
+            fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+        }
+        std.Map.remove(mut p.vars, target);
+        return Val.Bool(true);
+    } else if (name == "pivot" || name == "smooth" || name == "flat") && !(pos.len() > 0 && pos[0] is .Mesh(_)) {
+        // pipeline.rs:4956-4980 — scene-wide defaults (mesh-first args fall
+        // through to the op-call family below, matching Rust's matches! guard).
+        if name == "pivot" {
+            let pv: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else { KwArgs.get(kw, "mode") };
+            if pv is .None {
+                fail LangErr { msg: "${ctx}: missing pivot mode (\"origin\", \"center\", \"base\")" };
+            }
+            let pvu: Val = pv.unwrap_or(Val.Num(0.0));
+            if KwArgs.contains_key(kw, "at") || pvu is .List(_) || pvu is .Num3(_) {
+                fail LangErr { msg: "${ctx}: a point pivot applies to one part: `part | pivot((x, y, z))`" };
+            }
+            let pmode: str = Val.as_str(pvu, ctx)?;
+            let pr: (Pivot, Option<str>) = Pivot.parse(pmode);
+            if pr.1 is .Some(pe) {
+                fail LangErr { msg: "${ctx}: ${pe}" };
+            }
+            p.scene.export_settings.pivot = pr.0;
+        } else if name == "smooth" {
+            if KwArgs.contains_key(kw, "weighted") || pos.len() > 1 {
+                fail LangErr { msg: "${ctx}: the scene default takes only an angle; use `part | smooth(angle, weighted)` per part" };
+            }
+            let ang: f64 = DEFAULT_SMOOTH_ANGLE_DEG;
+            let aw: Option<Val> = KwArgs.get(kw, "angle");
+            if aw is .Some(av2) {
+                ang = Val.as_num(av2, ctx)?;
+            } else if pos.len() > 0 {
+                ang = Val.as_num(pos[0].clone(), ctx)?;
+            }
+            p.scene.export_settings.smooth_deg = .Some(ang.clamp(0.0, 180.0));
+        } else {
+            p.scene.export_settings.smooth_deg = .Some(0.0);
+        }
+        return Val.Bool(true);
+    } else if name == "group" {
+        // pipeline.rs:4981-5018 — full port.
+        let gpv: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else { KwArgs.get_any(kw, ["path", "name"].to_vec()) };
+        if gpv is .None {
+            fail LangErr { msg: "${ctx}: missing group path (e.g. group(\"pavilion/drum\", [\"a\", \"b\"]))" };
+        }
+        let path: str = Val.as_str(gpv.unwrap_or(Val.Num(0.0)), ctx)?;
+        let ptvv: Option<Val> = KwArgs.get_any(kw, ["parts", "children"].to_vec());
+        if ptvv is .None && pos.len() > 1 {
+            ptvv = .Some(pos[1].clone());
+        }
+        if ptvv is .None {
+            fail LangErr { msg: "${ctx}: missing parts list (e.g. [\"a\", \"b\"])" };
+        }
+        let pval: Val = ptvv.unwrap_or(Val.Num(0.0));
+        let count: u64 = 0;
+        let pname_single: str = "";
+        let single: bool = false;
+        if pval is .Str(sv) {
+            single = true;
+            pname_single = sv;
+        }
+        if pval is .BareAxis(bv) {
+            single = true;
+            pname_single = bv;
+        }
+        if single {
+            let gr_r: (Option<bool>, Option<SceneError>) = try {
+                Scene.set_part_group(mut p.scene, pname_single.clone(), path.clone())?;
+                (.Some(true), .None)
+            } catch { e => (.None, .Some(e)) };
+            if gr_r.1 is .Some(se) {
+                fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+            }
+            count = 1;
+        } else if pval is .List(items) {
+            for it in items {
+                let pname: str = Val.as_str(it, ctx)?;
+                let gr_r: (Option<bool>, Option<SceneError>) = try {
+                    Scene.set_part_group(mut p.scene, pname.clone(), path.clone())?;
+                    (.Some(true), .None)
+                } catch { e => (.None, .Some(e)) };
+                if gr_r.1 is .Some(se) {
+                    fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+                }
+                count = count + 1;
+            }
+        } else {
+            fail LangErr { msg: "${ctx}: parts must be a part name string or list of part name strings" };
+        }
+        let piv_o: Option<Val> = KwArgs.get(kw, "pivot");
+        if piv_o is .Some(piv) {
+            let pivv: Pivot = Val.as_pivot(piv, ctx)?;
+            let gp_r: (Option<bool>, Option<SceneError>) = try {
+                Scene.set_group_pivot(mut p.scene, path.clone(), pivv)?;
+                (.Some(true), .None)
+            } catch { e => (.None, .Some(e)) };
+            if gp_r.1 is .Some(se) {
+                fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+            }
+        }
+        return Val.Num(count.to_f64());
+    } else if name == "inst" || name == "instance" {
+        // pipeline.rs:5019-5138 — arg extraction ported; transforms are
+        // identity placeholders (D18) and add_instances is a loud WP-02 stub.
+        let pv_o: Option<Val> = KwArgs.get_any(kw, ["part", "mesh", "proto"].to_vec());
+        let pvv: Option<Val> = pv_o;
+        if pvv is .None && pos.len() > 0 {
+            pvv = .Some(pos[0].clone());
+        }
+        if pvv is .None {
+            fail LangErr { msg: "${ctx}: missing prototype mesh" };
+        }
+        let proto: PolyMesh = Val.as_mesh(pvv.unwrap_or(Val.Num(0.0)), ctx)?;
+        let avv: Option<Val> = KwArgs.get_any(kw, ["at", "pos"].to_vec());
+        if avv is .None && pos.len() > 1 {
+            avv = .Some(pos[1].clone());
+        }
+        if avv is .None {
+            fail LangErr { msg: "${ctx}: missing at=(x,y,z) or at=[(x,y,z), ...]" };
+        }
+        let at_val: Val = avv.unwrap_or(Val.Num(0.0));
+        let at3_r: (Option<Vec3>, Option<str>) = try {
+            let v3: Vec3 = Val.as_vec3(at_val.clone(), ctx)?;
+            (.Some(v3), .None)
+        } catch { e => (.None, .Some(e.msg)) };
+        let positions: Vec<Vec3> = Vec.new();
+        if at3_r.0 is .Some(v3) {
+            positions.push(v3);
+        } else {
+            positions = Val.as_vec3_list(at_val, ctx)?;
+        }
+        let n: u64 = positions.len();
+        if n == 0 {
+            fail LangErr { msg: "${ctx}: at list must not be empty" };
+        }
+        let rots: Vec<Vec3> = Vec.new();
+        let rvv: Option<Val> = KwArgs.get_any(kw, ["rot", "rotate"].to_vec());
+        if rvv is .None && pos.len() > 2 {
+            rvv = .Some(pos[2].clone());
+        }
+        if rvv is .Some(rv) {
+            let rv3_r: (Option<Vec3>, Option<str>) = try {
+                let v3: Vec3 = Val.as_vec3(rv.clone(), ctx)?;
+                (.Some(v3), .None)
+            } catch { e => (.None, .Some(e.msg)) };
+            if rv3_r.0 is .Some(v3) {
+                for _ in 0..n {
+                    rots.push(v3);
+                }
+            } else {
+                let list: Vec<Vec3> = Val.as_vec3_list(rv, ctx)?;
+                if list.len() == 1 {
+                    for _ in 0..n {
+                        rots.push(list[0]);
+                    }
+                } else if list.len() == n {
+                    rots = list;
+                } else {
+                    fail LangErr { msg: "${ctx}: rot list length (${list.len()}) must match at length (${n})" };
+                }
+            }
+        } else {
+            for _ in 0..n {
+                rots.push(V3_ZERO);
+            }
+        }
+        let scales: Vec<Vec3> = Vec.new();
+        let svv: Option<Val> = KwArgs.get(kw, "scale");
+        if svv is .None && pos.len() > 3 {
+            svv = .Some(pos[3].clone());
+        }
+        if svv is .Some(sv) {
+            let one_r: (Option<Vec3>, Option<str>) = ec_parse_scale_item(sv.clone(), ctx);
+            if one_r.0 is .Some(one) {
+                if n == 3 && (one.x != one.y || one.y != one.z) {
+                    fail LangErr { msg: "${ctx}: three scale numbers for 3 instances are ambiguous. Use [(s, s, s), ...] for one scale per instance or [(sx, sy, sz)] for one shared scale" };
+                }
+                for _ in 0..n {
+                    scales.push(one);
+                }
+            } else if sv is .Num3(arr) {
+                if n == 3 {
+                    scales.push(Vec3.splat(arr[0]));
+                    scales.push(Vec3.splat(arr[1]));
+                    scales.push(Vec3.splat(arr[2]));
+                } else {
+                    fail LangErr { msg: "${ctx}: scale list has 3 items for ${n} instances" };
+                }
+            } else if sv is .List(sitems) {
+                let out: Vec<Vec3> = Vec.new();
+                for it in sitems {
+                    let ir: (Option<Vec3>, Option<str>) = ec_parse_scale_item(it, ctx);
+                    if ir.0 is .Some(iv) {
+                        out.push(iv);
+                    } else {
+                        fail LangErr { msg: "${ir.1.unwrap_or("")}" };
+                    }
+                }
+                if out.len() == 1 {
+                    for _ in 0..n {
+                        scales.push(out[0]);
+                    }
+                } else if out.len() == n {
+                    scales = out;
+                } else {
+                    fail LangErr { msg: "${ctx}: scale list length (${out.len()}) must match at length (${n})" };
+                }
+            } else {
+                fail LangErr { msg: "${ctx}: invalid scale value" };
+            }
+        } else {
+            for _ in 0..n {
+                scales.push(Vec3.new(1.0, 1.0, 1.0));
+            }
+        }
+        let grp: Option<str> = .None;
+        let gr_o: Option<Val> = KwArgs.get_any(kw, ["group", "parent"].to_vec());
+        if gr_o is .Some(grv) {
+            grp = .Some(Val.as_str(grv, ctx)?);
+        }
+        let base_name: Option<str> = .None;
+        if arg_names.pos.len() > 0 {
+            base_name = arg_names.pos[0].clone();
+        }
+        if base_name is .None {
+            base_name = std.Map.lookup(arg_names.kw, "part");
+        }
+        if base_name is .None {
+            base_name = std.Map.lookup(arg_names.kw, "proto");
+        }
+        let default_name: str = "inst";
+        if base_name is .Some(bn) {
+            let trimmed: str = ec_trim_leading_us(bn);
+            if trimmed.len() > 0 {
+                default_name = trimmed;
+            }
+        }
+        let inst_name: str = default_name.clone();
+        let nm_o: Option<Val> = KwArgs.get(kw, "name");
+        if nm_o is .Some(nmv) {
+            inst_name = Val.as_str(nmv, ctx)?;
+        }
+        let transforms: Vec<SceneTrs> = Vec.new();
+        for _ in 0..n {
+            transforms.push(SceneTrs.identity());
+        }
+        let ai_r: (Option<u64>, Option<SceneError>) = try {
+            let added: u64 = Scene.add_instances(p.scene, inst_name.clone(), proto, transforms, grp)?;
+            (.Some(added), .None)
+        } catch { e => (.None, .Some(e)) };
+        if ai_r.1 is .Some(se) {
+            fail LangErr { msg: Parser.map_scene_err(mut p, ctx, se) };
+        }
+        return Val.Num(ai_r.0.unwrap_or(0).to_f64());
+    } else if name == "between" {
+        // pipeline.rs:5139-5153 — selector validation ported; the tag is a
+        // literal (Rust builds "between:{a},{b}" for the selector matcher).
+        let av: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else { KwArgs.get(kw, "a") };
+        if av is .None {
+            fail LangErr { msg: "${ctx}: missing first face selector (e.g. between(top, sides))" };
+        }
+        let a: str = Val.as_str(av.unwrap_or(Val.Num(0.0)), ctx)?;
+        let bv: Option<Val> = if pos.len() > 1 { .Some(pos[1].clone()) } else { KwArgs.get(kw, "b") };
+        if bv is .None {
+            fail LangErr { msg: "${ctx}: missing second face selector (e.g. between(top, sides))" };
+        }
+        let b: str = Val.as_str(bv.unwrap_or(Val.Num(0.0)), ctx)?;
+        let fa_r: (Option<bool>, Option<str>) = try {
+            FaceSelector.parse_simple(a)?;
+            (.Some(true), .None)
+        } catch { e => (.None, .Some(e.msg)) };
+        if fa_r.1 is .Some(am) {
+            fail LangErr { msg: "${ctx}: ${am}" };
+        }
+        let fb_r: (Option<bool>, Option<str>) = try {
+            FaceSelector.parse_simple(b)?;
+            (.Some(true), .None)
+        } catch { e => (.None, .Some(e.msg)) };
+        if fb_r.1 is .Some(bm) {
+            fail LangErr { msg: "${ctx}: ${bm}" };
+        }
+        return Val.Str("between:${a},${b}");
+    } else if name == "slope" {
+        // pipeline.rs:5154-5164 — full port.
+        let minv: Option<Val> = KwArgs.get_any(kw, ["min", "min_deg"].to_vec());
+        if minv is .None && pos.len() > 0 {
+            minv = .Some(pos[0].clone());
+        }
+        if minv is .None {
+            fail LangErr { msg: "${ctx}: missing min_deg (e.g. slope(55, 90))" };
+        }
+        let min_deg: f64 = Val.as_num(minv.unwrap_or(Val.Num(0.0)), ctx)?;
+        let maxv: Option<Val> = KwArgs.get_any(kw, ["max", "max_deg"].to_vec());
+        if maxv is .None && pos.len() > 1 {
+            maxv = .Some(pos[1].clone());
+        }
+        if maxv is .None {
+            fail LangErr { msg: "${ctx}: missing max_deg (e.g. slope(55, 90))" };
+        }
+        let max_deg: f64 = Val.as_num(maxv.unwrap_or(Val.Num(0.0)), ctx)?;
+        let sel_str: str = "slope(${ec_f64_disp(min_deg)},${ec_f64_disp(max_deg)})";
+        let fs_r: (Option<bool>, Option<str>) = try {
+            FaceSelector.parse_simple(sel_str)?;
+            (.Some(true), .None)
+        } catch { e => (.None, .Some(e.msg)) };
+        if fs_r.1 is .Some(sm) {
+            fail LangErr { msg: "${ctx}: ${sm}" };
+        }
+        return Val.Str(sel_str);
+    } else if name == "include" {
+        // pipeline.rs:5165-5196 — depth check + asset load ported; nested
+        // execution unportable (D19, run_stmts move semantics).
+        let ipv: Option<Val> = KwArgs.get_any(kw, ["path", "file"].to_vec());
+        if ipv is .None && pos.len() > 0 {
+            ipv = .Some(pos[0].clone());
+        }
+        if ipv is .None {
+            fail LangErr { msg: "${ctx}: missing file path (e.g. include(\"lib.sculta\"))" };
+        }
+        let path: str = Val.as_str(ipv.unwrap_or(Val.Num(0.0)), ctx)?;
+        if p.include_stack.len() >= MAX_INCLUDE_DEPTH {
+            fail LangErr { msg: "${ctx}: include depth exceeds limit (${MAX_INCLUDE_DEPTH})" };
+        }
+        let lt_r: (Option<bool>, Option<SceneError>) = try {
+            Scene.load_include_text(p.scene, path.clone(), p.current_dir)?;
+            (.Some(true), .None)
+        } catch { e => (.None, .Some(e)) };
+        if lt_r.1 is .Some(se) {
+            fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+        }
+        fail LangErr { msg: "${ctx}: TODO(WP-06) include nested execution (pipeline.rs :5186, run_stmts move semantics) not ported" };
+    } else if name == "load_csv" {
+        // pipeline.rs:5197-5248 — arg extraction ported; body gated behind the
+        // asset loader (D20).
+        let cpv: Option<Val> = KwArgs.get_any(kw, ["path", "file"].to_vec());
+        if cpv is .None && pos.len() > 0 {
+            cpv = .Some(pos[0].clone());
+        }
+        if cpv is .None {
+            fail LangErr { msg: "${ctx}: missing CSV path or asset key" };
+        }
+        let path: str = Val.as_str(cpv.unwrap_or(Val.Num(0.0)), ctx)?;
+        let skv: Option<Val> = KwArgs.get(kw, "header");
+        if skv is .None && pos.len() > 1 {
+            skv = .Some(pos[1].clone());
+        }
+        let skip_header: bool = false;
+        if skv is .Some(skv2) {
+            skip_header = Val.as_bool(skv2, ctx)?;
+        }
+        let spv: Option<Val> = KwArgs.get_any(kw, ["sep", "delimiter"].to_vec());
+        if spv is .None && pos.len() > 2 {
+            spv = .Some(pos[2].clone());
+        }
+        let sep_str: str = ",";
+        if spv is .Some(spv2) {
+            sep_str = Val.as_str(spv2, ctx)?;
+        }
+        let ar_r: (Option<bool>, Option<SceneError>) = try {
+            Scene.read_sandboxed_asset_bytes(p.scene, path)?;
+            (.Some(true), .None)
+        } catch { e => (.None, .Some(e)) };
+        if ar_r.1 is .Some(se) {
+            fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+        }
+        fail LangErr { msg: "${ctx}: TODO(WP-05) load_csv asset body (pipeline.rs :5220) not ported" };
+    } else if name == "load_json" {
+        // pipeline.rs:5249-5294 — arg extraction ported; body gated behind the
+        // asset loader (D20); json_to_val is :9245 (E4 region).
+        let jp_o: Option<Val> = KwArgs.get_any(kw, ["path", "file"].to_vec());
+        let jpv: Option<Val> = jp_o;
+        if jpv is .None && pos.len() > 0 {
+            jpv = .Some(pos[0].clone());
+        }
+        if jpv is .None {
+            fail LangErr { msg: "${ctx}: missing JSON path or asset key" };
+        }
+        let path: str = Val.as_str(jpv.unwrap_or(Val.Num(0.0)), ctx)?;
+        let kvv: Option<Val> = KwArgs.get(kw, "key");
+        if kvv is .None && pos.len() > 1 {
+            kvv = .Some(pos[1].clone());
+        }
+        let key_path: Option<str> = .None;
+        if kvv is .Some(kpv) {
+            key_path = .Some(Val.as_str(kpv, ctx)?);
+        }
+        let ar_r: (Option<bool>, Option<SceneError>) = try {
+            Scene.read_sandboxed_asset_bytes(p.scene, path)?;
+            (.Some(true), .None)
+        } catch { e => (.None, .Some(e)) };
+        if ar_r.1 is .Some(se) {
+            fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+        }
+        fail LangErr { msg: "${ctx}: TODO(WP-05) load_json asset body (pipeline.rs :9245) not ported" };
+    } else if (name == "decal_anchor" || name == "anchor") && !(pos.len() > 0 && pos[0] is .Mesh(_)) {
+        // pipeline.rs:5295-5309 — parse_decal_anchor_val (:8853) unported (D21).
+        fail LangErr { msg: "${ctx}: TODO(WP-06) decal anchor parse (pipeline.rs :8853) not ported" };
+    } else if name == "add" || name == "union" || name == "cut" || name == "sub" || name == "diff" || name == "intersect" || name == "smooth_add" || name == "sadd" || name == "smooth_cut" || name == "scut" || name == "smooth_intersect" || name == "sintersect" || name == "repair" || name == "bevel" || name == "shell" || name == "offset" || name == "extrude" || name == "inset" || name == "subsurf" || name == "subdiv" || name == "move" || name == "translate" || name == "rot" || name == "rotate" || name == "scale" || name == "align_z0" || name == "align" || name == "on" || name == "place_on" || name == "mirror" || name == "pattern_linear" || name == "pattern_radial" || name == "array" || name == "radial" || name == "mat" || name == "material" || name == "color" || name == "decimate" || name == "lod" || name == "smooth" || name == "flat" || name == "solidify" || name == "deform" || name == "unwrap" || name == "uv" || name == "box_uv" || name == "tangents" || name == "decal_anchor" || name == "anchor" || name == "vcolor" || name == "bake_color" || name == "remesh" || name == "bisect" || name == "imprint" || name == "grid_on" || name == "pivot" || name == "intent" {
+        // pipeline.rs:5310-5337 — op-call family. mesh_or_union/apply_pipe_op
+        // unported (D21): the empty-pos check is real; the rest fails loudly
+        // with the mesh_or_union stub's exact text (Rust's first action).
+        if pos.len() == 0 {
+            fail LangErr { msg: "${ctx}: requires target mesh as first argument (or use `mesh | ${name}(...)`)" };
+        }
+        fail LangErr { msg: "mesh_or_union: TODO(WP-06) (pipeline.rs :6834+) not ported" };
     }
-    fail LangErr { msg: "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :4604-6357 scene/primitive arms) not ported" };
+    fail LangErr { msg: "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5338-6357 primitive arms) not ported" };
 }
 
 // pipeline.rs:6690 — loud stub (D14): replaced by the sketch-op slice.
@@ -2486,6 +3190,43 @@ pub fn Parser.apply_sketch_pipe_op(mut p: Parser, cur: Val, op_name: str, pos_ar
 // pipeline.rs:6834 — loud stub (D14): replaced by the mesh-union slice.
 pub fn Parser.mesh_or_union(mut p: Parser, v: Val, ctx: str) -> PolyMesh fails { LangErr } {
     fail LangErr { msg: "mesh_or_union: TODO(WP-06) (pipeline.rs :6834+) not ported" };
+}
+
+// pipeline.rs:5046-5060 — parse_scale_item closure -> module fn (D17 closure
+// rule); returns (scale, err_msg) mirroring Rust's Result<Vec3, String>.
+priv fn ec_parse_scale_item(v: Val, ctx: str) -> (Option<Vec3>, Option<str>) {
+    let n_r: (Option<f64>, Option<str>) = try {
+        let s: f64 = Val.as_num(v, ctx)?;
+        (.Some(s), .None)
+    } catch { e => (.None, .Some(e.msg)) };
+    if n_r.0 is .Some(s) {
+        if !s.is_finite() || s <= 1e-9 {
+            return (.None, .Some("${ctx}: scale must be positive (got ${ec_f64_disp(s)})"));
+        }
+        return (.Some(Vec3.splat(s)), .None);
+    }
+    let sv_r: (Option<Vec3>, Option<str>) = try {
+        let sv: Vec3 = Val.as_vec3(v, ctx)?;
+        (.Some(sv), .None)
+    } catch { e => (.None, .Some(e.msg)) };
+    if sv_r.0 is .Some(sv) {
+        if sv.x <= 1e-9 || sv.y <= 1e-9 || sv.z <= 1e-9 {
+            return (.None, .Some("${ctx}: scale components must be positive"));
+        }
+        return (.Some(sv), .None);
+    }
+    return (.None, .Some(sv_r.1.unwrap_or("")));
+}
+
+// Rust `str::trim_start_matches('_')` (pipeline.rs :5094 default-name path).
+priv fn ec_trim_leading_us(s: str) -> str {
+    let tb: [u8] = s
+    let n: u64 = tb.len()
+    let i: u64 = 0
+    while i < n && tb[i] == 95 {
+        i += 1
+    }
+    return s[i..].clone()
 }
 
 // pipeline.rs:6881 — loud stub (D14): replaced by the pipe-op slice.
