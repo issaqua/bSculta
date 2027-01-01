@@ -1093,3 +1093,139 @@ pub fn read_stl_bytes(bytes: Vec<u8>, lim: imp_limits) -> bsculpta.PolyMesh fail
     mesh = ensure_outward_winding_if_closed(mesh)?
     return mesh
 }
+
+// ============================================================================
+// import_mesh dispatch (import.rs:3234-3310) — asset-loader slice A1. Rust
+// returns Result<PolyMesh, String>; blood follows the module convention
+// (MeshErr / IoError) and the scene entry points map to SceneError.OpFailed
+// raw text so the parser arms wrap "{ctx}: {e}" exactly like rust.
+// ============================================================================
+
+/// Rust Path::extension semantics as used by load_asset_mesh /
+/// resolve_import_path (scene.rs:682, import.rs:3294): the final path segment
+/// after the last '/'; None when there is no '.', a leading-dot hidden name,
+/// or a trailing dot. Deviation A7: rust std extension() edge cases ("a..b")
+/// follow the documented filter semantics; fixture asset names never hit them.
+pub fn imp_path_ext_rust(path: str) -> Option<str> {
+    let n: u64 = path.len();
+    let end: u64 = n;
+    while end > 0 && path.byte(end - 1) != 47 {
+        end -= 1;
+    }
+    let seg: str = path[end..n].clone();
+    let di: u64 = seg.len();
+    let found: bool = false;
+    let k: u64 = seg.len();
+    while k > 0 && !found {
+        if seg.byte(k - 1) == 46 {
+            di = k - 1;
+            found = true;
+        }
+        k -= 1;
+    }
+    if !found {
+        return .None;
+    }
+    if di == 0 {
+        return .None;
+    }
+    if di == seg.len() - 1 {
+        return .None;
+    }
+    return .Some(seg[di + 1..].clone());
+}
+
+/// rust iter.next().ok_or(empty_msg) + append_mesh loop (import.rs:3258-3266,
+/// 3268-3276; scene.rs:713-720 3mf merge).
+priv fn imp_merge_parts(parts: Vec<(str, bsculpta.PolyMesh)>, empty_msg: str) -> bsculpta.PolyMesh fails { bsculpta.MeshErr } {
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: empty_msg.clone() }
+    }
+    let merged: bsculpta.PolyMesh = parts[0].1.clone();
+    let i: u64 = 1;
+    while i < parts.len() {
+        merged = bsculpta.PolyMesh.append_mesh(mut merged, parts[i].1.clone());
+        i += 1;
+    }
+    return merged;
+}
+
+/// import_mesh_bytes_with_opts (import.rs:3234-3285): extension dispatch with
+/// exact unsupported-extension text + step_import_hint suffix (import.rs:3276-3284).
+pub fn imp_import_mesh_bytes_with_opts(
+    bytes: Vec<u8>,
+    ext: str,
+    yup: Option<bool>,
+) -> bsculpta.PolyMesh needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    // rust: ext.trim_start_matches('.').to_lowercase() — ascii_lower deviation
+    // (D16 class) recorded in the scene.blood slice header.
+    let e: str = ext.clone();
+    while e.len() > 0 && e.byte(0) == 46 {
+        e = e[1..].clone();
+    }
+    let ek: str = std.text.ascii_lower_str(e);
+    let lim: imp_limits = imp_default_limits();
+    if ek == "glb" {
+        return read_glb_bytes_with_opts(bytes, lim, yup)?;
+    } else if ek == "gltf" {
+        return read_gltf_bytes_with_opts(bytes, lim, yup)?;
+    } else if ek == "obj" {
+        // blood's obj reader takes text (import.rs:3241 takes bytes): convert
+        // at dispatch; rust's internal utf8 error shape is unreachable here
+        // (deviation A6 — text is deterministic for valid inputs).
+        let text: str = try { std.text.from_utf8(bytes)? } catch { _ => fail bsculpta.MeshErr { msg: "OBJ asset is not valid UTF-8" } };
+        return read_obj_bytes_with_opts(text, yup, lim)?;
+    } else if ek == "stl" {
+        return read_stl_bytes(bytes, lim)?;
+    } else if ek == "3mf" {
+        return read_3mf_bytes(bytes)?;
+    } else if ek == "ply" {
+        return read_ply_bytes(bytes)?;
+    } else if ek == "off" {
+        return read_off_bytes(bytes)?;
+    } else if ek == "usda" {
+        return read_usda_bytes(bytes)?;
+    } else if ek == "usdz" {
+        return read_usdz_bytes(bytes)?;
+    } else if ek == "dae" {
+        return read_dae_bytes(bytes)?;
+    } else if ek == "amf" {
+        return read_amf_bytes(bytes)?;
+    } else if ek == "x3d" {
+        let parts: Vec<(str, bsculpta.PolyMesh)> = read_x3d_parts(bytes, yup.unwrap_or(true))?;
+        return imp_merge_parts(parts, "X3D contained no valid meshes")?;
+    } else if ek == "wrl" || ek == "vrml" {
+        let parts: Vec<(str, bsculpta.PolyMesh)> = read_wrl_parts(bytes, yup.unwrap_or(true))?;
+        return imp_merge_parts(parts, "VRML contained no valid meshes")?;
+    } else if ek == "fbx" {
+        return read_fbx_bytes(bytes)?;
+    } else if ek == "vox" {
+        return read_vox_bytes(bytes)?;
+    } else if ek == "dxf" {
+        return read_dxf_extruded(bytes, 1.0)?;
+    } else if ek == "svg" {
+        return read_svg_extruded(bytes, 1.0)?;
+    }
+    let error: str = "unsupported import extension '.${ek}' (supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, .svg)";
+    if step_import_hint(ek) is .Some(hint) {
+        error = "${error}. ${hint}, then use load(\"part.glb\")";
+    }
+    fail bsculpta.MeshErr { msg: error };
+}
+
+/// import_mesh_with_opts (import.rs:3293-3306): disk read with the gltf
+/// parent-dir special case before the generic dispatch.
+pub fn imp_import_mesh_with_opts(path: str, yup: Option<bool>) -> bsculpta.PolyMesh needs { std.sys.Fs } fails { bsculpta.MeshErr, std.sys.IoError } {
+    let ext: str = imp_path_ext_rust(path) ?? "";
+    let bytes_r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone());
+    let bytes: Vec<u8> = match bytes_r {
+        Result.Ok(b) => b,
+        Result.Err(_) => fail bsculpta.MeshErr { msg: "read ${path}: io error" },
+    };
+    if std.text.ascii_lower_str(ext) == "gltf" {
+        let base_o: Option<str> = try { .Some(std.path.parent(path)?) } catch { _ => .None };
+        let w: GlbWarnings = glb_warnings_new();
+        return read_gltf_with_warnings(bytes, base_o, imp_default_limits(), yup, mut w)?;
+    }
+    return imp_import_mesh_bytes_with_opts(bytes, ext, yup)?;
+}
