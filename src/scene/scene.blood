@@ -2055,12 +2055,82 @@ pub fn Scene.record_chord_cap_exceeded(mut s: Scene, msg: str) {
 }
 
 /// Measure achieved radial chord deviation on cylindrical features when chord_tol is active.
-/// The measurement itself needs features.rs (WP-07): loud stub once a budget is set.
+/// sculta scene.rs:485-551 verbatim port (group_cylinder_faces from features.blood, WP-07).
 pub fn Scene.compute_chord_feature_reports(s: Scene) -> Vec<SceneChordFeatureReport> fails { SceneError } {
-    if s.meta.chord_tol is .None {
+    let tol_o: Option<f64> = s.meta.chord_tol;
+    if tol_o is .None {
         return Vec.new();
     }
-    fail SceneError.OpFailed { msg: "compute_chord_feature_reports: TODO(WP-07) features::group_cylinder_faces not ported" };
+    let tol: f64 = tol_o.unwrap_or(0.0);
+    let out: Vec<SceneChordFeatureReport> = Vec.new();
+    let po: u64 = s.part_order.len();
+    let pi: u64 = 0;
+    while pi < po {
+        let name: str = s.part_order[pi];
+        let entry_o: Option<SceneCachedPart> = std.Map.lookup_str(s.parts, name);
+        if entry_o is .None { pi += 1; continue; }
+        let entry: SceneCachedPart = entry_o.unwrap_or(SceneCachedPart.blank());
+        let mesh: PolyMesh = entry.mesh;
+        if mesh.surfaces.len() == 0 || mesh.faces.len() == 0 { pi += 1; continue; }
+        let diag: f64 = Vec3.len(Aabb.size(PolyMesh.aabb(mesh))).max(1e-9);
+        let merge_tol: f64 = (1e-4 * diag).max(1e-7);
+        let all_true: Vec<bool> = Vec.filled(mesh.faces.len(), true);
+        let groups: Vec<CylinderGroup> = group_cylinder_faces(mesh, all_true, merge_tol);
+        let gi: u64 = 0;
+        while gi < groups.len() {
+            let g: CylinderGroup = groups[gi];
+            let cyl_o: Option<(Vec3, Vec3, f64)> = match g.surf {
+                .Cylinder { origin: o, axis: a, radius: r, .. } => .Some((o, a, r)),
+                _ => .None,
+            };
+            if cyl_o is .None { gi += 1; continue; }
+            let ct: (Vec3, Vec3, f64) = cyl_o.unwrap_or((V3_ZERO, V3_Z, 0.0));
+            let origin: Vec3 = ct.0;
+            let axis: Vec3 = ct.1;
+            let radius: f64 = ct.2;
+            let u: Vec3 = axis.normalized();
+            let inner_r: f64 = radius;
+            let found_edge: bool = false;
+            let fi: u64 = 0;
+            while fi < g.faces.len() {
+                let face_id: u64 = g.faces[fi];
+                let fv: Vec<u64> = mesh.faces[face_id].verts;
+                let nv: u64 = fv.len();
+                let i: u64 = 0;
+                while i < nv {
+                    let p0: Vec3 = mesh.verts[fv[i]];
+                    let p1: Vec3 = mesh.verts[fv[(i + 1) % nv]];
+                    if (Vec3.dot(p1, u) - Vec3.dot(p0, u)).abs() <= 1e-4 * diag {
+                        let mid: Vec3 = Vec3.scale(Vec3.add(p0, p1), 0.5);
+                        let d: Vec3 = Vec3.sub(mid, origin);
+                        let mr: f64 = Vec3.len(Vec3.sub(d, Vec3.scale(u, Vec3.dot(d, u))));
+                        if mr > 1e-9 && mr < inner_r {
+                            inner_r = mr;
+                            found_edge = true;
+                        }
+                    }
+                    i += 1;
+                }
+                fi += 1;
+            }
+            if found_edge {
+                let achieved_dev: f64 = (radius - inner_r).max(0.0);
+                let met: bool = achieved_dev <= tol + 1e-9;
+                let kind: str = if g.same_sense { "shaft" } else { "bore" };
+                out.push(SceneChordFeatureReport {
+                    part: name.clone(),
+                    kind,
+                    radius,
+                    target_tol: tol,
+                    achieved_dev,
+                    met,
+                });
+            }
+            gi += 1;
+        }
+        pi += 1;
+    }
+    return out;
 }
 
 /// Undo and rollback restore boolean_approximate with the geometry; strict scenes reject it.
@@ -3707,12 +3777,44 @@ fn Scene.resolve_import_path(_s: Scene, _path_or_key: str) -> str fails { SceneE
 
 // --- features / spatial (WP-07) ---
 
-pub fn Scene.features(_s: Scene, _part: Option<str>) -> (str, SceneMeshFeaturesPlaceholder) fails { SceneError } {
-    fail SceneError.OpFailed { msg: "features: TODO(WP-07) features::extract_features not ported" };
+/// sculta `Scene.features` (scene.rs:1201-1211): named part or latest part;
+/// D7 — features compile on demand (no cache slot in SceneCachedPart).
+pub fn Scene.features(s: Scene, part: Option<str>) -> (str, MeshFeatures) fails { SceneError } {
+    // sculta scene.rs:1201-1211 — named part when non-empty, else latest part.
+    let named_o: Option<str> = if part is .Some(pn) {
+        if !pn.is_empty() { .Some(pn.clone()) } else { .None }
+    } else { .None };
+    let lp: Option<str> = Scene.last_part_name(s);
+    if named_o is .None {
+        if lp is .None {
+            fail SceneError.EmptyScene;
+        }
+    }
+    let target: str = if named_o is .Some(pn2) { pn2 } else { lp.unwrap_or("") };
+    let entry: SceneCachedPart = Scene.part_entry(s, target)?;
+    let mesh_owned: PolyMesh = entry.mesh.clone();
+    return (target.clone(), feat_extract_features(mesh_owned));
 }
 
-pub fn Scene.features_owned(_s: Scene, _part: Option<str>) -> (str, SceneMeshFeaturesPlaceholder) fails { SceneError } {
-    fail SceneError.OpFailed { msg: "features_owned: TODO(WP-07) features::extract_features not ported" };
+/// sculta `Scene.features_owned` (scene.rs:1214-1233): owned clone + instance
+/// fallback (#809, D14 — loud resolve_instance_mesh stub until the WP-07 tail).
+pub fn Scene.features_owned(s: Scene, part: Option<str>) -> (str, MeshFeatures) fails { SceneError } {
+    if part is .Some(name) {
+        if !name.is_empty() {
+            let fe: Option<(str, MeshFeatures)> =
+                try { .Some(Scene.features(s, .Some(name.clone()))?) } catch { _ => .None };
+            if fe is .Some(pr) {
+                return pr;
+            }
+            let im: Option<PolyMesh> = Scene.resolve_instance_mesh(s, name)?;
+            if im is .Some(m2) {
+                return (name.clone(), feat_extract_features(m2));
+            }
+            fail SceneError.UnknownPart { name: name.clone(), existing: Scene.part_list_str(s) };
+        }
+    }
+    let fe_final: (str, MeshFeatures) = Scene.features(s, .None)?;
+    return fe_final;
 }
 
 pub fn Scene.clearance(_s: Scene, _a: str, _b: str) -> SceneClearanceReportPlaceholder fails { SceneError } {

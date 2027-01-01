@@ -485,7 +485,12 @@ test "parser: E2 between/slope (pipeline.rs:5139-5164)" {
 
 test "parser: E2 loud stubs for unported deps (WP-05/06/07 arms)" {
     assert e2_err("section(box(1, 1, 1), 0.5)") == "line 1: section(): TODO(WP-07) spatial::section_z not ported (pipeline.rs :4668)"
-    assert e2_err("features(box(1, 1, 1))") == "line 1: features(): TODO(WP-07) features::extract_features not ported (pipeline.rs :4721)"
+    // WP-07 features arm landed: box(1,1,1) → 6 coplanar patches → planes(6) + cylinders(0) = 6.
+    let fv1: bsculpta.Val = e2_eval("features(box(1, 1, 1))")?;
+    if fv1 is .Num(v1) { assert v1 == 6.0 } else { assert false }
+    let fv2: bsculpta.Val = e2_eval("facts(box(2, 2, 2))")?;
+    if fv2 is .Num(v2) { assert v2 == 6.0 } else { assert false }
+    assert e2_err("features()") == "line 1: features(): missing part"
     assert e2_err("volume(box(1, 1, 1))") == "line 1: volume(): TODO(WP-07) eval_spatial_query_call not ported (pipeline.rs :4657)"
     assert e2_err("rect2d(2, 1)") == "line 1: rect2d(): TODO(WP-06) eval_sketch2d_prim_call not ported (pipeline.rs :4661) (usage: rect2d(w, h, at=(0,0), r=0, segs=8))"
     assert e2_err("include(\"x.sculta\")") == "line 1: include(): operation failed: load_include_text: TODO(WP-05) import/fs not ported"

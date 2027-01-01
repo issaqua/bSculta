@@ -1,0 +1,2288 @@
+// developer@task/t_2af99c74 — bSculta geometric feature compiler (WP-07).
+// Port of sculta features.rs :1-1708 ("compile at ingest, query compact facts"):
+// MeshFeatures extraction (bbox/symmetry/wall thickness/planar regions/cylindrical
+// bores+bosses), the compact summary() fact sheet, and the pub cylinder grouping
+// consumed by scene.rs compute_chord_feature_reports (#880).
+//
+// Deviations (documented):
+// - D1: Rust solve_3x3 (features.rs:249-290) is ported as feat_solve_3x3 rather
+//   than reusing analytic.blood solve_3x3 — the singularity threshold differs
+//   (features: best < 1e-14; analytic: 1e-12-based). Parity demands the features variant.
+// - D2: closest_pt_on_tri reuses boolean.blood's copy of spatial.rs:192 (the
+//   WP-03 deviation already on record); spatial.blood lands later in WP-07.
+// - D3: FlatCellGrid stores floored cell keys as three parallel Vec<i64> (-0.0
+//   normalised via +0.0 before floor) and hashes them through pos_key_hash
+//   (import.blood:84). Rust hashes the i64 two's-complement words — bucket
+//   placement differs, equality semantics are identical (every probe verifies
+//   the stored key component-wise).
+// - D4: Bvh4 traversal is candidate-set based (query_aabb + exact per-triangle
+//   checks) instead of Rust's branch-and-bound traverse_closest / ordered
+//   traverse_ray_ordered — the bvh4.blood header D2 already records this
+//   interface gap. Boolean answers are unchanged (conservative superset + exact
+//   test); the wall-thickness min-t selection is identical except for exact
+//   float ties between distinct triangles (measure-zero; first-found wins in
+//   both impls, order unspecified in Rust). Ray candidates come from
+//   query_aabb over the ray's bounding slab orig..orig + dir*(10*diag); on a
+//   closed mesh every opposing-wall hit lies within diag, so the bound never
+//   clips a real hit (D13).
+// - D5: group_cylinder_faces' `include: impl Fn(usize)->bool` param becomes a
+//   Vec<bool> (face_valid); both call sites pass vectors, not closures.
+// - D6: epoch/claimed_gen `wrapping_add` become plain +1 (u64 overflow is
+//   unreachable at feature-extract scale).
+// - D7: Scene.features/features_owned compute MeshFeatures on demand — blood's
+//   SceneCachedPart has no features cache slot; output identical, only
+//   repeated-call cost differs.
+// - D8: total_cmp ordering uses mesh.blood f64_ord_u64 + std.Ord.cmp (the
+//   repo-wide total-order idiom); all sort comparators are non-capturing tuples.
+// - D9: build_face_adjacency's counting-sort buckets become a global sort of
+//   (lo, hi, fi) triples — identical grouping/order semantics (lo groups
+//   contiguous, hi ascending within, fi stable within hi).
+// - D10: BFS queues are Vec + cursor instead of VecDeque — identical FIFO order.
+// - D11: nested `groups[gi].faces.push(fi)` / `patch_adj[pa].push(pb)` shapes are
+//   rewritten as clone-modify-reassign or pair-scan row builds (blood method
+//   calls on indexed access do not reliably propagate mutation).
+// - D12: group_cylinder_faces' HashMap<(u32, bool), usize> memo key becomes
+//   Map<u64, u64> keyed id*2 + sense (exact, collision-free).
+// - D13: estimate_wall_thickness has no ordered per-triangle ray traversal in
+//   blood (bvh4.blood traverse_ray_ordered returns leaf batches, not per-tri
+//   hits). Candidates come from query_aabb over the ray slab; the strict
+//   best_t-improvement loop reproduces Rust's best_t = min hit exactly.
+//   best_dot tie order may differ from farthest-first leaf order
+//   (measure-zero; the best_dot < -0.5 gate is unaffected for closed meshes).
+// - D14: Scene.features_owned's instance-node fallback (#809) rides the loud
+//   resolve_instance_mesh stub until the WP-07 instancing tail lands — instance
+//   names fail with the instancing TODO instead of UnknownPart until then.
+
+namespace bsculpta
+
+priv const FEAT_U64_MAX: u64 = 18446744073709551615
+
+/// blood has no .min/.max on u64 (f64 does); exact integer min/max helpers.
+priv fn feat_u64_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn feat_u64_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+// ---- features.rs :17-67: the compact facts ----
+
+pub struct PlanarRegion {
+    pub orientation: str,
+    pub normal: [f64; 3],
+    pub offset: f64,
+    pub area: f64,
+    pub centroid: [f64; 3],
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+    pub span: [f64; 3],
+    pub face_count: u64,
+}
+
+pub struct CylindricalFeature {
+    pub kind: str,
+    pub axis_label: str,
+    pub axis: [f64; 3],
+    pub center: [f64; 3],
+    pub radius: f64,
+    pub diameter: f64,
+    pub height: f64,
+    pub arc_deg: f64,
+    pub face_count: u64,
+}
+
+pub struct WallThicknessReport {
+    pub min: f64,
+    pub p01: f64,
+    pub median: f64,
+    pub samples: u64,
+}
+
+pub struct MeshFeatures {
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+    pub size: [f64; 3],
+    pub center: [f64; 3],
+    pub surface_area: f64,
+    pub symmetry: [bool; 3],
+    pub wall_thickness: Option<WallThicknessReport>,
+    pub planes: Vec<PlanarRegion>,
+    pub cylinders: Vec<CylindricalFeature>,
+}
+
+/// features.rs :541-548 — faces on one oriented cylinder (pub: scene.blood
+/// compute_chord_feature_reports consumes it, #880).
+pub struct CylinderGroup {
+    pub surf: AnalyticSurface,
+    pub same_sense: bool,
+    pub faces: Vec<u64>,
+}
+
+struct CoplanarPatch {
+    faces: Vec<u64>,
+    normal: Vec3,
+    centroid: Vec3,
+    area: f64,
+    bbox: Aabb,
+}
+
+struct FeatureTri {
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+    e1: Vec3,
+    e2: Vec3,
+    normal: Vec3,
+    non_degen: bool,
+    aabb: Aabb,
+}
+
+struct FeatureAccel {
+    tris: Vec<FeatureTri>,
+    bvh: Bvh4,
+}
+
+struct FlatCellGrid {
+    slots: Vec<u64>,
+    mask: u64,
+    kx: Vec<i64>,
+    ky: Vec<i64>,
+    kz: Vec<i64>,
+    cell_head: Vec<u64>,
+    next_vert: Vec<u64>,
+}
+
+// ---- features.rs :69-187: summary() ----
+
+/// features.rs :71-186 — compact agent-readable fact sheet, sculta-exact strings.
+pub fn MeshFeatures.summary(m: MeshFeatures, name: str, unit: Unit) -> str {
+    let sym_str: str = "";
+    if m.symmetry[0] { std.text.push(mut sym_str, "X"); }
+    if m.symmetry[1] { std.text.push(mut sym_str, "Y"); }
+    if m.symmetry[2] { std.text.push(mut sym_str, "Z"); }
+    if sym_str.len() == 0 { std.text.push(mut sym_str, "none"); }
+
+    let unit_suffix: str = "";
+    if unit != Unit.Meter {
+        std.text.push(mut unit_suffix, " unit=");
+        std.text.push(mut unit_suffix, Unit.symbol(unit));
+    }
+
+    let wall_suffix: str = "";
+    if m.wall_thickness is .Some(w) {
+        std.text.push(mut wall_suffix, " wall_min=");
+        std.text.push_f64_ties_even(mut wall_suffix, feat_z0(w.min), 3);
+        std.text.push(mut wall_suffix, " wall_p01=");
+        std.text.push_f64_ties_even(mut wall_suffix, feat_z0(w.p01), 3);
+        std.text.push(mut wall_suffix, " wall_med=");
+        std.text.push_f64_ties_even(mut wall_suffix, feat_z0(w.median), 3);
+    }
+
+    let lines: Vec<str> = Vec.new();
+    let h: str = "";
+    std.text.push(mut h, "features(");
+    std.text.push(mut h, name);
+    std.text.push(mut h, "): size=[");
+    std.text.push_f64_ties_even(mut h, feat_z0(m.size[0]), 3);
+    std.text.push(mut h, ",");
+    std.text.push_f64_ties_even(mut h, feat_z0(m.size[1]), 3);
+    std.text.push(mut h, ",");
+    std.text.push_f64_ties_even(mut h, feat_z0(m.size[2]), 3);
+    std.text.push(mut h, "] center=[");
+    std.text.push_f64_ties_even(mut h, feat_z0(m.center[0]), 3);
+    std.text.push(mut h, ",");
+    std.text.push_f64_ties_even(mut h, feat_z0(m.center[1]), 3);
+    std.text.push(mut h, ",");
+    std.text.push_f64_ties_even(mut h, feat_z0(m.center[2]), 3);
+    std.text.push(mut h, "] sym=");
+    std.text.push(mut h, sym_str);
+    std.text.push(mut h, wall_suffix);
+    std.text.push(mut h, unit_suffix);
+    lines.push(h);
+
+    if m.planes.len() > 0 {
+        let total_p: u64 = m.planes.len();
+        let shown: u64 = feat_u64_min(total_p, 6);
+        let ph: str = "  planes(";
+        std.text.push_u64(mut ph, total_p);
+        ph = std.text.concat(ph, ")");
+        if total_p > shown {
+            std.text.push(mut ph, " (top ");
+            std.text.push_u64(mut ph, shown);
+            std.text.push(mut ph, " of ");
+            std.text.push_u64(mut ph, total_p);
+            std.text.push(mut ph, ")");
+        }
+        std.text.push(mut ph, ":");
+        lines.push(ph);
+        // Rust: area desc, orientation asc, offset asc (total_cmp). Tuple comparator (D8).
+        let pkeys: Vec<(u64, str, u64, u64)> = Vec.with_capacity(total_p);
+        let pi: u64 = 0;
+        while pi < total_p {
+            let pr: PlanarRegion = m.planes[pi].clone();
+            pkeys.push((feat_area_key(pr.area), pr.orientation, feat_area_key(pr.offset), pi));
+            pi += 1;
+        }
+        pkeys.sort_by(|a: (u64, str, u64, u64), b: (u64, str, u64, u64)| -> std.Ordering {
+            let c: std.Ordering = std.Ord.cmp(b.0, a.0);
+            if c != std.Ordering.Equal { return c; }
+            let c2: std.Ordering = std.text.cmp(a.1, b.1);
+            if c2 != std.Ordering.Equal { return c2; }
+            let c3: std.Ordering = std.Ord.cmp(a.2, b.2);
+            if c3 != std.Ordering.Equal { return c3; }
+            return std.Ord.cmp(a.3, b.3);
+        });
+        let sh_i: u64 = 0;
+        while sh_i < shown {
+            let idx: u64 = pkeys[sh_i].3;
+            let r: PlanarRegion = m.planes[idx].clone();
+            let cd: str = "";
+            if r.orientation == "+z" {
+                std.text.push(mut cd, "z=");
+                std.text.push_f64_ties_even(mut cd, feat_z0(r.offset), 3);
+            } else if r.orientation == "-z" {
+                std.text.push(mut cd, "z=");
+                std.text.push_f64_ties_even(mut cd, feat_z0(0.0 - r.offset), 3);
+            } else if r.orientation == "+x" {
+                std.text.push(mut cd, "x=");
+                std.text.push_f64_ties_even(mut cd, feat_z0(r.offset), 3);
+            } else if r.orientation == "-x" {
+                std.text.push(mut cd, "x=");
+                std.text.push_f64_ties_even(mut cd, feat_z0(0.0 - r.offset), 3);
+            } else if r.orientation == "+y" {
+                std.text.push(mut cd, "y=");
+                std.text.push_f64_ties_even(mut cd, feat_z0(r.offset), 3);
+            } else if r.orientation == "-y" {
+                std.text.push(mut cd, "y=");
+                std.text.push_f64_ties_even(mut cd, feat_z0(0.0 - r.offset), 3);
+            } else {
+                std.text.push(mut cd, "n=[");
+                std.text.push_f64_ties_even(mut cd, feat_z0(r.normal[0]), 2);
+                std.text.push(mut cd, ",");
+                std.text.push_f64_ties_even(mut cd, feat_z0(r.normal[1]), 2);
+                std.text.push(mut cd, ",");
+                std.text.push_f64_ties_even(mut cd, feat_z0(r.normal[2]), 2);
+                std.text.push(mut cd, "] d=");
+                std.text.push_f64_ties_even(mut cd, feat_z0(r.offset), 3);
+            }
+            let line: str = "    ";
+            std.text.push(mut line, r.orientation);
+            std.text.push(mut line, " @ ");
+            std.text.push(mut line, cd);
+            std.text.push(mut line, " area=");
+            std.text.push_f64_ties_even(mut line, feat_z0(r.area), 3);
+            std.text.push(mut line, " center=[");
+            std.text.push_f64_ties_even(mut line, feat_z0(r.centroid[0]), 3);
+            std.text.push(mut line, ",");
+            std.text.push_f64_ties_even(mut line, feat_z0(r.centroid[1]), 3);
+            std.text.push(mut line, ",");
+            std.text.push_f64_ties_even(mut line, feat_z0(r.centroid[2]), 3);
+            std.text.push(mut line, "] span=[");
+            std.text.push_f64_ties_even(mut line, feat_z0(r.span[0]), 3);
+            std.text.push(mut line, ",");
+            std.text.push_f64_ties_even(mut line, feat_z0(r.span[1]), 3);
+            std.text.push(mut line, ",");
+            std.text.push_f64_ties_even(mut line, feat_z0(r.span[2]), 3);
+            std.text.push(mut line, "]");
+            lines.push(line);
+            sh_i += 1;
+        }
+    }
+
+    if m.cylinders.len() > 0 {
+        let total_c: u64 = m.cylinders.len();
+        let shown: u64 = feat_u64_min(total_c, 12);
+        let ch: str = "  cylinders(";
+        std.text.push_u64(mut ch, total_c);
+        ch = std.text.concat(ch, ")");
+        if total_c > shown {
+            std.text.push(mut ch, " (top ");
+            std.text.push_u64(mut ch, shown);
+            std.text.push(mut ch, " of ");
+            std.text.push_u64(mut ch, total_c);
+            std.text.push(mut ch, ")");
+        }
+        std.text.push(mut ch, ":");
+        lines.push(ch);
+        // Rust: kind asc (bore 0, boss 1), radius desc, center[0..2] asc. Tuple comparator (D8).
+        let ckeys: Vec<(u64, u64, u64, u64, u64, u64)> = Vec.with_capacity(total_c);
+        let ci: u64 = 0;
+        while ci < total_c {
+            let c: CylindricalFeature = m.cylinders[ci].clone();
+            let kind_key: u64 = if c.kind == "bore" { 0 } else { 1 };
+            ckeys.push((
+                kind_key,
+                feat_area_key(c.radius),
+                feat_area_key(c.center[0]),
+                feat_area_key(c.center[1]),
+                feat_area_key(c.center[2]),
+                ci,
+            ));
+            ci += 1;
+        }
+        ckeys.sort_by(|a: (u64, u64, u64, u64, u64, u64), b: (u64, u64, u64, u64, u64, u64)| -> std.Ordering {
+            let c1: std.Ordering = std.Ord.cmp(a.0, b.0);
+            if c1 != std.Ordering.Equal { return c1; }
+            let c2: std.Ordering = std.Ord.cmp(b.1, a.1);
+            if c2 != std.Ordering.Equal { return c2; }
+            let c3: std.Ordering = std.Ord.cmp(a.2, b.2);
+            if c3 != std.Ordering.Equal { return c3; }
+            let c4: std.Ordering = std.Ord.cmp(a.3, b.3);
+            if c4 != std.Ordering.Equal { return c4; }
+            let c5: std.Ordering = std.Ord.cmp(a.4, b.4);
+            if c5 != std.Ordering.Equal { return c5; }
+            return std.Ord.cmp(a.5, b.5);
+        });
+        let sh_c: u64 = 0;
+        while sh_c < shown {
+            let idx: u64 = ckeys[sh_c].5;
+            let c: CylindricalFeature = m.cylinders[idx].clone();
+            let line: str = "    ";
+            std.text.push(mut line, c.kind);
+            std.text.push(mut line, " axis=");
+            if c.axis_label == "oblique" {
+                std.text.push(mut line, "[");
+                std.text.push_f64_ties_even(mut line, feat_z0(c.axis[0]), 2);
+                std.text.push(mut line, ",");
+                std.text.push_f64_ties_even(mut line, feat_z0(c.axis[1]), 2);
+                std.text.push(mut line, ",");
+                std.text.push_f64_ties_even(mut line, feat_z0(c.axis[2]), 2);
+                std.text.push(mut line, "]");
+            } else {
+                std.text.push(mut line, c.axis_label);
+            }
+            std.text.push(mut line, " r=");
+            std.text.push_f64_ties_even(mut line, feat_z0(c.radius), 3);
+            std.text.push(mut line, " d=");
+            std.text.push_f64_ties_even(mut line, feat_z0(c.diameter), 3);
+            std.text.push(mut line, " h=");
+            std.text.push_f64_ties_even(mut line, feat_z0(c.height), 3);
+            std.text.push(mut line, " center=[");
+            std.text.push_f64_ties_even(mut line, feat_z0(c.center[0]), 3);
+            std.text.push(mut line, ",");
+            std.text.push_f64_ties_even(mut line, feat_z0(c.center[1]), 3);
+            std.text.push(mut line, ",");
+            std.text.push_f64_ties_even(mut line, feat_z0(c.center[2]), 3);
+            std.text.push(mut line, "] arc=");
+            std.text.push_f64_ties_even(mut line, c.arc_deg, 0);
+            std.text.push(mut line, "deg");
+            lines.push(line);
+            sh_c += 1;
+        }
+    }
+
+    return std.text.join(lines, "\n");
+}
+
+/// features.rs :1465 — summary-only zero clamp.
+priv fn feat_z0(v: f64) -> f64 {
+    if v.abs() < 5e-4 { return 0.0; }
+    return v;
+}
+
+/// Total-compare sort keys (descending via reversed cmp in comparators; D8).
+priv fn feat_area_key(v: f64) -> u64 {
+    return f64_ord_u64(v);
+}
+
+/// features.rs :684/1504 total_cmp comparator (non-capturing).
+priv fn feat_tot_ord(a: f64, b: f64) -> std.Ordering {
+    return std.Ord.cmp(f64_ord_u64(a), f64_ord_u64(b));
+}
+
+// ---- features.rs :197-246: label/axis helpers ----
+
+/// features.rs :197-214 — signed axis orientation label (AXIS_COS 0.996).
+priv fn feat_orient_label(n: Vec3) -> str {
+    if n.z >= 0.996 { return "+z"; }
+    if n.z <= -0.996 { return "-z"; }
+    if n.x >= 0.996 { return "+x"; }
+    if n.x <= -0.996 { return "-x"; }
+    if n.y >= 0.996 { return "+y"; }
+    if n.y <= -0.996 { return "-y"; }
+    return "oblique";
+}
+
+/// features.rs :216-233 — canonical sign: largest-magnitude component positive
+/// (tie-break Z > Y > X); degenerate axes fall back to Z.
+priv fn feat_canonical_axis(a: Vec3) -> Vec3 {
+    let u: Vec3 = a.normalized();
+    if u.len_sq() < 0.5 {
+        return V3_Z;
+    }
+    let ax: f64 = u.x.abs();
+    let ay: f64 = u.y.abs();
+    let az: f64 = u.z.abs();
+    let sign: f64 = if az >= ay && az >= ax {
+        if u.z < 0.0 { -1.0 } else { 1.0 }
+    } else if ay >= ax {
+        if u.y < 0.0 { -1.0 } else { 1.0 }
+    } else if u.x < 0.0 { -1.0 } else { 1.0 };
+    u = Vec3.scale(u, sign);
+    return u;
+}
+
+/// features.rs :235-246 — human axis label; oblique when no axis dominates.
+priv fn feat_axis_label(a: Vec3) -> str {
+    if a.z.abs() >= 0.996 { return "+z"; }
+    if a.x.abs() >= 0.996 { return "+x"; }
+    if a.y.abs() >= 0.996 { return "+y"; }
+    return "oblique";
+}
+
+/// features.rs :249-290 — 3x3 solve, partial pivoting, 1e-14 singularity gate
+/// (D1: features' own threshold, distinct from analytic.blood solve_3x3's 1e-12).
+priv fn feat_solve_3x3(mut m: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let pivot = col
+        let best = m[col][col].abs()
+        for row in (col + 1)..3 {
+            let v = m[row][col].abs()
+            if v > best {
+                best = v
+                pivot = row
+            }
+        }
+        if best < 1e-14 {
+            return .None
+        }
+        if pivot != col {
+            let tm = m[col]; m[col] = m[pivot]; m[pivot] = tm
+            let tb = b[col]; b[col] = b[pivot]; b[pivot] = tb
+        }
+        let diag = m[col][col]
+        for row in (col + 1)..3 {
+            let factor = m[row][col] / diag
+            for k in col..3 {
+                m[row][k] = m[row][k] - factor * m[col][k]
+            }
+            b[row] = b[row] - factor * b[col]
+        }
+    }
+    let x = [0.0f64, 0.0, 0.0]
+    for i in 0..3 {
+        let row = 2 - i
+        let sum = b[row]
+        for k in (row + 1)..3 {
+            sum = sum - m[row][k] * x[k]
+        }
+        x[row] = sum / m[row][row]
+    }
+    for xi in 0..3 {
+        if !x[xi].is_finite() {
+            return .None
+        }
+    }
+    .Some(x)
+}
+
+/// features.rs :293-346 — Kåsa 2D algebraic circle fit; r2 <= 0 / non-finite
+/// means degenerate (radius 0.0 sentinel never returned; caller checks r2).
+priv fn feat_fit_circle_2d(pts: Vec<(f64, f64)>) -> Option<(f64, f64, f64)> {
+    let n_pts: u64 = pts.len();
+    if n_pts < 3 {
+        return .None;
+    }
+    let inv_n: f64 = 1.0 / n_pts.to_f64();
+    let mx: f64 = 0.0;
+    let my: f64 = 0.0;
+    let pi: u64 = 0;
+    while pi < n_pts {
+        let (x, y): (f64, f64) = pts[pi];
+        mx += x;
+        my += y;
+        pi += 1;
+    }
+    mx = mx * inv_n;
+    my = my * inv_n;
+
+    let sxx: f64 = 0.0;
+    let sxy: f64 = 0.0;
+    let syy: f64 = 0.0;
+    let sx: f64 = 0.0;
+    let sy: f64 = 0.0;
+    let bx: f64 = 0.0;
+    let by: f64 = 0.0;
+    let b1: f64 = 0.0;
+    let n_f: f64 = n_pts.to_f64();
+    let pi2: u64 = 0;
+    while pi2 < n_pts {
+        let (px, py): (f64, f64) = pts[pi2];
+        let x: f64 = px - mx;
+        let y: f64 = py - my;
+        let z: f64 = x * x + y * y;
+        sxx += x * x;
+        sxy += x * y;
+        syy += y * y;
+        sx += x;
+        sy += y;
+        bx += x * z;
+        by += y * z;
+        b1 += z;
+        pi2 += 1;
+    }
+    // Solve [2*sxx 2*sxy sx; 2*sxy 2*syy sy; 2*sx 2*sy n] * [cx', cy', d'] = [bx, by, b1]
+    let m: [[f64; 3]; 3] = [
+        [2.0 * sxx, 2.0 * sxy, sx],
+        [2.0 * sxy, 2.0 * syy, sy],
+        [2.0 * sx, 2.0 * sy, n_f],
+    ];
+    let bv: [f64; 3] = [bx, by, b1];
+    let sol: Option<[f64; 3]> = feat_solve_3x3(mut m, mut bv);
+    if sol is .None {
+        return .None;
+    }
+    let solv: [f64; 3] = sol.unwrap_or([0.0, 0.0, 0.0]);
+    let cx_rel: f64 = solv[0];
+    let cy_rel: f64 = solv[1];
+    let d_rel: f64 = solv[2];
+    let r2: f64 = cx_rel * cx_rel + cy_rel * cy_rel + d_rel;
+    if !r2.is_finite() || r2 <= 0.0 {
+        return .None;
+    }
+    return .Some((cx_rel + mx, cy_rel + my, r2.sqrt()));
+}
+
+// ---- features.rs :348-453: face adjacency (D9 triple-sort form) ----
+
+/// features.rs :348-453 — adjacency via exact edge matching; edges with >2 faces
+/// get a full clique (degenerate input guard). Row order: ascending, deduped.
+priv fn feat_build_face_adjacency(mesh: PolyMesh, face_valid: Vec<bool>) -> Vec<Vec<u64>> {
+    let nv: u64 = mesh.verts.len();
+    let nf: u64 = mesh.faces.len();
+    let face_adj: Vec<Vec<u64>> = Vec.filled(nf, Vec.new());
+    if nv == 0 || nf == 0 {
+        return face_adj;
+    }
+    // Collect (lo, hi, fi) triples for every non-degenerate edge of valid faces.
+    let triples: Vec<(u64, u64, u64)> = Vec.new();
+    let fi: u64 = 0;
+    while fi < nf {
+        if !face_valid[fi] { continue; }
+        let fv: Vec<u64> = mesh.faces[fi].verts;
+        let n: u64 = fv.len();
+        let i: u64 = 0;
+        while i < n {
+            let u: u64 = fv[i];
+            let v: u64 = if i + 1 < n { fv[i + 1] } else { fv[0] };
+            if u != v {
+                let lo: u64 = if u < v { u } else { v };
+                let hi: u64 = if u < v { v } else { u };
+                triples.push((lo, hi, fi));
+            }
+            i += 1;
+        }
+        fi += 1;
+    }
+    // Global sort by (lo, hi, fi) reproduces the counting-sort grouping order (D9).
+    triples.sort_by(|a: (u64, u64, u64), b: (u64, u64, u64)| -> std.Ordering {
+        let c: std.Ordering = std.Ord.cmp(a.0, b.0);
+        if c != std.Ordering.Equal { return c; }
+        let c2: std.Ordering = std.Ord.cmp(a.1, b.1);
+        if c2 != std.Ordering.Equal { return c2; }
+        return std.Ord.cmp(a.2, b.2);
+    });
+    // Scan equal-(lo,hi) groups; collect both-direction pairs, then build rows.
+    let pairs: Vec<(u64, u64)> = Vec.new();
+    let gi: u64 = 0;
+    let tn: u64 = triples.len();
+    while gi < tn {
+        let lo: u64 = triples[gi].0;
+        let hi: u64 = triples[gi].1;
+        let gj: u64 = gi + 1;
+        while gj < tn && triples[gj].0 == lo && triples[gj].1 == hi {
+            gj += 1;
+        }
+        let glen: u64 = gj - gi;
+        if glen == 2 {
+            let a: u64 = triples[gi].2;
+            let b: u64 = triples[gi + 1].2;
+            if a != b {
+                pairs.push((a, b));
+                pairs.push((b, a));
+            }
+        } else if glen > 2 {
+            let p: u64 = gi;
+            while p < gj {
+                let a: u64 = triples[p].2;
+                let q: u64 = p + 1;
+                while q < gj {
+                    let b: u64 = triples[q].2;
+                    if a != b {
+                        pairs.push((a, b));
+                        pairs.push((b, a));
+                    }
+                    q += 1;
+                }
+                p += 1;
+            }
+        }
+        gi = gj;
+    }
+    // Build ascending deduped rows from sorted pairs (D11: no nested push).
+    pairs.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+        let c: std.Ordering = std.Ord.cmp(a.0, b.0);
+        if c != std.Ordering.Equal { return c; }
+        return std.Ord.cmp(a.1, b.1);
+    });
+    let row_a: u64 = 0;
+    let cur_row: Vec<u64> = Vec.new();
+    let lastr: u64 = 0;
+    let lastb: u64 = 0;
+    let started: bool = false;
+    let pi: u64 = 0;
+    while pi < pairs.len() {
+        let a: u64 = pairs[pi].0;
+        let b: u64 = pairs[pi].1;
+        if !started || a != row_a {
+            if started {
+                face_adj[row_a] = cur_row;
+            }
+            row_a = a;
+            cur_row = Vec.new();
+            started = true;
+            lastr = 0;
+            lastb = 0;
+        }
+        if b != lastr {
+            cur_row.push(b);
+            lastr = b;
+        }
+        lastb = b;
+        pi += 1;
+    }
+    if started {
+        face_adj[row_a] = cur_row;
+    }
+    return face_adj;
+}
+
+// ---- features.rs :455-539: coplanar patch segmentation ----
+
+/// features.rs :455-539 — BFS coplanar merging per face adjacency; patch_of_face
+/// is .None for faces never segmented (invalid/tiny/degenerate).
+priv fn feat_segment_coplanar_patches(
+    mesh: PolyMesh,
+    face_n: Vec<Vec3>,
+    face_a: Vec<f64>,
+    face_c: Vec<Vec3>,
+    face_adj: Vec<Vec<u64>>,
+    diag: f64,
+) -> (Vec<CoplanarPatch>, Vec<Option<u64>>) {
+    let nf: u64 = mesh.faces.len();
+    let patch_of_face: Vec<Option<u64>> = Vec.filled(nf, .None);
+    let patches: Vec<CoplanarPatch> = Vec.new();
+    let coplanar_cos: f64 = (1.5 * (std.f64.PI / 180.0)).cos();
+    let plane_tol: f64 = (1e-4 * diag).max(1e-6);
+
+    let seed: u64 = 0;
+    while seed < nf {
+        let seed_seg: Option<u64> = patch_of_face[seed];
+        let seed_skip: bool = seed_seg.is_some() || face_a[seed] <= 1e-12 || face_n[seed].len_sq() < 0.5;
+        if seed_skip { seed += 1; continue; }
+        let pid: u64 = patches.len();
+        let n0: Vec3 = face_n[seed];
+        let c0: Vec3 = face_c[seed];
+
+        let queue: Vec<u64> = Vec.new();
+        let qhead: u64 = 0;
+        queue.push(seed);
+        patch_of_face[seed] = .Some(pid);
+
+        let faces: Vec<u64> = Vec.new();
+        let area_sum: f64 = 0.0;
+        let n_acc: Vec3 = V3_ZERO;
+        let c_acc: Vec3 = V3_ZERO;
+        let bb: Aabb = Aabb.empty();
+
+        while qhead < queue.len() {
+            let fi: u64 = queue[qhead];
+            qhead += 1;
+            faces.push(fi);
+            let a: f64 = face_a[fi];
+            area_sum += a;
+            n_acc = Vec3.add(n_acc, Vec3.scale(face_n[fi], a));
+            c_acc = Vec3.add(c_acc, Vec3.scale(face_c[fi], a));
+            let fv: Vec<u64> = mesh.faces[fi].verts;
+            let fn_: u64 = fv.len();
+            let vi: u64 = 0;
+            while vi < fn_ {
+                Aabb.include(mut bb, mesh.verts[fv[vi]]);
+                vi += 1;
+            }
+
+            let adj: Vec<u64> = face_adj[fi];
+            let an: u64 = adj.len();
+            let nb_i: u64 = 0;
+            while nb_i < an {
+                let nb: u64 = adj[nb_i];
+                let nb_seg: Option<u64> = patch_of_face[nb];
+                let nb_skip: bool = nb_seg.is_some() || face_a[nb] <= 1e-12 || face_n[nb].len_sq() < 0.5;
+                if nb_skip { nb_i += 1; continue; }
+                if Vec3.dot(n0, face_n[nb]) < coplanar_cos { nb_i += 1; continue; }
+                if Vec3.dot(Vec3.sub(face_c[nb], c0), n0).abs() > plane_tol { nb_i += 1; continue; }
+                let nbv: Vec<u64> = mesh.faces[nb].verts;
+                let nbvn: u64 = nbv.len();
+                let vop: bool = true;
+                let vi2: u64 = 0;
+                while vi2 < nbvn {
+                    if Vec3.dot(Vec3.sub(mesh.verts[nbv[vi2]], c0), n0).abs() > 2.5 * plane_tol {
+                        vop = false;
+                        break;
+                    }
+                    vi2 += 1;
+                }
+                if !vop { nb_i += 1; continue; }
+                patch_of_face[nb] = .Some(pid);
+                queue.push(nb);
+                nb_i += 1;
+            }
+        }
+
+        let normal: Vec3 = if n_acc.len_sq() > 1e-18 { n_acc.normalized() } else { n0 };
+        let centroid: Vec3 = if area_sum > 1e-18 { Vec3.div(c_acc, area_sum) } else { face_c[seed] };
+        patches.push(CoplanarPatch { faces, normal, centroid, area: area_sum, bbox: bb });
+        seed += 1;
+    }
+
+    return (patches, patch_of_face);
+}
+
+// ---- features.rs :552-592: cylinder face grouping (pub: scene chord reports) ----
+
+/// features.rs :552-592 — group faces carrying a valid analytic cylinder, joined
+/// to the first group on the same oriented cylinder within merge_tol. First-face order.
+pub fn group_cylinder_faces(mesh: PolyMesh, face_valid: Vec<bool>, merge_tol: f64) -> Vec<CylinderGroup> {
+    let groups: Vec<CylinderGroup> = Vec.new();
+    // Representatives never change, so the answer for a surface and orientation is
+    // reusable (D12: Map<u64,u64> memo keyed id*2 + sense).
+    let memo: std.Map<u64, u64> = std.Map.new();
+    let nf: u64 = mesh.faces.len();
+    let ns: u64 = mesh.surfaces.len();
+    let fi: u64 = 0;
+    while fi < nf {
+        if !face_valid[fi] { fi += 1; continue; }
+        let sr: Option<SurfaceRef> = mesh.faces[fi].surface;
+        if sr is .None { fi += 1; continue; }
+        let sro: SurfaceRef = sr.unwrap_or(SurfaceRef { id: 0, same_sense: false });
+        let mkey: u64 = sro.id.to_u64() * 2 + (if sro.same_sense { 1 } else { 0 });
+        let known: Option<u64> = std.Map.lookup(memo, mkey);
+        let gi: u64 = 0;
+        if known is .Some(k) {
+            gi = k;
+        } else {
+            if sro.id >= ns.to_u32() { fi += 1; continue; }
+            let surf: AnalyticSurface = mesh.surfaces[sro.id];
+            let is_cyl: bool = match surf {
+                AnalyticSurface.Cylinder { .. } => true,
+                AnalyticSurface.Plane { .. } => false,
+                AnalyticSurface.Cone { .. } => false,
+                AnalyticSurface.Sphere { .. } => false,
+                AnalyticSurface.Torus { .. } => false,
+            };
+            if !is_cyl || !AnalyticSurface.is_valid(surf) { fi += 1; continue; }
+            let matching: Option<u64> = .None;
+            let gn: u64 = groups.len();
+            let g_i: u64 = 0;
+            while g_i < gn {
+                let g: CylinderGroup = groups[g_i];
+                if AnalyticSurface.same_oriented_quadric(g.surf, g.same_sense, surf, sro.same_sense, merge_tol) {
+                    matching = .Some(g_i);
+                    break;
+                }
+                g_i += 1;
+            }
+            if matching is .None {
+                groups.push(CylinderGroup { surf, same_sense: sro.same_sense, faces: Vec.new() });
+                gi = groups.len() - 1;
+            } else {
+                gi = matching.unwrap_or(0);
+            }
+            std.Map.insert(mut memo, mkey, gi);
+        }
+        // D11: clone-modify-reassign (no nested push through index).
+        let g2: CylinderGroup = groups[gi].clone();
+        g2.faces.push(fi);
+        groups[gi] = g2;
+        fi += 1;
+    }
+    return groups;
+}
+
+// ---- features.rs :597-629: axial span with off-surface rejection ----
+
+/// features.rs :597-629 — (min, max) of vertex·axis from world origin; .None for
+/// < 6 distinct vertices or off-cylinder vertices (deformed-after-attach guard).
+priv fn feat_cylinder_axial_span(
+    mesh: PolyMesh,
+    faces: Vec<u64>,
+    origin: Vec3,
+    axis: Vec3,
+    radius: f64,
+    diag: f64,
+) -> Option<(f64, f64)> {
+    let vert_ids: Vec<u64> = Vec.new();
+    let fn_: u64 = faces.len();
+    let fi: u64 = 0;
+    while fi < fn_ {
+        let fv: Vec<u64> = mesh.faces[faces[fi]].verts;
+        let vn: u64 = fv.len();
+        let vi: u64 = 0;
+        while vi < vn {
+            vert_ids.push(fv[vi]);
+            vi += 1;
+        }
+        fi += 1;
+    }
+    vert_ids.sort_by(|a: u64, b: u64| -> std.Ordering { std.Ord.cmp(a, b) });
+    let ded: Vec<u64> = Vec.with_capacity(vert_ids.len());
+    let di: u64 = 0;
+    while di < vert_ids.len() {
+        if di == 0 || vert_ids[di] != vert_ids[di - 1] {
+            ded.push(vert_ids[di]);
+        }
+        di += 1;
+    }
+    if ded.len() < 6 {
+        return .None;
+    }
+    let max_tol: f64 = (0.04 * radius).max(1e-4 * diag);
+    let t_min: f64 = std.f64.INFINITY;
+    let t_max: f64 = 0.0 - std.f64.INFINITY;
+    let vi2: u64 = 0;
+    while vi2 < ded.len() {
+        let p: Vec3 = mesh.verts[ded[vi2]];
+        let d: Vec3 = Vec3.sub(p, origin);
+        let t: f64 = Vec3.dot(p, axis);
+        let radial: f64 = Vec3.len(Vec3.sub(d, Vec3.scale(axis, Vec3.dot(d, axis))));
+        if (radial - radius).abs() > max_tol {
+            return .None;
+        }
+        t_min = t_min.min(t);
+        t_max = t_max.max(t);
+        vi2 += 1;
+    }
+    return .Some((t_min, t_max));
+}
+
+// ---- features.rs :631-729: analytic-surface cylinder detection ----
+
+/// features.rs :631-729 — exact-surface cylinder features (surfaces attached by
+/// boolean/primitive ops); marks claimed patches so patch-based detection skips them.
+priv fn feat_detect_analytic_cylinders(
+    mesh: PolyMesh,
+    patch_of_face: Vec<Option<u64>>,
+    face_valid: Vec<bool>,
+    face_c: Vec<Vec3>,
+    diag: f64,
+    move claimed: Vec<bool>,
+) -> (Vec<CylindricalFeature>, Vec<bool>) {
+    let claimed2: Vec<bool> = claimed;
+    if mesh.surfaces.len() == 0 {
+        return (Vec.new(), claimed2);
+    }
+    let merge_tol: f64 = (1e-4 * diag).max(1e-7);
+    let groups: Vec<CylinderGroup> = group_cylinder_faces(mesh, face_valid, merge_tol);
+    let out: Vec<CylindricalFeature> = Vec.new();
+    let gn: u64 = groups.len();
+    let gi: u64 = 0;
+    while gi < gn {
+        let g: CylinderGroup = groups[gi];
+        let is_cyl: bool = match g.surf {
+            AnalyticSurface.Cylinder { .. } => true,
+            AnalyticSurface.Plane { .. } => false,
+            AnalyticSurface.Cone { .. } => false,
+            AnalyticSurface.Sphere { .. } => false,
+            AnalyticSurface.Torus { .. } => false,
+        };
+        if !is_cyl { gi += 1; continue; }
+        let (origin, raw_axis, radius): (Vec3, Vec3, f64) = match g.surf {
+            AnalyticSurface.Cylinder { origin, axis, radius, .. } => (origin, axis, radius),
+            AnalyticSurface.Plane { .. } => (V3_ZERO, V3_ZERO, 0.0),
+            AnalyticSurface.Cone { .. } => (V3_ZERO, V3_ZERO, 0.0),
+            AnalyticSurface.Sphere { .. } => (V3_ZERO, V3_ZERO, 0.0),
+            AnalyticSurface.Torus { .. } => (V3_ZERO, V3_ZERO, 0.0),
+        };
+        if !radius.is_finite() || radius <= 1e-5 * diag || radius > 100.0 * diag {
+            gi += 1;
+            continue;
+        }
+        let axis: Vec3 = feat_canonical_axis(raw_axis);
+        let ref_v: Vec3 = if axis.z.abs() < 0.9 { V3_Z } else { V3_X };
+        let u: Vec3 = Vec3.cross(ref_v, axis).normalized();
+        let v: Vec3 = Vec3.cross(axis, u);
+
+        let span: Option<(f64, f64)> = feat_cylinder_axial_span(mesh, g.faces, origin, axis, radius, diag);
+        if span is .None { gi += 1; continue; }
+        let spanv: (f64, f64) = span.unwrap_or((0.0, 0.0));
+        let t_min: f64 = spanv.0;
+        let t_max: f64 = spanv.1;
+        let height: f64 = t_max - t_min;
+        if !height.is_finite() || height <= 1e-5 * diag {
+            gi += 1;
+            continue;
+        }
+
+        // Angular sweep around the exact cylinder axis from face centroids.
+        let angles: Vec<f64> = Vec.with_capacity(g.faces.len());
+        let fcn: u64 = g.faces.len();
+        let fi: u64 = 0;
+        while fi < fcn {
+            let d: Vec3 = Vec3.sub(face_c[g.faces[fi]], origin);
+            angles.push(Vec3.dot(d, v).atan2(Vec3.dot(d, u)));
+            fi += 1;
+        }
+        angles.sort_by(|a: f64, b: f64| -> std.Ordering { feat_tot_ord(a, b) });
+        let gaps: Vec<f64> = Vec.with_capacity(angles.len());
+        let tau: f64 = 2.0 * std.f64.PI;
+        let an: u64 = angles.len();
+        let i: u64 = 0;
+        while i < an {
+            let gap: f64 = if i + 1 < an { angles[i + 1] - angles[i] } else { tau + angles[0] - angles[i] };
+            gaps.push(gap.max(0.0));
+            i += 1;
+        }
+        gaps.sort_by(|a: f64, b: f64| -> std.Ordering { feat_tot_ord(a, b) });
+        let max_gap: f64 = gaps[gaps.len() - 1];
+        let med_gap: f64 = gaps[gaps.len() / 2];
+        let deg_rad: f64 = std.f64.PI / 180.0;
+        let is_full_ring: bool = max_gap <= 52.0 * deg_rad && max_gap <= (1.6 * med_gap).max(1e-6);
+        let arc_deg: f64 = if is_full_ring {
+            360.0
+        } else {
+            (360.0 - max_gap * (180.0 / std.f64.PI) + med_gap * (180.0 / std.f64.PI)).clamp(0.0, 360.0)
+        };
+        if arc_deg < 175.0 {
+            gi += 1;
+            continue;
+        }
+
+        let t_mid: f64 = 0.5 * (t_min + t_max);
+        let center_3d: Vec3 = Vec3.add(origin, Vec3.scale(axis, t_mid - Vec3.dot(origin, axis)));
+        let kind: str = if g.same_sense { "boss" } else { "bore" };
+
+        let fi2: u64 = 0;
+        while fi2 < fcn {
+            let po: Option<u64> = patch_of_face[g.faces[fi2]];
+            if po is .Some(pid) {
+                claimed2[pid] = true;
+            }
+            fi2 += 1;
+        }
+        out.push(CylindricalFeature {
+            kind,
+            axis_label: feat_axis_label(axis),
+            axis: axis.to_array(),
+            center: center_3d.to_array(),
+            radius,
+            diameter: 2.0 * radius,
+            height,
+            arc_deg,
+            face_count: g.faces.len(),
+        });
+        gi += 1;
+    }
+    return (out, claimed2);
+}
+
+// ---- features.rs :843-856: reject cache (module fn returning updated vec, D11) ----
+
+/// features.rs :843-856 — record a rejected cluster so symmetric rings are never
+/// re-grown with the same axis. safe_m = min(0.25 * axis_margin, 1e-7).
+priv fn feat_record_reject(
+    cluster: Vec<u64>,
+    move rejected: Vec<Option<(Vec3, f64, u64)>>,
+    init_axis: Vec3,
+    axis_margin: f64,
+    claimed_gen: u64,
+) -> Vec<Option<(Vec3, f64, u64)>> {
+    let safe_m: f64 = (axis_margin * 0.25).min(1e-7);
+    if safe_m > 0.0 {
+        let rej: Vec<Option<(Vec3, f64, u64)>> = rejected;
+        let cn: u64 = cluster.len();
+        let ci: u64 = 0;
+        while ci < cn {
+            rej[cluster[ci]] = .Some((init_axis, safe_m, claimed_gen));
+            ci += 1;
+        }
+        return rej;
+    }
+    return rejected;
+}
+
+/// Build ascending deduped adjacency rows from (from, to) pairs (D11 pattern).
+priv fn feat_rows_from_pairs(move pairs: Vec<(u64, u64)>, n_rows: u64) -> Vec<Vec<u64>> {
+    let rows: Vec<Vec<u64>> = Vec.filled(n_rows, Vec.new());
+    let sorted: Vec<(u64, u64)> = pairs;
+    sorted.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+        let c: std.Ordering = std.Ord.cmp(a.0, b.0);
+        if c != std.Ordering.Equal { return c; }
+        return std.Ord.cmp(a.1, b.1);
+    });
+    let cur_a: u64 = 0;
+    let cur_row: Vec<u64> = Vec.new();
+    let last_b: u64 = 0;
+    let started: bool = false;
+    let i: u64 = 0;
+    while i < sorted.len() {
+        let a: u64 = sorted[i].0;
+        let b: u64 = sorted[i].1;
+        if !started || a != cur_a {
+            if started {
+                rows[cur_a] = cur_row;
+            }
+            cur_a = a;
+            cur_row = Vec.new();
+            started = true;
+            last_b = 0;
+        }
+        if b != last_b {
+            cur_row.push(b);
+            last_b = b;
+        }
+        i += 1;
+    }
+    if started {
+        rows[cur_a] = cur_row;
+    }
+    return rows;
+}
+
+// ---- features.rs :731-1122: patch-based cylinder detection ----
+
+/// features.rs :731-1122 — grow smooth perpendicular patch clusters, fit circles,
+/// verify radially, classify bore/boss; absorb boolean slivers; deterministic sort.
+priv fn feat_detect_cylinders(
+    mesh: PolyMesh,
+    patches: Vec<CoplanarPatch>,
+    patch_of_face: Vec<Option<u64>>,
+    face_adj: Vec<Vec<u64>>,
+    face_valid: Vec<bool>,
+    face_c: Vec<Vec3>,
+    diag: f64,
+) -> (Vec<CylindricalFeature>, Vec<bool>) {
+    let np: u64 = patches.len();
+    // patch adjacency from face adjacency (D11 pair-scan rows).
+    let adj_pairs: Vec<(u64, u64)> = Vec.new();
+    let fi: u64 = 0;
+    while fi < face_adj.len() {
+        let pa: Option<u64> = patch_of_face[fi];
+        if pa is .Some(pav) {
+            let pa_u: u64 = pav;
+            let nbs: Vec<u64> = face_adj[fi];
+            let nb_i: u64 = 0;
+            while nb_i < nbs.len() {
+                let nb: u64 = nbs[nb_i];
+                let pb: Option<u64> = patch_of_face[nb];
+                if pb is .Some(pbv) {
+                    let pb_u: u64 = pbv;
+                    if pa_u != pb_u {
+                        adj_pairs.push((pa_u, pb_u));
+                    }
+                }
+                nb_i += 1;
+            }
+        }
+        fi += 1;
+    }
+    let patch_adj: Vec<Vec<u64>> = feat_rows_from_pairs(move adj_pairs, np);
+
+    let min_cos: f64 = (50.0 * (std.f64.PI / 180.0)).cos();
+    let max_cos: f64 = (1.5 * (std.f64.PI / 180.0)).cos();
+    let claimed: Vec<bool> = Vec.filled(np, false);
+    // Rust passes &mut claimed — the analytic path's claims carry into the patch loop.
+    let (cylinders, claimed2): (Vec<CylindricalFeature>, Vec<bool>) =
+        feat_detect_analytic_cylinders(mesh, patch_of_face.clone(), face_valid.clone(), face_c.clone(), diag, move claimed);
+    claimed = claimed2;
+
+    // Reusable scratch buffers + epoch-stamped membership (D10 Vec-cursor queues).
+    let in_cluster: Vec<u64> = Vec.filled(np, 0);
+    let epoch: u64 = 0;
+    let cluster: Vec<u64> = Vec.with_capacity(64);
+    let queue: Vec<u64> = Vec.with_capacity(64);
+    let qhead: u64 = 0;
+    let vert_ids: Vec<u64> = Vec.with_capacity(128);
+    let pts_2d: Vec<(f64, f64)> = Vec.with_capacity(128);
+    let angles: Vec<f64> = Vec.with_capacity(64);
+    let gaps: Vec<f64> = Vec.with_capacity(64);
+    let rejected: Vec<Option<(Vec3, f64, u64)>> = Vec.new();
+    let ri: u64 = 0;
+    while ri < np {
+        rejected.push(.None);
+        ri += 1;
+    }
+    let claimed_gen: u64 = 0;
+    let tau: f64 = 2.0 * std.f64.PI;
+    let deg_rad: f64 = std.f64.PI / 180.0;
+    let smooth_tilt_cos: f64 = (25.0 * deg_rad).cos();
+
+    let p0: u64 = 0;
+    while p0 < np {
+        if claimed[p0] { p0 += 1; continue; }
+        // Find a smooth curved neighbor to establish a candidate cylinder axis.
+        let seed_axis: Option<Vec3> = .None;
+        let padj: Vec<u64> = patch_adj[p0];
+        let q0_i: u64 = 0;
+        while q0_i < padj.len() {
+            let q0: u64 = padj[q0_i];
+            if claimed[q0] { q0_i += 1; continue; }
+            let dot: f64 = Vec3.dot(patches[p0].normal, patches[q0].normal);
+            if dot >= min_cos && dot <= max_cos {
+                let cross: Vec3 = Vec3.cross(patches[p0].normal, patches[q0].normal);
+                if cross.len_sq() > 1e-10 {
+                    seed_axis = .Some(feat_canonical_axis(cross));
+                    break;
+                }
+            }
+            q0_i += 1;
+        }
+        if seed_axis is .None { p0 += 1; continue; }
+        let init_axis: Vec3 = seed_axis.unwrap_or(V3_ZERO);
+
+        // Rejected-cache short circuit: same gen + axis within safe margin => same cluster.
+        let rej0: Option<(Vec3, f64, u64)> = rejected[p0];
+        if rej0 is .Some(rv) {
+            let rv_t: (Vec3, f64, u64) = rv;
+            let prev_axis: Vec3 = rv_t.0;
+            let safe_margin: f64 = rv_t.1;
+            let gen: u64 = rv_t.2;
+            if gen == claimed_gen && Vec3.len_sq(Vec3.sub(init_axis, prev_axis)) < safe_margin * safe_margin {
+                p0 += 1;
+                continue;
+            }
+        }
+
+        epoch = epoch + 1;
+        if epoch == 0 {
+            let zi: u64 = 0;
+            while zi < np { in_cluster[zi] = 0; zi += 1; }
+            epoch = 1;
+        }
+        cluster = Vec.new();
+        queue = Vec.new();
+        qhead = 0;
+        in_cluster[p0] = epoch;
+        queue.push(p0);
+        let axis_margin: f64 = std.f64.INFINITY;
+
+        while qhead < queue.len() {
+            let cur: u64 = queue[qhead];
+            qhead += 1;
+            cluster.push(cur);
+            let cadj: Vec<u64> = patch_adj[cur];
+            let nb_i: u64 = 0;
+            while nb_i < cadj.len() {
+                let nb: u64 = cadj[nb_i];
+                if claimed[nb] || in_cluster[nb] == epoch { nb_i += 1; continue; }
+                let ad: f64 = Vec3.dot(patches[nb].normal, init_axis).abs();
+                let diff: f64 = (ad - 0.05).abs();
+                if diff < axis_margin { axis_margin = diff; }
+                if ad > 0.05 { nb_i += 1; continue; }
+                let dot: f64 = Vec3.dot(patches[cur].normal, patches[nb].normal);
+                if dot >= min_cos {
+                    in_cluster[nb] = epoch;
+                    queue.push(nb);
+                }
+                nb_i += 1;
+            }
+        }
+
+        if cluster.len() < 5 {
+            rejected = feat_record_reject(cluster, move rejected, init_axis, axis_margin, claimed_gen);
+            p0 += 1;
+            continue;
+        }
+
+        // Refine cylinder axis from all smooth internal pairs in the cluster.
+        let axis_acc: Vec3 = V3_ZERO;
+        let a_i: u64 = 0;
+        while a_i < cluster.len() {
+            let a: u64 = cluster[a_i];
+            let aadj: Vec<u64> = patch_adj[a];
+            let b_i: u64 = 0;
+            while b_i < aadj.len() {
+                let b: u64 = aadj[b_i];
+                if b > a && in_cluster[b] == epoch {
+                    let cross: Vec3 = Vec3.cross(patches[a].normal, patches[b].normal);
+                    if cross.len_sq() > 1e-10 {
+                        let aligned: Vec3 = if Vec3.dot(cross, init_axis) < 0.0 { Vec3.neg(cross) } else { cross };
+                        axis_acc = Vec3.add(axis_acc, aligned);
+                    }
+                }
+                b_i += 1;
+            }
+            a_i += 1;
+        }
+        let axis: Vec3 = if axis_acc.len_sq() > 1e-12 { feat_canonical_axis(axis_acc) } else { init_axis };
+
+        // Re-verify all patches remain perpendicular to the refined axis.
+        let reverify_fail: bool = false;
+        let rv_i: u64 = 0;
+        while rv_i < cluster.len() {
+            if Vec3.dot(patches[cluster[rv_i]].normal, axis).abs() > 0.06 {
+                reverify_fail = true;
+                break;
+            }
+            rv_i += 1;
+        }
+        if reverify_fail {
+            rejected = feat_record_reject(cluster, move rejected, init_axis, axis_margin, claimed_gen);
+            p0 += 1;
+            continue;
+        }
+
+        // Torus guard + smooth-tilted-neighbor count for the equator guard.
+        let smooth_tilted_neighbors: u64 = 0;
+        let pos_axial_bend: u64 = 0;
+        let neg_axial_bend: u64 = 0;
+        let pid_i: u64 = 0;
+        while pid_i < cluster.len() {
+            let pid: u64 = cluster[pid_i];
+            let has_tilted: bool = false;
+            let padj2: Vec<u64> = patch_adj[pid];
+            let nb2_i: u64 = 0;
+            while nb2_i < padj2.len() {
+                let nb: u64 = padj2[nb2_i];
+                if in_cluster[nb] == epoch { nb2_i += 1; continue; }
+                let n_ax: f64 = Vec3.dot(patches[nb].normal, axis);
+                if n_ax.abs() > 0.06 && Vec3.dot(patches[pid].normal, patches[nb].normal) >= smooth_tilt_cos {
+                    has_tilted = true;
+                    let dt: f64 = Vec3.dot(Vec3.sub(patches[nb].centroid, patches[pid].centroid), axis);
+                    let bend: f64 = n_ax * (if dt >= 0.0 { 1.0 } else { -1.0 });
+                    if bend > 0.06 { pos_axial_bend += 1; }
+                    else if bend < -0.06 { neg_axial_bend += 1; }
+                }
+                nb2_i += 1;
+            }
+            if has_tilted { smooth_tilted_neighbors += 1; }
+            pid_i += 1;
+        }
+        if pos_axial_bend >= 2 && neg_axial_bend >= 2 {
+            rejected = feat_record_reject(cluster, move rejected, init_axis, axis_margin, claimed_gen);
+            p0 += 1;
+            continue;
+        }
+
+        // Orthonormal 2D basis (u, v) perpendicular to axis.
+        let ref_v: Vec3 = if axis.z.abs() < 0.9 { V3_Z } else { V3_X };
+        let u: Vec3 = Vec3.cross(ref_v, axis).normalized();
+        let v: Vec3 = Vec3.cross(axis, u);
+
+        // Gather unique vertices in cluster and project to (x, y, t).
+        vert_ids = Vec.new();
+        let face_count: u64 = 0;
+        let pid2_i: u64 = 0;
+        while pid2_i < cluster.len() {
+            let pid: u64 = cluster[pid2_i];
+            face_count += patches[pid].faces.len();
+            let pfaces: Vec<u64> = patches[pid].faces;
+            let pf_i: u64 = 0;
+            while pf_i < pfaces.len() {
+                let fv: Vec<u64> = mesh.faces[pfaces[pf_i]].verts;
+                let vi: u64 = 0;
+                while vi < fv.len() {
+                    vert_ids.push(fv[vi]);
+                    vi += 1;
+                }
+                pf_i += 1;
+            }
+            pid2_i += 1;
+        }
+        vert_ids.sort_by(|a: u64, b: u64| -> std.Ordering { std.Ord.cmp(a, b) });
+        let ded: Vec<u64> = Vec.with_capacity(vert_ids.len());
+        let di: u64 = 0;
+        while di < vert_ids.len() {
+            if di == 0 || vert_ids[di] != vert_ids[di - 1] {
+                ded.push(vert_ids[di]);
+            }
+            di += 1;
+        }
+        if ded.len() < 6 {
+            rejected = feat_record_reject(cluster, move rejected, init_axis, axis_margin, claimed_gen);
+            p0 += 1;
+            continue;
+        }
+
+        pts_2d = Vec.new();
+        let t_min: f64 = std.f64.INFINITY;
+        let t_max: f64 = 0.0 - std.f64.INFINITY;
+        let vi2: u64 = 0;
+        while vi2 < ded.len() {
+            let p: Vec3 = mesh.verts[ded[vi2]];
+            pts_2d.push((Vec3.dot(p, u), Vec3.dot(p, v)));
+            let t: f64 = Vec3.dot(p, axis);
+            t_min = t_min.min(t);
+            t_max = t_max.max(t);
+            vi2 += 1;
+        }
+        let height: f64 = t_max - t_min;
+        if !height.is_finite() || height <= 1e-5 * diag {
+            rejected = feat_record_reject(cluster, move rejected, init_axis, axis_margin, claimed_gen);
+            p0 += 1;
+            continue;
+        }
+
+        let fit: Option<(f64, f64, f64)> = feat_fit_circle_2d(pts_2d);
+        if fit is .None {
+            rejected = feat_record_reject(cluster, move rejected, init_axis, axis_margin, claimed_gen);
+            p0 += 1;
+            continue;
+        }
+        let fitv: (f64, f64, f64) = fit.unwrap_or((0.0, 0.0, 0.0));
+        let cx: f64 = fitv.0;
+        let cy: f64 = fitv.1;
+        let radius: f64 = fitv.2;
+        if !radius.is_finite() || radius <= 1e-5 * diag || radius > 100.0 * diag {
+            rejected = feat_record_reject(cluster, move rejected, init_axis, axis_margin, claimed_gen);
+            p0 += 1;
+            continue;
+        }
+
+        // Sphere-equator guard: short band with mostly smooth tilted neighbors.
+        if smooth_tilted_neighbors * 2 >= cluster.len() && height < 0.35 * radius {
+            rejected = feat_record_reject(cluster, move rejected, init_axis, axis_margin, claimed_gen);
+            p0 += 1;
+            continue;
+        }
+
+        // Radial fit verification against all cluster vertices.
+        let max_tol: f64 = (0.04 * radius).max(1e-4 * diag);
+        let rms_tol: f64 = (0.02 * radius).max(5e-5 * diag);
+        let sum_sq: f64 = 0.0;
+        let max_err: f64 = 0.0;
+        let pe_i: u64 = 0;
+        while pe_i < pts_2d.len() {
+            let (x, y): (f64, f64) = pts_2d[pe_i];
+            let err: f64 = ((x - cx).hypot(y - cy) - radius).abs();
+            max_err = max_err.max(err);
+            sum_sq += err * err;
+            pe_i += 1;
+        }
+        let rms: f64 = (sum_sq / pts_2d.len().to_f64()).sqrt();
+        if max_err > max_tol || rms > rms_tol {
+            rejected = feat_record_reject(cluster, move rejected, init_axis, axis_margin, claimed_gen);
+            p0 += 1;
+            continue;
+        }
+
+        // Angular sweep around fitted circle center.
+        angles = Vec.new();
+        let pid3_i: u64 = 0;
+        while pid3_i < cluster.len() {
+            let pid: u64 = cluster[pid3_i];
+            let c: Vec3 = patches[pid].centroid;
+            angles.push((Vec3.dot(c, v) - cy).atan2(Vec3.dot(c, u) - cx));
+            pid3_i += 1;
+        }
+        angles.sort_by(|a: f64, b: f64| -> std.Ordering { feat_tot_ord(a, b) });
+        gaps = Vec.new();
+        let an: u64 = angles.len();
+        let i: u64 = 0;
+        while i < an {
+            let gap: f64 = if i + 1 < an { angles[i + 1] - angles[i] } else { tau + angles[0] - angles[i] };
+            gaps.push(gap.max(0.0));
+            i += 1;
+        }
+        gaps.sort_by(|a: f64, b: f64| -> std.Ordering { feat_tot_ord(a, b) });
+        let max_gap: f64 = gaps[gaps.len() - 1];
+        let med_gap: f64 = gaps[gaps.len() / 2];
+        let is_full_ring: bool = max_gap <= 52.0 * deg_rad && max_gap <= (1.6 * med_gap).max(1e-6);
+        let centroid_tol: f64 = if is_full_ring {
+            let half_angle: f64 = std.f64.PI / cluster.len().to_f64();
+            max_tol.max(radius * (1.0 - half_angle.cos()) + 1e-4 * diag)
+        } else {
+            max_tol
+        };
+        let centroid_fail: bool = false;
+        let cf_i: u64 = 0;
+        while cf_i < cluster.len() {
+            let pid: u64 = cluster[cf_i];
+            let c: Vec3 = patches[pid].centroid;
+            let r: f64 = (Vec3.dot(c, u) - cx).hypot(Vec3.dot(c, v) - cy);
+            if (r - radius).abs() > centroid_tol {
+                centroid_fail = true;
+                break;
+            }
+            cf_i += 1;
+        }
+        if centroid_fail {
+            rejected = feat_record_reject(cluster, move rejected, init_axis, axis_margin, claimed_gen);
+            p0 += 1;
+            continue;
+        }
+        let arc_deg: f64 = if is_full_ring {
+            360.0
+        } else {
+            (360.0 - max_gap * (180.0 / std.f64.PI) + med_gap * (180.0 / std.f64.PI)).clamp(0.0, 360.0)
+        };
+        if arc_deg < 175.0 {
+            rejected = feat_record_reject(cluster, move rejected, init_axis, axis_margin, claimed_gen);
+            p0 += 1;
+            continue;
+        }
+
+        // Classify internal bore vs. external boss from radial normal sign.
+        let radial_sign: f64 = 0.0;
+        let rs_i: u64 = 0;
+        while rs_i < cluster.len() {
+            let pid: u64 = cluster[rs_i];
+            let p: Vec3 = patches[pid].centroid;
+            let dx: f64 = Vec3.dot(p, u) - cx;
+            let dy: f64 = Vec3.dot(p, v) - cy;
+            let nx: f64 = Vec3.dot(patches[pid].normal, u);
+            let ny: f64 = Vec3.dot(patches[pid].normal, v);
+            radial_sign += patches[pid].area * (dx * nx + dy * ny);
+            rs_i += 1;
+        }
+        let kind: str = if radial_sign < 0.0 { "bore" } else { "boss" };
+
+        let t_mid: f64 = 0.5 * (t_min + t_max);
+        let center_3d: Vec3 = Vec3.add(
+            Vec3.add(Vec3.scale(u, cx), Vec3.scale(v, cy)),
+            Vec3.scale(axis, t_mid),
+        );
+
+        let cl_i: u64 = 0;
+        while cl_i < cluster.len() {
+            claimed[cluster[cl_i]] = true;
+            cl_i += 1;
+        }
+        claimed_gen = claimed_gen + 1;
+        cylinders.push(CylindricalFeature {
+            kind,
+            axis_label: feat_axis_label(axis),
+            axis: axis.to_array(),
+            center: center_3d.to_array(),
+            radius,
+            diameter: 2.0 * radius,
+            height,
+            arc_deg,
+            face_count,
+        });
+        p0 += 1;
+    }
+
+    // Absorb boolean-split sliver patches lying directly on a detected cylinder.
+    if cylinders.len() > 0 {
+        let pid4: u64 = 0;
+        while pid4 < np {
+            if claimed[pid4] { pid4 += 1; continue; }
+            let p: CoplanarPatch = patches[pid4];
+            let ci: u64 = 0;
+            while ci < cylinders.len() {
+                let c: CylindricalFeature = cylinders[ci];
+                let axis: Vec3 = Vec3.new(c.axis[0], c.axis[1], c.axis[2]);
+                if Vec3.dot(p.normal, axis).abs() > 0.06 { ci += 1; continue; }
+                let center: Vec3 = Vec3.new(c.center[0], c.center[1], c.center[2]);
+                let half_h: f64 = 0.5 * c.height + (1e-3 * diag).max(1e-5);
+                let r_tol: f64 = (0.04 * c.radius).max(1e-4 * diag);
+                let on_cyl: bool = true;
+                let pfaces: Vec<u64> = p.faces;
+                let pf_i: u64 = 0;
+                while pf_i < pfaces.len() && on_cyl {
+                    let fv: Vec<u64> = mesh.faces[pfaces[pf_i]].verts;
+                    let vi: u64 = 0;
+                    while vi < fv.len() {
+                        let d: Vec3 = Vec3.sub(mesh.verts[fv[vi]], center);
+                        let t: f64 = Vec3.dot(d, axis);
+                        let radial: f64 = Vec3.len(Vec3.sub(d, Vec3.scale(axis, t)));
+                        if t.abs() > half_h || (radial - c.radius).abs() > r_tol {
+                            on_cyl = false;
+                            break;
+                        }
+                        vi += 1;
+                    }
+                    pf_i += 1;
+                }
+                if !on_cyl { ci += 1; continue; }
+                let d_c: Vec3 = Vec3.sub(p.centroid, center);
+                let radial_vec: Vec3 = Vec3.sub(d_c, Vec3.scale(axis, Vec3.dot(d_c, axis)));
+                let sign: f64 = Vec3.dot(radial_vec, p.normal);
+                let matches_kind: bool = (c.kind == "bore" && sign < 0.0) || (c.kind == "boss" && sign > 0.0);
+                if matches_kind {
+                    claimed[pid4] = true;
+                    cylinders[ci].face_count = cylinders[ci].face_count + p.faces.len();
+                    break;
+                }
+                ci += 1;
+            }
+            pid4 += 1;
+        }
+    }
+
+    // Deterministic sort: bores before bosses, then descending radius, then coordinates.
+    let cn: u64 = cylinders.len();
+    let ckeys: Vec<(u64, u64, u64, u64, u64, u64)> = Vec.with_capacity(cn);
+    let cki: u64 = 0;
+    while cki < cn {
+        let c: CylindricalFeature = cylinders[cki];
+        let kind_key: u64 = if c.kind == "bore" { 0 } else { 1 };
+        ckeys.push((
+            kind_key,
+            feat_area_key(c.radius),
+            feat_area_key(c.center[0]),
+            feat_area_key(c.center[1]),
+            feat_area_key(c.center[2]),
+            cki,
+        ));
+        cki += 1;
+    }
+    ckeys.sort_by(|a: (u64, u64, u64, u64, u64, u64), b: (u64, u64, u64, u64, u64, u64)| -> std.Ordering {
+        let c1: std.Ordering = std.Ord.cmp(a.0, b.0);
+        if c1 != std.Ordering.Equal { return c1; }
+        let c2: std.Ordering = std.Ord.cmp(b.1, a.1);
+        if c2 != std.Ordering.Equal { return c2; }
+        let c3: std.Ordering = std.Ord.cmp(a.2, b.2);
+        if c3 != std.Ordering.Equal { return c3; }
+        let c4: std.Ordering = std.Ord.cmp(a.3, b.3);
+        if c4 != std.Ordering.Equal { return c4; }
+        let c5: std.Ordering = std.Ord.cmp(a.4, b.4);
+        if c5 != std.Ordering.Equal { return c5; }
+        return std.Ord.cmp(a.5, b.5);
+    });
+    let sorted_cyls: Vec<CylindricalFeature> = Vec.with_capacity(cn);
+    let sc_i: u64 = 0;
+    while sc_i < cn {
+        sorted_cyls.push(cylinders[ckeys[sc_i].5].clone());
+        sc_i += 1;
+    }
+    sorted_cyls.truncate(32);
+
+    return (sorted_cyls, claimed);
+}
+
+// ---- features.rs :1124-1143: ray-query surface representative ----
+
+/// features.rs :1126-1143 — face centroid when it lies on the face (within
+/// tolerance), else the largest-triangle centroid (concave faces enclose space).
+priv fn feat_face_surface_point(mesh: PolyMesh, fi: u64, centroid: Vec3, tolerance: f64) -> Vec3 {
+    let largest: Option<(f64, Vec3)> = .None;
+    let tris: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh, fi);
+    let ti: u64 = 0;
+    while ti < tris.len() {
+        let tri: [u64; 3] = tris[ti];
+        let va: Vec3 = mesh.verts[tri[0]];
+        let vb: Vec3 = mesh.verts[tri[1]];
+        let vc: Vec3 = mesh.verts[tri[2]];
+        let doubled_area: Vec3 = Vec3.cross(Vec3.sub(vb, va), Vec3.sub(vc, va));
+        if doubled_area.normalized().len_sq() < 0.5 { ti += 1; continue; }
+        let q: Vec3 = closest_pt_on_tri(centroid, va, vb, vc);
+        if Vec3.len(Vec3.sub(q, centroid)) <= tolerance {
+            return centroid;
+        }
+        let size: f64 = doubled_area.len();
+        if largest is .None || size > largest.unwrap_or((0.0, V3_ZERO)).0 {
+            let tri_c: Vec3 = Vec3.div(Vec3.add(Vec3.add(va, vb), vc), 3.0);
+            largest = .Some((size, tri_c));
+        }
+        ti += 1;
+    }
+    if largest is .Some(pair) {
+        return pair.1;
+    }
+    return centroid;
+}
+
+// ---- features.rs :1145-1218: flat spatial hash grid (D3 key form) ----
+
+/// features.rs :1156-1201 — open-addressed cell table; slots store cell_id + 1.
+priv fn feat_grid_build(verts: Vec<Vec3>, center: Vec3, inv_cell: f64) -> FlatCellGrid {
+    let nv: u64 = verts.len();
+    let nv2: u64 = nv * 2;
+    let cap: u64 = 64;
+    while cap < nv2 { cap = cap + cap; }
+    let mask: u64 = cap - 1;
+    let slots: Vec<u64> = Vec.filled(cap, 0);
+    let kx: Vec<i64> = Vec.with_capacity(nv);
+    let ky: Vec<i64> = Vec.with_capacity(nv);
+    let kz: Vec<i64> = Vec.with_capacity(nv);
+    let cell_head: Vec<u64> = Vec.with_capacity(nv);
+    let next_vert: Vec<u64> = Vec.filled(nv, FEAT_U64_MAX);
+
+    let vi: u64 = 0;
+    while vi < nv {
+        let v: Vec3 = verts[vi];
+        if !v.is_finite() { vi += 1; continue; }
+        let rel: Vec3 = Vec3.sub(v, center);
+        let fx: f64 = (rel.x * inv_cell).floor();
+        let fy: f64 = (rel.y * inv_cell).floor();
+        let fz: f64 = (rel.z * inv_cell).floor();
+        if fx == 0.0 { fx = 0.0; }
+        if fy == 0.0 { fy = 0.0; }
+        if fz == 0.0 { fz = 0.0; }
+        let kxi: i64 = fx.to_i64();
+        let kyi: i64 = fy.to_i64();
+        let kzi: i64 = fz.to_i64();
+        let idx: u64 = pos_key_hash(kxi.to_u64(), kyi.to_u64(), kzi.to_u64()) & mask;
+        let cid: u64 = 0;
+        loop {
+            let s: u64 = slots[idx];
+            if s == 0 {
+                cid = kx.len();
+                kx.push(kxi);
+                ky.push(kyi);
+                kz.push(kzi);
+                cell_head.push(FEAT_U64_MAX);
+                slots[idx] = cid + 1;
+                break;
+            }
+            let id: u64 = s - 1;
+            if kx[id] == kxi && ky[id] == kyi && kz[id] == kzi {
+                cid = id;
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+        next_vert[vi] = cell_head[cid];
+        cell_head[cid] = vi;
+        vi += 1;
+    }
+    return FlatCellGrid { slots, mask, kx, ky, kz, cell_head, next_vert };
+}
+
+/// features.rs :1204-1217 — head of the cell chain, FEAT_U64_MAX when absent.
+priv fn feat_grid_lookup_head(grid: FlatCellGrid, kxi: i64, kyi: i64, kzi: i64) -> u64 {
+    let idx: u64 = pos_key_hash(kxi.to_u64(), kyi.to_u64(), kzi.to_u64()) & grid.mask;
+    loop {
+        let s: u64 = grid.slots[idx];
+        if s == 0 {
+            return FEAT_U64_MAX;
+        }
+        let id: u64 = s - 1;
+        if grid.kx[id] == kxi && grid.ky[id] == kyi && grid.kz[id] == kzi {
+            return grid.cell_head[id];
+        }
+        idx = (idx + 1) & grid.mask;
+    }
+}
+
+// ---- features.rs :1236-1277: triangle acceleration ----
+
+/// features.rs :1236-1277 — per-triangle FeatureAccel (BVH candidate sets, D4).
+priv fn feat_build_feature_accel(mesh: PolyMesh, face_valid: Vec<bool>) -> FeatureAccel {
+    let tris: Vec<FeatureTri> = Vec.with_capacity(mesh.faces.len() * 2);
+    let nf: u64 = mesh.faces.len();
+    let nv: u64 = mesh.verts.len();
+    let fi: u64 = 0;
+    while fi < nf {
+        if fi < face_valid.len() && !face_valid[fi] { fi += 1; continue; }
+        let tris3: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh, fi);
+        let ti: u64 = 0;
+        while ti < tris3.len() {
+            let tri: [u64; 3] = tris3[ti];
+            if tri[0] >= nv || tri[1] >= nv || tri[2] >= nv { ti += 1; continue; }
+            let v0: Vec3 = mesh.verts[tri[0]];
+            let v1: Vec3 = mesh.verts[tri[1]];
+            let v2: Vec3 = mesh.verts[tri[2]];
+            if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() { ti += 1; continue; }
+            let e1: Vec3 = Vec3.sub(v1, v0);
+            let e2: Vec3 = Vec3.sub(v2, v0);
+            let n: Vec3 = Vec3.cross(e1, e2).normalized();
+            let non_degen: bool = n.len_sq() >= 0.5;
+            let aabb: Aabb = Aabb {
+                min: v0.min(v1).min(v2),
+                max: v0.max(v1).max(v2),
+            };
+            tris.push(FeatureTri { v0, v1, v2, e1, e2, normal: n, non_degen, aabb });
+            ti += 1;
+        }
+        fi += 1;
+    }
+    let aabbs: Vec<Aabb> = Vec.with_capacity(tris.len());
+    let ckeys: Vec<Vec3> = Vec.with_capacity(tris.len());
+    let ai: u64 = 0;
+    while ai < tris.len() {
+        aabbs.push(tris[ai].aabb);
+        ckeys.push(Vec3.add(tris[ai].aabb.min, tris[ai].aabb.max));
+        ai += 1;
+    }
+    let bvh: Bvh4 = Bvh4.build(aabbs, ckeys);
+    return FeatureAccel { tris, bvh };
+}
+
+// ---- features.rs :1279-1399: mirror-symmetry detection ----
+
+/// features.rs :1298-1320 — point within tol of the mesh surface (D4: candidate
+/// set + exact test instead of branch-and-bound traverse_closest).
+priv fn feat_point_on_surface(p: Vec3, accel: FeatureAccel, tol: f64, tol2: f64) -> bool {
+    let pbb: Aabb = Aabb { min: p, max: p };
+    // Rust: traverse_closest(&pbb, limit=tol2, allow_equal=true) branch-and-bound;
+    // blood returns the pruned candidate set (D4), then the exact test decides.
+    let cands: Vec<u32> = Bvh4.traverse_closest(accel.bvh, pbb, true, tol2);
+    let ci: u64 = 0;
+    while ci < cands.len() {
+        let t: FeatureTri = accel.tris[cands[ci].to_u64()];
+        if p.x < t.aabb.min.x - tol || p.x > t.aabb.max.x + tol
+            || p.y < t.aabb.min.y - tol || p.y > t.aabb.max.y + tol
+            || p.z < t.aabb.min.z - tol || p.z > t.aabb.max.z + tol {
+            ci += 1;
+            continue;
+        }
+        let q: Vec3 = closest_pt_on_tri(p, t.v0, t.v1, t.v2);
+        if Vec3.len_sq(Vec3.sub(p, q)) <= tol2 {
+            return true;
+        }
+        ci += 1;
+    }
+    return false;
+}
+
+/// features.rs :1324-1396 — one-axis mirror check: stride-sampled vertices via
+/// grid lookup with BVH surface fallback, then face-centroid pass.
+priv fn feat_check_axis(
+    axis: u64,
+    mesh: PolyMesh,
+    face_valid: Vec<bool>,
+    face_a: Vec<f64>,
+    face_c: Vec<Vec3>,
+    center: Vec3,
+    tol: f64,
+    tol2: f64,
+    inv_cell: f64,
+    grid: FlatCellGrid,
+    accel: FeatureAccel,
+    v_stride: u64,
+    f_stride: u64,
+) -> bool {
+    let nv: u64 = mesh.verts.len();
+    let nf: u64 = mesh.faces.len();
+    // 1. Vertex check (O(V) flat spatial hash with O(log F) BVH surface fallback).
+    let checked: u64 = 0;
+    let misses: u64 = 0;
+    let max_misses: u64 = feat_u64_max((nv / v_stride) / 100, 2);
+    let vi: u64 = 0;
+    while vi < nv {
+        let v: Vec3 = mesh.verts[vi];
+        if !v.is_finite() { vi += v_stride; continue; }
+        let mirrored: Vec3 = if axis == 0 {
+            Vec3.new(2.0 * center.x - v.x, v.y, v.z)
+        } else if axis == 1 {
+            Vec3.new(v.x, 2.0 * center.y - v.y, v.z)
+        } else {
+            Vec3.new(v.x, v.y, 2.0 * center.z - v.z)
+        };
+        checked += 1;
+        let rel: Vec3 = Vec3.sub(mirrored, center);
+        let fx: f64 = (rel.x * inv_cell).floor();
+        let fy: f64 = (rel.y * inv_cell).floor();
+        let fz: f64 = (rel.z * inv_cell).floor();
+        if fx == 0.0 { fx = 0.0; }
+        if fy == 0.0 { fy = 0.0; }
+        if fz == 0.0 { fz = 0.0; }
+        let cx: i64 = fx.to_i64();
+        let cy: i64 = fy.to_i64();
+        let cz: i64 = fz.to_i64();
+        let found: bool = false;
+        let dx: i64 = -1;
+        while dx <= 1 && !found {
+            let dy: i64 = -1;
+            while dy <= 1 && !found {
+                let dz: i64 = -1;
+                while dz <= 1 && !found {
+                    let cur: u64 = feat_grid_lookup_head(grid, cx + dx, cy + dy, cz + dz);
+                    while cur != FEAT_U64_MAX {
+                        if Vec3.len_sq(Vec3.sub(mesh.verts[cur], mirrored)) <= tol2 {
+                            found = true;
+                            break;
+                        }
+                        cur = grid.next_vert[cur];
+                    }
+                    dz += 1;
+                }
+                dy += 1;
+            }
+            dx += 1;
+        }
+        if !found && !feat_point_on_surface(mirrored, accel, tol, tol2) {
+            misses += 1;
+            if misses > max_misses {
+                return false;
+            }
+        }
+        vi += v_stride;
+    }
+    if checked == 0 || (checked - misses).to_f64() / checked.to_f64() < 0.99 {
+        return false;
+    }
+
+    // 2. Face-centroid surface check: catches asymmetric through-holes whose
+    // vertices all sit on symmetric cap planes while interior wall centroids do not.
+    let f_checked: u64 = 0;
+    let f_misses: u64 = 0;
+    let max_f_misses: u64 = feat_u64_max((nf / f_stride) / 100, 1);
+    let fi: u64 = 0;
+    while fi < nf {
+        if fi < face_valid.len() && (!face_valid[fi] || face_a[fi] <= 1e-10) { fi += f_stride; continue; }
+        let c: Vec3 = face_c[fi];
+        if !c.is_finite() { fi += f_stride; continue; }
+        f_checked += 1;
+        let mirrored: Vec3 = if axis == 0 {
+            Vec3.new(2.0 * center.x - c.x, c.y, c.z)
+        } else if axis == 1 {
+            Vec3.new(c.x, 2.0 * center.y - c.y, c.z)
+        } else {
+            Vec3.new(c.x, c.y, 2.0 * center.z - c.z)
+        };
+        if !feat_point_on_surface(mirrored, accel, tol, tol2) {
+            f_misses += 1;
+            if f_misses > max_f_misses {
+                return false;
+            }
+        }
+        fi += f_stride;
+    }
+    if f_checked == 0 {
+        return true;
+    }
+    return (f_checked - f_misses).to_f64() / f_checked.to_f64() >= 0.99;
+}
+
+/// features.rs :1279-1399 — three-axis mirror symmetry verdict.
+priv fn feat_detect_symmetry(
+    mesh: PolyMesh,
+    face_valid: Vec<bool>,
+    face_a: Vec<f64>,
+    face_c: Vec<Vec3>,
+    bb: Aabb,
+    diag: f64,
+    accel: FeatureAccel,
+) -> [bool; 3] {
+    if mesh.verts.len() == 0 || !Aabb.is_valid(bb) {
+        return [false, false, false];
+    }
+    let center: Vec3 = Aabb.center(bb);
+    let tol: f64 = (1e-3 * diag).max(1e-5);
+    let tol2: f64 = tol * tol;
+    let inv_cell: f64 = 1.0 / tol;
+    let grid: FlatCellGrid = feat_grid_build(mesh.verts, center, inv_cell);
+    let v_stride: u64 = feat_u64_max(mesh.verts.len() / 2048, 1);
+    let f_stride: u64 = feat_u64_max(mesh.faces.len() / 1024, 1);
+    let s0: bool = feat_check_axis(0, mesh, face_valid, face_a, face_c, center, tol, tol2, inv_cell, grid, accel, v_stride, f_stride);
+    let s1: bool = feat_check_axis(1, mesh, face_valid, face_a, face_c, center, tol, tol2, inv_cell, grid, accel, v_stride, f_stride);
+    let s2: bool = feat_check_axis(2, mesh, face_valid, face_a, face_c, center, tol, tol2, inv_cell, grid, accel, v_stride, f_stride);
+    return [s0, s1, s2];
+}
+
+// ---- features.rs :1401-1425: Möller–Trumbore ray/triangle hit ----
+
+/// features.rs :1402-1425 — exact MT hit test; t must land strictly inside
+/// (t_min, t_max). det threshold is 1e-12 exactly as the Rust source.
+priv fn feat_ray_tri_hit(orig: Vec3, dir: Vec3, tri: FeatureTri, t_min: f64, t_max: f64) -> Option<f64> {
+    let pvec: Vec3 = Vec3.cross(dir, tri.e2);
+    let det: f64 = Vec3.dot(tri.e1, pvec);
+    if det.abs() < 1e-12 {
+        return .None;
+    }
+    let inv_det: f64 = 1.0 / det;
+    let tvec: Vec3 = Vec3.sub(orig, tri.v0);
+    let u: f64 = Vec3.dot(tvec, pvec) * inv_det;
+    if u < 0.0 || u > 1.0 {
+        return .None;
+    }
+    let qvec: Vec3 = Vec3.cross(tvec, tri.e1);
+    let v: f64 = Vec3.dot(dir, qvec) * inv_det;
+    if v < 0.0 || u + v > 1.0 {
+        return .None;
+    }
+    let t: f64 = Vec3.dot(tri.e2, qvec) * inv_det;
+    if t > t_min && t < t_max {
+        return .Some(t);
+    }
+    return .None;
+}
+
+// ---- features.rs :1505-1515: linear-interpolation quantile ----
+
+/// features.rs :1505-1515 — quantile on an ascending-sorted slice with exact
+/// linear interpolation between the two bracketing samples (not nearest-rank).
+priv fn feat_quantile(sorted: Vec<f64>, q: f64) -> f64 {
+    let n: u64 = sorted.len();
+    if n == 1 {
+        return sorted[0];
+    }
+    let pos: f64 = q.clamp(0.0, 1.0) * (n - 1).to_f64();
+    let lo: u64 = feat_u64_min(pos.floor().to_u64(), n - 1);
+    let hi: u64 = feat_u64_min(pos.ceil().to_u64(), n - 1);
+    let t: f64 = pos - lo.to_f64();
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * t;
+}
+
+// ---- features.rs :1427-1525: opposite-wall raycast thickness screen ----
+
+/// features.rs :1427-1525 — sample large + strided faces, ray-cast inward, keep
+/// hits with opposing normal (best_dot < -0.5); report min/p01/median.
+/// D13: blood has no ordered per-triangle ray traversal with dynamic best_t
+/// pruning — candidates come from query_aabb over the ray's bounding slab
+/// (t in (eps, 10*diag]); the strict-improvement loop reproduces best_t = min
+/// hit exactly; best_dot tie order may differ from farthest-first leaf order
+/// (measure-zero; acceptance gate unaffected for closed meshes).
+priv fn feat_estimate_wall_thickness(
+    mesh: PolyMesh,
+    face_n: Vec<Vec3>,
+    face_a: Vec<f64>,
+    surface_c: Vec<Vec3>,
+    total_area: f64,
+    diag: f64,
+    accel: FeatureAccel,
+) -> Option<WallThicknessReport> {
+    let non_degen_count: u64 = 0;
+    let ti: u64 = 0;
+    while ti < accel.tris.len() {
+        if accel.tris[ti].non_degen {
+            non_degen_count += 1;
+        }
+        ti += 1;
+    }
+    if non_degen_count == 0 {
+        return .None;
+    }
+
+    // Deterministic face sampling: top large faces + evenly strided remainder.
+    let area_floor: f64 = (total_area * 1e-7).max(1e-12);
+    let nf: u64 = mesh.faces.len();
+    let valid_faces: Vec<u64> = Vec.new();
+    let fi: u64 = 0;
+    while fi < nf {
+        if face_a[fi] >= area_floor && Vec3.len_sq(face_n[fi]) > 0.5 {
+            valid_faces.push(fi);
+        }
+        fi += 1;
+    }
+    if valid_faces.len() == 0 {
+        let fi2: u64 = 0;
+        while fi2 < nf {
+            if face_a[fi2] > 0.0 && Vec3.len_sq(face_n[fi2]) > 0.5 {
+                valid_faces.push(fi2);
+            }
+            fi2 += 1;
+        }
+    }
+    if valid_faces.len() == 0 {
+        return .None;
+    }
+    // Sort: area descending (total_cmp), face index ascending.
+    let vkeys: Vec<(u64, u64)> = Vec.with_capacity(valid_faces.len());
+    let vk_i: u64 = 0;
+    while vk_i < valid_faces.len() {
+        let vfi: u64 = valid_faces[vk_i];
+        vkeys.push((feat_area_key(face_a[vfi]), vfi));
+        vk_i += 1;
+    }
+    vkeys.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+        let c: std.Ordering = std.Ord.cmp(b.0, a.0);
+        if c != std.Ordering.Equal { return c; }
+        return std.Ord.cmp(a.1, b.1);
+    });
+    let valid_sorted: Vec<u64> = Vec.with_capacity(vkeys.len());
+    let vs_i: u64 = 0;
+    while vs_i < vkeys.len() {
+        valid_sorted.push(vkeys[vs_i].1);
+        vs_i += 1;
+    }
+
+    let max_rays: u64 = if non_degen_count > 20000 { 64 } else { 128 };
+    let sample_faces: Vec<u64> = Vec.with_capacity(max_rays);
+    if valid_sorted.len() <= max_rays {
+        let c_i: u64 = 0;
+        while c_i < valid_sorted.len() {
+            sample_faces.push(valid_sorted[c_i]);
+            c_i += 1;
+        }
+    } else {
+        let top_k: u64 = feat_u64_min(max_rays / 3, valid_sorted.len());
+        let k_i: u64 = 0;
+        while k_i < top_k {
+            sample_faces.push(valid_sorted[k_i]);
+            k_i += 1;
+        }
+        let rem_len: u64 = valid_sorted.len() - top_k;
+        let need: u64 = max_rays - top_k;
+        let stride: u64 = feat_u64_max(rem_len / need, 1);
+        let j: u64 = top_k;
+        let taken: u64 = 0;
+        while j < valid_sorted.len() && taken < need {
+            sample_faces.push(valid_sorted[j]);
+            taken += 1;
+            j += stride;
+        }
+    }
+
+    let eps: f64 = (1e-5 * diag).max(1e-7);
+    let ray_reach: f64 = 10.0 * diag;
+    let distances: Vec<f64> = Vec.with_capacity(sample_faces.len());
+    let sf_i: u64 = 0;
+    while sf_i < sample_faces.len() {
+        let sfi: u64 = sample_faces[sf_i];
+        let fn0: Vec3 = face_n[sfi];
+        let dir: Vec3 = Vec3.neg(fn0);
+        let orig: Vec3 = Vec3.add(surface_c[sfi], Vec3.scale(dir, eps));
+        // D13 ray bounding slab (t in (eps, 10*diag]).
+        let p_far: Vec3 = Vec3.add(orig, Vec3.scale(dir, ray_reach));
+        let ray_box: Aabb = Aabb { min: orig.min(p_far), max: orig.max(p_far) };
+        let cands: Vec<u32> = Bvh4.query_aabb(accel.bvh, ray_box, 0.0);
+        let best_t: f64 = std.f64.INFINITY;
+        let best_dot: f64 = 0.0;
+        let ci: u64 = 0;
+        while ci < cands.len() {
+            let tri: FeatureTri = accel.tris[cands[ci].to_u64()];
+            if !tri.non_degen { ci += 1; continue; }
+            let t_opt: Option<f64> = feat_ray_tri_hit(orig, dir, tri, eps, best_t);
+            if t_opt is .Some(tv) {
+                best_t = tv;
+                best_dot = Vec3.dot(tri.normal, fn0);
+            }
+            ci += 1;
+        }
+        if best_t.is_finite() && best_dot < -0.5 {
+            distances.push(best_t + eps);
+        }
+        sf_i += 1;
+    }
+
+    if distances.len() == 0 {
+        return .None;
+    }
+    distances.sort_by(|a: f64, b: f64| -> std.Ordering { feat_tot_ord(a, b) });
+    let min: f64 = distances[0];
+    let p01: f64 = feat_quantile(distances, 0.01);
+    let median: f64 = feat_quantile(distances, 0.5);
+    return .Some(WallThicknessReport { min, p01, median, samples: distances.len() });
+}
+
+// ---- features.rs :1649-1678: exact analytic plane for a coplanar patch ----
+
+/// features.rs :1649-1678 — when every patch face carries a surface reference to
+/// the same validated Plane and all vertices lie on it, return its oriented
+/// normal and offset; else None (caller falls back to the patch normal).
+priv fn feat_exact_analytic_plane(mesh: PolyMesh, patch: CoplanarPatch, diag: f64) -> Option<(Vec3, f64)> {
+    if mesh.surfaces.len() == 0 || patch.faces.len() == 0 {
+        return .None;
+    }
+    let first_sr_opt: Option<SurfaceRef> = mesh.faces[patch.faces[0]].surface;
+    if first_sr_opt is .None {
+        return .None;
+    }
+    let first_sr: SurfaceRef = first_sr_opt.unwrap_or(SurfaceRef { id: 0, same_sense: false });
+    if first_sr.id >= mesh.surfaces.len().to_u32() {
+        return .None;
+    }
+    let first_surf: AnalyticSurface = mesh.surfaces[first_sr.id.to_u64()];
+    let tol: f64 = (1e-4 * diag).max(1e-7);
+    let ok: bool = true;
+    let n: Vec3 = V3_ZERO;
+    let off: f64 = 0.0;
+    let p_origin: Vec3 = V3_ZERO;
+    match first_surf {
+        .Plane { origin: po, .. } => {
+            p_origin = po;
+            n = AnalyticSurface.oriented_normal(first_surf, p_origin, first_sr.same_sense);
+            if Vec3.dot(n, patch.normal) < 0.999 {
+                ok = false;
+            }
+            let pf_i: u64 = 0;
+            while pf_i < patch.faces.len() && ok {
+                let fi: u64 = patch.faces[pf_i];
+                let sr_opt: Option<SurfaceRef> = mesh.faces[fi].surface;
+                if sr_opt is .None { ok = false; pf_i += 1; continue; }
+                let sr: SurfaceRef = sr_opt.unwrap_or(SurfaceRef { id: 0, same_sense: false });
+                if sr.id >= mesh.surfaces.len().to_u32() { ok = false; pf_i += 1; continue; }
+                let s: AnalyticSurface = mesh.surfaces[sr.id.to_u64()];
+                if !AnalyticSurface.same_oriented_plane(first_surf, first_sr.same_sense, s, sr.same_sense, tol) {
+                    ok = false;
+                    pf_i += 1;
+                    continue;
+                }
+                let fv: Vec<u64> = mesh.faces[fi].verts;
+                let vi: u64 = 0;
+                while vi < fv.len() {
+                    if Vec3.dot(Vec3.sub(mesh.verts[fv[vi]], p_origin), n).abs() > tol {
+                        ok = false;
+                        break;
+                    }
+                    vi += 1;
+                }
+                pf_i += 1;
+            }
+            if ok {
+                off = Vec3.dot(n, p_origin);
+            }
+        }
+        _ => { ok = false; }
+    }
+    if ok {
+        return .Some((n, off));
+    }
+    return .None;
+}
+
+// ---- features.rs :1527-1647: the compile-at-ingest entry point ----
+
+/// features.rs :1529-1539 — the zero-feature sheet (empty mesh / degenerate bbox).
+pub fn feat_empty_features() -> MeshFeatures {
+    return MeshFeatures {
+        bbox_min: [0.0, 0.0, 0.0],
+        bbox_max: [0.0, 0.0, 0.0],
+        size: [0.0, 0.0, 0.0],
+        center: [0.0, 0.0, 0.0],
+        surface_area: 0.0,
+        symmetry: [false, false, false],
+        wall_thickness: .None,
+        planes: Vec.new(),
+        cylinders: Vec.new(),
+    };
+}
+
+/// features.rs :1528-1647 — compile compact deterministic geometric facts from
+/// the mesh: planes from coplanar patches (minus cylinder-claimed ones), cylinders
+/// (analytic + patch-clustered), three-axis mirror symmetry, wall thickness.
+pub fn feat_extract_features(mesh: PolyMesh) -> MeshFeatures {
+    if mesh.verts.len() == 0 || mesh.faces.len() == 0 {
+        return feat_empty_features();
+    }
+    let nv: u64 = mesh.verts.len();
+    let nf: u64 = mesh.faces.len();
+
+    // face_valid: >= 3 corners, all in range and finite (features.rs :1547-1551).
+    let face_valid: Vec<bool> = Vec.filled(nf, false);
+    let fi: u64 = 0;
+    while fi < nf {
+        let fv: Vec<u64> = mesh.faces[fi].verts;
+        if fv.len() >= 3 {
+            let all_ok: bool = true;
+            let vi: u64 = 0;
+            while vi < fv.len() {
+                let vid: u64 = fv[vi];
+                if vid >= nv || !mesh.verts[vid].is_finite() {
+                    all_ok = false;
+                    break;
+                }
+                vi += 1;
+            }
+            face_valid[fi] = all_ok;
+        }
+        fi += 1;
+    }
+
+    let bb: Aabb = Aabb.empty();
+    let fi2: u64 = 0;
+    while fi2 < nf {
+        if !face_valid[fi2] { fi2 += 1; continue; }
+        let fv: Vec<u64> = mesh.faces[fi2].verts;
+        let vi: u64 = 0;
+        while vi < fv.len() {
+            Aabb.include(mut bb, mesh.verts[fv[vi]]);
+            vi += 1;
+        }
+        fi2 += 1;
+    }
+    if !Aabb.is_valid(bb) || !bb.min.is_finite() || !bb.max.is_finite() {
+        return feat_empty_features();
+    }
+
+    let size: Vec3 = Aabb.size(bb);
+    let diag: f64 = Vec3.len(size);
+    if !diag.is_finite() || diag <= 1e-12 {
+        return feat_empty_features();
+    }
+
+    let face_n: Vec<Vec3> = Vec.filled(nf, V3_ZERO);
+    let face_a: Vec<f64> = Vec.filled(nf, 0.0);
+    let face_c: Vec<Vec3> = Vec.filled(nf, V3_ZERO);
+    let total_area: f64 = 0.0;
+    let fi3: u64 = 0;
+    while fi3 < nf {
+        if face_valid[fi3] {
+            face_n[fi3] = PolyMesh.face_normal(mesh, fi3);
+            face_a[fi3] = PolyMesh.face_area(mesh, fi3);
+            face_c[fi3] = PolyMesh.face_centroid(mesh, fi3);
+            if face_a[fi3].is_finite() {
+                total_area += face_a[fi3];
+            }
+        }
+        fi3 += 1;
+    }
+
+    let face_adj: Vec<Vec<u64>> = feat_build_face_adjacency(mesh, face_valid);
+    let (patches, patch_of_face): (Vec<CoplanarPatch>, Vec<Option<u64>>) =
+        feat_segment_coplanar_patches(mesh, face_n, face_a, face_c, face_adj, diag);
+    let (cylinders, claimed_by_cyl): (Vec<CylindricalFeature>, Vec<bool>) =
+        feat_detect_cylinders(mesh, patches, patch_of_face, face_adj, face_valid, face_c, diag);
+
+    // Planes: unclaimed patches above the area floor; exact analytic plane when valid.
+    let area_floor: f64 = (total_area * 1e-5).max(1e-10);
+    let planes: Vec<PlanarRegion> = Vec.new();
+    let pi: u64 = 0;
+    while pi < patches.len() {
+        let p: CoplanarPatch = patches[pi];
+        if !claimed_by_cyl[pi] && p.area >= area_floor {
+            let psize: Vec3 = Aabb.size(p.bbox);
+            let eap: Option<(Vec3, f64)> = feat_exact_analytic_plane(mesh, p, diag);
+            let normal: Vec3 = if eap is .Some(pair) { pair.0 } else { p.normal };
+            let offset: f64 = if eap is .Some(pair) { pair.1 } else { Vec3.dot(p.normal, p.centroid) };
+            planes.push(PlanarRegion {
+                orientation: feat_orient_label(normal),
+                normal: normal.to_array(),
+                offset,
+                area: p.area,
+                centroid: p.centroid.to_array(),
+                bbox_min: p.bbox.min.to_array(),
+                bbox_max: p.bbox.max.to_array(),
+                span: psize.to_array(),
+                face_count: p.faces.len(),
+            });
+        }
+        pi += 1;
+    }
+    // Sort: area desc (total_cmp), orientation asc (str Ord), offset asc (total_cmp).
+    let total_p: u64 = planes.len();
+    let pkeys: Vec<(u64, str, u64, u64)> = Vec.with_capacity(total_p);
+    let pki: u64 = 0;
+    while pki < total_p {
+        let pr: PlanarRegion = planes[pki].clone();
+        pkeys.push((feat_area_key(pr.area), pr.orientation, feat_area_key(pr.offset), pki));
+        pki += 1;
+    }
+    pkeys.sort_by(|a: (u64, str, u64, u64), b: (u64, str, u64, u64)| -> std.Ordering {
+        let c: std.Ordering = std.Ord.cmp(b.0, a.0);
+        if c != std.Ordering.Equal { return c; }
+        let c2: std.Ordering = std.text.cmp(a.1, b.1);
+        if c2 != std.Ordering.Equal { return c2; }
+        let c3: std.Ordering = std.Ord.cmp(a.2, b.2);
+        if c3 != std.Ordering.Equal { return c3; }
+        return std.Ord.cmp(a.3, b.3);
+    });
+    let shown_planes: u64 = feat_u64_min(total_p, 16);
+    let sorted_planes: Vec<PlanarRegion> = Vec.with_capacity(shown_planes);
+    let sp_i: u64 = 0;
+    while sp_i < shown_planes {
+        sorted_planes.push(planes[pkeys[sp_i].3].clone());
+        sp_i += 1;
+    }
+    planes = sorted_planes;
+
+    // Surface representative points for ray queries (verts.len() > 3 only).
+    let surface_tol: f64 = (1e-9 * diag).max(1e-12);
+    let surface_c: Vec<Vec3> = Vec.with_capacity(nf);
+    let fc_i: u64 = 0;
+    while fc_i < nf {
+        if face_valid[fc_i] && mesh.faces[fc_i].verts.len() > 3 {
+            surface_c.push(feat_face_surface_point(mesh, fc_i, face_c[fc_i], surface_tol));
+        } else {
+            surface_c.push(face_c[fc_i]);
+        }
+        fc_i += 1;
+    }
+
+    let feat_accel: FeatureAccel = feat_build_feature_accel(mesh, face_valid);
+    let symmetry: [bool; 3] = feat_detect_symmetry(mesh, face_valid, face_a, surface_c, bb, diag, feat_accel);
+    let wall_thickness: Option<WallThicknessReport> =
+        feat_estimate_wall_thickness(mesh, face_n, face_a, surface_c, total_area, diag, feat_accel);
+
+    return MeshFeatures {
+        bbox_min: bb.min.to_array(),
+        bbox_max: bb.max.to_array(),
+        size: size.to_array(),
+        center: Aabb.center(bb).to_array(),
+        surface_area: total_area,
+        symmetry,
+        wall_thickness,
+        planes,
+        cylinders,
+    };
+}

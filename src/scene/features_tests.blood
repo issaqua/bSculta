@@ -1,0 +1,109 @@
+// developer@task/t_2af99c74 — features.blood golden tests (WP-07).
+// Goldens mirror sculta features.rs :1686-1707 (p25_features_tests) exactly;
+// summary goldens mirror features.rs :71-186 format strings by hand.
+namespace bsculpta
+
+test "features: sphere symmetry + wall thickness (features.rs:1686-1694)" {
+    let sph: PolyMesh = make_sphere(1.0, 24, 16, 1)
+    let sf: MeshFeatures = feat_extract_features(sph)
+    assert sf.cylinders.len() == 0
+    assert sf.symmetry[0] && sf.symmetry[1] && sf.symmetry[2]
+    let wt_o: Option<WallThicknessReport> = sf.wall_thickness
+    assert wt_o.is_some()
+    let wt: WallThicknessReport = wt_o.unwrap_or(WallThicknessReport { min: 0.0, p01: 0.0, median: 0.0, samples: 0 })
+    assert wt.min > 1.8 && wt.median < 2.05 && wt.min <= wt.p01 && wt.p01 <= wt.median
+}
+
+test "features: asymmetric holed plate — bore + X asymmetry (features.rs:1696-1706)" {
+    let plate: PolyMesh = make_box(4.0, 2.0, 0.4, 1)
+    let hole0: PolyMesh = make_cylinder(0.3, 1.0, 24, 2)
+    let hole: PolyMesh = PolyMesh.translate(mut hole0, Vec3.new(0.8, 0.0, 0.0))
+    let asym: PolyMesh = boolean_op(plate, hole, .Difference, .None, 3)?
+    let af: MeshFeatures = feat_extract_features(asym)
+    assert !af.symmetry[0] && af.symmetry[1] && af.symmetry[2]
+    assert af.cylinders.len() == 1
+    assert af.cylinders[0].kind == "bore"
+    let awt_o: Option<WallThicknessReport> = af.wall_thickness
+    assert awt_o.is_some()
+    let aw: WallThicknessReport = awt_o.unwrap_or(WallThicknessReport { min: 0.0, p01: 0.0, median: 0.0, samples: 0 })
+    assert aw.min > 0.35 && aw.min <= aw.p01 && aw.p01 <= aw.median
+}
+
+test "features: summary exact format — header + wall suffix (features.rs:71-117)" {
+    let mf: MeshFeatures = MeshFeatures {
+        bbox_min: [-1.0, -1.0, -1.0],
+        bbox_max: [2.0, 3.0, 0.0],
+        size: [3.0, 4.0, 1.0],
+        center: [0.5, 1.0, -0.5],
+        surface_area: 10.0,
+        symmetry: [true, false, true],
+        wall_thickness: .Some(WallThicknessReport { min: 0.5, p01: 0.55, median: 0.6, samples: 3 }),
+        planes: Vec.new(),
+        cylinders: Vec.new(),
+    }
+    let s: str = MeshFeatures.summary(mf, "box", .Meter)
+    assert s == "features(box): size=[3.000,4.000,1.000] center=[0.500,1.000,-0.500] sym=XZ wall_min=0.500 wall_p01=0.550 wall_med=0.600"
+}
+
+test "features: summary planes + cylinders sections (features.rs:119-183)" {
+    let mf: MeshFeatures = MeshFeatures {
+        bbox_min: [0.0, 0.0, 0.0],
+        bbox_max: [0.0, 0.0, 0.0],
+        size: [0.0, 0.0, 0.0],
+        center: [0.0, 0.0, 0.0],
+        surface_area: 0.0,
+        symmetry: [false, false, false],
+        wall_thickness: .None,
+        planes: [PlanarRegion {
+            orientation: "+z",
+            normal: [0.0, 0.0, 1.0],
+            offset: 1.25,
+            area: 2.0,
+            centroid: [0.5, 0.5, 1.25],
+            bbox_min: [0.0, 0.0, 1.25],
+            bbox_max: [1.0, 1.0, 1.25],
+            span: [1.0, 1.0, 0.0],
+            face_count: 2,
+        }],
+        cylinders: [CylindricalFeature {
+            kind: "bore",
+            axis_label: "+z",
+            axis: [0.0, 0.0, 1.0],
+            center: [0.0, 0.0, 0.0],
+            radius: 0.25,
+            diameter: 0.5,
+            height: 1.0,
+            arc_deg: 360.0,
+            face_count: 8,
+        }],
+    }
+    let s: str = MeshFeatures.summary(mf, "part", .Meter)
+    assert s == "features(part): size=[0.000,0.000,0.000] center=[0.000,0.000,0.000] sym=none\n  planes(1):\n    +z @ z=1.250 area=2.000 center=[0.500,0.500,1.250] span=[1.000,1.000,0.000]\n  cylinders(1):\n    bore axis=+z r=0.250 d=0.500 h=1.000 center=[0.000,0.000,0.000] arc=360deg"
+}
+
+test "features: summary unit suffix (features.rs:93-97)" {
+    let mf: MeshFeatures = MeshFeatures {
+        bbox_min: [0.0, 0.0, 0.0],
+        bbox_max: [1.0, 1.0, 1.0],
+        size: [1.0, 1.0, 1.0],
+        center: [0.5, 0.5, 0.5],
+        surface_area: 6.0,
+        symmetry: [false, false, false],
+        wall_thickness: .None,
+        planes: Vec.new(),
+        cylinders: Vec.new(),
+    }
+    let s_mm: str = MeshFeatures.summary(mf, "x", .Millimeter)
+    assert s_mm.contains(" unit=mm")
+    let s_m: str = MeshFeatures.summary(mf, "x", .Meter)
+    assert !s_m.contains(" unit=")
+}
+
+test "features: empty mesh degenerate sheet (features.rs:1529-1543)" {
+    let empty: PolyMesh = PolyMesh.new()
+    let ef: MeshFeatures = feat_extract_features(empty)
+    assert ef.surface_area == 0.0
+    assert ef.planes.len() == 0 && ef.cylinders.len() == 0
+    assert !ef.symmetry[0] && !ef.symmetry[1] && !ef.symmetry[2]
+    assert ef.wall_thickness.is_none()
+}

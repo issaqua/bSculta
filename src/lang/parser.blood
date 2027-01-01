@@ -3121,13 +3121,39 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         Parser.recycle_kw_buf(mut p, kw);
         return Val.List(pipe_expand_range(pos, has_kw, MAX_COMP_ITERS, ctx)?);
     } else if name == "features" || name == "facts" {
-        // pipeline.rs:4721-4746 — features::extract_features unported (WP-07).
+        // pipeline.rs:4731-4754 — full port (features.blood, WP-07).
         let fv: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else if KwArgs.contains_key(kw, "part") { KwArgs.get(kw, "part") } else { KwArgs.get(kw, "p") };
         if fv is .None {
             fail LangErr { msg: "${ctx}: missing part" };
         }
         let fm: PolyMesh = Val.as_mesh(fv.unwrap_or(Val.Num(0.0)), ctx)?;
-        fail LangErr { msg: "${ctx}: TODO(WP-07) features::extract_features not ported (pipeline.rs :4721)" };
+        // pipeline.rs:4741-4747 — named-part scene path first (part name = the
+        // literal identifier token of the arg, ArgNames plumbed at :2140-2151).
+        let part_name: Option<str> = if pos.len() > 0 {
+            if arg_names.pos.len() > 0 { arg_names.pos[0].clone() } else { .None }
+        } else if std.Map.lookup(arg_names.kw, "part") is .Some(pn1) {
+            .Some(pn1)
+        } else if std.Map.lookup(arg_names.kw, "p") is .Some(pn2) {
+            .Some(pn2)
+        } else { .None };
+        if part_name is .Some(pname) {
+            if !pname.is_empty() {
+                let fe: Option<(str, MeshFeatures)> =
+                    try { .Some(Scene.features(p.scene, .Some(pname.clone()))?) } catch { _ => .None };
+                if fe is .Some(pr) {
+                    let rep: MeshFeatures = pr.1;
+                    let count: f64 = (rep.planes.len() + rep.cylinders.len()).to_f64();
+                    Scene.push_note(mut p.scene, MeshFeatures.summary(rep, pname, p.scene.unit));
+                    return Val.Num(count);
+                }
+            }
+        }
+        // pipeline.rs:4749-4754 — mesh-value path.
+        let rep: MeshFeatures = feat_extract_features(fm);
+        let count: f64 = (rep.planes.len() + rep.cylinders.len()).to_f64();
+        let note_name: str = if part_name is .Some(pn3) { pn3 } else { "part" };
+        Scene.push_note(mut p.scene, MeshFeatures.summary(rep, note_name, p.scene.unit));
+        return Val.Num(count);
     } else if name == "checkpoint" {
         // pipeline.rs:4747-4754 — full port.
         let tv: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else { KwArgs.get_any(kw, ["name", "tag"].to_vec()) };
