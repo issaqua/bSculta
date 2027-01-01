@@ -6,7 +6,7 @@ BLOOD_VERSION ?= 0.0.26
 BLOOD_SHA256  ?= 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
 RUN_FLAGS     ?= --rm --network none
 BLOOD         ?= blood
-ENTRY         ?= src/main.blood
+ENTRY         ?= bsculpta.main
 ARGS          ?=
 
 .DEFAULT_GOAL := help

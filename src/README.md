@@ -23,5 +23,6 @@ top-level ERR + exit-1 catch.
 `blood build bsculpta.main -o <path>` / `blood run bsculpta.main -- <command> [flags] <script>`.
 `blood run src/main.blood` fails as a single file — `bsculpta.run` is defined in
 `cli/main.blood:609` and is not linked when `main.blood` runs standalone (measured
-2027-01-02; port-plan discrepancy flag D-A; the Makefile `run` target carries the same
-broken ENTRY).
+2027-01-02; port-plan discrepancy flag D-A). The Makefile `run` target carried the
+same broken ENTRY until card t_88330448 fixed it (`ENTRY ?= bsculpta.main`,
+re-verified in-pod exit 0).

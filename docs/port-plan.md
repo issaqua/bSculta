@@ -68,7 +68,7 @@ Certification verdict at `fce311a` (docs/certification/bscult-parity-cert-2027-0
 
 **Discrepancy flags — measured 2027-01-02 (documenter card t_e5633b22; flagged, not fixed; routed):**
 
-- **D-A · `make run` target broken at HEAD.** Makefile `ENTRY ?= src/main.blood` fails as a
+- **D-A · `make run` target broken at HEAD — FIXED (card t_88330448, 2027-01-02).** Makefile `ENTRY ?= src/main.blood` fails as a
   single file: `[load] rejected unbound_name: bsculpta.run is not bound` (exit 1; `run` is
   defined at `src/cli/main.blood:609` and is not linked when main.blood runs standalone).
   Measured in-pod at `cfdccec`. Working substitutes verified exit 0: `blood run bsculpta.main
@@ -76,6 +76,11 @@ Certification verdict at `fce311a` (docs/certification/bscult-parity-cert-2027-0
   absent inside the image (measured), so the Makefile container targets are unreachable
   in-container as-is. Route: developer queue (card spawned by t_e5633b22). Root Makefile is
   not pin-protected (pins cover tests/*), but the fix is build glue — owner lands it.
+  **Resolution:** Makefile `ENTRY ?= bsculpta.main` (package entry, the verified working
+  path). Re-verified in-pod at the fix commit: `blood run bsculpta.main -- version` exit 0
+  (`sculta 0.6.0`), pins ok 13/13 before and after; `make -n run ARGS=version` expands to
+  the same command byte-for-byte. The `make`-absent compounding remains an open owner
+  decision (image change → cert re-gate; not bundled into this fix).
 - **D-B · `bin/cluster.sh` is not in the repo.** The README dev-loop section referenced
   `bin/cluster.sh` — it lives outside the repo (workspace-external estate tooling). Removed
   from README per acceptance criterion "no host-only instructions remain"; the cert doc §8
@@ -149,7 +154,7 @@ driver bugfix (subst/normalize_timing empty-buffer; ratified, cert §7). Certifi
 defects + 33 ledgered reds + 12 bin-env reds; 62/117 green. Strict-validation core card
 `t_9e14cfde` complete (gate 601/601) but patch unmerged (D-D above). Fresh HEAD
 re-verification 2027-01-02: check/build/version/eval green in-pod at `cfdccec`, pins 13/13,
-`make run` target broken (D-A). Residual gaps: §Residual gaps below.
+`make run` target broken (D-A — fixed same-day, card t_88330448). Residual gaps: §Residual gaps below.
 
 Parallelism: WP-03/04/05/12 parallel after WP-02; WP-06 after WP-02+04; WP-07…11 sequential.
 WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geometry kernels.

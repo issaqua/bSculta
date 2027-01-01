@@ -121,13 +121,14 @@ pod on the same digest) run the same raw commands. Two measured caveats:
 - **`make` is absent inside the image.** The repo Makefile's container targets
   (`make check`/`test`/`run`) shell out to `blood` on PATH and cannot run
   inside the image as-is; use the raw `blood` commands above.
-- **`make run` is broken at HEAD (flagged, routed).** `ENTRY ?= src/main.blood`
-  fails as a single file: `[load] rejected unbound_name: bsculpta.run is not
-  bound` (exit 1; `run` is defined in `src/cli/main.blood:609` and is not
-  linked when `main.blood` runs standalone). Measured in-pod 2027-01-02.
-  Working substitutes, both verified exit 0 at HEAD:
-  `blood run bsculpta.main -- <command> [flags] <script>`, or build the
-  package entry (`blood build bsculpta.main -o <path>`) and run the binary.
+- **`make run` was broken at `cfdccec` — fixed (card t_88330448).** The old
+  `ENTRY ?= src/main.blood` failed as a single file: `[load] rejected
+  unbound_name: bsculpta.run is not bound` (exit 1; `run` is defined in
+  `src/cli/main.blood:609` and is not linked when `main.blood` runs
+  standalone). `ENTRY` is now the package entry `bsculpta.main`; re-verified
+  in-pod 2027-01-02 at the fix commit: `blood run bsculpta.main -- version`
+  exit 0 (`sculta 0.6.0`), pins ok 13/13 before and after. The raw commands
+  above remain the portable in-image form while `make` is absent.
 
 CLI surface: `/tmp/bsculpta <command> [flags] <script>` — `help`, `version`,
 `spec` (topics + `--gbnf`), `eval`, `lint`, and six further commands wired by
@@ -227,7 +228,7 @@ Dockerfile          multi-stage: builder fetches+verifies the pinned blood archi
 docker-compose.yml  test harness: toolchain + repo mounted, network_mode none
 Makefile             image / smoke / shell / build / clean (docker host side) + check / test / run
                      (container-side conveniences; see caveats in "Build and run" — `make` absent
-                     in image, `make run` broken at HEAD)
+                     in image; `make run` ENTRY fixed to the package entry, card t_88330448)
 workspace.blood     workspace manifest; pins the blood compiler (0.0.26, G-11)
 package.blood       package metadata (name: bsculpta); entry point live since WP-09
 assets/              data assets: sculta_pipe.gbnf byte-copy (BH-LANG-11)
