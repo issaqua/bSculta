@@ -49,9 +49,9 @@
 //   best_t-improvement loop reproduces Rust's best_t = min hit exactly.
 //   best_dot tie order may differ from farthest-first leaf order
 //   (measure-zero; the best_dot < -0.5 gate is unaffected for closed meshes).
-// - D14: Scene.features_owned's instance-node fallback (#809) rides the loud
-//   resolve_instance_mesh stub until the WP-07 instancing tail lands — instance
-//   names fail with the instancing TODO instead of UnknownPart until then.
+// - D14 RESOLVED round-8: Scene.features_owned's instance-node fallback (#809) now
+//   rides the wired resolve_instance_mesh (scene.rs:2181-2186 parity) — instance
+//   names resolve via world-transformed mesh features; unknown names give UnknownPart.
 
 namespace bsculpta
 

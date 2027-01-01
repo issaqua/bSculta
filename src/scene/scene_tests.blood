@@ -421,3 +421,42 @@ test "scene: lint seated-intent overlap downgrades to Info and stays clean" {
     assert saw_info_ix
     assert rep.clean
 }
+
+// ============================================================================
+// WP-07 round-8 parity pins: instance-node resolution (#809) — resolve_instance_mesh,
+// features_owned, observe_part, get_invariants_or_instance, mesh_view_with_invariants;
+// + WP-04 add_box wiring pin (scene.rs:3275-3297 exact-text parity). Catch-arm syntax
+// mirrors config_tests.blood:60 (try { let _ = call()?; "" } catch { Type { f: x } => x }).
+// ============================================================================
+
+test "scene: instance-node resolve + features + observe + invariants (#809 round-8)" {
+    let s: Scene = Scene.new()
+    let insts: Vec<SceneInstance> = Vec.new()
+    let trs: SceneTrs = SceneTrs { translation: [10.0f64, 0.0, 0.0], rotation: [0.0f64, 0.0, 0.0, 1.0], scale: [1.0f64, 1.0, 1.0] }
+    insts.push(SceneInstance { name: "s_0", mesh: st_box(9), trs: trs, group: .None })
+    std.Map.insert(mut s.instances, "s", insts)
+    let rm: Option<PolyMesh> = Scene.resolve_instance_mesh(s, "s_0")
+    let inv_t: MeshInvariants = MeshInvariants.compute(rm.unwrap_or(PolyMesh.new()))
+    let inv_p: MeshInvariants = MeshInvariants.compute(st_box(9))
+    assert inv_t.bbox_min[0] > inv_p.bbox_min[0] + 9.0
+    assert inv_t.bbox_min[0] < inv_p.bbox_min[0] + 11.0
+    let fo: (str, MeshFeatures) = Scene.features_owned(s, .Some("s_0"))?
+    assert fo.0 == "s_0"
+    let ob: str = Scene.observe_part(s, "s_0")?
+    assert ob.contains("- s_0:")
+    let gi: SceneInv = Scene.get_invariants_or_instance(s, "s_0")?
+    assert gi.watertight
+    let mvi: (PolyMesh, SceneInv) = Scene.mesh_view_with_invariants(s, .Some("s_0"))?
+    assert mvi.1.watertight
+    let up_name: str = try { let _fo2: (str, MeshFeatures) = Scene.features_owned(s, .Some("nope"))?; "" } catch { SceneError.UnknownPart { name: nm } => nm, _ => "" }
+    assert up_name == "nope"
+}
+
+test "scene: add_box validates dims + exact rust error text (WP-04 round-8)" {
+    let s: Scene = Scene.new()
+    let inv: SceneInv = Scene.add_box(mut s, "b", 2.0, 2.0, 2.0, Vec3.new(0.0, 0.0, 0.0))?
+    assert inv.watertight
+    assert inv.faces == 6
+    let err_msg: str = try { let _iv2: SceneInv = Scene.add_box(mut s, "bad", -2.0, 1.0, 1.0, Vec3.new(0.0, 0.0, 0.0))?; "" } catch { SceneError.OpFailed { msg: mm } => mm, _ => "" }
+    assert err_msg == "box requires finite dimensions > 1e-9 (got sx=-2, sy=1, sz=1)"
+}

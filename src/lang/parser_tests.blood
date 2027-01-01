@@ -541,7 +541,7 @@ test "parser: E2 group unknown part (pipeline.rs:4981-5018)" {
 
 test "parser: E2 inst stub + del text (pipeline.rs:5019-5138, 4943-4955)" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
-    assert e2_err("inst(box(1, 1, 1), (0, 0, 0))") == "line 1: inst(): operation failed: add_instances: TODO(WP-02-sibling) invariants::MeshInvariants::compute not ported (usage: inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=))"
+    assert e2_err("inst(box(1, 1, 1), (0, 0, 0))") == "line 1: inst(): operation failed: add_instances: recorded deviation D18 — parser passes identity Trs placeholders (rust at/rot/scale placement composition unported); loud-wrap retained (criterion-3 list) (usage: inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=))"
     assert e2_err("del(\"nope\")") == "line 1: del(): unknown part 'nope' (existing parts: none)"
     }
 }

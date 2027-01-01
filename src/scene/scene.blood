@@ -23,10 +23,11 @@
 ///  - with_transaction/with_transaction_observe take closures: G-03 (capturing closures
 ///    cannot be stored/passed) — NOT DEFINED; callers use begin/commit/abort directly.
 ///  - usize -> u64; u32 op_counter -> u64; &Path/&str -> str; &str returns -> owned str.
-///  - MeshInvariants -> SceneInv placeholder (invariants.blood lands from sibling WP-02);
-///    OverlapCheck -> SceneOverlapCheck placeholder (boolean.blood WP-03);
-///    Trs -> SceneTrs placeholder (instancing.blood WP-07); ExportSettings shape ported
-///    from export_opts.rs (pivot + smooth_deg). All clearly commented at definition.
+///  - MeshInvariants -> SceneInv bridge via scene_inv_of (invariants.blood landed WP-02);
+///    OverlapCheck -> SceneOverlapCheck variant map at the boolean.blood boundary
+///    (boolean.blood landed WP-03); Trs -> SceneTrs bridge via scene_trs_to_trs
+///    (instancing.blood landed WP-07; Trs.transform_mesh/apply_point/transform_aabb ported);
+///    ExportSettings shape ported from export_opts.rs (pivot + smooth_deg).
 ///  - Mesh float formatting: sculta's integer fast paths (push_usize_str / push_fixed2_str /
 ///    push_display_volume) are byte-identical to Rust {:.2}/{:.3}/{:.5} away from exact ties;
 ///    this port uses std.text.push_f64_ties_even (exact-value, ties-to-even = Rust fmt) for
@@ -186,7 +187,8 @@ pub struct SceneInv {
 }
 
 /// PLACEHOLDER for instancing.rs `Trs` (instancing.blood, WP-07). Shape from scene.rs usage
-/// (translation/rotation/scale); `transform_mesh`/`apply_point`/`transform_aabb` are unported.
+/// (translation/rotation/scale); bridged to the real Trs via scene_trs_to_trs — the real
+/// Trs.transform_mesh/apply_point/transform_aabb are ported (instancing.blood:107/:115/:214).
 @derive(Copy, Eq)
 pub struct SceneTrs {
     pub translation: [f64; 3],
@@ -246,12 +248,9 @@ pub struct SceneBlueprintOptions { pub dummy: u64 }
 // (lint-wp07 stamp) and Scene.lint is the real port at the end of this file.
 
 /// PLACEHOLDERS for unported result types carried only by stubbed functions:
-/// features.rs MeshFeatures (WP-07), spatial.rs reports (WP-07), selector.rs selectors
+/// features.rs MeshFeatures (WP-07), selector.rs selectors
 /// (sibling WP-02), op_cache.rs OpKey/OpKeyBuilder (later wave).
 pub struct SceneMeshFeaturesPlaceholder { pub dummy: u64 }
-pub struct SceneClearanceReportPlaceholder { pub dummy: u64 }
-pub struct SceneAnalyticClearanceReportPlaceholder { pub dummy: u64 }
-pub struct SceneSectionReportPlaceholder { pub dummy: u64 }
 pub struct SceneFaceSelectorPlaceholder { pub dummy: u64 }
 pub struct SceneEdgeSelectorPlaceholder { pub dummy: u64 }
 pub struct SceneOpKeyPlaceholder { pub dummy: u64 }
@@ -860,21 +859,32 @@ priv fn scene_str_f64_map_eq(a: Map<str, f64>, b: Map<str, f64>) -> bool {
 }
 
 // ============================================================================
-// Lazy check caches (OnceLock -> Option; boolean-dependent paths stub loudly)
+// Lazy check caches (OnceLock -> Option; verdict computation wired via boolean.blood,
+// round-8: check_overlapping_components boolean.blood:2105 / check_self_intersections
+// boolean.blood:2166 + SELF_INTERSECTION_BUDGET boolean.blood:21 mirror sculta
+// scene.rs:150-158/:165-175)
 // ============================================================================
 
-/// sculta `CachedPart::overlap_check`: components > 1 needs boolean.blood (WP-03).
+/// sculta `CachedPart::overlap_check` (scene.rs:150-158): components > 1 computes via
+/// boolean::check_overlapping_components; otherwise Clear. boolean OverlapCheck maps
+/// variant-wise onto SceneOverlapCheck (same three variants, boolean.blood:38).
 pub fn scene_part_overlap_get(entry: SceneCachedPart) -> SceneOverlapCheck fails { SceneError } {
     if entry.overlap is .Some(_) {
         return entry.overlap.clone().unwrap_or(SceneOverlapCheck.Clear);
     }
     if entry.inv.components > 1 {
-        fail SceneError.OpFailed { msg: "overlap_check: TODO(WP-03) boolean::check_overlapping_components not ported" };
+        let oc: OverlapCheck = check_overlapping_components(entry.mesh.clone());
+        return match oc {
+            OverlapCheck.Overlap => SceneOverlapCheck.Overlap,
+            OverlapCheck.Unverified => SceneOverlapCheck.Unverified,
+            OverlapCheck.Clear => SceneOverlapCheck.Clear,
+        };
     }
     return SceneOverlapCheck.Clear;
 }
 
-/// sculta `CachedPart::self_ix_check`: uncertified meshes need boolean.blood (WP-03).
+/// sculta `CachedPart::self_ix_check` (scene.rs:165-175): certified meshes are Clear;
+/// otherwise boolean::check_self_intersections with SELF_INTERSECTION_BUDGET.
 pub fn scene_part_self_ix_get(entry: SceneCachedPart) -> SceneOverlapCheck fails { SceneError } {
     if entry.self_ix is .Some(_) {
         return entry.self_ix.clone().unwrap_or(SceneOverlapCheck.Clear);
@@ -882,7 +892,12 @@ pub fn scene_part_self_ix_get(entry: SceneCachedPart) -> SceneOverlapCheck fails
     if entry.certs.0 {
         return SceneOverlapCheck.Clear;
     }
-    fail SceneError.OpFailed { msg: "self_ix_check: TODO(WP-03) boolean::check_self_intersections not ported" };
+    let oc: OverlapCheck = check_self_intersections(entry.mesh.clone(), SELF_INTERSECTION_BUDGET);
+    return match oc {
+        OverlapCheck.Overlap => SceneOverlapCheck.Overlap,
+        OverlapCheck.Unverified => SceneOverlapCheck.Unverified,
+        OverlapCheck.Clear => SceneOverlapCheck.Clear,
+    };
 }
 
 // ============================================================================
@@ -2224,14 +2239,20 @@ pub fn Scene.get_invariants(s: Scene, name: str) -> SceneInv fails { SceneError 
     return e.inv.clone();
 }
 
-/// Invariants for a named part or lightweight instance node ("s_0", #809).
-/// The instance path needs MeshInvariants::compute (sibling WP-02): loud stub.
+/// Invariants for a named part or lightweight instance node ("s_0", #809). Wired round-8
+/// mirroring sculta scene.rs:2241-2252: parts cache first, then resolve_instance_mesh +
+/// MeshInvariants::compute (invariants.blood:637, ported WP-02-sibling round-3).
 pub fn Scene.get_invariants_or_instance(s: Scene, name: str) -> SceneInv fails { SceneError } {
     let e: Option<SceneCachedPart> = std.Map.lookup(s.parts, name);
     if e is .Some(p) {
         return p.inv.clone();
     }
-    fail SceneError.OpFailed { msg: "get_invariants_or_instance: TODO(WP-02-sibling) MeshInvariants::compute not ported (instance path)" };
+    let im: Option<PolyMesh> = Scene.resolve_instance_mesh(s, name.clone());
+    if im is .Some(m2) {
+        let inv2: MeshInvariants = MeshInvariants.compute(m2.clone());
+        return scene_inv_of(inv2);
+    }
+    fail SceneError.UnknownPart { name: name.clone(), existing: Scene.part_list_str(s) };
 }
 
 /// Snapshot cached invariants for all named parts, sorted by part name (BTreeMap parity).
@@ -2334,10 +2355,27 @@ pub fn Scene.instance_set_with_node(s: Scene, name: str) -> Option<str> {
     return .Some(set);
 }
 
-/// Resolve a lightweight instance node to its world-space mesh (#809).
-/// Needs instancing.rs Trs::transform_mesh (WP-07): loud stub.
-pub fn Scene.resolve_instance_mesh(_s: Scene, _name: str) -> Option<PolyMesh> fails { SceneError } {
-    fail SceneError.OpFailed { msg: "resolve_instance_mesh: TODO(WP-07) instancing::Trs::transform_mesh not ported" };
+/// Resolve a lightweight instance node to its world-space mesh (#809). Wired round-8
+/// mirroring sculta scene.rs:2181-2186: instance_set_with_node -> members list ->
+/// find by node name -> Trs.transform_mesh (instancing.blood:214, ported WP-07).
+/// Returns None for unknown names (callers map to UnknownPart) — rust Option contract,
+/// no fail path.
+pub fn Scene.resolve_instance_mesh(s: Scene, name: str) -> Option<PolyMesh> {
+    let set: Option<str> = Scene.instance_set_with_node(s, name.clone());
+    if set is .None {
+        return .None;
+    }
+    let members: Option<Vec<SceneInstance>> = std.Map.lookup(s.instances, set.unwrap_or(""));
+    if members is .None {
+        return .None;
+    }
+    let ml: Vec<SceneInstance> = members.unwrap_or(Vec.new());
+    for inst in ml {
+        if inst.name == name {
+            return .Some(Trs.transform_mesh(scene_trs_to_trs(inst.trs), inst.mesh.clone()));
+        }
+    }
+    return .None;
 }
 
 pub fn Scene.remove_part(mut s: Scene, name: str) fails { SceneError } {
@@ -2555,9 +2593,14 @@ pub fn Scene.part_group(s: Scene, name: str) -> Option<str> {
     return std.Map.lookup(s.meta.part_groups, name);
 }
 
-/// Export-time group frames (needs instancing.rs Trs transforms, WP-07): loud stub.
+/// Export-time group frames. NOT wired round-8 (listed in criterion-3 gap register):
+/// no domain/parser callers exist — export-only path behind the loud
+/// export_scene_glb_bytes wrapper; the pivot-bounds composition (Pivot::resolve_bounds
+/// + group frame accumulation, sculta scene.rs:3085+) is unported. Former stub text
+/// ("instancing::Trs not ported") was false — Trs IS ported (instancing.blood:21-26);
+/// the true blocker is export-integration scope, not Trs.
 pub fn Scene.group_transforms(_s: Scene) -> Map<str, SceneTrs> fails { SceneError } {
-    fail SceneError.OpFailed { msg: "group_transforms: TODO(WP-07) instancing::Trs not ported" };
+    fail SceneError.OpFailed { msg: "group_transforms: export-only group frame composition unported (Pivot::resolve_bounds + frame accumulation, sculta scene.rs:3085+); no domain callers — export_scene_glb_bytes wrapper stubs first (criterion-3 list)" };
 }
 
 // ============================================================================
@@ -2794,24 +2837,33 @@ pub fn Scene.warning_count(s: Scene) -> u64 {
 // Mesh views (Cow<'_, PolyMesh> -> owned clones; deviation recorded)
 // ============================================================================
 
-/// Combine all named parts into an independent mesh (sorted part order = BTreeMap parity).
-/// Instances need world placement transforms (WP-07): loud stub when present.
+/// Combine all named parts and instances into an independent mesh. Wired round-8 mirroring
+/// sculta scene.rs:3682-3690 (placed_nodes().map(world_mesh) fold): parts in sorted-key
+/// order (BTreeMap parity), then instances by sorted set key with members in list order,
+/// each world-transformed via scene_trs_to_trs + Trs.transform_mesh (instancing.blood:214).
+/// Former instance fail text was false — world placement IS ported.
 pub fn Scene.scene_mesh_view(s: Scene) -> PolyMesh fails { SceneError } {
     Scene.require_unperturbed_session(s)?;
-    if !s.instances.is_empty() {
-        fail SceneError.OpFailed { msg: "scene_mesh_view: TODO(WP-07) instancing world placement not ported" };
+    let meshes: Vec<PolyMesh> = Vec.new();
+    for k in scene_sorted_part_keys(s.parts) {
+        let p: SceneCachedPart = std.Map.lookup(s.parts, k.clone()).unwrap_or(SceneCachedPart.blank());
+        meshes.push(p.mesh.clone());
     }
-    let keys: Vec<str> = scene_sorted_part_keys(s.parts);
-    if keys.len() == 0 {
+    for k in scene_sorted_instance_keys(s.instances) {
+        let members: Option<Vec<SceneInstance>> = std.Map.lookup(s.instances, k.clone());
+        if members is .Some(ml_opt) {
+            for inst in ml_opt {
+                meshes.push(Trs.transform_mesh(scene_trs_to_trs(inst.trs), inst.mesh.clone()));
+            }
+        }
+    }
+    if meshes.len() == 0 {
         fail SceneError.EmptyScene;
     }
-    let first: SceneCachedPart = std.Map.lookup(s.parts, keys[0].clone()).unwrap_or(SceneCachedPart.blank());
-    let out: PolyMesh = first.mesh.clone();
+    let out: PolyMesh = meshes[0].clone();
     let i: u64 = 1;
-    while i < keys.len() {
-        let k: str = keys[i].clone();
-        let p: SceneCachedPart = std.Map.lookup(s.parts, k).unwrap_or(SceneCachedPart.blank());
-        out = PolyMesh.append_mesh(mut out, p.mesh.clone());
+    while i < meshes.len() {
+        out = PolyMesh.append_mesh(mut out, meshes[i].clone());
         i += 1;
     }
     return out;
@@ -2831,7 +2883,7 @@ pub fn Scene.mesh_view(s: Scene, part: Option<str>) -> PolyMesh fails { SceneErr
         if e is .Some(p) {
             return p.mesh.clone();
         }
-        let im: Option<PolyMesh> = Scene.resolve_instance_mesh(s, name)?;
+        let im: Option<PolyMesh> = Scene.resolve_instance_mesh(s, name);
         if im is .Some(_) {
             return im.unwrap_or(PolyMesh.new());
         }
@@ -2848,8 +2900,9 @@ pub fn Scene.mesh_view(s: Scene, part: Option<str>) -> PolyMesh fails { SceneErr
 }
 
 /// Read the same geometry as mesh_view and its matching cached checks (sculta
-/// `mesh_view_with_invariants`). Instance / instance-only paths need MeshInvariants
-/// (sibling WP-02): loud stub.
+/// `mesh_view_with_invariants`, scene.rs:3722-3748). Wired round-8: instance path
+/// resolves via resolve_instance_mesh + MeshInvariants::compute; instance-only scenes
+/// fold via scene_mesh_view + compute. Former stub texts were false.
 pub fn Scene.mesh_view_with_invariants(s: Scene, part: Option<str>) -> (PolyMesh, SceneInv) fails { SceneError } {
     Scene.require_unperturbed_session(s)?;
     if part is .Some(name) {
@@ -2857,9 +2910,11 @@ pub fn Scene.mesh_view_with_invariants(s: Scene, part: Option<str>) -> (PolyMesh
         if e is .Some(p) {
             return (p.mesh.clone(), p.inv.clone());
         }
-        let im: Option<PolyMesh> = Scene.resolve_instance_mesh(s, name)?;
-        if im is .Some(_) {
-            fail SceneError.OpFailed { msg: "mesh_view_with_invariants: TODO(WP-02-sibling) MeshInvariants::compute not ported (instance path)" };
+        let im: Option<PolyMesh> = Scene.resolve_instance_mesh(s, name);
+        if im is .Some(m2) {
+            let mm: PolyMesh = m2.clone();
+            let inv2: MeshInvariants = MeshInvariants.compute(mm.clone());
+            return (mm, scene_inv_of(inv2));
         }
         fail SceneError.UnknownPart { name: name.clone(), existing: Scene.part_list_str(s) };
     }
@@ -2870,8 +2925,9 @@ pub fn Scene.mesh_view_with_invariants(s: Scene, part: Option<str>) -> (PolyMesh
             return (p.mesh.clone(), p.inv.clone());
         }
     }
-    let _mesh: PolyMesh = Scene.scene_mesh_view(s)?;
-    fail SceneError.OpFailed { msg: "mesh_view_with_invariants: TODO(WP-02-sibling) MeshInvariants::compute not ported (instance-only scene)" };
+    let mesh2: PolyMesh = Scene.scene_mesh_view(s)?;
+    let inv3: MeshInvariants = MeshInvariants.compute(mesh2.clone());
+    return (mesh2, scene_inv_of(inv3));
 }
 
 /// Return the requested named part or the last modified part (sculta `merged_mesh`).
@@ -2999,9 +3055,6 @@ priv fn Scene.observe_impl(mut s: Scene, elapsed_ms: f64, prev: Option<Vec<(str,
         } else if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 || scene_inv_has_negligible_volume(inv.clone()) {
             all_manifold = false;
             part_has_issue = true;
-            if inv.boundary_edges > 0 || inv.non_manifold_edges > 0 || !inv.consistent_winding {
-                fail SceneError.OpFailed { msg: "observe: TODO(WP-03) boolean::diagnose_bad_edges not ported" };
-            }
             let wt_s: str = if inv.watertight { "true" } else { "false" };
             let cw_s: str = if inv.consistent_winding { "true" } else { "false" };
             let w: str = "part '$name' invalid solid (WT=$wt_s CW=$cw_s NM=";
@@ -3011,6 +3064,17 @@ priv fn Scene.observe_impl(mut s: Scene, elapsed_ms: f64, prev: Option<Vec<(str,
             std.text.push(mut w, " vol=");
             std.text.push_f64_sci(mut w, inv.volume, 3);
             std.text.push(mut w, ")");
+            // rust scene.rs:3914-3933: diagnose_bad_edges under the edge/winding condition,
+            // appended as " <diag>" (warning.push(' ')). Inline compute per observation — rust
+            // caches via bad_edges.get_or_init (perf-only deviation; identical output). Wired
+            // round-8: boolean::diagnose_bad_edges IS ported (boolean.blood:1468).
+            if inv.boundary_edges > 0 || inv.non_manifold_edges > 0 || !inv.consistent_winding {
+                let dg: Option<str> = diagnose_bad_edges(entry_cur.mesh.clone());
+                if dg is .Some(ds) {
+                    std.text.push(mut w, " ");
+                    std.text.push(mut w, ds);
+                }
+            }
             warnings.push(w);
         }
         let overlap: SceneOverlapCheck = scene_part_overlap_get(entry_cur)?;
@@ -3283,30 +3347,42 @@ priv fn Scene.observe_impl(mut s: Scene, elapsed_ms: f64, prev: Option<Vec<(str,
 }
 
 /// Compact invariant & tag report for one named part or instance node (#809 drill-down).
+/// Wired round-8 mirroring sculta scene.rs:4229-4248: parts summary_line first, then
+/// resolve_instance_mesh + MeshInvariants::compute summary, else UnknownPart; unit +
+/// sync lines appended after the summary (rust lines.join("\n")).
+priv fn scene_observe_tail(s: Scene, summary: str) -> str {
+    let lines: Vec<str> = Vec.new();
+    lines.push(summary.clone());
+    if s.unit != UNIT_DEFAULT {
+        let u: str = "unit=";
+        std.text.push(mut u, Unit.symbol(s.unit));
+        lines.push(u);
+    }
+    let sync: Option<str> = Scene.sync_status(s, false);
+    if sync is .Some(sy) {
+        lines.push(sy.clone());
+    }
+    return std.text.join(lines, "\n");
+}
+
 pub fn Scene.observe_part(s: Scene, name: str) -> str fails { SceneError } {
     let e: Option<SceneCachedPart> = std.Map.lookup(s.parts, name);
     if e is .Some(p) {
-        let lines: Vec<str> = Vec.new();
-        lines.push(scene_inv_summary_line(p.inv.clone(), name.clone()));
-        if s.unit != UNIT_DEFAULT {
-            let u: str = "unit=";
-            std.text.push(mut u, Unit.symbol(s.unit));
-            lines.push(u);
-        }
-        let sync: Option<str> = Scene.sync_status(s, false);
-        if sync is .Some(sy) {
-            lines.push(sy.clone());
-        }
-        return std.text.join(lines, "\n");
+        return scene_observe_tail(s, scene_inv_summary_line(p.inv.clone(), name.clone()));
     }
-    // Instance path needs Trs::transform_mesh + MeshInvariants::compute (WP-07 / sibling):
-    let _im: Option<PolyMesh> = Scene.resolve_instance_mesh(s, name)?;
-    fail SceneError.UnknownPart { name: name.clone(), existing: Scene.part_list_str(s) };
+    let im: Option<PolyMesh> = Scene.resolve_instance_mesh(s, name.clone());
+    if im is .None {
+        fail SceneError.UnknownPart { name: name.clone(), existing: Scene.part_list_str(s) };
+    }
+    let m2: PolyMesh = im.unwrap_or(PolyMesh.new());
+    let inv2: MeshInvariants = MeshInvariants.compute(m2);
+    return scene_observe_tail(s, MeshInvariants.summary_line(inv2, name.clone()));
 }
 
 // ============================================================================
 // Ported high-level ops that only need mesh.blood + the set_part surface
-// (they fail loudly at runtime via the set_part stub until invariants.blood lands)
+// (set_part is real since WP-02-sibling round-3: MeshInvariants.compute_known +
+// certificates + auto-flip, scene.blood:3533 — no set_part stub remains)
 // ============================================================================
 
 pub fn Scene.transform(mut s: Scene, target: str, translate: Vec3, rotate_deg: Vec3, scale: Vec3) -> SceneInv fails { SceneError } {
@@ -3495,7 +3571,7 @@ priv fn Scene.set_named_part_impl(mut s: Scene, name: str, mesh: PolyMesh, known
         fail SceneError.OpFailed { msg: "part '${name}' has ${mesh.faces.len()} faces, exceeding safety budget (${s.max_faces_per_part}). Lower segs/subsurf levels, decimate(), or split into separate parts / inst()" };
     }
     if s.strict_manifold {
-        fail SceneError.OpFailed { msg: "set_part: TODO(WP-03) strict_manifold validation (boolean module) not ported" };
+        fail SceneError.OpFailed { msg: "set_part: strict_manifold validation chain unported (scene.rs:2500-2610); DORMANT — strict_manifold never true in ported paths (criterion-3 register)" };
     }
     let certs: (bool, bool) = (true, true);
     if known_certs is .Some {
@@ -3548,7 +3624,7 @@ pub fn Scene.set_part_with_checks(mut s: Scene, name: str, mesh: PolyMesh, known
 }
 
 fn Scene.validate_strict_solid(_name: str, _kind_label: str, _mesh: PolyMesh, _inv: SceneInv, _si_certified: bool, _known_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) -> (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>) fails { SceneError } {
-    fail SceneError.OpFailed { msg: "validate_strict_solid: TODO(WP-03) boolean not ported" };
+    fail SceneError.OpFailed { msg: "validate_strict_solid: strict_manifold validation chain unported (scene.rs:2500-2610); DORMANT — strict_manifold is never true in any ported path (criterion-3 register)" };
 }
 
 /// sculta `accept_boolean_nudges_with_operands` (scene.rs:1107) = `check_boolean_nudges`
@@ -3609,41 +3685,137 @@ pub fn Scene.boolean_parts(_s: Scene, _target: str, _other: str, _op_kind: Scene
 }
 
 // --- primitives (WP-04) ---
+// add_box..add_extrude_2d wired round-8 mirroring sculta scene.rs:3275-3465 verbatim
+// semantics: exact rust validation texts (floats via push_f64_shortest_compact = rust
+// {x} Display, drops integral .0), next_op, primitive maker, axis rotation, translate,
+// set_part (real since WP-02-sibling round-3). MeshErr surfaces map to SceneError.OpFailed
+// via the proven catch idiom (scene.blood:3853 shape). No parser callers exist for this
+// family (box() routes make_box directly, parser.blood:2829-2832) — wired for API-surface
+// parity + pinned in scene_tests.
 
-pub fn Scene.add_box(_s: Scene, _name: str, _sx: f64, _sy: f64, _sz: f64, _at: Vec3) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "add_box: TODO(WP-04) primitives::make_box not ported" };
+/// sculta add_cyl/add_cone axis rotation (scene.rs:3315-3321/:3344-3350): char
+/// ascii-lowercase 'x' -> rotate_deg(0,90,0), 'y' -> rotate_deg(90,0,0), else identity.
+/// Rust parameter is a `char`; the blood surface takes `str` — first-char decode mirrors
+/// the parser capsule idiom (parser.blood:4486-4491) + spatial lower_cp (spatial.blood:2094).
+priv fn scene_axis_rotate(m: PolyMesh, axis: str) -> PolyMesh {
+    let out: PolyMesh = m.clone();
+    let axis_cp: u32 = 0;
+    if axis.len() > 0 {
+        let d: std.text.Decoded = std.text.decode_char(axis, 0);
+        let c32: u32 = d.c;
+        axis_cp = c32;
+    }
+    let lower_cp: u32 = if axis_cp >= 65u32 && axis_cp <= 90u32 { axis_cp + 32u32 } else { axis_cp };
+    if lower_cp == 120u32 {
+        return PolyMesh.rotate_deg(mut out, 0.0, 90.0, 0.0);
+    }
+    if lower_cp == 121u32 {
+        return PolyMesh.rotate_deg(mut out, 90.0, 0.0, 0.0);
+    }
+    return out;
 }
 
-pub fn Scene.add_cyl(_s: Scene, _name: str, _r: f64, _h: f64, _segs: u64, _at: Vec3, _axis: str) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "add_cyl: TODO(WP-04) primitives::make_cylinder not ported" };
+pub fn Scene.add_box(mut s: Scene, name: str, sx: f64, sy: f64, sz: f64, at: Vec3) -> SceneInv fails { SceneError } {
+    if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
+        let msg: str = "box requires finite dimensions > 1e-9 (got sx=";
+        std.text.push_f64_shortest_compact(mut msg, sx);
+        std.text.push(mut msg, ", sy=");
+        std.text.push_f64_shortest_compact(mut msg, sy);
+        std.text.push(mut msg, ", sz=");
+        std.text.push_f64_shortest_compact(mut msg, sz);
+        std.text.push(mut msg, ")");
+        fail SceneError.OpFailed { msg: msg };
+    }
+    let op: u32 = Scene.next_op(mut s).to_u32();
+    let m: PolyMesh = make_box(sx, sy, sz, op);
+    let m2: PolyMesh = PolyMesh.translate(mut m, at);
+    return Scene.set_part(mut s, name, m2)?;
 }
 
-pub fn Scene.add_cone(_s: Scene, _name: str, _r_bot: f64, _r_top: f64, _h: f64, _segs: u64, _at: Vec3, _axis: str) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "add_cone: TODO(WP-04) primitives::make_cone not ported" };
+pub fn Scene.add_cyl(mut s: Scene, name: str, r: f64, h: f64, segs: u64, at: Vec3, axis: str) -> SceneInv fails { SceneError } {
+    if !r.is_finite() || !h.is_finite() || r <= 1e-9 || h <= 1e-9 {
+        let msg: str = "cyl requires positive radius and height (r=";
+        std.text.push_f64_shortest_compact(mut msg, r);
+        std.text.push(mut msg, ", h=");
+        std.text.push_f64_shortest_compact(mut msg, h);
+        std.text.push(mut msg, ")");
+        fail SceneError.OpFailed { msg: msg };
+    }
+    let op: u32 = Scene.next_op(mut s).to_u32();
+    let m: PolyMesh = make_cylinder(r, h, segs, op);
+    let m2: PolyMesh = scene_axis_rotate(m, axis);
+    let m3: PolyMesh = PolyMesh.translate(mut m2, at);
+    return Scene.set_part(mut s, name, m3)?;
 }
 
-pub fn Scene.add_sphere(_s: Scene, _name: str, _r: f64, _u: u64, _v: u64, _at: Vec3) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "add_sphere: TODO(WP-04) primitives::make_sphere not ported" };
+pub fn Scene.add_cone(mut s: Scene, name: str, r_bot: f64, r_top: f64, h: f64, segs: u64, at: Vec3, axis: str) -> SceneInv fails { SceneError } {
+    if !h.is_finite() || h <= 1e-9 || !r_bot.is_finite() || !r_top.is_finite() || r_bot < 0.0 || r_top < 0.0 || r_bot.max(r_top) <= 1e-9 {
+        let msg: str = "cone requires positive height and at least one positive radius (r0=";
+        std.text.push_f64_shortest_compact(mut msg, r_bot);
+        std.text.push(mut msg, ", r1=");
+        std.text.push_f64_shortest_compact(mut msg, r_top);
+        std.text.push(mut msg, ", h=");
+        std.text.push_f64_shortest_compact(mut msg, h);
+        std.text.push(mut msg, ")");
+        fail SceneError.OpFailed { msg: msg };
+    }
+    let op: u32 = Scene.next_op(mut s).to_u32();
+    let m: PolyMesh = make_cone(r_bot, r_top, h, segs, op);
+    let m2: PolyMesh = scene_axis_rotate(m, axis);
+    let m3: PolyMesh = PolyMesh.translate(mut m2, at);
+    return Scene.set_part(mut s, name, m3)?;
 }
 
-pub fn Scene.add_torus(_s: Scene, _name: str, _major: f64, _minor: f64, _maj_s: u64, _min_s: u64, _at: Vec3) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "add_torus: TODO(WP-04) primitives::make_torus not ported" };
+pub fn Scene.add_sphere(mut s: Scene, name: str, r: f64, u: u64, v: u64, at: Vec3) -> SceneInv fails { SceneError } {
+    if !r.is_finite() || r <= 1e-9 {
+        let msg: str = "sphere requires positive radius (r=";
+        std.text.push_f64_shortest_compact(mut msg, r);
+        std.text.push(mut msg, ")");
+        fail SceneError.OpFailed { msg: msg };
+    }
+    let op: u32 = Scene.next_op(mut s).to_u32();
+    let m: PolyMesh = make_sphere(r, u, v, op);
+    let m2: PolyMesh = PolyMesh.translate(mut m, at);
+    return Scene.set_part(mut s, name, m2)?;
 }
 
-pub fn Scene.add_revolve(_s: Scene, _name: str, _profile: Vec<(f64, f64)>, _segs: u64, _at: Vec3) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "add_revolve: TODO(WP-04) primitives::make_revolve_with_warning not ported" };
+pub fn Scene.add_torus(mut s: Scene, name: str, major: f64, minor: f64, maj_s: u64, min_s: u64, at: Vec3) -> SceneInv fails { SceneError } {
+    try { validate_torus_radii(major, minor)? } catch { bsculpta.MeshErr { msg } => fail SceneError.OpFailed { msg } };
+    let op: u32 = Scene.next_op(mut s).to_u32();
+    let m: PolyMesh = make_torus(major, minor, maj_s, min_s, op);
+    let m2: PolyMesh = PolyMesh.translate(mut m, at);
+    return Scene.set_part(mut s, name, m2)?;
 }
 
-pub fn Scene.add_arc_tube(_s: Scene, _name: str, _center: Vec3, _rx: f64, _rz: f64, _start_deg: f64, _end_deg: f64, _tube_r: f64, _arc_segs: u64, _ring_segs: u64) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "add_arc_tube: TODO(WP-04) primitives::make_arc_tube not ported" };
+pub fn Scene.add_revolve(mut s: Scene, name: str, profile: Vec<(f64, f64)>, segs: u64, at: Vec3) -> SceneInv fails { SceneError } {
+    let op: u32 = Scene.next_op(mut s).to_u32();
+    let rw: (PolyMesh, Option<str>) = try { make_revolve_with_warning(profile, segs, op)? } catch { bsculpta.MeshErr { msg } => fail SceneError.OpFailed { msg } };
+    let m1: PolyMesh = rw.0;
+    let wm: Option<str> = rw.1;
+    let m2: PolyMesh = PolyMesh.translate(mut m1, at);
+    let inv: SceneInv = Scene.set_part(mut s, name, m2)?;
+    if wm is .Some(wmsg) {
+        Scene.push_warning(mut s, wmsg);
+    }
+    return inv;
 }
 
-pub fn Scene.add_tube(_s: Scene, _name: str, _pts: Vec<Vec3>, _r: f64, _ring_segs: u64, _closed: bool) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "add_tube: TODO(WP-04) primitives::make_tube not ported" };
+pub fn Scene.add_arc_tube(mut s: Scene, name: str, center: Vec3, rx: f64, rz: f64, start_deg: f64, end_deg: f64, tube_r: f64, arc_segs: u64, ring_segs: u64) -> SceneInv fails { SceneError } {
+    let op: u32 = Scene.next_op(mut s).to_u32();
+    let m: PolyMesh = try { make_arc_tube(center, rx, rz, start_deg, end_deg, tube_r, arc_segs, ring_segs, op)? } catch { bsculpta.MeshErr { msg } => fail SceneError.OpFailed { msg } };
+    return Scene.set_part(mut s, name, m)?;
 }
 
-pub fn Scene.add_extrude_2d(_s: Scene, _name: str, _pts: Vec<(f64, f64)>, _z0: f64, _z1: f64) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "add_extrude_2d: TODO(WP-04) primitives::make_extrude_2d not ported" };
+pub fn Scene.add_tube(mut s: Scene, name: str, pts: Vec<Vec3>, r: f64, ring_segs: u64, closed: bool) -> SceneInv fails { SceneError } {
+    let op: u32 = Scene.next_op(mut s).to_u32();
+    let m: PolyMesh = try { make_tube(pts, r, ring_segs, closed, op)? } catch { bsculpta.MeshErr { msg } => fail SceneError.OpFailed { msg } };
+    return Scene.set_part(mut s, name, m)?;
+}
+
+pub fn Scene.add_extrude_2d(mut s: Scene, name: str, pts: Vec<(f64, f64)>, z0: f64, z1: f64) -> SceneInv fails { SceneError } {
+    let op: u32 = Scene.next_op(mut s).to_u32();
+    let m: PolyMesh = try { make_extrude_2d(pts, z0, z1, op)? } catch { bsculpta.MeshErr { msg } => fail SceneError.OpFailed { msg } };
+    return Scene.set_part(mut s, name, m)?;
 }
 
 // --- ops (WP-04; extrude/inset/bevel also carry selector sibling types) ---
@@ -3682,8 +3854,13 @@ pub fn Scene.array_radial(_s: Scene, _target: str, _count: u64, _union_all: bool
 
 // --- instances (WP-07 / sibling invariants) ---
 
+/// add_instances — loud stub RETAINED per recorded disposition D18 (port-plan WP-06):
+/// the parser inst arm passes identity Trs placeholders (rust at/rot/scale placement
+/// composition is unported), so wiring would convert a loud error into silent wrong
+/// placement. The former stub text ("MeshInvariants::compute not ported") was false —
+/// compute IS ported (invariants.blood:637). Listed in the card criterion-3 register.
 pub fn Scene.add_instances(_s: Scene, _name: str, _proto: PolyMesh, _transforms: Vec<SceneTrs>, _group: Option<str>) -> u64 fails { SceneError } {
-    fail SceneError.OpFailed { msg: "add_instances: TODO(WP-02-sibling) invariants::MeshInvariants::compute not ported" };
+    fail SceneError.OpFailed { msg: "add_instances: recorded deviation D18 — parser passes identity Trs placeholders (rust at/rot/scale placement composition unported); loud-wrap retained (criterion-3 list)" };
 }
 
 // --- export / io (WP-05) ---
@@ -4198,7 +4375,7 @@ pub fn Scene.features(s: Scene, part: Option<str>) -> (str, MeshFeatures) fails 
 }
 
 /// sculta `Scene.features_owned` (scene.rs:1214-1233): owned clone + instance
-/// fallback (#809, D14 — loud resolve_instance_mesh stub until the WP-07 tail).
+/// fallback (#809) — wired round-8 via resolve_instance_mesh (scene.rs:2181-2186 parity).
 pub fn Scene.features_owned(s: Scene, part: Option<str>) -> (str, MeshFeatures) fails { SceneError } {
     if part is .Some(name) {
         if !name.is_empty() {
@@ -4207,7 +4384,7 @@ pub fn Scene.features_owned(s: Scene, part: Option<str>) -> (str, MeshFeatures) 
             if fe is .Some(pr) {
                 return pr;
             }
-            let im: Option<PolyMesh> = Scene.resolve_instance_mesh(s, name)?;
+            let im: Option<PolyMesh> = Scene.resolve_instance_mesh(s, name);
             if im is .Some(m2) {
                 return (name.clone(), feat_extract_features(m2));
             }
@@ -4218,16 +4395,29 @@ pub fn Scene.features_owned(s: Scene, part: Option<str>) -> (str, MeshFeatures) 
     return fe_final;
 }
 
-pub fn Scene.clearance(_s: Scene, _a: str, _b: str) -> SceneClearanceReportPlaceholder fails { SceneError } {
-    fail SceneError.OpFailed { msg: "clearance: TODO(WP-07) spatial::clearance not ported" };
+/// sculta `Scene.clearance` (scene.rs:1169-1178): get_part both sides + spatial::clearance
+/// (spatial.blood:877). Wired round-8 — the parser clearance arm calls spatial directly,
+/// so no domain callers exist; wired for API-surface parity. Real report types returned
+/// (placeholder types retired round-8, zero external users).
+pub fn Scene.clearance(s: Scene, a: str, b: str) -> ClearanceReport fails { SceneError } {
+    let ma: PolyMesh = Scene.part_entry(s, a)?.mesh;
+    let mb: PolyMesh = Scene.part_entry(s, b)?.mesh;
+    return clearance(ma, mb);
 }
 
-pub fn Scene.clearance_analytic(_s: Scene, _a: str, _b: str) -> SceneAnalyticClearanceReportPlaceholder fails { SceneError } {
-    fail SceneError.OpFailed { msg: "clearance_analytic: TODO(WP-07) spatial::clearance_analytic not ported" };
+/// sculta `Scene.clearance_analytic` (scene.rs:1181-1190): spatial::clearance_analytic
+/// (spatial.blood:1239). Wired round-8 (same disposition as clearance).
+pub fn Scene.clearance_analytic(s: Scene, a: str, b: str) -> AnalyticClearanceReport fails { SceneError } {
+    let ma: PolyMesh = Scene.part_entry(s, a)?.mesh;
+    let mb: PolyMesh = Scene.part_entry(s, b)?.mesh;
+    return clearance_analytic(ma, mb);
 }
 
-pub fn Scene.section_z(_s: Scene, _part: str, _z: f64) -> SceneSectionReportPlaceholder fails { SceneError } {
-    fail SceneError.OpFailed { msg: "section_z: TODO(WP-07) spatial::section_z not ported" };
+/// sculta `Scene.section_z` (scene.rs:1191-1198): get_part + spatial::section_z
+/// (spatial.blood:1813 spatial_section_z). Wired round-8 (same disposition).
+pub fn Scene.section_z(s: Scene, part: str, z: f64) -> SectionReport fails { SceneError } {
+    let m: PolyMesh = Scene.part_entry(s, part)?.mesh;
+    return spatial_section_z(m, z);
 }
 
 // Scene.lint: real port landed WP-07 (lint-wp07 stamp) at the end of this file —
