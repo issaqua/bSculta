@@ -7884,3 +7884,293 @@ pub fn decimate_mesh(mesh: PolyMesh, target_ratio: f64, target_faces: Option<u64
     out = PolyMesh.add_certificates(out, true, false)
     return out
 }
+
+// ---------------------------------------------------------------------------
+// WP-04 follow-up slice: op_vcolor verbatim port (ops.rs:5068-5356: VColorParams
+// + Default + op_vcolor bake). Resolves parser header D30 (vcolor loud stub).
+// D30 (this file's series; distinct from the boolean header D30 clone-threading
+// and parser header D30 — per-module series, cross-refs qualified in port-plan):
+//   rust shades/lerps in f32 intermediates (t as f32, ndl as f32, floor().min()
+//   on f32, powf(0.6) on f32); blood computes every chain step in f64 and
+//   rounds once at storage via to_f32 (bevel_pro.blood:913 / topology.blood:736
+//   idiom). Per-channel divergence bounded by f32 epsilon (~1.2e-7) per op;
+//   values stored in Face.colors are f32 either way.
+// D31: rust validates ambient/ao on the f32-rounded value and formats errors
+//   with f32 Display (shortest round-tripping f32 text); blood validates and
+//   formats the unrounded f64 (dec_f64_disp). Identical for every decimal
+//   literal an f32 represents exactly (0.35, 0.5, 1.5 ...); divergent only for
+//   inputs whose f32 rounding changes the shortest text or the [0,1] verdict.
+// ---------------------------------------------------------------------------
+
+/// rust ops.rs:5118 `c.iter().map(|c| c as f64)` shape — per-channel widen.
+priv fn dec_rgba64(c: [f32; 4]) -> [f64; 4] {
+    return [c[0].to_f64(), c[1].to_f64(), c[2].to_f64(), c[3].to_f64()];
+}
+
+/// rust ops.rs:5068-5097 VColorParams + :5099-5116 Default impl.
+pub struct VColorParams {
+    pub selector: Option<FaceSelector>,
+    pub color: Option<[f32; 4]>,
+    pub low: Option<[f32; 4]>,
+    pub high: Option<[f32; 4]>,
+    pub ramp: Option<Vec<(f64, [f32; 4])>>,
+    pub axis: u64,
+    pub sun: Option<Vec3>,
+    pub shadow: Option<[f32; 4]>,
+    pub ambient: f64,
+    pub steps: u64,
+    pub ao: f64,
+    pub multiply: bool,
+}
+
+pub fn VColorParams.new() -> VColorParams {
+    return VColorParams {
+        selector: .None,
+        color: .None,
+        low: .None,
+        high: .None,
+        ramp: .None,
+        axis: 2,
+        sun: .None,
+        shadow: .None,
+        ambient: 0.35,
+        steps: 0,
+        ao: 0.0,
+        multiply: false,
+    };
+}
+
+/// rust ops.rs:5118-5356 op_vcolor — per-corner colour bake: base colour
+/// precedence ramp > low/high gradient > explicit colour > existing corner
+/// colour (only when !multiply) > white; half-lambert shading (smooth or toon
+/// bands), optional shadow tint / ambient blend, optional height-field AO,
+/// optional multiply with existing colours; final per-channel clamp into
+/// [0, 1]. Validation order mirrors rust exactly (axis range -> ambient ->
+/// ao -> steps == 1 -> ramp exclusivity -> ramp stop checks -> sun vector).
+pub fn op_vcolor(mesh: PolyMesh, params: VColorParams) -> PolyMesh fails { MeshErr } {
+    if params.axis > 2 {
+        fail MeshErr { msg: "vcolor: axis must be 0 (x), 1 (y), or 2 (z) (got ${params.axis})" };
+    }
+    if !params.ambient.is_finite() || params.ambient < 0.0 || params.ambient > 1.0 {
+        fail MeshErr { msg: "vcolor: ambient must be in [0, 1] (got ${dec_f64_disp(params.ambient)})" };
+    }
+    if !params.ao.is_finite() || params.ao < 0.0 || params.ao > 1.0 {
+        fail MeshErr { msg: "vcolor: ao must be in [0, 1] (got ${dec_f64_disp(params.ao)})" };
+    }
+    if params.steps == 1 {
+        fail MeshErr { msg: "vcolor: steps must be 0 (smooth) or >= 2 (toon bands)" };
+    }
+    if params.ramp is .Some(stops) {
+        if params.low is .Some(_) || params.high is .Some(_) {
+            fail MeshErr { msg: "vcolor: use ramp= or low=/high=, not both" };
+        }
+        if stops.len() < 2 {
+            fail MeshErr { msg: "vcolor: ramp needs at least 2 stops (got ${stops.len()})" };
+        }
+        let si: u64 = 0;
+        while si < stops.len() {
+            let entry: (f64, [f32; 4]) = stops[si];
+            let pos: f64 = entry.0;
+            let col: [f32; 4] = entry.1;
+            if !pos.is_finite() {
+                fail MeshErr { msg: "vcolor: ramp stop ${si + 1} position is not finite" };
+            }
+            if !col[0].is_finite() || !col[1].is_finite() || !col[2].is_finite() || !col[3].is_finite() {
+                fail MeshErr { msg: "vcolor: ramp stop ${si + 1} color is not finite" };
+            }
+            if si > 0 {
+                let prev_entry: (f64, [f32; 4]) = stops[si - 1];
+                if pos < prev_entry.0 {
+                    fail MeshErr { msg: "vcolor: ramp positions must not decrease (stop ${si + 1} at ${dec_f64_disp(pos)} is below stop ${si} at ${dec_f64_disp(prev_entry.0)})" };
+                }
+            }
+            si = si + 1;
+        }
+    }
+    let has_sun: bool = params.sun is .Some(_);
+    let has_shadow: bool = params.shadow is .Some(_);
+    let do_shade: bool = has_sun || params.steps >= 2 || has_shadow;
+    let sun_dir: Vec3 = Vec3.new(0.0, 0.0, 1.0);
+    if do_shade {
+        let raw: Vec3 = params.sun.unwrap_or(Vec3.new(0.4, -0.4, 0.8));
+        if raw.len_sq() <= 1e-12 || !raw.x.is_finite() || !raw.y.is_finite() || !raw.z.is_finite() {
+            fail MeshErr { msg: "vcolor: sun direction must be a finite non-zero vector" };
+        }
+        sun_dir = raw.normalized();
+    }
+    let out: PolyMesh = mesh.clone();
+    let bb: Aabb = PolyMesh.aabb(out);
+    let ax_min: f64 = 0.0;
+    let ax_span: f64 = 1.0;
+    let z_min: f64 = 0.0;
+    let z_span: f64 = 1.0;
+    if bb.is_valid() {
+        if params.axis == 0 {
+            ax_min = bb.min.x;
+            ax_span = (bb.max.x - bb.min.x).max(1e-9);
+        } else if params.axis == 1 {
+            ax_min = bb.min.y;
+            ax_span = (bb.max.y - bb.min.y).max(1e-9);
+        } else {
+            ax_min = bb.min.z;
+            ax_span = (bb.max.z - bb.min.z).max(1e-9);
+        }
+        z_min = bb.min.z;
+        z_span = (bb.max.z - bb.min.z).max(1e-9);
+    }
+    let selected: Vec<bool> = Vec.filled(out.faces.len(), true);
+    if params.selector is .Some(sel) {
+        let idxs: Vec<u64> = FaceSelector.select(sel, out);
+        let mut_mk: Vec<bool> = Vec.filled(out.faces.len(), false);
+        let mi: u64 = 0;
+        while mi < idxs.len() {
+            let fi2: u64 = idxs[mi];
+            if fi2 < mut_mk.len() {
+                mut_mk[fi2] = true;
+            }
+            mi = mi + 1;
+        }
+        selected = mut_mk;
+    }
+    let cn_o: Option<(Vec<Vec3>, Vec<u64>)> = .None;
+    if PolyMesh.has_any_smooth(out) {
+        cn_o = .Some(PolyMesh.compute_corner_normals_flat(out));
+    }
+    let has_lo: bool = params.low is .Some(_);
+    let has_hi: bool = params.high is .Some(_);
+    let fi: u64 = 0;
+    while fi < selected.len() {
+        if selected[fi] {
+            let face_n: Vec3 = PolyMesh.face_normal(out, fi);
+            let n_verts: u64 = out.faces[fi].verts.len();
+            let has_prev: bool = out.faces[fi].colors.len() == n_verts;
+            let prev_colors: Vec<[f32; 4]> = out.faces[fi].colors.clone();
+            let new_colors: Vec<[f32; 4]> = Vec.new();
+            let ci: u64 = 0;
+            while ci < n_verts {
+                let vi: u64 = out.faces[fi].verts[ci];
+                let p: Vec3 = out.verts[vi];
+                let n: Vec3 = face_n;
+                if cn_o is .Some(cn) {
+                    let oi: u64 = cn.1[fi] + ci;
+                    if oi < cn.0.len() {
+                        n = cn.0[oi];
+                    }
+                }
+                let coord: f64 = if params.axis == 0 { p.x } else if params.axis == 1 { p.y } else { p.z };
+                // 1. base colour: ramp > gradient > explicit > existing > white.
+                let rgba: [f64; 4] = [1.0, 1.0, 1.0, 1.0];
+                if params.ramp is .Some(stops2) {
+                    let first: (f64, [f32; 4]) = stops2[0];
+                    let last: (f64, [f32; 4]) = stops2[stops2.len() - 1];
+                    if coord <= first.0 {
+                        if coord < first.0 {
+                            rgba = dec_rgba64(first.1);
+                        } else {
+                            let mut_c: [f64; 4] = dec_rgba64(first.1);
+                            let wi: u64 = 1;
+                            while wi < stops2.len() {
+                                let entry2: (f64, [f32; 4]) = stops2[wi];
+                                if entry2.0 == first.0 {
+                                    mut_c = dec_rgba64(entry2.1);
+                                } else {
+                                    break;
+                                }
+                                wi = wi + 1;
+                            }
+                            rgba = mut_c;
+                        }
+                    } else if coord >= last.0 {
+                        rgba = dec_rgba64(last.1);
+                    } else {
+                        let wi: u64 = 0;
+                        while wi + 1 < stops2.len() {
+                            let p0: f64 = stops2[wi].0;
+                            let p1: f64 = stops2[wi + 1].0;
+                            if coord >= p0 && coord <= p1 {
+                                if (p1 - p0).abs() <= 1e-15 {
+                                    rgba = dec_rgba64(stops2[wi + 1].1);
+                                } else {
+                                    let t: f64 = ((coord - p0) / (p1 - p0)).clamp(0.0, 1.0);
+                                    let c0: [f64; 4] = dec_rgba64(stops2[wi].1);
+                                    let c1: [f64; 4] = dec_rgba64(stops2[wi + 1].1);
+                                    rgba = [c0[0] + (c1[0] - c0[0]) * t, c0[1] + (c1[1] - c0[1]) * t, c0[2] + (c1[2] - c0[2]) * t, c0[3] + (c1[3] - c0[3]) * t];
+                                }
+                                if coord < p1 {
+                                    break;
+                                }
+                            }
+                            wi = wi + 1;
+                        }
+                    }
+                } else if has_lo && has_hi {
+                    let t: f64 = ((coord - ax_min) / ax_span).clamp(0.0, 1.0);
+                    let lo_c: [f64; 4] = dec_rgba64(params.low.unwrap_or([0.0f32, 0.0f32, 0.0f32, 0.0f32]));
+                    let hi_c: [f64; 4] = dec_rgba64(params.high.unwrap_or([0.0f32, 0.0f32, 0.0f32, 0.0f32]));
+                    rgba = [lo_c[0] + (hi_c[0] - lo_c[0]) * t, lo_c[1] + (hi_c[1] - lo_c[1]) * t, lo_c[2] + (hi_c[2] - lo_c[2]) * t, lo_c[3] + (hi_c[3] - lo_c[3]) * t];
+                } else if params.color is .Some(c4) {
+                    rgba = dec_rgba64(c4);
+                } else if has_prev && !params.multiply {
+                    rgba = dec_rgba64(prev_colors[ci]);
+                }
+                // 2. shading: half-lambert smooth or toon bands; shadow tint or ambient blend.
+                if do_shade {
+                    let ndl: f64 = n.dot(sun_dir).clamp(-1.0, 1.0);
+                    let half_lambert: f64 = (0.5 * ndl + 0.5).clamp(0.0, 1.0);
+                    let factor: f64 = half_lambert;
+                    if params.steps >= 2 {
+                        let s: f64 = params.steps.to_f64();
+                        factor = ((half_lambert * s).floor().min(s - 1.0)) / (s - 1.0);
+                    }
+                    if has_shadow {
+                        let sh_c: [f64; 4] = dec_rgba64(params.shadow.unwrap_or([0.0f32, 0.0f32, 0.0f32, 0.0f32]));
+                        let ki: u64 = 0;
+                        while ki < 3 {
+                            rgba[ki] = sh_c[ki] + (rgba[ki] - sh_c[ki]) * factor;
+                            ki = ki + 1;
+                        }
+                    } else {
+                        let shade: f64 = params.ambient + (1.0 - params.ambient) * factor;
+                        let ki: u64 = 0;
+                        while ki < 3 {
+                            rgba[ki] = rgba[ki] * shade;
+                            ki = ki + 1;
+                        }
+                    }
+                }
+                // 3. height-field AO: underside + base occlusion blend.
+                if params.ao > 1e-6 {
+                    let underside: f64 = (0.5 * (1.0 - n.z)).clamp(0.0, 1.0);
+                    let z_norm: f64 = ((p.z - z_min) / z_span).clamp(0.0, 1.0);
+                    let base_occ: f64 = 1.0 - std.f64.pow(z_norm, 0.6);
+                    let occ: f64 = (0.55 * underside + 0.45 * base_occ).clamp(0.0, 1.0);
+                    let ao_mul: f64 = (1.0 - params.ao * occ).clamp(0.0, 1.0);
+                    let ki: u64 = 0;
+                    while ki < 3 {
+                        rgba[ki] = rgba[ki] * ao_mul;
+                        ki = ki + 1;
+                    }
+                }
+                // 4. multiply with existing corner colour (all 4 channels).
+                if params.multiply && has_prev {
+                    let ki: u64 = 0;
+                    while ki < 4 {
+                        rgba[ki] = rgba[ki] * prev_colors[ci][ki].to_f64();
+                        ki = ki + 1;
+                    }
+                }
+                // final clamp into [0, 1]; round to f32 at storage (D30/D31).
+                let ki: u64 = 0;
+                while ki < 4 {
+                    rgba[ki] = rgba[ki].clamp(0.0, 1.0);
+                    ki = ki + 1;
+                }
+                new_colors.push([rgba[0].to_f32(), rgba[1].to_f32(), rgba[2].to_f32(), rgba[3].to_f32()]);
+                ci = ci + 1;
+            }
+            out.faces[fi].colors = new_colors;
+        }
+        fi = fi + 1;
+    }
+    return out;
+}

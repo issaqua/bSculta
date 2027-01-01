@@ -362,3 +362,85 @@ test "ops decimate exact error texts and faces clamp" {
     let inv_c: MeshInvariants = MeshInvariants.compute(dec_c)
     assert inv_c.watertight && inv_c.non_manifold_edges == 0
 }
+
+// ---- WP-04 follow-up slice: op_vcolor bake pins (ops.rs:5068-5356).
+// Exact-text validation pins mirror the rust op_vcolor error strings
+// byte-for-byte (D31 note: f64 unrounded formatting — identical for exact
+// decimal literals); behaviour pins cover the white bake, explicit-colour
+// passthrough and the toon-band + AO chain staying in range.
+
+priv fn vcolor_err(mesh: PolyMesh, params: VColorParams) -> str {
+    let vr: (Option<PolyMesh>, Option<str>) = try { (.Some(op_vcolor(mesh, params)?), .None) } catch { MeshErr { msg: m } => (.None, .Some(m)) }
+    return vr.1.unwrap_or("<no-error>")
+}
+
+test "ops op_vcolor white bake + exact colour passthrough" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let out0: PolyMesh = op_vcolor(bx.clone(), VColorParams.new())?
+    assert out0.faces.len() == bx.faces.len()
+    let fi: u64 = 0
+    while fi < out0.faces.len() {
+        assert out0.faces[fi].colors.len() == out0.faces[fi].verts.len()
+        let ci: u64 = 0
+        while ci < out0.faces[fi].colors.len() {
+            let c: [f32; 4] = out0.faces[fi].colors[ci]
+            assert c[0] == 1.0f32 && c[1] == 1.0f32 && c[2] == 1.0f32 && c[3] == 1.0f32
+            ci = ci + 1
+        }
+        fi = fi + 1
+    }
+    let vp1: VColorParams = VColorParams.new()
+    vp1.color = .Some([1.0f32, 0.5f32, 0.25f32, 1.0f32])
+    let out1: PolyMesh = op_vcolor(bx.clone(), vp1)?
+    let c1: [f32; 4] = out1.faces[0].colors[0]
+    assert c1[0] == 1.0f32 && c1[1] == 0.5f32 && c1[2] == 0.25f32 && c1[3] == 1.0f32
+}
+
+test "ops op_vcolor exact validation texts (ops.rs:5127-5160 order)" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let vpa: VColorParams = VColorParams.new()
+    vpa.axis = 3
+    assert vcolor_err(bx.clone(), vpa) == "vcolor: axis must be 0 (x), 1 (y), or 2 (z) (got 3)"
+    let vpb: VColorParams = VColorParams.new()
+    vpb.ambient = 1.5
+    assert vcolor_err(bx.clone(), vpb) == "vcolor: ambient must be in [0, 1] (got 1.5)"
+    let vpc: VColorParams = VColorParams.new()
+    vpc.ao = 2.0
+    assert vcolor_err(bx.clone(), vpc) == "vcolor: ao must be in [0, 1] (got 2)"
+    let vpd: VColorParams = VColorParams.new()
+    vpd.steps = 1
+    assert vcolor_err(bx.clone(), vpd) == "vcolor: steps must be 0 (smooth) or >= 2 (toon bands)"
+    let vpe: VColorParams = VColorParams.new()
+    vpe.sun = .Some(Vec3.new(0.0, 0.0, 0.0))
+    assert vcolor_err(bx.clone(), vpe) == "vcolor: sun direction must be a finite non-zero vector"
+    let vpf: VColorParams = VColorParams.new()
+    vpf.low = .Some([1.0f32, 0.0f32, 0.0f32, 1.0f32])
+    vpf.high = .Some([0.0f32, 0.0f32, 1.0f32, 1.0f32])
+    let stops: Vec<(f64, [f32; 4])> = Vec.new()
+    stops.push((0.0f64, [0.0f32, 0.0f32, 0.0f32, 1.0f32]))
+    stops.push((1.0f64, [1.0f32, 1.0f32, 1.0f32, 1.0f32]))
+    vpf.ramp = .Some(stops)
+    assert vcolor_err(bx.clone(), vpf) == "vcolor: use ramp= or low=/high=, not both"
+}
+
+test "ops op_vcolor toon bands + AO keep colours in range and alpha intact" {
+    let bx: PolyMesh = make_box(2.0, 2.0, 2.0, 3)
+    let vp: VColorParams = VColorParams.new()
+    vp.steps = 2
+    vp.sun = .Some(Vec3.new(0.4, -0.4, 0.8))
+    vp.ao = 0.5
+    let out: PolyMesh = op_vcolor(bx.clone(), vp)?
+    let fi: u64 = 0
+    while fi < out.faces.len() {
+        let ci: u64 = 0
+        while ci < out.faces[fi].colors.len() {
+            let c: [f32; 4] = out.faces[fi].colors[ci]
+            assert c[0] >= 0.0f32 && c[0] <= 1.0f32
+            assert c[1] >= 0.0f32 && c[1] <= 1.0f32
+            assert c[2] >= 0.0f32 && c[2] <= 1.0f32
+            assert c[3] == 1.0f32
+            ci = ci + 1
+        }
+        fi = fi + 1
+    }
+}

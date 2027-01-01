@@ -204,6 +204,11 @@
 //       order is preserved (all validation texts + scene warnings parity-
 //       exact), then the op_vcolor call stubs loud — only op_vcolor's own
 //       errors are unreachable. fn= path shares D29's perf-only idioms.
+//       RESOLVED at the WP-04 follow-up slice: ops.rs:5118 op_vcolor ported
+//       to ops.blood (ops header D30/D31 = f64-chain deviations); the bare
+//       path now captures kw values into VColorParams and calls it, error
+//       wrap "${ctx}: ${e}" per pipeline.rs:8628 map_err + usage-suffix
+//       wrapper (lib.rs:226-268 covers vcolor).
 //   D31 (slice E4b-2k) imprint parse helpers: (a) fail-in-catch idiom — the
 //       catch arm of `try { extract(...)? } catch { MeshErr { msg: em } =>
 //       fail LangErr { msg: "${ctx}: ${em}" } }` wraps MeshErr texts exactly
@@ -281,8 +286,8 @@
 //       decimate|lod (:8094 — PORTED in the WP-04 decimate slice; ratio/faces
 //       kw resolution, clamp warning, exact error texts, ops.blood engine),
 //       vcolor|bake_color bare
-//       op_vcolor call (:8479+ — kw validation landed E4b-2j, ops.rs:5118
-//       absent, D30),
+//       op_vcolor call (:8479+ — LANDED WP-04 follow-up slice: ops.rs:5118
+//       ported to ops.blood, parser D30 resolved),
 //       imprint (:8709-8740 — LANDED E4b-2k; parse helpers
 //       parse_imprint_curves/parse_single_imprint_polyline ported verbatim).
 //       Loud-fallback text is the pinned stub text, so unported-op pins keep
@@ -7818,19 +7823,25 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
             // bare path: rust kw order preserved exactly (color kw|pos[0] ->
             // low -> high -> gradient exclusivity -> ramp shape -> axis range ->
             // sun -> shadow -> ambient -> steps -> ao -> faces selector ->
-            // multiply), warnings pushed to the scene as rust pushes them.
+            // multiply), warnings pushed to the scene as rust pushes them;
+            // captured values feed op_vcolor (ops.rs:5118 -> ops.blood, WP-04
+            // follow-up slice; parser D30 resolved). Error wrap "${ctx}: {e}"
+            // mirrors rust pipeline.rs:8628 map_err.
+            let params: VColorParams = VColorParams.new();
             let cv_o: Option<Val> = KwArgs.get(kw, "color");
             let cv_o2: Option<Val> = pl_pos_get(pos, 0);
             let cv_val: Option<Val> = if cv_o is .Some(_) { cv_o.clone() } else { cv_o2 };
             if cv_val is .Some(cv) {
                 let c3: [f32; 4] = Val.as_rgba(cv, ctx)?;
                 warn_if_rgba_outside_unit(mut p.scene, ctx, "color", c3);
+                params.color = .Some(c3);
             }
             let low_o: Option<Val> = KwArgs.get(kw, "low");
             let low_seen: bool = false;
             if low_o is .Some(lv) {
                 let c3: [f32; 4] = Val.as_rgba(lv, ctx)?;
                 warn_if_rgba_outside_unit(mut p.scene, ctx, "low", c3);
+                params.low = .Some(c3);
                 low_seen = true;
             }
             let high_o: Option<Val> = KwArgs.get(kw, "high");
@@ -7838,6 +7849,7 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
             if high_o is .Some(hv) {
                 let c3: [f32; 4] = Val.as_rgba(hv, ctx)?;
                 warn_if_rgba_outside_unit(mut p.scene, ctx, "high", c3);
+                params.high = .Some(c3);
                 high_seen = true;
             }
             if low_seen != high_seen {
@@ -7848,15 +7860,17 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
                 if low_seen || high_seen {
                     fail LangErr { msg: "${ctx}: use ramp= or low=/high=, not both" };
                 }
+                let stops: Vec<(f64, [f32; 4])> = Vec.new();
                 if rv is .List(items) {
                     for item in items.clone() {
                         if item is .List(pair) {
                             if pair.len() != 2 {
                                 fail LangErr { msg: "${ctx}: ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]" };
                             }
-                            let _sp: f64 = Val.as_num(pair[0], ctx)?;
+                            let sp64: f64 = Val.as_num(pair[0], ctx)?;
                             let col3: [f32; 4] = Val.as_rgba(pair[1], ctx)?;
                             warn_if_rgba_outside_unit(mut p.scene, ctx, "ramp", col3);
+                            stops.push((sp64, col3));
                         } else {
                             fail LangErr { msg: "${ctx}: ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]" };
                         }
@@ -7864,36 +7878,48 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
                 } else {
                     fail LangErr { msg: "${ctx}: ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]" };
                 }
+                params.ramp = .Some(stops);
             }
             let ax_o: Option<Val> = KwArgs.get(kw, "axis");
             if ax_o is .Some(axv) {
                 let s: str = Val.as_str(axv, ctx)?;
                 let sl: str = std.text.ascii_lower_str(s);
-                if sl != "x" && sl != "y" && sl != "z" {
+                if sl == "x" {
+                    params.axis = 0;
+                } else if sl == "y" {
+                    params.axis = 1;
+                } else if sl == "z" {
+                    params.axis = 2;
+                } else {
                     fail LangErr { msg: "${ctx}: axis must be x, y, or z (got '${s}')" };
                 }
             }
             let sun_o: Option<Val> = KwArgs.get(kw, "sun");
             if sun_o is .Some(suv) {
-                let _sv3: Vec3 = Val.as_vec3(suv, ctx)?;
+                let sv3: Vec3 = Val.as_vec3(suv, ctx)?;
+                params.sun = .Some(sv3);
             }
             let sh_o: Option<Val> = KwArgs.get(kw, "shadow");
             if sh_o is .Some(shv) {
                 let c3: [f32; 4] = Val.as_rgba(shv, ctx)?;
                 warn_if_rgba_outside_unit(mut p.scene, ctx, "shadow", c3);
+                params.shadow = .Some(c3);
             }
             let am_o: Option<Val> = KwArgs.get(kw, "ambient");
             if am_o is .Some(amv) {
-                let _an: f64 = Val.as_num(amv, ctx)?;
+                let an: f64 = Val.as_num(amv, ctx)?;
+                params.ambient = an;
             }
             let st_o: Option<Val> = KwArgs.get(kw, "steps");
             if st_o is .Some(stv) {
-                let _sn: f64 = Val.as_num(stv, ctx)?;
-                let _sc: u64 = whole_count(_sn, ctx)?;
+                let sn: f64 = Val.as_num(stv, ctx)?;
+                let sc: u64 = whole_count(sn, ctx)?;
+                params.steps = sc;
             }
             let ao_o: Option<Val> = KwArgs.get(kw, "ao");
             if ao_o is .Some(aov) {
-                let _ao: f64 = Val.as_num(aov, ctx)?;
+                let ao_v: f64 = Val.as_num(aov, ctx)?;
+                params.ao = ao_v;
             }
             let fcs_o: Option<Val> = KwArgs.get(kw, "faces");
             if fcs_o is .Some(fv) {
@@ -7902,12 +7928,18 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
                 if sr.1 is .Some(em4) {
                     fail LangErr { msg: "${ctx}: ${em4}" };
                 }
+                params.selector = sr.0;
             }
             let mb2_o: Option<Val> = KwArgs.get(kw, "multiply");
             if mb2_o is .Some(mb2v) {
-                let _mb: bool = Val.as_bool(mb2v, ctx)?;
+                let mb: bool = Val.as_bool(mb2v, ctx)?;
+                params.multiply = mb;
             }
-            fail LangErr { msg: "${ctx}: TODO(WP-06) sculta_core::ops::op_vcolor not ported (no vcolor bake blood-side; slice E4b-2j)" };
+            let vr: (Option<PolyMesh>, Option<str>) = try { (.Some(op_vcolor(mesh, params)?), .None) } catch { MeshErr { msg: em5 } => (.None, .Some(em5)) };
+            if vr.1 is .Some(em6) {
+                fail LangErr { msg: "${ctx}: ${em6}" };
+            }
+            return vr.0.unwrap_or(PolyMesh.new());
         } else if op_name == "imprint" {
             // pipeline.rs:8709-8740. src_val: curves|curve|profile|text kw or
             // pos[0] (rust kw.get_any.or(pos.first)); explicit closed kw;

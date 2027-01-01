@@ -1138,8 +1138,9 @@ test "parser: E4b-2m box_uv + unwrap bare arms real dispatch" {
 }
 
 // ---- slice E4b-2j (vcolor|bake_color arm, pipeline.rs:8479-8632: fn= path
-//      verbatim; bare path keeps rust's full kw parse+validation order, only
-//      the op_vcolor call stubs loud — ops.rs:5118 absent blood-side) ----
+//      verbatim; bare path keeps rust's full kw parse+validation order — the
+//      op_vcolor call wired at the WP-04 follow-up slice, ops.rs:5118 ->
+//      ops.blood; parser D30 resolved) ----
 test "parser: E4b-2j vcolor arms real dispatch" {
     let vsuf: str = " (usage: vcolor(color=(r,g,b), low=, high=, ramp=[(pos,(r,g,b)),...], axis=z, sun=(x,y,z), shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false))";
     // fn=: non-callable exact text (resolve_callable).
@@ -1158,10 +1159,25 @@ test "parser: E4b-2j vcolor arms real dispatch" {
     } else {
         assert false
     }
-    // bare: loud stub at the op_vcolor call site.
-    assert e2_err("box(6, 6, 6) | vcolor(color=(0.8, 0.2, 0.2))") == "line 1: | vcolor(): TODO(WP-06) sculta_core::ops::op_vcolor not ported (no vcolor bake blood-side; slice E4b-2j)${vsuf}"
-    // bake_color alias hits the same arm + stub text.
-    assert e2_err("box(6, 6, 6) | bake_color(color=(1, 0, 0))") == "line 1: | bake_color(): TODO(WP-06) sculta_core::ops::op_vcolor not ported (no vcolor bake blood-side; slice E4b-2j)${vsuf}"
+    // bare: real op_vcolor bake — explicit colour passthrough (no shading
+    // chain active: no sun/steps/shadow, ao=0, multiply=false) stores the
+    // exact f32 tuple per corner (ops.rs:5287-5289 priority: color branch).
+    let vc_bare = e2_eval("box(6, 6, 6) | vcolor(color=(0.8, 0.2, 0.2))")?
+    if vc_bare is .Mesh(vm2) {
+        assert vm2.faces.len() == 6
+        let cc: [f32; 4] = vm2.faces[0].colors[0]
+        assert cc[0] == 0.8f32 && cc[1] == 0.2f32 && cc[2] == 0.2f32 && cc[3] == 1.0f32
+    } else {
+        assert false
+    }
+    // bake_color alias hits the same arm + real bake.
+    let vc_alias = e2_eval("box(6, 6, 6) | bake_color(color=(1, 0, 0))")?
+    if vc_alias is .Mesh(vm3) {
+        let cc3: [f32; 4] = vm3.faces[0].colors[0]
+        assert cc3[0] == 1.0f32 && cc3[1] == 0.0f32 && cc3[2] == 0.0f32 && cc3[3] == 1.0f32
+    } else {
+        assert false
+    }
     // gradient exclusivity exact text (rust :8564-8568).
     assert e2_err("box(6, 6, 6) | vcolor(low=(1, 0, 0))") == "line 1: | vcolor(): gradient requires both low= and high= colors${vsuf}"
     // ramp vs gradient exclusivity exact text (rust :8571-8573).
@@ -1174,6 +1190,12 @@ test "parser: E4b-2j vcolor arms real dispatch" {
     assert e2_err("box(6, 6, 6) | vcolor(ramp=[(0)])") == "line 1: | vcolor(): ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]${vsuf}"
     // axis range exact text (rust :8601-8607) — original case preserved in text.
     assert e2_err("box(6, 6, 6) | vcolor(axis=\"Q\")") == "line 1: | vcolor(): axis must be x, y, or z (got 'Q')${vsuf}"
+    // op_vcolor-level validation through the arm: ctx wrap ("${ctx}: {e}",
+    // pipeline.rs:8628 map_err) + usage-suffix wrapper (lib.rs:226-268 covers
+    // vcolor) — proves the engine ran, not just kw validation.
+    assert e2_err("box(6, 6, 6) | vcolor(ambient=1.5)") == "line 1: | vcolor(): vcolor: ambient must be in [0, 1] (got 1.5)${vsuf}"
+    // steps == 1 exact text (ops.rs:5141-5143).
+    assert e2_err("box(6, 6, 6) | vcolor(steps=1)") == "line 1: | vcolor(): vcolor: steps must be 0 (smooth) or >= 2 (toon bands)${vsuf}"
 }
 
 // ---- slice E4b-2k (imprint arm, pipeline.rs:8709-8740 + parse_imprint_curves
