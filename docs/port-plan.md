@@ -371,18 +371,38 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   Tests: bevel real-dispatch pins (as_str "expected string" pipeline.rs
   :498 == val.blood:276 verified; missing-width text; real bevel mesh)
   + intent stub+usage-suffix coverage. Commit 00281e8; container gate:
-  check ok, native 510/510. Remaining:
+  check ok, native 510/510. Parser slice E4b-2b landed — apply_pipe_op_inner
+  subsurf|subdiv arm (:7678-7745 verbatim: levels kw/pos + whole_count +
+  clamp warn 0..=4, crease bool/finite-deg matrix with exact invalid-crease
+  text, eff_lv=min(lv,4), max_faces_per_part budget with exact message +
+  std.u64.saturating_mul, before_sharp count when no crease_deg, seam-wrinkle
+  warning chain to scene.subsurf_seam_warnings + push_warning); test pins
+  real dispatch + exact crease error (no usage suffix — subsurf absent from
+  lib.rs:226-268 table). Commit caa26fb; container gate: check ok, native
+  511/511. Parser slice E4b-2c landed — mesh-level arms (:7765-8147): rot
+  (PolyMesh.rotate_deg), scale (PolyMesh.scale mesh.blood:3162 full port:
+  verts + AnalyticSurface.scaled + winding flip + render_meta), align_z0
+  (Aabb validity inlined from math.rs:231 — blood Aabb has no is_valid),
+  mirror (mirror_mesh), pattern_linear|array (array_linear_bounded),
+  pattern_radial|radial (array_radial_ex_bounded + axis_letter u32-code
+  mapping, deviation D25 in parser header), smooth (clamp warning via
+  ec_f64_disp Display parity), flat, pivot (Val.as_pivot); exact-text pins
+  all verified against rust parity via a per-src probe run (bare `| flat`
+  without parens is a parse-level error in both trees — grammar requires
+  `flat()`). Commit dde1fc0; container gate: check ok, native 512/512. Remaining:
   apply_pipe_op_inner arms not yet ported — box_uv (:7556, uv::
-  box_uv_project_ex dep unverified), subsurf|subdiv (:7678-7745, levels
-  clamp + crease + face-budget + seam-warning chain), move|translate
-  (:7744 — certified fast path already live at parser :5250), rot|
-  rotate, scale, align_z0, align, on|place_on, color, mirror,
-  pattern_linear|array, pattern_radial|radial, decimate|lod, smooth,
-  flat, pivot, solidify, deform, map_surface, unwrap|uv, tangents,
-  decal_anchor|anchor, vcolor|bake_color, smooth_add|sadd|smooth_cut|
-  scut|smooth_intersect|sintersect, repair, remesh, bisect, imprint,
-  grid_on, group (:7746-8805) + helper parses (:8806-9356;
-  eval_extrude2d_call/parse_extrude2d_plane_and_bounds landed E3d),
+  box_uv_project_ex dep unverified), move|translate inner arm (:7744 —
+  certified fast path already live at parser :5250), align (:7825) +
+  on|place_on (:7844) — sculta_core::spatial align_mesh/place_on_mesh not
+  ported, color (:7971), intent (:8148, scene-level), decimate|lod (:8094 —
+  WP-07 deferral per WP-04 ruling), solidify (:8184 — deform.blood solidify
+  ported per WP-04, arm wiring pending), deform (:8199-8355), map_surface
+  (:8356), unwrap|uv (:8357), tangents (:8429), decal_anchor|anchor
+  (:8474), vcolor|bake_color (:8479), smooth_add|sadd|smooth_cut|scut|
+  smooth_intersect|sintersect (:8633, sdf_blend), repair (:8662),
+  remesh/bisect/imprint/grid_on/group (:8662-8805) + helper parses
+  (:8806-9356; eval_extrude2d_call/parse_extrude2d_plane_and_bounds landed
+  E3d),
   json_to_val (:9245) + load_texture_asset (:9276),
   compact.rs (609), lib.rs spec (663), load_scene var-removal tail
   (:4663), include nested-exec (:3487).
