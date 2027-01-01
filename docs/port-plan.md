@@ -296,11 +296,20 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   internal-vs-helical dispatch, bevel_gear default_fw formula, worm
   rp default; loud tail narrowed to :5998-6289) + 2 slice-E3c2 tests
   (pinned counts 184/138, 288/146, 288/146, 1248/1226 + 4 error
-  texts). Commit e712478; container gate: check ok, native 500/500. The plan's
+  texts). Commit e712478; container gate: check ok, native 500/500. Parser slice E3c3 landed —
+  eval_call_inner heightfield/conform/merge/hull/nurbs_surface/load_scene|
+  load_solid/load|import arms (pipeline.rs :5998-6261: heightfield ESRI
+  .asc sniff via ec_contains_ci + CSV/2D-list grids + cell_x/cell_y/base/
+  z_scale, conform profile/onto/dir/thickness/offset, merge/hull collect+
+  build, nurbs_surface ctrl grid/weights/degrees/tol/thickness/wrap_u,
+  load family calls the loud WP-05 Scene import stubs and lets them fail —
+  load_csv pattern; loud tail narrowed to :6262-6289 unknown-function tail,
+  unknown_name_hint :1362 not ported) + 2 slice-E3c3 tests (pinned counts
+  24/34, 16/12, 4/4, 12/10 + conform miss text + 5 error texts). Commit
+  5eb6326; container gate: check ok, native 502/502. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
-  foundation). Remaining: pipeline.rs eval_call_inner E3c+ arms
-  (:5998-6289 — heightfield/conform/merge/hull/nurbs_surface/load
-  family loud tail) + extrude2d dispatch
+  foundation). Remaining: pipeline.rs eval_call_inner unknown-function tail
+  (:6262-6289 — unknown_name_hint :1362) + extrude2d dispatch
   (eval_extrude2d_call :9091) +
   apply_pipe_op*/apply_sketch_pipe_op/mesh_or_union family (:6690-9459 op dispatch),
   compact.rs (609), lib.rs spec (663).
