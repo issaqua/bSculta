@@ -321,10 +321,20 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   ctx-prefixed MeshErr wrap, per-plane d0/d1 key aliases with positional
   fallback, plane-guard texts verbatim, single-loop/holes/multi-loop
   dispatch + orient_extrude_2d_plane). Commit 4bd4921; container gate:
+  check ok, native 504/504. Parser slice E4a landed —
+  eval_sketch2d_op_call + apply_sketch_pipe_op + mesh_or_union
+  (pipeline.rs :6666-6851: guards via argcheck check_allowed_kwargs/
+  max_pipe_positional/check_positional_count; fillet2d per-corner
+  pre-check with .ok() swallow parity; fillet2d/chamfer2d/offset2d
+  kwargs + JoinStyle2d; union2d/cut2d/intersect2d BoolOp2d; extrude2d
+  rotate/at placement; mesh_or_union mesh_list + boolean_batch Union
+  fold, Rust Arc shared noted). Commit 37884ff; container gate:
   check ok, native 504/504. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
   foundation). Remaining:
-  apply_pipe_op*/apply_sketch_pipe_op/mesh_or_union family (:6690-9459 op dispatch),
+  op-call arm (:5310-5337) + apply_pipe_op*/apply_pipe_op_certified/
+  apply_boolean_op_certified/apply_translate_op_certified/apply_mat_op_fast/
+  apply_pipe_op_inner (:6852-9459 op dispatch),
   compact.rs (609), lib.rs spec (663).
 - **Acceptance criteria**:
   1. Spec parity: `spec` output (pipe, compact, 8 topics, usage hints) byte-identical to
