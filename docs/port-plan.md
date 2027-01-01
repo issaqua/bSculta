@@ -356,8 +356,32 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   in both trees (rust :3042 bare `?`) — parity preserved. Commit
   0539f25; container gate: check ok, native 510/510. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
-  foundation). Remaining:
-  apply_pipe_op_inner (:7533-8805) + helper parses (:8806-9356;
+  foundation). Parser slice E4b-2a landed — apply_pipe_op_inner head
+  guards (:7542-7551: ctx, allowed-kwarg check, positional-count check,
+  op_id) + 7 core-ready arms verbatim: hull (:7553, convex_hull_points
+  on cloned verts), merge (:7555 pass-through), offset (:7589-7598,
+  kw d|dist|distance|offset then pos[0], offset_mesh), bevel
+  (:7599-7640, edges/select kw-or-pos + #859 positional shift for
+  width, segs whole_count default 1.0, shape default 0.5,
+  bevel_edges_with_shape + current_target warning loc), shell
+  (:7641-7651, thickness kw t|thickness|wall, open_top default true,
+  shell_solid dual-type catch), extrude (:7652-7662, faces selector +
+  dist, extrude_faces), inset (:7663-7677, faces + amt + depth default
+  0.0); loud fallback keeps the pinned stub text for unported ops.
+  Tests: bevel real-dispatch pins (as_str "expected string" pipeline.rs
+  :498 == val.blood:276 verified; missing-width text; real bevel mesh)
+  + intent stub+usage-suffix coverage. Commit 00281e8; container gate:
+  check ok, native 510/510. Remaining:
+  apply_pipe_op_inner arms not yet ported — box_uv (:7556, uv::
+  box_uv_project_ex dep unverified), subsurf|subdiv (:7678-7745, levels
+  clamp + crease + face-budget + seam-warning chain), move|translate
+  (:7744 — certified fast path already live at parser :5250), rot|
+  rotate, scale, align_z0, align, on|place_on, color, mirror,
+  pattern_linear|array, pattern_radial|radial, decimate|lod, smooth,
+  flat, pivot, solidify, deform, map_surface, unwrap|uv, tangents,
+  decal_anchor|anchor, vcolor|bake_color, smooth_add|sadd|smooth_cut|
+  scut|smooth_intersect|sintersect, repair, remesh, bisect, imprint,
+  grid_on, group (:7746-8805) + helper parses (:8806-9356;
   eval_extrude2d_call/parse_extrude2d_plane_and_bounds landed E3d),
   json_to_val (:9245) + load_texture_asset (:9276),
   compact.rs (609), lib.rs spec (663), load_scene var-removal tail
