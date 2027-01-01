@@ -241,11 +241,16 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   D14) + 2 slice-B tests rewritten to pin real behaviour + 6 slice-C parity
   tests (arithmetic fold, string join #445 + byte budget, unknown-identifier
   edit-distance hint, duplicate keyword arg, list index out of range, op-name
-  after pipe). Commit a629c97; container gate: check ok, native 470/470. The plan's
+  after pipe). Commit a629c97; container gate: check ok, native 470/470. Parser slice
+  D landed — `src/lang/parser.blood` eval-side core (pipeline.rs :3576-4108:
+  scan_comp_filter_end/parse_comp_names/eval_clauses/parse_list_comp/eval_macro_call/
+  resolve_callable/eval_lambda/CompClause + eval_call macro-first dispatch :4218;
+  deviations D14 superseded/D15/D16) + 8 slice-D parity tests. Commit d58a553;
+  container gate: check ok, native 478/478. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
-  foundation). Remaining: pipeline.rs eval-side family (eval_call/eval_macro_call/
-  eval_lambda/parse_list_comp/scan_comp_filter_end/apply_pipe_op*/apply_sketch_pipe_op/
-  mesh_or_union + :4208-9459 op dispatch), compact.rs (609), lib.rs spec (663).
+  foundation). Remaining: pipeline.rs eval_call_inner (:4208-6357 builtin dispatch) +
+  apply_pipe_op*/apply_sketch_pipe_op/mesh_or_union family (:6690-9459 op dispatch),
+  compact.rs (609), lib.rs spec (663).
 - **Acceptance criteria**:
   1. Spec parity: `spec` output (pipe, compact, 8 topics, usage hints) byte-identical to
      sculta golden; `--gbnf` byte-identical to asset. BH-LANG-11.
