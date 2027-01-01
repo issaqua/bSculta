@@ -490,6 +490,11 @@ test "parser: E2 loud stubs for unported deps (WP-05/06/07 arms)" {
     assert e2_err("rect2d(2, 1)") == "line 1: rect2d(): TODO(WP-06) eval_sketch2d_prim_call not ported (pipeline.rs :4661) (usage: rect2d(w, h, at=(0,0), r=0, segs=8))"
     assert e2_err("include(\"x.sculta\")") == "line 1: include(): operation failed: load_include_text: TODO(WP-05) import/fs not ported"
     assert e2_err("load_csv(\"x.csv\")") == "line 1: load_csv(): operation failed: read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported"
+    // WP-06 tail ports (load_scene var-removal + include nested-exec) are gated
+    // behind these scene stubs — pins assert the arm wiring reaches the gate
+    // with Rust's exact wrap (pipeline.rs:6207-6236 / :5165-5196).
+    assert e2_err("load_scene(\"x.glb\")") == "line 1: load_scene(): operation failed: import_glb_scene_with_warnings: TODO(WP-05) import not ported (usage: load_scene(\"path.glb\", yup=, frames=))"
+    assert e2_err("load_solid(\"x.glb\")") == "line 1: load_solid(): operation failed: load_glb_parts_with_warnings: TODO(WP-05) import not ported (usage: load_solid(\"path.glb\", yup=))"
     assert e2_err("decal_anchor()") == "line 1: decal_anchor(): TODO(WP-06) decal anchor parse (pipeline.rs :8853) not ported (usage: decal_anchor(name, size=(w,h[,d]), at=(x,y,z), normal=(0,0,1), up=(0,1,0), mode=))"
     assert e2_err("cut()") == "line 1: cut(): requires target mesh as first argument (or use `mesh | cut(...)`)";
     // E4b-1 superseded the mesh_or_union stub: cut(mesh) now reaches the boolean arm and
