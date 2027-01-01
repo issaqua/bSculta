@@ -329,13 +329,39 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   kwargs + JoinStyle2d; union2d/cut2d/intersect2d BoolOp2d; extrude2d
   rotate/at placement; mesh_or_union mesh_list + boolean_batch Union
   fold, Rust Arc shared noted). Commit 37884ff; container gate:
-  check ok, native 504/504. The plan's
+  check ok, native 504/504. Parser slice E4b-1 landed —
+  op-call family dispatch (:5310-5337: empty-pos check, mesh_or_union
+  first operand, list-whole-op shortcut, apply_pipe_op call) +
+  apply_pipe_op/apply_pipe_op_certified head (:6852-7032: translate
+  family fast path :7179-7282 with topic-hint wrap, mat/material fast
+  path :7283-7532 unless texture kwkeys, metadata ops direct-to-inner,
+  boolean reported variant :7034-7178 with exact ctx/missing-operand/
+  batch-limit texts, intersect multi-tool batch-union with event
+  discard per Rust `let (u, _)`, rot pre-transform, at= cartesian
+  product + MAX_BATCH_POINTS limit) + attach_topic_usage_hint
+  (pipeline.rs:1390-1397) with op_usage_hint table (lib.rs:226-268,
+  38 arms) regenerated mechanically verbatim — replaced a hand-written
+  table carrying transcription artifacts (fabricated bevel/shell/
+  offset/extrude/inset/subsurf/subdiv/lod/uv entries + wrong texts for
+  deform/remesh/bisect/decimate/smooth_*/decal_anchor/anchor/unwrap) —
+  + eval_call hint wrapper (:4196-4206, D16 landed) + scene nudge
+  chain (scene.rs:1074-1122: perturbed/thin-only publish texts, strict
+  mode InvariantViolation rollback) + boolean_batch_report (boolean.rs
+  report region: sequential fold, per-step lost-result gate, events
+  collected; D23 known_certs not threaded) + mesh.assign_material
+  (_selector) (mesh.rs:2882-2928) on ported FaceSelector + has_op_cache
+  false (D22). 6 error pins updated to the wrapper's real suffixes
+  (scatter/group×2/inst/rect2d/decal_anchor/sweep); bevel stub pin
+  dropped a fabricated suffix; pipe-form sketch2d ops bypass eval_call
+  in both trees (rust :3042 bare `?`) — parity preserved. Commit
+  0539f25; container gate: check ok, native 510/510. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
   foundation). Remaining:
-  op-call arm (:5310-5337) + apply_pipe_op*/apply_pipe_op_certified/
-  apply_boolean_op_certified/apply_translate_op_certified/apply_mat_op_fast/
-  apply_pipe_op_inner (:6852-9459 op dispatch),
-  compact.rs (609), lib.rs spec (663).
+  apply_pipe_op_inner (:7533-8805) + helper parses (:8806-9356;
+  eval_extrude2d_call/parse_extrude2d_plane_and_bounds landed E3d),
+  json_to_val (:9245) + load_texture_asset (:9276),
+  compact.rs (609), lib.rs spec (663), load_scene var-removal tail
+  (:4663), include nested-exec (:3487).
 - **Acceptance criteria**:
   1. Spec parity: `spec` output (pipe, compact, 8 topics, usage hints) byte-identical to
      sculta golden; `--gbnf` byte-identical to asset. BH-LANG-11.
