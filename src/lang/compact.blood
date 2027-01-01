@@ -1,0 +1,699 @@
+// ============================================================================
+// compact.blood — Sculta-DSL compact dialect (line-oriented, positional).
+// Verbatim port of sculta/crates/sculta-lang/src/compact.rs :1-609 (WP-06).
+// Stamp: developer@task/t_d5b1e45e
+//
+// Deviations (blood expression limits / repo state):
+//   D1  rust `eval_compact` routes through `crate::eval_script(scene,
+//       Dialect::Compact, src)`; blood has no eval_script/Dialect yet (script
+//       entry is the CLI card's scope). eval_compact calls eval_compact_inner
+//       directly. Transactions and the shifted-Boolean policy remain the
+//       caller's responsibility (rust :361 comment).
+//   D2  Scene.boolean_parts / bevel / shell / extrude / inset / subsurf /
+//       mirror are loud scene.blood stubs (TODO(WP-03)/TODO(WP-04)). Compact
+//       ports the calls faithfully; the stub texts surface verbatim through
+//       the "line N: ${SceneError.message(e)}" wrap.
+//   D3  rust `matches!` string patterns -> blood if-else chains; rust
+//       `tokens.get(idx)` -> len guard + direct index (blood Vec has no
+//       Option-returning get; every rust get-site is guarded by the same
+//       length checks rust performs before indexing).
+//   D4  rust f64 Display `{v}` -> cp_f64_disp (std.text
+//       .push_f64_shortest_compact), mirroring argcheck.pl_f64_disp (priv
+//       there, duplicated locally).
+//   D5  rust `parse_f(...) as usize` saturating cast -> cp_to_usize (NaN->0,
+//       >u64::MAX->MAX, <=0->0, else floor) matching rust `f64 as usize`.
+//   D6  rust `str::replace` chain -> std.text.split + std.text.join
+//       (exact replace-all semantics).
+//   D7  rust SceneError/UnitError Display -> SceneError.message /
+//       UnitError.message (sculta-exact texts, established idsiom).
+//   D8  rust MeshErr/SelErr/BoolErr Display -> ${e.msg} (blood structs carry
+//       the rust String verbatim; parser.blood D22 idiom).
+//   D9  blood `make_icosphere` clamps subdiv internally; rust validates
+//       (error) before calling core. cp_make_icosphere replicates the rust
+//       pipeline.rs:700-713 validation so the clamp is unreachable here.
+// ============================================================================
+namespace bsculpta
+
+// ---- compact.rs :8-32 ----
+
+/// Rust `parse_f`: direct f64 parse, then `a/b` ratio, then `a*b` product,
+/// each side parsed with raw f64 semantics (inf/nan literals parse, then the
+/// finiteness gate rejects them with the outer string in the text).
+pub fn cp_parse_f(s: str, line: u64) -> f64 fails { LangErr } {
+    let direct: Option<f64> = try { .Some(std.num.parse_f64(s)?) } catch { _ => .None }
+    if direct is .Some(v) {
+        if !v.is_finite() {
+            fail LangErr { msg: "line ${line}: non-finite number '${s}'" }
+        }
+        return v
+    }
+    let ratio: Option<std.text.Pair> = try { .Some(std.text.split_once(s, "/")?) } catch { _ => .None }
+    if ratio is .Some(pr) {
+        let xa: Option<f64> = try { .Some(std.num.parse_f64(pr.before)?) } catch { _ => .None }
+        let ya: Option<f64> = try { .Some(std.num.parse_f64(pr.after)?) } catch { _ => .None }
+        if xa is .Some(x) && ya is .Some(y) {
+            if !x.is_finite() {
+                fail LangErr { msg: "line ${line}: non-finite number '${s}'" }
+            }
+            if !y.is_finite() {
+                fail LangErr { msg: "line ${line}: non-finite number '${s}'" }
+            }
+            let q: f64 = x / y
+            if !q.is_finite() {
+                fail LangErr { msg: "line ${line}: non-finite number '${s}'" }
+            }
+            return q
+        }
+    }
+    let prod: Option<std.text.Pair> = try { .Some(std.text.split_once(s, "*")?) } catch { _ => .None }
+    if prod is .Some(pr) {
+        let xa: Option<f64> = try { .Some(std.num.parse_f64(pr.before)?) } catch { _ => .None }
+        let ya: Option<f64> = try { .Some(std.num.parse_f64(pr.after)?) } catch { _ => .None }
+        if xa is .Some(x) && ya is .Some(y) {
+            if !x.is_finite() {
+                fail LangErr { msg: "line ${line}: non-finite number '${s}'" }
+            }
+            if !y.is_finite() {
+                fail LangErr { msg: "line ${line}: non-finite number '${s}'" }
+            }
+            let q: f64 = x * y
+            if !q.is_finite() {
+                fail LangErr { msg: "line ${line}: non-finite number '${s}'" }
+            }
+            return q
+        }
+    }
+    fail LangErr { msg: "line ${line}: expected number, got '${s}'" }
+}
+
+// ---- compact.rs :34-39 ----
+
+pub fn cp_parse_pair(s: str, line: u64) -> (f64, f64) fails { LangErr } {
+    let pr: Option<std.text.Pair> = try { .Some(std.text.split_once(s, ",")?) } catch { _ => .None }
+    if pr is .None {
+        fail LangErr { msg: "line ${line}: expected 'r,z' pair, got '${s}'" }
+    }
+    let p: std.text.Pair = pr.unwrap_or(std.text.Pair { before: "", after: "" })
+    let a: f64 = cp_parse_f(p.before, line)?
+    let b: f64 = cp_parse_f(p.after, line)?
+    return (a, b)
+}
+
+// ---- compact.rs :41-51 ----
+
+pub fn cp_parse_triple(s: str, line: u64) -> Vec3 fails { LangErr } {
+    let parts: Vec<str> = std.text.split(s, ",")
+    if parts.len() != 3 {
+        fail LangErr { msg: "line ${line}: expected 'x,y,z' triple, got '${s}'" }
+    }
+    return Vec3.new(cp_parse_f(parts[0], line)?, cp_parse_f(parts[1], line)?, cp_parse_f(parts[2], line)?)
+}
+
+// ---- compact.rs :53-71 ----
+
+pub fn cp_is_opt_kw(tok: str) -> bool {
+    return tok == "@" || tok == "z0" || tok == "ax" || tok == "rot"
+}
+
+/// Rust returns Option<char> preserving case; blood carries the token string
+/// and lowercases at the rotation site (:333 parity).
+pub fn cp_parse_axis_tok(tok: str) -> Option<str> {
+    if tok == "x" || tok == "y" || tok == "z" || tok == "X" || tok == "Y" || tok == "Z" {
+        return .Some(tok.clone())
+    }
+    return .None
+}
+
+pub fn cp_is_axis_tok(tok: str) -> bool {
+    return cp_parse_axis_tok(tok) is .Some(_)
+}
+
+// ---- compact.rs :353-355 ----
+
+pub fn cp_is_prim_kw(tok: str) -> bool {
+    return tok == "box" || tok == "cyl" || tok == "cone" || tok == "sph" || tok == "sphere"
+        || tok == "ico" || tok == "icosphere" || tok == "tor" || tok == "torus"
+        || tok == "rev" || tok == "arc" || tok == "tube" || tok == "ext2"
+}
+
+// ---- D4: rust f64 Display ----
+
+priv fn cp_f64_disp(v: f64) -> str {
+    let out: str = ""
+    std.text.push_f64_shortest_compact(mut out, v)
+    return out
+}
+
+// ---- D5: rust `f64 as usize` saturating cast ----
+
+priv fn cp_to_usize(v: f64) -> u64 {
+    if v != v {
+        return 0
+    }
+    if v > 18446744073709551615.0 {
+        return std.u64.MAX
+    }
+    if v <= 0.0 {
+        return 0
+    }
+    return v.floor().to_u64()
+}
+
+// ---- pipeline.rs :700-713 (D9) ----
+
+pub fn cp_make_icosphere(r: f64, level: f64, op_id: u32, ctx: str) -> PolyMesh fails { LangErr } {
+    if !r.is_finite() || r <= 1e-9 {
+        fail LangErr { msg: "${ctx}: icosphere requires a positive radius (r=${cp_f64_disp(r)})" }
+    }
+    let subdiv: u64 = whole_count_named(level, "icosphere subdivision levels", ctx)?
+    if subdiv > MAX_ICOSPHERE_SUBDIV {
+        fail LangErr { msg: "${ctx}: icosphere subdiv=${subdiv} (${icosphere_face_count(subdiv)} faces) exceeds max subdiv ${MAX_ICOSPHERE_SUBDIV} (${icosphere_face_count(MAX_ICOSPHERE_SUBDIV)} faces)" }
+    }
+    return make_icosphere(r, subdiv, op_id)
+}
+
+// ---- compact.rs :74-351 ----
+
+/// Parse a primitive expression starting at tokens[idx]; returns
+/// (mesh, next_idx, placements). All errors carry the "line N: ..." prefix.
+pub fn cp_parse_prim(mut s: Scene, tokens: Vec<str>, mut idx: u64, line: u64) -> (PolyMesh, u64, Vec<Vec3>) fails { LangErr } {
+    if idx >= tokens.len() {
+        fail LangErr { msg: "line ${line}: expected primitive" }
+    }
+    let kind: str = tokens[idx]
+    idx += 1
+    let op_id: u32 = Scene.next_op(mut s).to_u32()
+    let axis: str = "z"
+    let mesh: PolyMesh = PolyMesh.new()
+    if kind == "box" {
+        if idx + 3 > tokens.len() {
+            fail LangErr { msg: "line ${line}: box requires sx sy sz" }
+        }
+        let sx: f64 = cp_parse_f(tokens[idx], line)?
+        let sy: f64 = cp_parse_f(tokens[idx + 1], line)?
+        let sz: f64 = cp_parse_f(tokens[idx + 2], line)?
+        idx += 3
+        if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() || sx <= 1e-9 || sy <= 1e-9 || sz <= 1e-9 {
+            fail LangErr { msg: "line ${line}: box requires finite dimensions > 1e-9 (sx=${cp_f64_disp(sx)}, sy=${cp_f64_disp(sy)}, sz=${cp_f64_disp(sz)})" }
+        }
+        mesh = make_box(sx, sy, sz, op_id)
+    } else if kind == "cyl" {
+        if idx + 2 > tokens.len() {
+            fail LangErr { msg: "line ${line}: cyl requires r h [segs] [ax]" }
+        }
+        let r: f64 = cp_parse_f(tokens[idx], line)?
+        let h: f64 = cp_parse_f(tokens[idx + 1], line)?
+        idx += 2
+        if !r.is_finite() || !h.is_finite() || r <= 1e-9 || h <= 1e-9 {
+            fail LangErr { msg: "line ${line}: cyl requires positive radius and height (r=${cp_f64_disp(r)}, h=${cp_f64_disp(h)})" }
+        }
+        let segs: u64 = 32
+        if idx < tokens.len() && !cp_is_opt_kw(tokens[idx]) && !cp_is_axis_tok(tokens[idx]) {
+            segs = cp_to_usize(cp_parse_f(tokens[idx], line)?)
+            idx += 1
+        }
+        if idx < tokens.len() && cp_is_axis_tok(tokens[idx]) {
+            axis = tokens[idx].clone()
+            idx += 1
+        }
+        mesh = make_cylinder(r, h, segs, op_id)
+    } else if kind == "cone" {
+        if idx + 3 > tokens.len() {
+            fail LangErr { msg: "line ${line}: cone requires r0 r1 h [segs] [ax]" }
+        }
+        let r0: f64 = cp_parse_f(tokens[idx], line)?
+        let r1: f64 = cp_parse_f(tokens[idx + 1], line)?
+        let h: f64 = cp_parse_f(tokens[idx + 2], line)?
+        idx += 3
+        let rmax: f64 = if r0 > r1 { r0 } else { r1 }
+        if !h.is_finite() || h <= 1e-9 || !r0.is_finite() || !r1.is_finite() || r0 < 0.0 || r1 < 0.0 || rmax <= 1e-9 {
+            fail LangErr { msg: "line ${line}: cone requires positive height and at least one positive radius" }
+        }
+        let segs: u64 = 32
+        if idx < tokens.len() && !cp_is_opt_kw(tokens[idx]) && !cp_is_axis_tok(tokens[idx]) {
+            segs = cp_to_usize(cp_parse_f(tokens[idx], line)?)
+            idx += 1
+        }
+        if idx < tokens.len() && cp_is_axis_tok(tokens[idx]) {
+            axis = tokens[idx].clone()
+            idx += 1
+        }
+        mesh = make_cone(r0, r1, h, segs, op_id)
+    } else if kind == "sph" || kind == "sphere" {
+        if idx >= tokens.len() {
+            fail LangErr { msg: "line ${line}: sph requires r" }
+        }
+        let r: f64 = cp_parse_f(tokens[idx], line)?
+        idx += 1
+        if !r.is_finite() || r <= 1e-9 {
+            fail LangErr { msg: "line ${line}: sphere requires positive radius (r=${cp_f64_disp(r)})" }
+        }
+        let segs: u64 = 32
+        if idx < tokens.len() && !cp_is_opt_kw(tokens[idx]) {
+            segs = cp_to_usize(cp_parse_f(tokens[idx], line)?)
+            idx += 1
+        }
+        let half: u64 = segs / 2
+        let v_segs: u64 = if half < 12 { 12 } else { half }
+        mesh = make_sphere(r, segs, v_segs, op_id)
+    } else if kind == "ico" || kind == "icosphere" {
+        if idx >= tokens.len() {
+            fail LangErr { msg: "line ${line}: ico requires r" }
+        }
+        let r: f64 = cp_parse_f(tokens[idx], line)?
+        idx += 1
+        let level: f64 = 1.0
+        if idx < tokens.len() && !cp_is_opt_kw(tokens[idx]) {
+            level = cp_parse_f(tokens[idx], line)?
+            idx += 1
+        }
+        mesh = cp_make_icosphere(r, level, op_id, "line ${line}: ico")?
+    } else if kind == "tor" || kind == "torus" {
+        if idx + 2 > tokens.len() {
+            fail LangErr { msg: "line ${line}: tor requires R r" }
+        }
+        let maj: f64 = cp_parse_f(tokens[idx], line)?
+        let min: f64 = cp_parse_f(tokens[idx + 1], line)?
+        idx += 2
+        let vr: () = try { validate_torus_radii(maj, min)? } catch { MeshErr { msg: em } => fail LangErr { msg: "line ${line}: ${em}" } }
+        mesh = make_torus(maj, min, 32, 16, op_id)
+    } else if kind == "rev" {
+        if idx + 3 > tokens.len() {
+            fail LangErr { msg: "line ${line}: rev requires segs r0,z0 r1,z1 ..." }
+        }
+        let segs: u64 = cp_to_usize(cp_parse_f(tokens[idx], line)?)
+        idx += 1
+        let first: str = tokens[idx]
+        let prof: Vec<(f64, f64)> = Vec.new()
+        while idx < tokens.len() && !cp_is_opt_kw(tokens[idx]) {
+            prof.push(cp_parse_pair(tokens[idx], line)?)
+            idx += 1
+        }
+        let rv: (PolyMesh, Option<str>) = try { make_revolve_with_warning(prof, segs, op_id)? } catch { MeshErr { msg: em } => fail LangErr { msg: "line ${line}: ${em}" } }
+        if rv.1 is .Some(_w) {
+            // Compact pairs use r,z without parentheses. Keep the user's original token.
+            Scene.push_warning(mut s, "line ${line}: The open rev profile never reaches r=0, so both ends were joined to the axis. For a hollow ring, repeat ${first} at the end of the profile.")
+        }
+        mesh = rv.0
+    } else if kind == "arc" {
+        if idx + 8 > tokens.len() {
+            fail LangErr { msg: "line ${line}: arc requires cx cy cz rx rz a0 a1 r [segs]" }
+        }
+        let c: Vec3 = Vec3.new(cp_parse_f(tokens[idx], line)?, cp_parse_f(tokens[idx + 1], line)?, cp_parse_f(tokens[idx + 2], line)?)
+        let rx: f64 = cp_parse_f(tokens[idx + 3], line)?
+        let rz: f64 = cp_parse_f(tokens[idx + 4], line)?
+        let a0: f64 = cp_parse_f(tokens[idx + 5], line)?
+        let a1: f64 = cp_parse_f(tokens[idx + 6], line)?
+        let r: f64 = cp_parse_f(tokens[idx + 7], line)?
+        idx += 8
+        let segs: u64 = 16
+        if idx < tokens.len() && !cp_is_opt_kw(tokens[idx]) {
+            segs = cp_to_usize(cp_parse_f(tokens[idx], line)?)
+            idx += 1
+        }
+        let at: PolyMesh = try { make_arc_tube(c, rx, rz, a0, a1, r, segs, 12, op_id)? } catch { MeshErr { msg: em } => fail LangErr { msg: "line ${line}: ${em}" } }
+        mesh = at
+    } else if kind == "tube" {
+        if idx + 3 > tokens.len() {
+            fail LangErr { msg: "line ${line}: tube requires r x0,y0,z0 x1,y1,z1 ..." }
+        }
+        let r: f64 = cp_parse_f(tokens[idx], line)?
+        idx += 1
+        let pts: Vec<Vec3> = Vec.new()
+        while idx < tokens.len() && !cp_is_opt_kw(tokens[idx]) {
+            pts.push(cp_parse_triple(tokens[idx], line)?)
+            idx += 1
+        }
+        let tt: PolyMesh = try { make_tube(pts, r, 12, false, op_id)? } catch { MeshErr { msg: em } => fail LangErr { msg: "line ${line}: ${em}" } }
+        mesh = tt
+    } else if kind == "ext2" {
+        if idx + 5 > tokens.len() {
+            fail LangErr { msg: "line ${line}: ext2 requires z0 z1 x0,y0 x1,y1 x2,y2 ..." }
+        }
+        let z0: f64 = cp_parse_f(tokens[idx], line)?
+        let z1: f64 = cp_parse_f(tokens[idx + 1], line)?
+        idx += 2
+        let pts: Vec<(f64, f64)> = Vec.new()
+        while idx < tokens.len() && !cp_is_opt_kw(tokens[idx]) {
+            pts.push(cp_parse_pair(tokens[idx], line)?)
+            idx += 1
+        }
+        let ex: PolyMesh = try { make_extrude_2d(pts, z0, z1, op_id)? } catch { MeshErr { msg: em } => fail LangErr { msg: "line ${line}: ${em}" } }
+        mesh = ex
+    } else {
+        fail LangErr { msg: "line ${line}: unknown primitive '${kind}'" }
+    }
+
+    // ---- compact.rs :269-331 trailing opts: ax, rot, z0, @ ----
+    let placements: Vec<Vec3> = Vec.new()
+    let z0_opt: Option<f64> = .None
+    let rot_opt: Option<Vec3> = .None
+
+    while idx < tokens.len() {
+        let tok: str = tokens[idx]
+        if tok == "ax" {
+            idx += 1
+            if idx < tokens.len() {
+                let t: str = tokens[idx]
+                let a: Option<str> = cp_parse_axis_tok(t)
+                if a is .Some(v) {
+                    axis = v
+                } else {
+                    fail LangErr { msg: "line ${line}: ax: invalid axis '${t}' (usage: ax x|y|z)" }
+                }
+            } else {
+                fail LangErr { msg: "line ${line}: ax requires x|y|z" }
+            }
+            idx += 1
+        } else if tok == "rot" {
+            if idx + 4 > tokens.len() {
+                fail LangErr { msg: "line ${line}: rot requires rx ry rz" }
+            }
+            rot_opt = .Some(Vec3.new(cp_parse_f(tokens[idx + 1], line)?, cp_parse_f(tokens[idx + 2], line)?, cp_parse_f(tokens[idx + 3], line)?))
+            idx += 4
+        } else if tok == "z0" {
+            if idx + 2 > tokens.len() {
+                fail LangErr { msg: "line ${line}: z0 requires value" }
+            }
+            z0_opt = .Some(cp_parse_f(tokens[idx + 1], line)?)
+            idx += 2
+        } else if tok == "@" {
+            idx += 1
+            // Collect comma-separated triples: either `x y z , x2 y2 z2` or `x,y,z`
+            let rest: str = std.text.with_capacity(64)
+            let k: u64 = idx
+            while k < tokens.len() {
+                if k > idx {
+                    std.text.push(mut rest, " ")
+                }
+                std.text.push(mut rest, tokens[k])
+                k += 1
+            }
+            idx = tokens.len()
+            let groups: Vec<str> = std.text.split(rest, ",")
+            for group in groups.clone() {
+                let g: Vec<str> = std.text.split_whitespace(group)
+                if g.len() == 0 {
+                    continue
+                }
+                if g.len() != 3 {
+                    fail LangErr { msg: "line ${line}: '@' placement expects 'x y z', got '${group}'" }
+                }
+                placements.push(Vec3.new(cp_parse_f(g[0], line)?, cp_parse_f(g[1], line)?, cp_parse_f(g[2], line)?))
+            }
+        } else {
+            fail LangErr { msg: "line ${line}: unexpected trailing token '${tok}'" }
+        }
+    }
+
+    // ---- compact.rs :333-350 ----
+    let low: str = std.text.ascii_lower_str(axis)
+    if low == "x" {
+        mesh = PolyMesh.rotate_deg(mut mesh, 0.0, 90.0, 0.0)
+    } else if low == "y" {
+        mesh = PolyMesh.rotate_deg(mut mesh, 90.0, 0.0, 0.0)
+    }
+    if rot_opt is .Some(r) {
+        mesh = PolyMesh.rotate_deg(mut mesh, r.x, r.y, r.z)
+    }
+    if z0_opt is .Some(z0) {
+        let bb: Aabb = PolyMesh.aabb(mesh)
+        if bb.min.x <= bb.max.x && bb.min.y <= bb.max.y && bb.min.z <= bb.max.z {
+            mesh = PolyMesh.translate(mut mesh, Vec3.new(0.0, 0.0, z0 - bb.min.z))
+        }
+    }
+    if placements.len() == 0 {
+        placements.push(V3_ZERO)
+    }
+    return (mesh, idx, placements)
+}
+
+// ---- compact.rs :357-359 (D1) ----
+
+pub fn eval_compact(mut s: Scene, src: str) fails { LangErr } {
+    eval_compact_inner(mut s, src)?
+    return ()
+}
+
+// ---- compact.rs :362-609 ----
+
+/// Run a script as is. Transactions and the policy for shifted Booleans are
+/// the caller's (rust :361).
+pub fn eval_compact_inner(mut s: Scene, src: str) fails { LangErr } {
+    let stmts: u64 = 0
+    let raw_lines: Vec<str> = std.text.split(src, "\n")
+    let li: u64 = 0
+    while li < raw_lines.len() {
+        let raw_line: str = raw_lines[li]
+        let line: u64 = li + 1
+        li += 1
+        // rust: raw_line.split('#').next().unwrap_or("").trim()
+        let hash_parts: Vec<str> = std.text.split(raw_line, "#")
+        let stripped: str = std.text.trim(hash_parts[0])
+        if stripped.len() == 0 {
+            continue
+        }
+        stmts += 1
+        if s.max_statements > 0 && stmts > s.max_statements {
+            fail LangErr { msg: "script exceeds maximum statement limit (${s.max_statements}). Batch placements with '@' or split across multiple eval calls" }
+        }
+        // Normalize commas around '@' while keeping `r,z` pairs intact (D6).
+        let step1_parts: Vec<str> = std.text.split(stripped, " ,")
+        let step1: str = std.text.join(step1_parts, ",")
+        let step2_parts: Vec<str> = std.text.split(step1, ", ")
+        let normalized: str = std.text.join(step2_parts, " , ")
+        let tokens: Vec<str> = std.text.split_whitespace(normalized)
+        if tokens.len() == 0 {
+            continue
+        }
+        let cmd: str = tokens[0]
+        // ---- compact.rs :385-403 fixed arity ----
+        let fixed_max: u64 = 0
+        let fixed_usage: str = ""
+        let has_fixed: bool = false
+        if cmd == "undo" {
+            fixed_max = 1; fixed_usage = "undo"; has_fixed = true
+        } else if cmd == "del" {
+            fixed_max = 2; fixed_usage = "del ID"; has_fixed = true
+        } else if cmd == "ckpt" {
+            fixed_max = 2; fixed_usage = "ckpt ID"; has_fixed = true
+        } else if cmd == "rb" {
+            fixed_max = 2; fixed_usage = "rb ID"; has_fixed = true
+        } else if cmd == "units" {
+            fixed_max = 2; fixed_usage = "units m|cm|mm|um|in|ft"; has_fixed = true
+        } else if cmd == "subdiv" {
+            fixed_max = 3; fixed_usage = "subdiv ID n"; has_fixed = true
+        } else if cmd == "z0" {
+            fixed_max = 3; fixed_usage = "z0 ID z"; has_fixed = true
+        } else if cmd == "mir" {
+            fixed_max = 3; fixed_usage = "mir ID x|y|z"; has_fixed = true
+        } else if cmd == "shl" {
+            fixed_max = 4; fixed_usage = "shl ID t [open|closed]"; has_fixed = true
+        } else if cmd == "ext" {
+            fixed_max = 4; fixed_usage = "ext ID face_sel d"; has_fixed = true
+        } else if cmd == "bev" {
+            fixed_max = 5; fixed_usage = "bev ID edge_sel w [segs]"; has_fixed = true
+        } else if cmd == "ins" {
+            fixed_max = 5; fixed_usage = "ins ID face_sel a [d]"; has_fixed = true
+        } else if cmd == "mov" {
+            fixed_max = 5; fixed_usage = "mov ID dx dy dz"; has_fixed = true
+        } else if cmd == "rot" {
+            fixed_max = 5; fixed_usage = "rot ID rx ry rz"; has_fixed = true
+        } else if cmd == "scl" {
+            fixed_max = 5; fixed_usage = "scl ID sx sy sz"; has_fixed = true
+        }
+        if has_fixed {
+            if tokens.len() > fixed_max {
+                fail LangErr { msg: "line ${line}: ${cmd}: unexpected trailing token '${tokens[fixed_max]}' (usage: ${fixed_usage})" }
+            }
+            // rust: match (cmd, tokens.get(max - 1)) special validations
+            if cmd == "shl" && tokens.len() > fixed_max - 1 {
+                let mode: str = tokens[fixed_max - 1]
+                if mode != "open" && mode != "closed" {
+                    fail LangErr { msg: "line ${line}: shl: expected open or closed, got '${mode}' (usage: ${fixed_usage})" }
+                }
+            }
+            if cmd == "mir" && tokens.len() > fixed_max - 1 {
+                let axv: str = tokens[fixed_max - 1]
+                if axv != "x" && axv != "y" && axv != "z" {
+                    fail LangErr { msg: "line ${line}: mir: invalid axis '${axv}' (usage: ${fixed_usage})" }
+                }
+            }
+        }
+        // ---- compact.rs :434-447 bev/subdiv whole-number count check ----
+        if cmd == "bev" || cmd == "subdiv" {
+            let at: u64 = if cmd == "bev" { 4 } else { 2 }
+            let what: str = if cmd == "bev" { "segs" } else { "n" }
+            if tokens.len() > at {
+                let count: str = tokens[at]
+                let v: f64 = cp_parse_f(count, line)?
+                if !(v >= 0.0 && v <= 1024.0 && v.fract() == 0.0) {
+                    fail LangErr { msg: "line ${line}: ${cmd}: ${what} must be a whole number >= 0 and <= 1024, got '${count}'" }
+                }
+            }
+        }
+        // ---- compact.rs :448-606 command match ----
+        if cmd == "new" {
+            if tokens.len() < 3 {
+                fail LangErr { msg: "line ${line}: new requires ID prim..." }
+            }
+            let id: str = tokens[1]
+            let pr: (PolyMesh, u64, Vec<Vec3>) = cp_parse_prim(mut s, tokens, mut 2, line)?
+            let mesh: PolyMesh = pr.0
+            let placements: Vec<Vec3> = pr.2
+            if placements[0].len_sq() > 1e-12 {
+                mesh = PolyMesh.translate(mut mesh, placements[0])
+            }
+            let si: SceneInv = try { Scene.set_part(mut s, id, mesh)? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+        } else if cmd == "add" || cmd == "sub" || cmd == "int" {
+            if tokens.len() < 3 {
+                fail LangErr { msg: "line ${line}: ${cmd} requires TARGET (PART | prim...)" }
+            }
+            let target: str = tokens[1]
+            let op_kind: BoolOp = if cmd == "add" { BoolOp.Union } else if cmd == "sub" { BoolOp.Difference } else { BoolOp.Intersect }
+            if cp_is_prim_kw(tokens[2]) {
+                let pr: (PolyMesh, u64, Vec<Vec3>) = cp_parse_prim(mut s, tokens, mut 2, line)?
+                let prim_mesh: PolyMesh = pr.0
+                let placements: Vec<Vec3> = pr.2
+                let cur: PolyMesh = try { Scene.get_part(s, target)? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+                let work: PolyMesh = cur
+                for p in placements.clone() {
+                    let inst: PolyMesh = prim_mesh.clone()
+                    if p.len_sq() > 1e-12 {
+                        inst = PolyMesh.translate(mut inst, p)
+                    }
+                    let op_id: u32 = Scene.next_op(mut s).to_u32()
+                    work = try { boolean_op(work, inst, op_kind, .None, op_id)? } catch { BoolErr { msg: em } => fail LangErr { msg: "line ${line}: ${em}" } }
+                }
+                let si: SceneInv = try { Scene.set_part(mut s, target, work)? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+            } else {
+                let other: str = tokens[2]
+                let sbop: SceneBoolOp = if cmd == "add" { SceneBoolOp.Union } else if cmd == "sub" { SceneBoolOp.Difference } else { SceneBoolOp.Intersect }
+                let bi: SceneInv = try { Scene.boolean_parts(s, target, other, sbop, false)? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+            }
+        } else if cmd == "bev" {
+            if tokens.len() < 4 {
+                fail LangErr { msg: "line ${line}: bev requires ID edge_sel width [segs]" }
+            }
+            let _sel_e: EdgeSelector = try { EdgeSelector.parse_simple(tokens[2])? } catch { SelErr { msg: em } => fail LangErr { msg: "line ${line}: ${em}" } }
+            let w: f64 = cp_parse_f(tokens[3], line)?
+            let segs: u64 = if tokens.len() > 4 { cp_to_usize(cp_parse_f(tokens[4], line)?) } else { 1 }
+            let bi: SceneInv = try { Scene.bevel(s, tokens[1], SceneEdgeSelectorPlaceholder { dummy: 0 }, w, segs)? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+        } else if cmd == "shl" {
+            if tokens.len() < 3 {
+                fail LangErr { msg: "line ${line}: shl requires ID thickness [open|closed]" }
+            }
+            let t: f64 = cp_parse_f(tokens[2], line)?
+            let open_top: bool = if tokens.len() > 3 { tokens[3] != "closed" } else { true }
+            let bi: SceneInv = try { Scene.shell(s, tokens[1], t, open_top)? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+        } else if cmd == "ext" {
+            if tokens.len() < 4 {
+                fail LangErr { msg: "line ${line}: ext requires ID face_sel dist" }
+            }
+            let _sel_x: FaceSelector = try { FaceSelector.parse_simple(tokens[2])? } catch { SelErr { msg: em } => fail LangErr { msg: "line ${line}: ${em}" } }
+            let dist: f64 = cp_parse_f(tokens[3], line)?
+            let _ex: SceneInv = try { Scene.extrude(s, tokens[1], SceneFaceSelectorPlaceholder { dummy: 0 }, dist, .None)? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+        } else if cmd == "ins" {
+            if tokens.len() < 4 {
+                fail LangErr { msg: "line ${line}: ins requires ID face_sel amt [depth]" }
+            }
+            let _sel_i: FaceSelector = try { FaceSelector.parse_simple(tokens[2])? } catch { SelErr { msg: em } => fail LangErr { msg: "line ${line}: ${em}" } }
+            let amt: f64 = cp_parse_f(tokens[3], line)?
+            let depth: f64 = if tokens.len() > 4 { cp_parse_f(tokens[4], line)? } else { 0.0 }
+            let bi: SceneInv = try { Scene.inset(s, tokens[1], SceneFaceSelectorPlaceholder { dummy: 0 }, amt, depth)? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+        } else if cmd == "subdiv" {
+            if tokens.len() < 3 {
+                fail LangErr { msg: "line ${line}: subdiv requires ID levels" }
+            }
+            let lv: u64 = cp_to_usize(cp_parse_f(tokens[2], line)?)
+            let bi: SceneInv = try { Scene.subsurf(s, tokens[1], lv)? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+        } else if cmd == "mov" {
+            if tokens.len() < 5 {
+                fail LangErr { msg: "line ${line}: mov requires ID dx dy dz" }
+            }
+            let v: Vec3 = Vec3.new(cp_parse_f(tokens[2], line)?, cp_parse_f(tokens[3], line)?, cp_parse_f(tokens[4], line)?)
+            let bi: SceneInv = try { Scene.transform(mut s, tokens[1], v, V3_ZERO, Vec3.new(1.0, 1.0, 1.0))? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+        } else if cmd == "rot" {
+            if tokens.len() < 5 {
+                fail LangErr { msg: "line ${line}: rot requires ID rx ry rz" }
+            }
+            let r: Vec3 = Vec3.new(cp_parse_f(tokens[2], line)?, cp_parse_f(tokens[3], line)?, cp_parse_f(tokens[4], line)?)
+            let bi: SceneInv = try { Scene.transform(mut s, tokens[1], V3_ZERO, r, Vec3.new(1.0, 1.0, 1.0))? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+        } else if cmd == "scl" {
+            if tokens.len() < 5 {
+                fail LangErr { msg: "line ${line}: scl requires ID sx sy sz" }
+            }
+            let sc: Vec3 = Vec3.new(cp_parse_f(tokens[2], line)?, cp_parse_f(tokens[3], line)?, cp_parse_f(tokens[4], line)?)
+            let bi: SceneInv = try { Scene.transform(mut s, tokens[1], V3_ZERO, V3_ZERO, sc)? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+        } else if cmd == "z0" {
+            if tokens.len() < 3 {
+                fail LangErr { msg: "line ${line}: z0 requires ID z" }
+            }
+            let zv: f64 = cp_parse_f(tokens[2], line)?
+            let bi: SceneInv = try { Scene.align_bottom_z(mut s, tokens[1], zv)? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+        } else if cmd == "mir" {
+            if tokens.len() < 3 {
+                fail LangErr { msg: "line ${line}: mir requires ID x|y|z" }
+            }
+            // rust: tokens[2].chars().next().unwrap_or('x') — fixed arity already
+            // validated tokens[2] is exactly "x"|"y"|"z", so the first char is
+            // the token itself.
+            let axv: str = tokens[2]
+            let bi: SceneInv = try { Scene.mirror(s, tokens[1], axv, true)? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+        } else if cmd == "del" {
+            if tokens.len() < 2 {
+                fail LangErr { msg: "line ${line}: del requires ID" }
+            }
+            let dr: () = try { Scene.remove_part(mut s, tokens[1])? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+        } else if cmd == "ckpt" {
+            if tokens.len() < 2 {
+                fail LangErr { msg: "line ${line}: ckpt requires TAG" }
+            }
+            Scene.checkpoint(mut s, tokens[1])
+        } else if cmd == "rb" {
+            if tokens.len() < 2 {
+                fail LangErr { msg: "line ${line}: rb requires TAG" }
+            }
+            let br: () = try { Scene.rollback(mut s, tokens[1])? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+        } else if cmd == "undo" {
+            let ur: () = try { Scene.undo(mut s)? } catch {
+                SceneError.NothingToUndo => fail LangErr { msg: "line ${line}: nothing to undo. Undo reverts a whole earlier eval. Within this script, use ckpt x before editing and rb x to restore it." },
+                e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" }
+            }
+        } else if cmd == "units" {
+            if tokens.len() > 1 {
+                let name: str = tokens[1]
+                let up: Result<Unit, UnitError> = Unit.parse(name)
+                match up {
+                    Result.Ok(u) => { s.unit = u },
+                    Result.Err(e) => fail LangErr { msg: "line ${line}: ${UnitError.message(e)}" },
+                }
+            } else {
+                fail LangErr { msg: "line ${line}: units requires NAME (m, cm, mm, um, in, ft)" }
+            }
+        } else if cp_is_prim_kw(cmd) {
+            // Allow omitting 'new' shorthand: `box ID sx sy sz`
+            if tokens.len() < 2 {
+                fail LangErr { msg: "line ${line}: ${cmd} requires ID ..." }
+            }
+            let id: str = tokens[1]
+            let reordered: Vec<str> = Vec.new()
+            reordered.push(cmd.clone())
+            let k: u64 = 2
+            while k < tokens.len() {
+                reordered.push(tokens[k].clone())
+                k += 1
+            }
+            let pr: (PolyMesh, u64, Vec<Vec3>) = cp_parse_prim(mut s, reordered, mut 0, line)?
+            let mesh: PolyMesh = pr.0
+            let placements: Vec<Vec3> = pr.2
+            if placements[0].len_sq() > 1e-12 {
+                mesh = PolyMesh.translate(mut mesh, placements[0])
+            }
+            let si: SceneInv = try { Scene.set_part(mut s, id, mesh)? } catch { e => fail LangErr { msg: "line ${line}: ${SceneError.message(e)}" } }
+        } else {
+            fail LangErr { msg: "line ${line}: unknown command '${cmd}' (accepted: new, add, sub, int, bev, shl, ext, ins, subdiv, mov, rot, scl, z0, mir, del, ckpt, rb, undo, units)" }
+        }
+    }
+    return ()
+}

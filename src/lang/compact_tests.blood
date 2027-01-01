@@ -1,0 +1,115 @@
+// compact_tests.blood — behaviour-parity pins for src/lang/compact.blood (WP-06).
+// Every assertion traces to a compact.rs contract verified line-for-line during the
+// port: exact error texts (compact.rs LangErr wraps, units.rs UnitError, scene.rs
+// SceneError), aabb geometry after new/z0/mov, comment stripping, and the loud
+// boolean_parts stub wrap (TODO(WP-03), accepted per card criterion 3).
+// Stamp: developer@t_d5b1e45e/lang-compact-tests
+
+test "compact: new box creates centered part with exact aabb parity" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let scene: bsculpta.Scene = bsculpta.Scene.new();
+        bsculpta.eval_compact(mut scene, "new a box 2 2 2")?;
+        let mesh: bsculpta.PolyMesh = bsculpta.Scene.get_part(scene, "a")?;
+        let bb: bsculpta.Aabb = bsculpta.PolyMesh.aabb(mesh);
+        assert(bb.min.x == -1.0);
+        assert(bb.min.y == -1.0);
+        assert(bb.min.z == -1.0);
+        assert(bb.max.x == 1.0);
+        assert(bb.max.y == 1.0);
+        assert(bb.max.z == 1.0);
+    }
+}
+
+test "compact: unknown command exact text parity (compact.rs accepted-list wrap)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let scene: bsculpta.Scene = bsculpta.Scene.new();
+        let e: str = try { bsculpta.eval_compact(mut scene, "bogus cmd")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+        assert(e == "line 1: unknown command 'bogus' (accepted: new, add, sub, int, bev, shl, ext, ins, subdiv, mov, rot, scl, z0, mir, del, ckpt, rb, undo, units)");
+    }
+}
+
+test "compact: box bad dims error text parity" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let scene: bsculpta.Scene = bsculpta.Scene.new();
+        let e: str = try { bsculpta.eval_compact(mut scene, "new a box 0 2 2")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+        assert(e.starts_with("line 1: box requires finite dimensions > 1e-9 (sx="));
+    }
+}
+
+test "compact: units mm sets the scene unit" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let scene: bsculpta.Scene = bsculpta.Scene.new();
+        bsculpta.eval_compact(mut scene, "units mm")?;
+        assert(scene.unit == .Millimeter);
+    }
+}
+
+test "compact: units bogus exact text parity (UnitError.message)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let scene: bsculpta.Scene = bsculpta.Scene.new();
+        let e: str = try { bsculpta.eval_compact(mut scene, "units bogus")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+        assert(e == "line 1: unknown unit 'bogus' (valid: m, cm, mm, um, in, ft)");
+    }
+}
+
+test "compact: units without name exact text parity" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let scene: bsculpta.Scene = bsculpta.Scene.new();
+        let e: str = try { bsculpta.eval_compact(mut scene, "units")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+        assert(e == "line 1: units requires NAME (m, cm, mm, um, in, ft)");
+    }
+}
+
+test "compact: mov translates the part (Scene.transform parity)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let scene: bsculpta.Scene = bsculpta.Scene.new();
+        bsculpta.eval_compact(mut scene, "new a box 2 2 2\nmov a 1 0 0")?;
+        let mesh: bsculpta.PolyMesh = bsculpta.Scene.get_part(scene, "a")?;
+        let bb: bsculpta.Aabb = bsculpta.PolyMesh.aabb(mesh);
+        assert(bb.min.x == 0.0);
+        assert(bb.max.x == 2.0);
+        assert(bb.min.y == -1.0);
+    }
+}
+
+test "compact: z0 drops the prim onto the z plane (compact.rs :333-350 parity)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let scene: bsculpta.Scene = bsculpta.Scene.new();
+        bsculpta.eval_compact(mut scene, "new a box 2 2 2 z0 5")?;
+        let mesh: bsculpta.PolyMesh = bsculpta.Scene.get_part(scene, "a")?;
+        let bb: bsculpta.Aabb = bsculpta.PolyMesh.aabb(mesh);
+        assert(bb.min.z == 5.0);
+    }
+}
+
+test "compact: del removes the part; later reference wraps SceneError with line number" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let scene: bsculpta.Scene = bsculpta.Scene.new();
+        let e: str = try { bsculpta.eval_compact(mut scene, "new a box 1 1 1\ndel a\nmov a 1 0 0")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+        assert(e.starts_with("line 3: unknown part 'a'"));
+    }
+}
+
+test "compact: undo on fresh scene exact text parity (NothingToUndo wrap)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let scene: bsculpta.Scene = bsculpta.Scene.new();
+        let e: str = try { bsculpta.eval_compact(mut scene, "undo")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+        assert(e == "line 1: nothing to undo. Undo reverts a whole earlier eval. Within this script, use ckpt x before editing and rb x to restore it.");
+    }
+}
+
+test "compact: comment lines are stripped and do not shift line numbers" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let scene: bsculpta.Scene = bsculpta.Scene.new();
+        let e: str = try { bsculpta.eval_compact(mut scene, "# just a comment\n\n   \nbogus")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+        assert(e.starts_with("line 4: unknown command 'bogus'"));
+    }
+}
+
+test "compact: add arm fires the loud boolean_parts stub wrapped with the line number" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let scene: bsculpta.Scene = bsculpta.Scene.new();
+        let e: str = try { bsculpta.eval_compact(mut scene, "new a box 1 1 1\nnew b box 1 1 1 @ 5 0 0\nadd a b")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+        assert(e.starts_with("line 3: operation failed: boolean_parts: TODO(WP-03)"));
+    }
+}
