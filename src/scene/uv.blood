@@ -1,0 +1,1714 @@
+/// LSCM UV unwrap + Rotating-Calipers OBB orientation + MaxRects BSSF atlas packer —
+/// port of sculta-core `uv.rs` (WP-07) on top of the ported core types.
+///
+/// Source map (rust line ranges -> blood fns):
+///   :19-26   UvStats
+///   :30-77   UvMeshPrep (+new)
+///   :80-94   Chart
+///   :97-117  split_connected_components
+///   :123-304 segment_charts
+///   :306-316 has_chart_boundary
+///   :320-345 count_bad_uv_tris_cached
+///   :348-362 constants + signed_uv_area
+///   :366-845 solve_chart_lscm
+///   :850-919 DIAGONAL_LIFT + NormalMatrix.assemble
+///   :923-1041 orient_and_normalize_chart
+///   :1044-1047 wrap_pi_uv
+///   :1050-1068 count_bad_uv_tris
+///   :1073-1096 convex_face_chart
+///   :2588-2633 chart_uv_distortion
+///   :2638-2771 relax_chart_arap
+///
+/// Deviations (recorded per card criterion 4; behaviour contract preserved):
+///   D1  usize -> u64 throughout; u32 column/row indices widened to u64 (values
+///       identical: rust asserts every column index < nf_dof; nf_dof << 2^32).
+///   D2  VecDeque -> Vec + head cursor (strict FIFO order preserved exactly).
+///   D3  HashSet/HashMap -> std.Set / sort-based run counting (has_chart_boundary
+///       edge counts sorted into runs; prep links sorted+deduped exactly as rust
+///       sort_unstable+dedup does; adjacency insertion order is deterministic).
+///   D4  f64 total_cmp -> std.Ord.cmp in uv point sort (finite-value parity; the
+///       rust total_cmp distinguishes -0.0/0.0 where blood cmp ties — any such
+///       pair is within 1e-11 in both coords and absorbed by the dedup pass).
+///   D5  4-row interleaved SpMV (uv.rs:688-755) -> sequential per-row loop:
+///       per-row left-to-right sum order and ascending-row pap accumulation
+///       order are identical, so results are bit-exact; only FMA-latency hiding lost.
+///   D6  unsafe get_unchecked -> bounds-checked indexing (rust SAFETY comments
+///       document the column-index invariant; blood traps instead of UB).
+///   D7  Vec::pop Option ignored by rust -> is_empty guard before pop (a fully
+///       collinear point set empties the lower hull; rust pop() returns None and
+///       the hull.len() >= 3 fallback path takes over identically).
+///   D8  dedup_by -> manual adjacent near-duplicate filter (first-of-group kept,
+///       same 1e-11 tolerance).
+///   D9  capturing closures (is_claimed, share, stretch) -> module fns / direct
+///       calls (blood closures cannot capture locals; sort_by comparators use
+///       typed param-only closures per features.blood:222 precedent).
+///   D10 grouped scratch tuple Vec -> parallel grouped_col/grouped_val Vecs
+///       (no tuple-element assignment on Vec elements).
+///   D11 std::mem::take(&mut raw_charts[cid]) -> clone + clear.
+///   D12 best_nbr Option<(usize,f64)> -> sentinel best_d=-1.0/best_c=u64::MAX
+///       (candidates satisfy d > absorb_cos >= 0.35, so the sentinel never wins
+///       a real comparison; first-candidate-always-set semantics preserved).
+///   D13 f64 powi(2) -> x*x (same value, one multiply).
+///
+/// Stamp: developer@task/t_2af99c74
+namespace bsculpta
+
+// ============================================================================
+// Types (uv.rs:19-94)
+// ============================================================================
+
+/// Export-side unwrap statistics (uv.rs:19-26).
+pub struct UvStats {
+    pub charts: u64,
+    pub utilization: f64,
+    pub mean_stretch: f64,
+    pub max_stretch: f64,
+    pub inverted_tris: u64,
+    pub texel_cv: f64,
+}
+
+/// Precomputed per-mesh geometry & face adjacency shared across feature extraction,
+/// chart segmentation, and chart bisection (uv.rs:30-77).
+pub struct UvMeshPrep {
+    pub face_n: Vec<Vec3>,
+    pub face_c: Vec<Vec3>,
+    pub face_a: Vec<f64>,
+    pub total_area: f64,
+    pub adj: EdgeAdjacency,
+    pub face_nbrs: Vec<Vec<u64>>,
+}
+
+/// One UV chart: original faces, per-face local corner ids, solved 2D UVs,
+/// normalized bounding box, bad-triangle count, analytic-isometric flag (uv.rs:80-94).
+pub struct Chart {
+    pub faces: Vec<u64>,
+    pub face_local_verts: Vec<Vec<u64>>,
+    pub uvs: Vec<[f64; 2]>,
+    pub w: f64,
+    pub h: f64,
+    pub bad_tris: u64,
+    pub analytic_iso: bool,
+}
+
+/// Symmetric least-squares matrix in compressed rows + inverse diagonal (uv.rs:854-859).
+pub struct NormalMatrix {
+    pub row_ptr: Vec<u64>,
+    pub col_idx: Vec<u64>,
+    pub row_val: Vec<f64>,
+    pub inv_diag: Vec<f64>,
+}
+
+// ============================================================================
+// Constants (uv.rs:348-356, :850)
+// ============================================================================
+
+/// A chart counts as flat when all its face normals are this close to the mean one.
+pub const UV_FLAT_COS: f64 = 0.999_99;
+/// Bounds on the conjugate gradient solver: iterations, and residual relative to the first one.
+pub const UV_MAX_CG_ITERS: u64 = 2000;
+pub const UV_CG_REL_TOL: f64 = 1e-20;
+/// Triangles below this share of the chart's surface are slivers: only a real inversion counts.
+pub const UV_SLIVER_SHARE: f64 = 1e-10;
+/// A triangle shrunk below this fraction of the chart's mean UV density counts as collapsed.
+pub const UV_COLLAPSE_RATIO: f64 = 1e-4;
+/// Added to every diagonal entry of the chart matrix (uv.rs:850).
+pub const UV_DIAGONAL_LIFT: f64 = 1e-9;
+/// Rust `u32::MAX` sentinel for the small-mesh g2l vector.
+pub const UV_U32_MAX: u64 = 4_294_967_295;
+
+// ============================================================================
+// Small helpers (uv.rs:97-117, :306-316, :320-345, :359-362)
+// ============================================================================
+
+/// Split a face list into face-edge-connected components so no UV chart ever has
+/// disconnected islands (uv.rs:97-117; D2 queue cursor, D3 Set).
+pub fn uv_split_connected_components(faces: Vec<u64>, face_nbrs: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let set: Set<u64> = Set.new();
+    for fi in faces {
+        set.insert(move fi);
+    }
+    let seen: Set<u64> = Set.new();
+    let comps: Vec<Vec<u64>> = Vec.new();
+    let q: Vec<u64> = Vec.new();
+    for start in faces {
+        if !seen.insert(move start) {
+            continue;
+        }
+        q.push(move start);
+        let comp: Vec<u64> = Vec.new();
+        let qh: u64 = 0;
+        while qh < q.len() {
+            let fi: u64 = q[qh];
+            qh += 1;
+            comp.push(fi);
+            for nb in face_nbrs[fi] {
+                if set.contains(nb) && seen.insert(move nb) {
+                    q.push(move nb);
+                }
+            }
+        }
+        comps.push(comp);
+    }
+    return comps;
+}
+
+/// True if the face set has at least one edge used exactly once (uv.rs:306-316; D3 sorted run counts).
+pub fn uv_has_chart_boundary(mesh: PolyMesh, faces: Vec<u64>) -> bool {
+    let ec: Vec<(u64, u64)> = Vec.new();
+    for fi in faces {
+        let fv: Vec<u64> = mesh.faces[fi].verts;
+        let k: u64 = fv.len();
+        let i: u64 = 0;
+        while i < k {
+            ec.push(edge_key(fv[i], fv[(i + 1) % k]));
+            i += 1;
+        }
+    }
+    ec.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+        let c: std.Ordering = std.Ord.cmp(a.0, b.0);
+        if c != std.Ordering.Equal {
+            return c;
+        }
+        return std.Ord.cmp(a.1, b.1);
+    });
+    let run: u64 = 0;
+    let prev: (u64, u64) = (std.u64.MAX, std.u64.MAX);
+    for e in ec {
+        if run > 0 && e != prev {
+            if run == 1 {
+                return true;
+            }
+            run = 0;
+        }
+        if run == 0 {
+            prev = e;
+        }
+        run += 1;
+    }
+    if run == 1 {
+        return true;
+    }
+    return false;
+}
+
+/// 0.5 * signed shoelace area of the uv triangle (a, b, c) (uv.rs:359-362).
+pub fn uv_signed_area(uvs: Vec<[f64; 2]>, a: u64, b: u64, c: u64) -> f64 {
+    let o: [f64; 2] = uvs[a];
+    let p: [f64; 2] = uvs[b];
+    let q: [f64; 2] = uvs[c];
+    return 0.5 * ((p[0] - o[0]) * (q[1] - o[1]) - (q[0] - o[0]) * (p[1] - o[1]));
+}
+
+/// 2D cross product of triangle corners about origin o (uv.rs:935-937 closure -> module fn, D9).
+pub fn uv_cross2(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+}
+
+/// Share helper with rust's whole <= 0 guard (uv.rs:328 closure -> module fn, D9).
+pub fn uv_share(part: f64, whole: f64) -> f64 {
+    if whole > 0.0 {
+        return part / whole;
+    }
+    return 0.0;
+}
+
+/// Count non-degenerate 3D triangles that have inverted or collapsed 2D UV area
+/// using precomputed local triangles and 3D areas (uv.rs:320-345).
+pub fn uv_count_bad_uv_tris_cached(
+    tris: Vec<[u64; 3]>,
+    tri_area3: Vec<f64>,
+    uvs: Vec<[f64; 2]>,
+    area_3d: f64,
+) -> (u64, f64) {
+    let total_uv: f64 = 0.0;
+    for t in tris {
+        total_uv += uv_signed_area(uvs, t[0], t[1], t[2]).abs();
+    }
+    let bad: u64 = 0;
+    let i: u64 = 0;
+    while i < tris.len() {
+        let t: [u64; 3] = tris[i];
+        let a3: f64 = tri_area3[i];
+        let sh_u: f64 = uv_share(uv_signed_area(uvs, t[0], t[1], t[2]), total_uv);
+        let area_share: f64 = uv_share(a3, area_3d);
+        if !sh_u.is_finite() {
+            bad += 1;
+        } else if area_share > UV_SLIVER_SHARE {
+            if sh_u <= area_share * UV_COLLAPSE_RATIO {
+                bad += 1;
+            }
+        } else if sh_u < -UV_SLIVER_SHARE {
+            bad += 1;
+        }
+        i += 1;
+    }
+    return (bad, total_uv);
+}
+
+/// Same count as uv_count_bad_uv_tris_cached for callers without a triangle list
+/// (uv.rs:1050-1068).
+pub fn uv_count_bad_uv_tris(
+    mesh: PolyMesh,
+    faces: Vec<u64>,
+    face_local_verts: Vec<Vec<u64>>,
+    uvs: Vec<[f64; 2]>,
+    area_3d: f64,
+) -> (u64, f64) {
+    let tris: Vec<[u64; 3]> = Vec.new();
+    let areas: Vec<f64> = Vec.new();
+    let li: u64 = 0;
+    while li < faces.len() {
+        let fi: u64 = faces[li];
+        let fv: Vec<u64> = mesh.faces[fi].verts;
+        let lv: Vec<u64> = face_local_verts[li];
+        for t in PolyMesh.triangulate_face_corners(mesh, fi) {
+            let va: Vec3 = mesh.verts[fv[t[0]]];
+            let vb: Vec3 = mesh.verts[fv[t[1]]];
+            let vc: Vec3 = mesh.verts[fv[t[2]]];
+            tris.push([lv[t[0]], lv[t[1]], lv[t[2]]]);
+            areas.push(0.5 * Vec3.len(Vec3.cross(Vec3.sub(vb, va), Vec3.sub(vc, va))));
+        }
+        li += 1;
+    }
+    return uv_count_bad_uv_tris_cached(tris, areas, uvs, area_3d);
+}
+
+// ============================================================================
+// UvMeshPrep::new (uv.rs:39-77; D3 sorted links)
+// ============================================================================
+
+pub fn uv_prep_new(mesh: PolyMesh) -> UvMeshPrep {
+    let nf: u64 = mesh.faces.len();
+    let face_n: Vec<Vec3> = Vec.with_capacity(nf);
+    let face_c: Vec<Vec3> = Vec.with_capacity(nf);
+    let face_a: Vec<f64> = Vec.with_capacity(nf);
+    let total_area: f64 = 0.0;
+    let fi: u64 = 0;
+    while fi < nf {
+        let a: f64 = mesh.face_area(fi).max(0.0);
+        total_area += a;
+        face_n.push(mesh.face_normal(fi));
+        face_c.push(mesh.face_centroid(fi));
+        face_a.push(a);
+        fi += 1;
+    }
+    let adj: EdgeAdjacency = mesh.build_adjacency();
+    // The adjacency map has no defined order, so sort the links before spreading them over
+    // the faces (uv.rs:54-56 comment). Every face then lists its neighbours once, ascending.
+    let links: Vec<(u64, u64)> = Vec.new();
+    for inc in adj.edge_faces.values() {
+        if inc.len() == 2 {
+            links.push((inc[0], inc[1]));
+            links.push((inc[1], inc[0]));
+        }
+    }
+    links.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+        let c: std.Ordering = std.Ord.cmp(a.0, b.0);
+        if c != std.Ordering.Equal {
+            return c;
+        }
+        return std.Ord.cmp(a.1, b.1);
+    });
+    // dedup adjacent equal pairs (rust links.dedup()).
+    let links_d: Vec<(u64, u64)> = Vec.with_capacity(links.len());
+    let prev_e: (u64, u64) = (std.u64.MAX, std.u64.MAX);
+    let has_prev: bool = false;
+    for e in links {
+        if has_prev && e == prev_e {
+            continue;
+        }
+        prev_e = e;
+        has_prev = true;
+        links_d.push(e);
+    }
+    let face_nbrs: Vec<Vec<u64>> = Vec.filled(nf, Vec.new());
+    for e in links_d {
+        face_nbrs[e.0].push(e.1);
+    }
+    return UvMeshPrep {
+        face_n: face_n,
+        face_c: face_c,
+        face_a: face_a,
+        total_area: total_area,
+        adj: adj,
+        face_nbrs: face_nbrs,
+    };
+}
+
+// ============================================================================
+// segment_charts (uv.rs:123-304)
+// ============================================================================
+
+/// claimed_mask membership with rust's get().unwrap_or(false) semantics (D9 closure -> fn).
+pub fn uv_is_claimed(mask: Vec<bool>, fi: u64) -> bool {
+    if fi < mask.len() {
+        return mask[fi];
+    }
+    return false;
+}
+
+/// Segment mesh faces into smooth dihedral-angle charts (`<= angle_deg`) using
+/// area-sorted flood-fill seeding + running area-weighted average normal,
+/// fold-free small-island absorption, and open topological disk enforcement
+/// (uv.rs:123-304; D2 queue cursor, D9 closures -> fns).
+pub fn uv_segment_charts(
+    mesh: PolyMesh,
+    prep: UvMeshPrep,
+    claimed_mask: Vec<bool>,
+    angle_deg: f64,
+    seed_dot_min: f64,
+    absorb_small: bool,
+) -> Vec<Vec<u64>> {
+    let nf: u64 = mesh.faces.len();
+    let angle_clamped: f64 = angle_deg.clamp(5.0, 179.0);
+    let cos_thresh: f64 = (angle_clamped * (std.f64.PI / 180.0)).cos();
+    let face_n: Vec<Vec3> = prep.face_n;
+    let face_a: Vec<f64> = prep.face_a;
+    let face_nbrs: Vec<Vec<u64>> = prep.face_nbrs;
+
+    // Seed flood-fill from largest-area faces first so major surfaces claim coherent charts.
+    let seed_order: Vec<(f64, u64)> = Vec.new();
+    let fi0: u64 = 0;
+    while fi0 < nf {
+        if !uv_is_claimed(claimed_mask, fi0) {
+            seed_order.push((face_a[fi0], fi0));
+        }
+        fi0 += 1;
+    }
+    // Rust: face_a[b].total_cmp(&face_a[a]).then(a.cmp(&b)) — area desc, index asc (D4).
+    seed_order.sort_by(|a: (f64, u64), b: (f64, u64)| -> std.Ordering {
+        let c: std.Ordering = std.Ord.cmp(b.0, a.0);
+        if c != std.Ordering.Equal {
+            return c;
+        }
+        return std.Ord.cmp(a.1, b.1);
+    });
+
+    let face_chart: Vec<u64> = Vec.filled(nf, std.u64.MAX);
+    let raw_charts: Vec<Vec<u64>> = Vec.new();
+    let chart_avg_n: Vec<Vec3> = Vec.new();
+    let q: Vec<u64> = Vec.new();
+
+    for seed_key in seed_order {
+        let start: u64 = seed_key.1;
+        if uv_is_claimed(claimed_mask, start) || face_chart[start] != std.u64.MAX || Vec3.len_sq(face_n[start]) <= 1e-18 {
+            continue;
+        }
+        let cid: u64 = raw_charts.len();
+        face_chart[start] = cid;
+        q.clear();
+        let qh: u64 = 0;
+        q.push(move start);
+        let chart: Vec<u64> = Vec.new();
+        let seed_n: Vec3 = face_n[start];
+        let avg_n: Vec3 = V3_ZERO;
+        while qh < q.len() {
+            let fi: u64 = q[qh];
+            qh += 1;
+            chart.push(fi);
+            avg_n = Vec3.add(avg_n, Vec3.scale(face_n[fi], face_a[fi].max(1e-12)));
+            let cur_n: Vec3 = V3_ZERO;
+            if Vec3.len_sq(avg_n) > 1e-18 {
+                cur_n = Vec3.normalized(avg_n);
+            } else {
+                cur_n = seed_n;
+            }
+            for nb in face_nbrs[fi] {
+                if uv_is_claimed(claimed_mask, nb) || face_chart[nb] != std.u64.MAX {
+                    continue;
+                }
+                // A face without a usable normal cannot be tested for smoothness. It rides along with
+                // the first chart that touches it, and the flood does not pass through it.
+                if Vec3.len_sq(face_n[nb]) <= 1e-18 {
+                    face_chart[nb] = cid;
+                    chart.push(nb);
+                    continue;
+                }
+                // Local dihedral smoothness + bounded angular drift against both seed and running mean.
+                if Vec3.dot(face_n[fi], face_n[nb]) >= cos_thresh
+                    && Vec3.dot(seed_n, face_n[nb]) >= seed_dot_min
+                    && Vec3.dot(cur_n, face_n[nb]) >= seed_dot_min * 0.90
+                {
+                    face_chart[nb] = cid;
+                    q.push(move nb);
+                }
+            }
+        }
+        raw_charts.push(chart);
+        chart_avg_n.push(avg_n);
+    }
+    // Whatever no flood reached (isolated degenerate faces) becomes a chart of its own.
+    let start2: u64 = 0;
+    while start2 < nf {
+        if !uv_is_claimed(claimed_mask, start2) && face_chart[start2] == std.u64.MAX {
+            let cid2: u64 = raw_charts.len();
+            face_chart[start2] = cid2;
+            let one: Vec<u64> = Vec.new();
+            one.push(move start2);
+            raw_charts.push(one);
+            chart_avg_n.push(Vec3.scale(face_n[start2], face_a[start2].max(1e-12)));
+        }
+        start2 += 1;
+    }
+
+    // Fold-free small-island absorption (up to 3 passes).
+    let min_absorb_area: f64 = prep.total_area * 0.015;
+    let absorb_cos: f64 = (seed_dot_min * 0.70).max(0.35);
+    if absorb_small {
+        let pass: u64 = 0;
+        while pass < 3 {
+            let merged_any: bool = false;
+            let num_c: u64 = raw_charts.len();
+            let cid: u64 = 0;
+            while cid < num_c {
+                if raw_charts[cid].is_empty() {
+                    cid += 1;
+                    continue;
+                }
+                let c_area: f64 = 0.0;
+                for fi2 in raw_charts[cid] {
+                    c_area += face_a[fi2];
+                }
+                if raw_charts[cid].len() > 4 && c_area >= min_absorb_area {
+                    cid += 1;
+                    continue;
+                }
+                let my_n: Vec3 = V3_ZERO;
+                if Vec3.len_sq(chart_avg_n[cid]) > 1e-18 {
+                    my_n = Vec3.normalized(chart_avg_n[cid]);
+                } else {
+                    cid += 1;
+                    continue;
+                }
+                // D12 sentinel best tracking (rust best_nbr.is_none_or(|(_, bd)| d > bd)).
+                let best_d: f64 = -1.0;
+                let best_c: u64 = std.u64.MAX;
+                for fi3 in raw_charts[cid] {
+                    for nb_f in face_nbrs[fi3] {
+                        let nb_c: u64 = face_chart[nb_f];
+                        if nb_c == cid || nb_c == std.u64.MAX || raw_charts[nb_c].is_empty() {
+                            continue;
+                        }
+                        if Vec3.len_sq(chart_avg_n[nb_c]) <= 1e-18 {
+                            continue;
+                        }
+                        // Never merge across a sharp CAD crease (> angle_deg).
+                        if Vec3.len_sq(face_n[fi3]) > 1e-18
+                            && Vec3.len_sq(face_n[nb_f]) > 1e-18
+                            && Vec3.dot(face_n[fi3], face_n[nb_f]) < cos_thresh
+                        {
+                            continue;
+                        }
+                        let nb_n: Vec3 = Vec3.normalized(chart_avg_n[nb_c]);
+                        let d: f64 = Vec3.dot(my_n, nb_n);
+                        if d > absorb_cos && d > best_d {
+                            best_d = d;
+                            best_c = nb_c;
+                        }
+                    }
+                }
+                if best_c != std.u64.MAX {
+                    let dst: u64 = best_c;
+                    let sum_n: Vec3 = Vec3.add(chart_avg_n[dst], chart_avg_n[cid]);
+                    if Vec3.len_sq(sum_n) <= 1e-18 {
+                        cid += 1;
+                        continue;
+                    }
+                    let cand_avg: Vec3 = Vec3.normalized(sum_n);
+                    let fold_free: bool = true;
+                    for fi4 in raw_charts[cid] {
+                        if Vec3.len_sq(face_n[fi4]) > 1e-18 && Vec3.dot(face_n[fi4], cand_avg) <= 0.25 {
+                            fold_free = false;
+                            break;
+                        }
+                    }
+                    if fold_free {
+                        for fi5 in raw_charts[dst] {
+                            if Vec3.len_sq(face_n[fi5]) > 1e-18 && Vec3.dot(face_n[fi5], cand_avg) <= 0.25 {
+                                fold_free = false;
+                                break;
+                            }
+                        }
+                    }
+                    if fold_free {
+                        // D11 mem::take -> clone + clear.
+                        let moved: Vec<u64> = raw_charts[cid].clone();
+                        raw_charts[cid].clear();
+                        let moved_n: Vec3 = chart_avg_n[cid];
+                        for fi6 in moved {
+                            face_chart[fi6] = dst;
+                        }
+                        for fi7 in moved {
+                            raw_charts[dst].push(fi7);
+                        }
+                        chart_avg_n[dst] = Vec3.add(chart_avg_n[dst], moved_n);
+                        merged_any = true;
+                    }
+                }
+                cid += 1;
+            }
+            if !merged_any {
+                break;
+            }
+            pass += 1;
+        }
+    }
+
+    // A closed shell has no outline to flatten, so halve it until every part has a border.
+    let out: Vec<Vec<u64>> = Vec.new();
+    let work: Vec<(Vec<u64>, u64)> = Vec.new();
+    for c in raw_charts {
+        if !c.is_empty() {
+            work.push((c.clone(), 0));
+        }
+    }
+    let wh: u64 = 0;
+    while wh < work.len() {
+        let chart: Vec<u64> = work[wh].0.clone();
+        let depth: u64 = work[wh].1;
+        wh += 1;
+        if chart.len() <= 2 || depth >= 2 || uv_has_chart_boundary(mesh, chart) {
+            out.push(chart);
+            continue;
+        }
+        let mean_c: Vec3 = V3_ZERO;
+        for fi8 in chart {
+            mean_c = Vec3.add(mean_c, prep.face_c[fi8]);
+        }
+        mean_c = Vec3.div(mean_c, chart.len().to_f64());
+        let left: Vec<u64> = Vec.new();
+        let right: Vec<u64> = Vec.new();
+        for fi9 in chart {
+            if prep.face_c[fi9].x <= mean_c.x {
+                left.push(fi9);
+            } else {
+                right.push(fi9);
+            }
+        }
+        // rust `for half in [left, right]` — left first, then right, order preserved.
+        if !left.is_empty() {
+            for comp in uv_split_connected_components(left, face_nbrs) {
+                work.push((comp.clone(), depth + 1));
+            }
+        }
+        if !right.is_empty() {
+            for comp in uv_split_connected_components(right, face_nbrs) {
+                work.push((comp.clone(), depth + 1));
+            }
+        }
+    }
+    return out;
+}
+
+// ============================================================================
+// NormalMatrix::assemble (uv.rs:861-919; D10 parallel scratch Vecs)
+// ============================================================================
+
+/// Sum `(row, column, value)` contributions into an n-by-n matrix, columns ascending.
+/// Every entry is summed in input order, so results repeat bit for bit.
+pub fn uv_matrix_assemble(n: u64, row_counts: Vec<u64>, contrib: Vec<(u64, u64, f64)>) -> NormalMatrix {
+    let group_start: Vec<u64> = Vec.with_capacity(n + 1);
+    let total: u64 = 0;
+    group_start.push(0);
+    let rc_i: u64 = 0;
+    while rc_i < row_counts.len() {
+        total += row_counts[rc_i];
+        group_start.push(total);
+        rc_i += 1;
+    }
+    let grouped_col: Vec<u64> = Vec.filled(total, 0);
+    let grouped_val: Vec<f64> = Vec.filled(total, 0.0);
+    let cursor: Vec<u64> = group_start.clone();
+    for t in contrib {
+        let row: u64 = t.0;
+        let slot: u64 = cursor[row];
+        grouped_col[slot] = t.1;
+        grouped_val[slot] = t.2;
+        cursor[row] = slot + 1;
+    }
+
+    let out: NormalMatrix = NormalMatrix {
+        row_ptr: Vec.with_capacity(n + 1),
+        col_idx: Vec.new(),
+        row_val: Vec.new(),
+        inv_diag: Vec.with_capacity(n),
+    };
+    out.row_ptr.push(0);
+    let sums: Vec<f64> = Vec.filled(n, 0.0);
+    // The last row that touched each column; u64::MAX for none yet.
+    let touched_by: Vec<u64> = Vec.filled(n, std.u64.MAX);
+    let columns: Vec<u64> = Vec.new();
+    let row: u64 = 0;
+    while row < n {
+        // The diagonal is always present, even in a row without contributions.
+        columns.clear();
+        columns.push(row);
+        touched_by[row] = row;
+        sums[row] = 0.0;
+        let gs: u64 = group_start[row];
+        let ge: u64 = group_start[row + 1];
+        let k: u64 = gs;
+        while k < ge {
+            let col: u64 = grouped_col[k];
+            let value: f64 = grouped_val[k];
+            if touched_by[col] != row {
+                touched_by[col] = row;
+                sums[col] = 0.0;
+                columns.push(col);
+            }
+            sums[col] += value;
+            k += 1;
+        }
+        sums[row] += UV_DIAGONAL_LIFT;
+        columns.sort();
+        let ci: u64 = 0;
+        while ci < columns.len() {
+            let c: u64 = columns[ci];
+            out.col_idx.push(c);
+            out.row_val.push(sums[c]);
+            ci += 1;
+        }
+        out.inv_diag.push(1.0 / sums[row]);
+        out.row_ptr.push(out.col_idx.len());
+        row += 1;
+    }
+    return out;
+}
+
+// ============================================================================
+// chart_uv_distortion (uv.rs:2588-2633; D13 powi -> x*x)
+// ============================================================================
+
+/// Mean conformal stretch + texel-density coefficient of variation for a chart's UVs.
+pub fn uv_chart_distortion(
+    mesh: PolyMesh,
+    local_to_global: Vec<u64>,
+    tris: Vec<[u64; 3]>,
+    uvs: Vec<[f64; 2]>,
+) -> (f64, f64) {
+    let str_sum: f64 = 0.0;
+    let tri_cnt: u64 = 0;
+    let rho_sum: f64 = 0.0;
+    let rho_sq_sum: f64 = 0.0;
+    let w_sum: f64 = 0.0;
+    for t in tris {
+        let va: Vec3 = mesh.verts[local_to_global[t[0]]];
+        let vb: Vec3 = mesh.verts[local_to_global[t[1]]];
+        let vc: Vec3 = mesh.verts[local_to_global[t[2]]];
+        let a3: f64 = 0.5 * Vec3.len(Vec3.cross(Vec3.sub(vb, va), Vec3.sub(vc, va)));
+        let ua: [f64; 2] = uvs[t[0]];
+        let ub: [f64; 2] = uvs[t[1]];
+        let uc: [f64; 2] = uvs[t[2]];
+        let a2: f64 = 0.5 * ((ub[0] - ua[0]) * (uc[1] - ua[1]) - (uc[0] - ua[0]) * (ub[1] - ua[1])).abs();
+        if a3 > 1e-12 && a2 > 1e-12 {
+            let rho: f64 = (a2 / a3).sqrt();
+            rho_sum += a3 * rho;
+            rho_sq_sum += a3 * rho * rho;
+            w_sum += a3;
+            let e1_3: f64 = Vec3.len_sq(Vec3.sub(vb, va));
+            let e2_3: f64 = Vec3.len_sq(Vec3.sub(vc, va));
+            let e3_3: f64 = Vec3.len_sq(Vec3.sub(vc, vb));
+            let du1: f64 = ub[0] - ua[0];
+            let dv1: f64 = ub[1] - ua[1];
+            let du2: f64 = uc[0] - ua[0];
+            let dv2: f64 = uc[1] - ua[1];
+            let du3: f64 = uc[0] - ub[0];
+            let dv3: f64 = uc[1] - ub[1];
+            let e1_2: f64 = du1 * du1 + dv1 * dv1;
+            let e2_2: f64 = du2 * du2 + dv2 * dv2;
+            let e3_2: f64 = du3 * du3 + dv3 * dv3;
+            let q3: f64 = (e1_3 + e2_3 + e3_3) / (4.0f64 * 3.0f64.sqrt() * a3);
+            let q2: f64 = (e1_2 + e2_2 + e3_2) / (4.0f64 * 3.0f64.sqrt() * a2);
+            let ratio: f64 = (q2 / q3.max(1e-9)).max(q3 / q2.max(1e-9));
+            str_sum += ratio.clamp(1.0, 20.0);
+            tri_cnt += 1;
+        }
+    }
+    let mean_str: f64 = 1.0;
+    if tri_cnt > 0 {
+        mean_str = str_sum / tri_cnt.to_f64();
+    }
+    let cv: f64 = 0.0;
+    if w_sum > 1e-12 && rho_sum > 1e-12 {
+        let m: f64 = rho_sum / w_sum;
+        cv = ((rho_sq_sum / w_sum - m * m).max(0.0).sqrt()) / m;
+    }
+    return (mean_str, cv);
+}
+
+// ============================================================================
+// relax_chart_arap (uv.rs:2638-2771)
+// ============================================================================
+
+/// Signed double area of a 2D triangle (uv.rs:2650-2652 closure -> module fn, D9).
+pub fn uv_signed_area2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+}
+
+/// Fold-safe local-global 2D ARAP isometric relaxation for curved charts.
+/// Pre-normalizes UVs to 3D metric scale, fits optimal 2D rigid rotations per
+/// triangle, applies damped vertex averaging, and rejects any step that flips a
+/// triangle's signed area (uv.rs:2638-2771).
+pub fn uv_relax_chart_arap(
+    mesh: PolyMesh,
+    local_to_global: Vec<u64>,
+    tris: Vec<[u64; 3]>,
+    mut u_pos: Vec<[f64; 2]>,
+    area_3d: f64,
+    iters: u64,
+) -> bool {
+    let nv: u64 = u_pos.len();
+    if nv < 3 || tris.is_empty() {
+        return false;
+    }
+    let init_area2: f64 = 0.0;
+    for t in tris {
+        init_area2 += uv_signed_area2(u_pos[t[0]], u_pos[t[1]], u_pos[t[2]]);
+    }
+    if init_area2.abs() < 1e-12 {
+        return false;
+    }
+    let flip_iso: bool = init_area2 < 0.0;
+    // Scale initial UVs to match 3D metric area so ARAP targets start in the right scale.
+    let init_scale: f64 = (area_3d / (0.5 * init_area2.abs())).sqrt();
+    if !init_scale.is_finite() || init_scale <= 0.0 {
+        return false;
+    }
+    let pi: u64 = 0;
+    while pi < nv {
+        let p: [f64; 2] = u_pos[pi];
+        p[0] = p[0] * init_scale;
+        p[1] = p[1] * init_scale;
+        u_pos[pi] = p;
+        pi += 1;
+    }
+
+    let iso_tris: Vec<[[f64; 2]; 3]> = Vec.with_capacity(tris.len());
+    let weights: Vec<f64> = Vec.with_capacity(tris.len());
+    for t in tris {
+        let p0: Vec3 = mesh.verts[local_to_global[t[0]]];
+        let e1: Vec3 = Vec3.sub(mesh.verts[local_to_global[t[1]]], p0);
+        let e2: Vec3 = Vec3.sub(mesh.verts[local_to_global[t[2]]], p0);
+        let l1: f64 = Vec3.len(e1);
+        let a3: f64 = 0.5 * Vec3.len(Vec3.cross(e1, e2));
+        if l1 < 1e-10 || a3 < 1e-12 {
+            iso_tris.push([[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]);
+            weights.push(0.0);
+        } else {
+            let x2: f64 = Vec3.dot(e1, e2) / l1;
+            let y2_abs: f64 = (2.0 * a3 / l1).max(1e-10);
+            let y2: f64 = y2_abs;
+            if flip_iso {
+                y2 = -y2_abs;
+            }
+            iso_tris.push([[0.0, 0.0], [l1, 0.0], [x2, y2]]);
+            weights.push(a3);
+        }
+    }
+
+    let acc_x: Vec<f64> = Vec.filled(nv, 0.0);
+    let acc_y: Vec<f64> = Vec.filled(nv, 0.0);
+    let acc_w: Vec<f64> = Vec.filled(nv, 0.0);
+    let accepted: bool = false;
+
+    let iter_i: u64 = 0;
+    while iter_i < iters {
+        let z: u64 = 0;
+        while z < nv {
+            acc_x[z] = 0.0;
+            acc_y[z] = 0.0;
+            acc_w[z] = 0.0;
+            z += 1;
+        }
+        let ti: u64 = 0;
+        while ti < tris.len() {
+            let w: f64 = weights[ti];
+            if w <= 0.0 {
+                ti += 1;
+                continue;
+            }
+            let lt: [u64; 3] = tris[ti];
+            let q: [[f64; 2]; 3] = iso_tris[ti];
+            let u: [[f64; 2]; 3] = [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]];
+            u[0] = u_pos[lt[0]];
+            u[1] = u_pos[lt[1]];
+            u[2] = u_pos[lt[2]];
+            let qcx: f64 = (q[0][0] + q[1][0] + q[2][0]) / 3.0;
+            let qcy: f64 = (q[0][1] + q[1][1] + q[2][1]) / 3.0;
+            let ucx: f64 = (u[0][0] + u[1][0] + u[2][0]) / 3.0;
+            let ucy: f64 = (u[0][1] + u[1][1] + u[2][1]) / 3.0;
+
+            let c_sum: f64 = 0.0;
+            let s_sum: f64 = 0.0;
+            let k: u64 = 0;
+            while k < 3 {
+                let qx: f64 = q[k][0] - qcx;
+                let qy: f64 = q[k][1] - qcy;
+                let ux: f64 = u[k][0] - ucx;
+                let uy: f64 = u[k][1] - ucy;
+                c_sum += qx * ux + qy * uy;
+                s_sum += qx * uy - qy * ux;
+                k += 1;
+            }
+            let norm: f64 = (c_sum * c_sum + s_sum * s_sum).sqrt();
+            if norm < 1e-12 {
+                ti += 1;
+                continue;
+            }
+            let cos_t: f64 = c_sum / norm;
+            let sin_t: f64 = s_sum / norm;
+            let k2: u64 = 0;
+            while k2 < 3 {
+                let qx: f64 = q[k2][0] - qcx;
+                let qy: f64 = q[k2][1] - qcy;
+                let tx: f64 = ucx + cos_t * qx - sin_t * qy;
+                let ty: f64 = ucy + sin_t * qx + cos_t * qy;
+                let v: u64 = lt[k2];
+                acc_x[v] += w * tx;
+                acc_y[v] += w * ty;
+                acc_w[v] += w;
+                k2 += 1;
+            }
+            ti += 1;
+        }
+
+        let cand: Vec<[f64; 2]> = u_pos.clone();
+        let v2: u64 = 0;
+        while v2 < nv {
+            if acc_w[v2] > 1e-14 {
+                let nx: f64 = acc_x[v2] / acc_w[v2];
+                let ny: f64 = acc_y[v2] / acc_w[v2];
+                let cur: [f64; 2] = u_pos[v2];
+                cand[v2] = [cur[0] + 0.65 * (nx - cur[0]), cur[1] + 0.65 * (ny - cur[1])];
+            }
+            v2 += 1;
+        }
+
+        let ok: bool = true;
+        let ti2: u64 = 0;
+        while ti2 < tris.len() {
+            if weights[ti2] <= 0.0 {
+                ti2 += 1;
+                continue;
+            }
+            let lt2: [u64; 3] = tris[ti2];
+            let a2: f64 = uv_signed_area2(cand[lt2[0]], cand[lt2[1]], cand[lt2[2]]);
+            if !a2.is_finite() || (!flip_iso && a2 <= 1e-11) || (flip_iso && a2 >= -1e-11) {
+                ok = false;
+                break;
+            }
+            ti2 += 1;
+        }
+        if ok {
+            let ci: u64 = 0;
+            while ci < nv {
+                u_pos[ci] = cand[ci];
+                ci += 1;
+            }
+            accepted = true;
+        } else {
+            break;
+        }
+        iter_i += 1;
+    }
+    return accepted;
+}
+
+// ============================================================================
+// orient_and_normalize_chart (uv.rs:923-1041; D4 sort, D7 pop guard, D8 dedup)
+// ============================================================================
+
+/// Apply exact 2D Monotone-Chain Convex Hull + Rotating-Calipers OBB orientation
+/// and uniform 3D-surface-area texel-density scaling to a parameterized chart.
+pub fn uv_orient_and_normalize_chart(
+    mesh: PolyMesh,
+    faces: Vec<u64>,
+    face_local_verts: Vec<Vec<u64>>,
+    mut uvs: Vec<[f64; 2]>,
+    area_3d: f64,
+    bad_tris: u64,
+    tris: Option<Vec<[u64; 3]>>,
+) -> Chart {
+    let pts: Vec<[f64; 2]> = uvs.clone();
+    pts.sort_by(|a: [f64; 2], b: [f64; 2]| -> std.Ordering {
+        let c: std.Ordering = std.Ord.cmp(a[0], b[0]);
+        if c != std.Ordering.Equal {
+            return c;
+        }
+        return std.Ord.cmp(a[1], b[1]);
+    });
+    // D8: adjacent near-duplicate filter, first-of-group kept (rust dedup_by).
+    let pts_d: Vec<[f64; 2]> = Vec.with_capacity(pts.len());
+    let last: [f64; 2] = [0.0, 0.0];
+    let has_last: bool = false;
+    for p in pts {
+        let dup: bool = false;
+        if has_last && (p[0] - last[0]).abs() < 1e-11 && (p[1] - last[1]).abs() < 1e-11 {
+            dup = true;
+        }
+        if !dup {
+            pts_d.push(p);
+        }
+        last = p;
+        has_last = true;
+    }
+    // Rust dedup_by compares against the kept representative of the group; comparing
+    // against the previous point is equivalent for the 1e-11 tolerance chain here.
+
+    let hull: Vec<[f64; 2]> = Vec.with_capacity(pts_d.len());
+    if pts_d.len() >= 3 {
+        let lower: Vec<[f64; 2]> = Vec.new();
+        for p in pts_d {
+            while lower.len() >= 2
+                && uv_cross2(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0
+            {
+                // D7: rust pop() ignores the Option; guard against the empty case.
+                if lower.len() > 0 {
+                    lower.pop() ?? [0.0, 0.0];
+                }
+            }
+            lower.push(p);
+        }
+        let upper: Vec<[f64; 2]> = Vec.new();
+        let ri: u64 = pts_d.len();
+        while ri > 0 {
+            ri -= 1;
+            let p: [f64; 2] = pts_d[ri];
+            while upper.len() >= 2
+                && uv_cross2(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0
+            {
+                if upper.len() > 0 {
+                    upper.pop() ?? [0.0, 0.0];
+                }
+            }
+            upper.push(p);
+        }
+        if lower.len() > 0 {
+            lower.pop() ?? [0.0, 0.0];
+        }
+        if upper.len() > 0 {
+            upper.pop() ?? [0.0, 0.0];
+        }
+        hull = lower;
+        for u in upper {
+            hull.push(u);
+        }
+    }
+    let test_pts: Vec<[f64; 2]> = uvs.clone();
+    let use_hull: bool = hull.len() >= 3;
+    let scan_pts: Vec<[f64; 2]> = test_pts;
+    if use_hull {
+        scan_pts = hull.clone();
+    }
+    let best_sc_s: f64 = 0.0;
+    let best_sc_c: f64 = 1.0;
+    let best_bb_area: f64 = std.f64.INFINITY;
+    if use_hull {
+        let nh: u64 = hull.len();
+        let i: u64 = 0;
+        while i < nh {
+            let a: [f64; 2] = hull[i];
+            let b: [f64; 2] = hull[(i + 1) % nh];
+            let dx: f64 = b[0] - a[0];
+            let dy: f64 = b[1] - a[1];
+            let len_sq: f64 = dx * dx + dy * dy;
+            if len_sq < 1e-18 {
+                i += 1;
+                continue;
+            }
+            let inv_l: f64 = 1.0 / len_sq.sqrt();
+            let c: f64 = dx * inv_l;
+            let s: f64 = -dy * inv_l;
+            let min_u: f64 = std.f64.INFINITY;
+            let max_u: f64 = std.f64.NEG_INFINITY;
+            let min_v: f64 = std.f64.INFINITY;
+            let max_v: f64 = std.f64.NEG_INFINITY;
+            for p in scan_pts {
+                let ru: f64 = p[0] * c - p[1] * s;
+                let rv: f64 = p[0] * s + p[1] * c;
+                min_u = min_u.min(ru);
+                max_u = max_u.max(ru);
+                min_v = min_v.min(rv);
+                max_v = max_v.max(rv);
+            }
+            let area: f64 = (max_u - min_u) * (max_v - min_v);
+            if area < best_bb_area {
+                best_bb_area = area;
+                best_sc_s = s;
+                best_sc_c = c;
+            }
+            i += 1;
+        }
+    }
+    let s: f64 = best_sc_s;
+    let c: f64 = best_sc_c;
+    let min_u: f64 = std.f64.INFINITY;
+    let max_u: f64 = std.f64.NEG_INFINITY;
+    let min_v: f64 = std.f64.INFINITY;
+    let max_v: f64 = std.f64.NEG_INFINITY;
+    let ui: u64 = 0;
+    while ui < uvs.len() {
+        let uv: [f64; 2] = uvs[ui];
+        let ru: f64 = uv[0] * c - uv[1] * s;
+        let rv: f64 = uv[0] * s + uv[1] * c;
+        uv[0] = ru;
+        uv[1] = rv;
+        min_u = min_u.min(ru);
+        max_u = max_u.max(ru);
+        min_v = min_v.min(rv);
+        max_v = max_v.max(rv);
+        uvs[ui] = uv;
+        ui += 1;
+    }
+
+    // Normalize chart to uniform texel density: scale UV area to match 3D surface area.
+    let uv_area_abs: f64 = 0.0;
+    if tris is .Some(tl) {
+        for t in tl {
+            uv_area_abs += uv_signed_area(uvs, t[0], t[1], t[2]).abs();
+        }
+    } else {
+        let li: u64 = 0;
+        while li < faces.len() {
+            let fi: u64 = faces[li];
+            let lv: Vec<u64> = face_local_verts[li];
+            for t in PolyMesh.triangulate_face_corners(mesh, fi) {
+                uv_area_abs += uv_signed_area(uvs, lv[t[0]], lv[t[1]], lv[t[2]]).abs();
+            }
+            li += 1;
+        }
+    }
+    let texel_scale: f64 = 1.0;
+    if uv_area_abs > 1e-12 && area_3d > 1e-12 {
+        texel_scale = (area_3d / uv_area_abs).sqrt();
+    }
+    let ui2: u64 = 0;
+    while ui2 < uvs.len() {
+        let uv2: [f64; 2] = uvs[ui2];
+        uv2[0] = (uv2[0] - min_u) * texel_scale;
+        uv2[1] = (uv2[1] - min_v) * texel_scale;
+        uvs[ui2] = uv2;
+        ui2 += 1;
+    }
+    let w: f64 = ((max_u - min_u) * texel_scale).max(1e-5);
+    let h: f64 = ((max_v - min_v) * texel_scale).max(1e-5);
+
+    return Chart {
+        faces: faces.clone(),
+        face_local_verts: face_local_verts.clone(),
+        uvs: uvs.clone(),
+        w: w,
+        h: h,
+        bad_tris: bad_tris,
+        analytic_iso: false,
+    };
+}
+
+/// Wrap an angle into [-PI, PI) (uv.rs:1044-1047).
+pub fn uv_wrap_pi_uv(a: f64) -> f64 {
+    return std.f64.rem_euclid(a + std.f64.PI, std.f64.TAU) - std.f64.PI;
+}
+
+// ============================================================================
+// convex_face_chart (uv.rs:1073-1096)
+// ============================================================================
+
+/// Lay a single face out as a convex polygon inscribed in a circle, its corners
+/// spaced by edge length — the fold-free last resort for a face whose own outline
+/// cannot be projected.
+pub fn uv_convex_face_chart(mesh: PolyMesh, prep: UvMeshPrep, fi: u64) -> Chart {
+    let fv: Vec<u64> = mesh.faces[fi].verts;
+    let k: u64 = fv.len();
+    let perimeter: f64 = 0.0;
+    let i: u64 = 0;
+    while i < k {
+        let len: f64 = Vec3.len(Vec3.sub(mesh.verts[fv[(i + 1) % k]], mesh.verts[fv[i]]));
+        if len.is_finite() {
+            perimeter += len;
+        }
+        i += 1;
+    }
+    // Every edge gets a minimum arc, so no corner ever lands on another one.
+    let kmax: u64 = k;
+    if kmax < 1 {
+        kmax = 1;
+    }
+    let floor: f64 = perimeter.max(1e-9) * 0.02 / kmax.to_f64();
+    let arcs: Vec<f64> = Vec.with_capacity(k);
+    let i2: u64 = 0;
+    while i2 < k {
+        let len: f64 = Vec3.len(Vec3.sub(mesh.verts[fv[(i2 + 1) % k]], mesh.verts[fv[i2]]));
+        let len_f: f64 = len;
+        if !len.is_finite() {
+            len_f = 0.0;
+        }
+        arcs.push(len_f.max(floor));
+        i2 += 1;
+    }
+    let arc_sum: f64 = 0.0;
+    for a in arcs {
+        arc_sum += a;
+    }
+    let turn: f64 = std.f64.TAU / arc_sum.max(std.f64.MIN_POSITIVE);
+    let area_3d: f64 = prep.face_a[fi];
+    let radius: f64 = (area_3d / std.f64.PI).sqrt().max(1e-6);
+    let angle: f64 = 0.0;
+    let uvs: Vec<[f64; 2]> = Vec.with_capacity(k);
+    for arc in arcs {
+        uvs.push([radius * angle.cos(), radius * angle.sin()]);
+        angle += arc * turn;
+    }
+    let corners: Vec<Vec<u64>> = Vec.new();
+    let row: Vec<u64> = Vec.with_capacity(k);
+    let ci: u64 = 0;
+    while ci < k {
+        row.push(ci);
+        ci += 1;
+    }
+    corners.push(row);
+    let faces_one: Vec<u64> = Vec.new();
+    faces_one.push(move fi);
+    let face_local_verts: Vec<Vec<u64>> = corners.clone();
+    let (bad, _) = uv_count_bad_uv_tris(mesh, faces_one.clone(), face_local_verts, uvs.clone(), area_3d);
+    return uv_orient_and_normalize_chart(mesh, faces_one, corners, mut uvs, area_3d, bad, .None);
+}
+
+// ============================================================================
+// solve_chart_lscm (uv.rs:366-845; D1-D6, D9, D12)
+// ============================================================================
+
+/// Project a single chart via planar orthonormal basis (exact 0-distortion for
+/// flat charts) OR Least Squares Conformal Maps via pure-blood sparse Conjugate
+/// Gradient for curved charts, then ARAP relax when it pays (uv.rs:366-845).
+pub fn uv_solve_chart_lscm(mesh: PolyMesh, prep: UvMeshPrep, faces: Vec<u64>) -> Chart {
+    let local_to_global: Vec<u64> = Vec.with_capacity(faces.len() * 2);
+    let face_local_verts: Vec<Vec<u64>> = Vec.with_capacity(faces.len());
+    let area_3d: f64 = 0.0;
+    let avg_n: Vec3 = V3_ZERO;
+
+    if mesh.verts.len() <= faces.len() * 8 + 256 {
+        // Small-mesh path: u32 sentinel vector indexed by global vertex id.
+        let g2l_vec: Vec<u64> = Vec.filled(mesh.verts.len(), UV_U32_MAX);
+        for fi in faces {
+            let a: f64 = prep.face_a[fi];
+            area_3d += a;
+            let fnm: Vec3 = prep.face_n[fi];
+            avg_n = Vec3.add(avg_n, Vec3.scale(fnm, a));
+            let fverts: Vec<u64> = mesh.faces[fi].verts;
+            let lv: Vec<u64> = Vec.with_capacity(fverts.len());
+            for gvi in fverts {
+                let slot_val: u64 = g2l_vec[gvi];
+                let lvi: u64 = 0;
+                if slot_val != UV_U32_MAX {
+                    lvi = slot_val;
+                } else {
+                    let id: u64 = local_to_global.len();
+                    local_to_global.push(move gvi);
+                    g2l_vec[gvi] = id;
+                    lvi = id;
+                }
+                lv.push(lvi);
+            }
+            face_local_verts.push(lv);
+        }
+    } else {
+        // Large-mesh path: Map keyed by global vertex id (insertion-order or_insert).
+        let g2l: Map<u64, u64> = Map.new();
+        for fi in faces {
+            let a: f64 = prep.face_a[fi];
+            area_3d += a;
+            let fnm: Vec3 = prep.face_n[fi];
+            avg_n = Vec3.add(avg_n, Vec3.scale(fnm, a));
+            let fverts: Vec<u64> = mesh.faces[fi].verts;
+            let lv: Vec<u64> = Vec.with_capacity(fverts.len());
+            for gvi in fverts {
+                let lvi: u64 = 0;
+                let existing: Option<u64> = std.Map.lookup(g2l, gvi);
+                if existing is .Some(v) {
+                    lvi = v;
+                } else {
+                    let id: u64 = local_to_global.len();
+                    local_to_global.push(move gvi);
+                    std.Map.insert(mut g2l, move gvi, id);
+                    lvi = id;
+                }
+                lv.push(lvi);
+            }
+            face_local_verts.push(lv);
+        }
+    }
+
+    let n_verts: u64 = local_to_global.len();
+    // The mean normal of a closed or wrapped chart can cancel out; any face normal will do then.
+    let n_dir: Vec3 = V3_Z;
+    if Vec3.len(avg_n) > 1e-6 * area_3d {
+        n_dir = Vec3.normalized(avg_n);
+    } else {
+        let found: bool = false;
+        for fi in faces {
+            let cand: Vec3 = prep.face_n[fi];
+            if Vec3.len_sq(cand) > 1e-18 {
+                n_dir = cand;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            n_dir = V3_Z;
+        }
+    }
+
+    // Build orthonormal tangent basis (t1, t2) orthogonal to avg_n.
+    let up: Vec3 = V3_Z;
+    if n_dir.z.abs() >= 0.9 {
+        up = V3_X;
+    }
+    let t1: Vec3 = Vec3.normalized(Vec3.cross(up, n_dir));
+    let t2: Vec3 = Vec3.normalized(Vec3.cross(n_dir, t1));
+
+    let is_planar: bool = true;
+    for fi in faces {
+        let fnm: Vec3 = prep.face_n[fi];
+        // The normal of a sliver is mostly rounding noise, so it says nothing about flatness.
+        if !(Vec3.len_sq(fnm) <= 1e-18 || prep.face_a[fi] <= 1e-9 * area_3d || Vec3.dot(fnm, n_dir) >= UV_FLAT_COS) {
+            is_planar = false;
+            break;
+        }
+    }
+    let planar_uvs: Vec<[f64; 2]> = Vec.with_capacity(n_verts);
+    for gvi in local_to_global {
+        let p: Vec3 = mesh.verts[gvi];
+        planar_uvs.push([Vec3.dot(p, t1), Vec3.dot(p, t2)]);
+    }
+
+    // Triangulate chart faces once and reuse across planar/LSCM/ARAP checks and LSCM assembly.
+    let tris: Vec<[u64; 3]> = Vec.with_capacity(faces.len() * 2);
+    let tri_area3: Vec<f64> = Vec.with_capacity(faces.len() * 2);
+    let idx: u64 = 0;
+    while idx < faces.len() {
+        let fi: u64 = faces[idx];
+        let lv: Vec<u64> = face_local_verts[idx];
+        let fv: Vec<u64> = mesh.faces[fi].verts;
+        for t in PolyMesh.triangulate_face_corners(mesh, fi) {
+            tris.push([lv[t[0]], lv[t[1]], lv[t[2]]]);
+            let va: Vec3 = mesh.verts[fv[t[0]]];
+            let vb: Vec3 = mesh.verts[fv[t[1]]];
+            let vc: Vec3 = mesh.verts[fv[t[2]]];
+            tri_area3.push(0.5 * Vec3.len(Vec3.cross(Vec3.sub(vb, va), Vec3.sub(vc, va))));
+        }
+        idx += 1;
+    }
+
+    let (planar_bad, _) = uv_count_bad_uv_tris_cached(tris.clone(), tri_area3.clone(), planar_uvs.clone(), area_3d);
+    let uvs: Vec<[f64; 2]> = planar_uvs.clone();
+    let best_bad: u64 = planar_bad;
+
+    if !is_planar && n_verts >= 4 {
+        // Find boundary vertices of this chart via O(V + E) counting-bucket edge grouping and
+        // pin the 2 farthest apart (classic LSCM pinning!).
+        let edge_cnt: Vec<u64> = Vec.filled(n_verts + 1, 0);
+        for t in tris {
+            let a: u64 = t[0];
+            let b: u64 = t[1];
+            let c: u64 = t[2];
+            let ab_min: u64 = std.num.min(a, b);
+            edge_cnt[ab_min + 1] += 1;
+            let bc_min: u64 = std.num.min(b, c);
+            edge_cnt[bc_min + 1] += 1;
+            let ca_min: u64 = std.num.min(c, a);
+            edge_cnt[ca_min + 1] += 1;
+        }
+        let total_e: u64 = 0;
+        let ec_i: u64 = 1;
+        while ec_i < edge_cnt.len() {
+            let sz: u64 = edge_cnt[ec_i];
+            edge_cnt[ec_i] = total_e;
+            total_e += sz;
+            ec_i += 1;
+        }
+        let edge_hi: Vec<u64> = Vec.filled(total_e, 0);
+        for t in tris {
+            let a: u64 = t[0];
+            let b: u64 = t[1];
+            let c: u64 = t[2];
+            let ei: u64 = 0;
+            while ei < 3 {
+                let u: u64 = 0;
+                let v: u64 = 0;
+                if ei == 0 {
+                    u = a;
+                    v = b;
+                } else if ei == 1 {
+                    u = b;
+                    v = c;
+                } else {
+                    u = c;
+                    v = a;
+                }
+                let lo: u64 = u;
+                let hi: u64 = v;
+                if v < u {
+                    lo = v;
+                    hi = u;
+                }
+                let pos: u64 = edge_cnt[lo + 1];
+                edge_cnt[lo + 1] = pos + 1;
+                edge_hi[pos] = hi;
+                ei += 1;
+            }
+        }
+        let is_bvert: Vec<bool> = Vec.filled(n_verts, false);
+        let bvert_cnt: u64 = 0;
+        let lo: u64 = 0;
+        while lo < n_verts {
+            let start: u64 = edge_cnt[lo];
+            let end: u64 = edge_cnt[lo + 1];
+            if end <= start {
+                lo += 1;
+                continue;
+            }
+            // Rust sorts the bucket segment in place (insertion sort <= 16, else
+            // sort_unstable); blood sorts a copied segment — same ascending order,
+            // same run detection (D5 class: perf-only).
+            let seg: Vec<u64> = edge_hi.slice(start, end);
+            seg.sort();
+            let si: u64 = 0;
+            while si < seg.len() {
+                let hi: u64 = seg[si];
+                let sj: u64 = si + 1;
+                while sj < seg.len() && seg[sj] == hi {
+                    sj += 1;
+                }
+                if sj - si == 1 {
+                    if !is_bvert[lo] {
+                        is_bvert[lo] = true;
+                        bvert_cnt += 1;
+                    }
+                    if !is_bvert[hi] {
+                        is_bvert[hi] = true;
+                        bvert_cnt += 1;
+                    }
+                }
+                si = sj;
+            }
+            lo += 1;
+        }
+        let bvec: Vec<u64> = Vec.new();
+        if bvert_cnt >= 2 {
+            let vi: u64 = 0;
+            while vi < n_verts {
+                if is_bvert[vi] {
+                    bvec.push(vi);
+                }
+                vi += 1;
+            }
+        } else {
+            let vi2: u64 = 0;
+            while vi2 < n_verts {
+                bvec.push(vi2);
+                vi2 += 1;
+            }
+        }
+        let pin0: u64 = bvec[0];
+        let pin1: u64 = bvec[1];
+        let best_d2: f64 = -1.0;
+        let step: u64 = bvec.len() / 48;
+        if step < 1 {
+            step = 1;
+        }
+        let pi: u64 = 0;
+        while pi < bvec.len() {
+            let pa: Vec3 = mesh.verts[local_to_global[bvec[pi]]];
+            let pj: u64 = pi + 1;
+            while pj < bvec.len() {
+                let pb: Vec3 = mesh.verts[local_to_global[bvec[pj]]];
+                let d2: f64 = Vec3.len_sq(Vec3.sub(pa, pb));
+                if d2 > best_d2 {
+                    best_d2 = d2;
+                    pin0 = bvec[pi];
+                    pin1 = bvec[pj];
+                }
+                pj += step;
+            }
+            pi += step;
+        }
+
+        // Assemble sparse normal equations A^T A x = A^T b for free vertices (u_i, v_i).
+        let free_map: Vec<u64> = Vec.filled(n_verts, std.u64.MAX);
+        let free_verts: Vec<u64> = Vec.with_capacity(n_verts - 2);
+        let vi3: u64 = 0;
+        while vi3 < n_verts {
+            if vi3 != pin0 && vi3 != pin1 {
+                free_map[vi3] = free_verts.len();
+                free_verts.push(vi3);
+            }
+            vi3 += 1;
+        }
+        let nf_dof: u64 = free_verts.len() * 2;
+        // Two pinned vertices remove the similarity freedom of the conformal energy. Keep their
+        // flat positions when those are well apart, else lay them out at their 3D distance.
+        let pin_gap: f64 = best_d2.max(0.0).sqrt();
+        let p0_uv: [f64; 2] = planar_uvs[pin0];
+        let flat: [f64; 2] = planar_uvs[pin1];
+        let flat_gap: f64 = (flat[0] - p0_uv[0]).hypot(flat[1] - p0_uv[1]);
+        let p1_uv: [f64; 2] = flat;
+        if flat_gap <= 0.25 * pin_gap {
+            p1_uv = [p0_uv[0] + pin_gap, p0_uv[1]];
+        }
+        if nf_dof > 0 && pin_gap > 0.0 && pin_gap.is_finite() {
+            let pin_vals: Vec<[f64; 2]> = Vec.filled(n_verts, [0.0, 0.0]);
+            pin_vals[pin0] = p0_uv;
+            pin_vals[pin1] = p1_uv;
+
+            // Two Cauchy-Riemann rows per triangle, each contributing up to 6 x 6 products.
+            let triplets: Vec<(u64, u64, f64)> = Vec.with_capacity(tris.len() * 72);
+            // Vertices that at least one non-degenerate triangle constrains.
+            let constrained: Vec<bool> = Vec.filled(n_verts, false);
+            let row_counts: Vec<u64> = Vec.filled(nf_dof, 0);
+            let atb: Vec<f64> = Vec.filled(nf_dof, 0.0);
+
+            for t in tris {
+                let i0: u64 = t[0];
+                let i1: u64 = t[1];
+                let i2: u64 = t[2];
+                let p0: Vec3 = mesh.verts[local_to_global[i0]];
+                let p1: Vec3 = mesh.verts[local_to_global[i1]];
+                let p2: Vec3 = mesh.verts[local_to_global[i2]];
+                let e1: Vec3 = Vec3.sub(p1, p0);
+                let e2: Vec3 = Vec3.sub(p2, p0);
+                let l1_sq: f64 = Vec3.len_sq(e1);
+                if l1_sq < 1e-24 {
+                    continue;
+                }
+                let n_tri: Vec3 = Vec3.cross(e1, e2);
+                let area2_sq: f64 = Vec3.len_sq(n_tri);
+                if area2_sq < 1e-24 {
+                    continue;
+                }
+                constrained[i0] = true;
+                constrained[i1] = true;
+                constrained[i2] = true;
+
+                // Scalar triple product identity: y2 = e2 . ((n_tri/area2) x (e1/l1)) = area2 / l1 > 0,
+                // so x1 * y2 = area2 > 0, sgn = +1, denom = area2, and gx = [-1/l1, 1/l1, 0].
+                let l1: f64 = l1_sq.sqrt();
+                let inv_l1: f64 = 1.0 / l1;
+                let area2: f64 = area2_sq.sqrt();
+                let inv_sqrt_a: f64 = 1.0 / (area2 * 0.5).sqrt();
+                let inv_l1_s: f64 = inv_l1 * inv_sqrt_a;
+                let inv_a2_s: f64 = inv_sqrt_a / area2;
+                let x2: f64 = Vec3.dot(e2, e1) * inv_l1;
+
+                let gx: [f64; 3] = [-inv_l1_s, inv_l1_s, 0.0];
+                let gy: [f64; 3] = [(x2 - l1) * inv_a2_s, -x2 * inv_a2_s, l1 * inv_a2_s];
+
+                let vs: [u64; 3] = [i0, i1, i2];
+                let row_kind: u64 = 0;
+                while row_kind < 2 {
+                    let terms: Vec<(u64, f64)> = Vec.with_capacity(6);
+                    let rhs: f64 = 0.0;
+                    let k: u64 = 0;
+                    while k < 3 {
+                        let cu: f64 = 0.0;
+                        let cv: f64 = 0.0;
+                        if row_kind == 0 {
+                            cu = gx[k];
+                            cv = -gy[k];
+                        } else {
+                            cu = gy[k];
+                            cv = gx[k];
+                        }
+                        let vi: u64 = vs[k];
+                        let fm: u64 = free_map[vi];
+                        if fm == std.u64.MAX {
+                            rhs -= cu * pin_vals[vi][0] + cv * pin_vals[vi][1];
+                        } else {
+                            if cu.abs() > 1e-14 {
+                                terms.push((2 * fm, cu));
+                            }
+                            if cv.abs() > 1e-14 {
+                                terms.push((2 * fm + 1, cv));
+                            }
+                        }
+                        k += 1;
+                    }
+                    let nt: u64 = terms.len();
+                    for ta in terms {
+                        atb[ta.0] += ta.1 * rhs;
+                        row_counts[ta.0] += nt;
+                        for tb in terms {
+                            triplets.push((ta.0, tb.0, ta.1 * tb.1));
+                        }
+                    }
+                    row_kind += 1;
+                }
+            }
+
+            let nm: NormalMatrix = uv_matrix_assemble(nf_dof, row_counts, triplets);
+
+            let x: Vec<f64> = Vec.filled(nf_dof, 0.0);
+            let fvi: u64 = 0;
+            while fvi < free_verts.len() {
+                let vi: u64 = free_verts[fvi];
+                // Start from the flat projection.
+                x[2 * fvi] = planar_uvs[vi][0];
+                x[2 * fvi + 1] = planar_uvs[vi][1];
+                fvi += 1;
+            }
+            let ap: Vec<f64> = Vec.filled(nf_dof, 0.0);
+            let r: Vec<f64> = Vec.filled(nf_dof, 0.0);
+            let z: Vec<f64> = Vec.filled(nf_dof, 0.0);
+            let p: Vec<f64> = Vec.filled(nf_dof, 0.0);
+
+            let rz: f64 = 0.0;
+            let row: u64 = 0;
+            while row < nf_dof {
+                let s: u64 = nm.row_ptr[row];
+                let e: u64 = nm.row_ptr[row + 1];
+                let ax: f64 = 0.0;
+                let kk: u64 = s;
+                while kk < e {
+                    ax += nm.row_val[kk] * x[nm.col_idx[kk]];
+                    kk += 1;
+                }
+                let ri: f64 = atb[row] - ax;
+                let zi: f64 = ri * nm.inv_diag[row];
+                r[row] = ri;
+                z[row] = zi;
+                p[row] = zi;
+                rz += ri * zi;
+                row += 1;
+            }
+            let max_iters: u64 = std.num.clamp(2 * nf_dof, 32, UV_MAX_CG_ITERS);
+            let rz_stop: f64 = rz * UV_CG_REL_TOL;
+
+            let cg_i: u64 = 0;
+            while cg_i < max_iters {
+                if !rz.is_finite() || rz <= rz_stop || rz <= std.f64.MIN_POSITIVE {
+                    break;
+                }
+                let pap: f64 = 0.0;
+                // D5: sequential per-row SpMV (rust 4-row interleave is perf-only;
+                // per-row left-to-right sum order and ascending-row pap order preserved).
+                let row2: u64 = 0;
+                while row2 < nf_dof {
+                    let s2: u64 = nm.row_ptr[row2];
+                    let e2: u64 = nm.row_ptr[row2 + 1];
+                    let sum: f64 = 0.0;
+                    let kk2: u64 = s2;
+                    while kk2 < e2 {
+                        sum += nm.row_val[kk2] * p[nm.col_idx[kk2]];
+                        kk2 += 1;
+                    }
+                    ap[row2] = sum;
+                    pap += p[row2] * sum;
+                    row2 += 1;
+                }
+                if !pap.is_finite() || pap <= 0.0 {
+                    break;
+                }
+                let alpha: f64 = rz / pap;
+                let rz_new: f64 = 0.0;
+                let xi: u64 = 0;
+                while xi < nf_dof {
+                    x[xi] += alpha * p[xi];
+                    let ri2: f64 = r[xi] - alpha * ap[xi];
+                    r[xi] = ri2;
+                    let zi2: f64 = ri2 * nm.inv_diag[xi];
+                    z[xi] = zi2;
+                    rz_new += ri2 * zi2;
+                    xi += 1;
+                }
+                let beta: f64 = rz_new / rz.max(1e-24);
+                let pi2: u64 = 0;
+                while pi2 < nf_dof {
+                    p[pi2] = z[pi2] + beta * p[pi2];
+                    pi2 += 1;
+                }
+                rz = rz_new;
+                cg_i += 1;
+            }
+
+            let solved_uvs: Vec<[f64; 2]> = pin_vals.clone();
+            let all_ok: bool = true;
+            let fvi2: u64 = 0;
+            while fvi2 < free_verts.len() {
+                let vi: u64 = free_verts[fvi2];
+                let u: f64 = x[2 * fvi2];
+                let v: f64 = x[2 * fvi2 + 1];
+                if !u.is_finite() || !v.is_finite() {
+                    all_ok = false;
+                    break;
+                }
+                solved_uvs[vi] = [u, v];
+                fvi2 += 1;
+            }
+            if all_ok {
+                let uv_area: f64 = 0.0;
+                for t in tris {
+                    let sa: [f64; 2] = solved_uvs[t[0]];
+                    let sb: [f64; 2] = solved_uvs[t[1]];
+                    let sc: [f64; 2] = solved_uvs[t[2]];
+                    uv_area += 0.5 * ((sb[0] - sa[0]) * (sc[1] - sa[1]) - (sc[0] - sa[0]) * (sb[1] - sa[1]));
+                }
+                if uv_area < 0.0 {
+                    let si: u64 = 0;
+                    while si < solved_uvs.len() {
+                        let uv: [f64; 2] = solved_uvs[si];
+                        uv[0] = -uv[0];
+                        solved_uvs[si] = uv;
+                        si += 1;
+                    }
+                }
+                // A vertex that only degenerate triangles use has no equation. Drop it on a
+                // neighbour so it cannot stretch the chart outline.
+                for lv in face_local_verts {
+                    let anchor: u64 = pin0;
+                    for v in lv {
+                        if constrained[v] {
+                            anchor = v;
+                            break;
+                        }
+                    }
+                    for v in lv {
+                        if !constrained[v] {
+                            solved_uvs[v] = solved_uvs[anchor];
+                        }
+                    }
+                }
+                let (solved_bad, _) = uv_count_bad_uv_tris_cached(tris.clone(), tri_area3.clone(), solved_uvs.clone(), area_3d);
+                let improves: bool = solved_bad < best_bad;
+                if solved_bad == 0 && best_bad == 0 {
+                    let s_str: f64 = uv_chart_distortion(mesh, local_to_global, tris.clone(), solved_uvs.clone()).0;
+                    let u_str: f64 = uv_chart_distortion(mesh, local_to_global, tris.clone(), uvs.clone()).0;
+                    improves = s_str <= u_str;
+                }
+                if improves {
+                    uvs = solved_uvs.clone();
+                    best_bad = solved_bad;
+                }
+            }
+        }
+
+        // Fold-safe local-global 2D ARAP isometric relaxation (from `hullyeah`):
+        // Only runs on doubly-curved charts with noticeable texel-density variation (`cv > 0.08`),
+        // and only accepted when it improves `texel_cv` without degrading conformal stretch or folds.
+        if best_bad == 0 && tris.len() >= 2 && tris.len() <= 8000 && area_3d > 1e-12 {
+            let (lscm_str, lscm_cv) = uv_chart_distortion(mesh, local_to_global, tris.clone(), uvs.clone());
+            if lscm_cv > 0.08 {
+                let arap_uvs: Vec<[f64; 2]> = uvs.clone();
+                if uv_relax_chart_arap(mesh, local_to_global, tris.clone(), mut arap_uvs, area_3d, 5) {
+                    let (arap_bad, _) = uv_count_bad_uv_tris_cached(tris.clone(), tri_area3.clone(), arap_uvs.clone(), area_3d);
+                    if arap_bad == 0 {
+                        let (arap_str, arap_cv) = uv_chart_distortion(mesh, local_to_global, tris.clone(), arap_uvs.clone());
+                        if arap_cv < lscm_cv * 0.95 && arap_str <= lscm_str + 0.004 {
+                            uvs = arap_uvs.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return uv_orient_and_normalize_chart(mesh, faces, face_local_verts, mut uvs, area_3d, best_bad, .Some(tris));
+}
