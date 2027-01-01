@@ -3481,6 +3481,244 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
             Result.Ok(mm) => ((.Some(mm), .None)),
             Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
         }
+    } else if name == "revolve" {
+        let prof_o: Option<Val> = KwArgs.get_any(kw, ["profile", "points", "pts"].to_vec());
+        let have_prof: bool = false;
+        let prof_v: Val = .Num(0.0);
+        if prof_o is .Some(pv) {
+            prof_v = pv;
+            have_prof = true;
+        } else if pos.len() > 0 {
+            prof_v = pos[0].clone();
+            have_prof = true;
+        }
+        if !have_prof {
+            fail LangErr { msg: "${ctx}: missing profile list" };
+        }
+        let prof: Vec<(f64, f64)> = parse_revolve_profile(prof_v, ctx)?;
+        let segs_req: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 1, ["segs", "segments"].to_vec(), .Some(32.0))?, ctx)?;
+        let max_r: f64 = 0.0;
+        for pr in prof {
+            let ar: f64 = pr.0.abs();
+            if ar > max_r {
+                max_r = ar;
+            }
+        }
+        let segs: u64 = resolve_circular_segs(mut p.scene, "revolve", max_r, segs_req, 3, 128);
+        let max_segs: u64 = 128;
+        if Scene.chord_tol(p.scene).is_some() {
+            max_segs = MAX_CHORD_SEGS;
+        }
+        let rv_r: Result<(PolyMesh, Option<str>), MeshErr> = try { make_revolve_with_max_segs(prof, segs, max_segs, op_id)? };
+        match rv_r {
+            Result.Ok(pair) => {
+                if pair.1 is .Some(wmsg) {
+                    Scene.push_warning(mut p.scene, "line ${line}: ${wmsg}");
+                }
+                ((.Some(pair.0), .None))
+            },
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        }
+    } else if name == "arc_tube" {
+        let center: Vec3 = V3_ZERO;
+        let c_o: Option<Val> = KwArgs.get_any(kw, ["center", "at"].to_vec());
+        if c_o is .Some(cv) {
+            center = Val.as_vec3(cv, ctx)?;
+        } else if pos.len() > 0 {
+            center = Val.as_vec3(pos[0].clone(), ctx)?;
+        }
+        let rx: f64 = ec_get_num_any(pos, kw, ctx, 1, ["rx", "r_x"].to_vec(), .None)?;
+        let rz: f64 = ec_get_num_any(pos, kw, ctx, 2, ["rz", "r_z"].to_vec(), .Some(rx))?;
+        let a0: f64 = ec_get_num_any(pos, kw, ctx, 3, ["start", "start_deg", "a0"].to_vec(), .Some(-90.0))?;
+        let a1: f64 = ec_get_num_any(pos, kw, ctx, 4, ["end", "end_deg", "a1"].to_vec(), .Some(90.0))?;
+        let tr: f64 = ec_get_num_any(pos, kw, ctx, 5, ["r", "tube_r", "radius"].to_vec(), .Some(0.08))?;
+        let segs: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 6, ["segs", "segments", "arc_segs"].to_vec(), .Some(16.0))?, ctx)?;
+        warn_if_clamped(mut p.scene, "arc_tube", "segs", segs, 4, 128);
+        let at_r: Result<PolyMesh, MeshErr> = try { make_arc_tube(center, rx, rz, a0, a1, tr, segs, 12, op_id)? };
+        match at_r {
+            Result.Ok(mm) => ((.Some(mm), .None)),
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        }
+    } else if name == "tube" {
+        let have_pts: bool = false;
+        let pts_v: Val = .Num(0.0);
+        let pts_o: Option<Val> = KwArgs.get_any(kw, ["points", "pts"].to_vec());
+        if pts_o is .Some(pv) {
+            pts_v = pv;
+            have_pts = true;
+        } else if pos.len() > 0 {
+            pts_v = pos[0].clone();
+            have_pts = true;
+        }
+        if !have_pts {
+            fail LangErr { msg: "${ctx}: missing points" };
+        }
+        let pts: Vec<Vec3> = Val.as_vec3_list(pts_v, ctx)?;
+        let r: f64 = ec_get_num_any(pos, kw, ctx, 1, ["r", "radius"].to_vec(), .Some(0.08))?;
+        let segs: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 2, ["segs", "segments"].to_vec(), .Some(12.0))?, ctx)?;
+        warn_if_clamped(mut p.scene, "tube", "segs", segs, 6, 64);
+        let closed: bool = false;
+        let cl_o: Option<Val> = KwArgs.get(kw, "closed");
+        if cl_o is .Some(cv) {
+            closed = Val.as_bool(cv, ctx)?;
+        }
+        let has_scale_end: bool = KwArgs.contains_key(kw, "scale_end") || KwArgs.contains_key(kw, "taper");
+        let scale_end: f64 = 1.0;
+        let se_o: Option<Val> = KwArgs.get_any(kw, ["scale_end", "taper"].to_vec());
+        if se_o is .Some(sv) {
+            scale_end = Val.as_num(sv, ctx)?;
+        }
+        let scales: Option<Vec<f64>> = .None;
+        let sc_o: Option<Val> = KwArgs.get(kw, "scales");
+        if sc_o is .Some(sv) {
+            if sv is .List(items) {
+                let svec: Vec<f64> = Vec.with_capacity(items.len());
+                for it in items {
+                    svec.push(Val.as_num(it, ctx)?);
+                }
+                scales = .Some(svec);
+            } else {
+                fail LangErr { msg: "${ctx}: scales must be a list of numbers" };
+            }
+        }
+        if has_scale_end && scales is .Some(_) {
+            fail LangErr { msg: "${ctx}: pass either 'scales' or 'scale_end'/'taper', not both" };
+        }
+        let cap: SweepCap = SweepCap.Flat;
+        let cp_o: Option<Val> = KwArgs.get(kw, "cap");
+        if cp_o is .Some(cv) {
+            let s: str = Val.as_str(cv, ctx)?;
+            let low: str = std.text.ascii_lower_str(s);
+            let t: str = std.text.trim(low);
+            if t == "flat" {
+                cap = SweepCap.Flat;
+            } else if t == "round" {
+                cap = SweepCap.Round;
+            } else if t == "round_tip" || t == "roundtip" {
+                cap = SweepCap.RoundTip;
+            } else {
+                fail LangErr { msg: "${ctx}: unknown cap style '${s}' (expected \"flat\", \"round\", or \"round_tip\")" };
+            }
+        }
+        if scales is .Some(_) || cap != SweepCap.Flat || (scale_end - 1.0).abs() > 1e-6 {
+            let tt_r: Result<PolyMesh, MeshErr> = try { make_tube_tapered(pts, r, segs, closed, scale_end, scales, cap, op_id)? };
+            match tt_r {
+                Result.Ok(mm) => ((.Some(mm), .None)),
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        } else {
+            let tu_r: Result<PolyMesh, MeshErr> = try { make_tube(pts, r, segs, closed, op_id)? };
+            match tu_r {
+                Result.Ok(mm) => ((.Some(mm), .None)),
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        }
+    } else if name == "pipe" || name == "hollow_cyl" {
+        let r_out: f64 = ec_get_num_any(pos, kw, ctx, 0, ["r_out", "ro", "outer", "r"].to_vec(), .None)?;
+        let r_in: f64 = ec_get_num_any(pos, kw, ctx, 1, ["r_in", "ri", "inner"].to_vec(), .None)?;
+        let h: f64 = ec_get_num_any(pos, kw, ctx, 2, ["h", "height", "len", "length"].to_vec(), .None)?;
+        let segs_req: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 3, ["segs", "segments"].to_vec(), .Some(32.0))?, ctx)?;
+        let segs: u64 = resolve_circular_segs(mut p.scene, "pipe", r_out, segs_req, 3, 128);
+        let max_segs: u64 = 128;
+        if Scene.chord_tol(p.scene).is_some() {
+            max_segs = MAX_CHORD_SEGS;
+        }
+        let pp_r: Result<PolyMesh, MeshErr> = try { make_pipe_with_max_segs(r_out, r_in, h, segs, max_segs, op_id)? };
+        let pm: PolyMesh = match pp_r {
+            Result.Ok(mm) => mm,
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        };
+        let ax_o: Option<Val> = KwArgs.get(kw, "axis");
+        if ax_o is .None && pos.len() > 4 {
+            ax_o = .Some(pos[4].clone());
+        }
+        pm = orient_along_axis(move pm, ax_o, ctx)?;
+        ((.Some(pm), .None))
+    } else if name == "loft" {
+        let have_secs: bool = false;
+        let secs_v: Val = .Num(0.0);
+        let sv_o: Option<Val> = KwArgs.get_any(kw, ["sections", "profiles"].to_vec());
+        if sv_o is .Some(sv) {
+            secs_v = sv;
+            have_secs = true;
+        } else if pos.len() > 0 {
+            secs_v = pos[0].clone();
+            have_secs = true;
+        }
+        if !have_secs {
+            fail LangErr { msg: "${ctx}: missing sections [(z, [(x,y),...]), ...]" };
+        }
+        let sections: Vec<(f64, Vec<(f64, f64)>)> = Vec.new();
+        if secs_v is .List(items) {
+            for it in items {
+                if it is .List(pair) {
+                    if pair.len() == 2 {
+                        let z: f64 = Val.as_num(pair[0].clone(), ctx)?;
+                        let poly: Vec<(f64, f64)> = Val.as_vec2_list(pair[1].clone(), ctx)?;
+                        sections.push((z, poly));
+                        continue;
+                    }
+                }
+                fail LangErr { msg: "${ctx}: each loft section must be (z, [(x,y), ...])" };
+            }
+        } else {
+            fail LangErr { msg: "${ctx}: sections must be a list" };
+        }
+        let exact: bool = false;
+        let ex_o: Option<Val> = KwArgs.get(kw, "exact");
+        if ex_o is .Some(ev) {
+            exact = Val.as_bool(ev, ctx)?;
+        }
+        let k0: u64 = 0;
+        if sections.len() > 0 {
+            k0 = sections[0].1.len();
+        }
+        let all_same_k: bool = k0 >= 3;
+        if all_same_k {
+            for sc in sections {
+                if sc.1.len() != k0 {
+                    all_same_k = false;
+                }
+            }
+        }
+        let segs: u64 = 0;
+        if !exact {
+            let s: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 1, ["segs", "segments"].to_vec(), .Some(24.0))?, ctx)?;
+            if !all_same_k {
+                warn_if_clamped(mut p.scene, "loft", "segs", s, 8, 128);
+            }
+            segs = if s < 8 { 8 } else if s > 128 { 128 } else { s };
+        }
+        let thickness: f64 = ec_get_num_any(pos, kw, ctx, 2, ["thickness", "t", "wall"].to_vec(), .Some(0.0))?;
+        let align: bool = true;
+        let al_o: Option<Val> = KwArgs.get(kw, "align");
+        if al_o is .Some(av) {
+            align = Val.as_bool(av, ctx)?;
+        }
+        let interp: LoftInterp = LoftInterp.Linear;
+        let iv_o: Option<Val> = KwArgs.get_any(kw, ["interp", "interpolation"].to_vec());
+        if iv_o is .Some(iv) {
+            let s: str = Val.as_str(iv, ctx)?;
+            let li_r: Result<LoftInterp, MeshErr> = try { LoftInterp.parse(s)? };
+            interp = match li_r {
+                Result.Ok(li) => li,
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            };
+        }
+        let steps: u64 = 1;
+        let st_o: Option<Val> = KwArgs.get_any(kw, ["steps", "subdivs"].to_vec());
+        if st_o is .Some(stv) {
+            let s: u64 = whole_count(Val.as_num(stv, ctx)?, ctx)?;
+            warn_if_clamped(mut p.scene, "loft", "steps", s, 1, 64);
+            steps = if s < 1 { 1 } else if s > 64 { 64 } else { s };
+        } else if interp != LoftInterp.Linear {
+            steps = 6;
+        }
+        let lf_r: Result<PolyMesh, MeshErr> = try { make_loft_interp(sections, segs, thickness, align, interp, steps, op_id)? };
+        match lf_r {
+            Result.Ok(mm) => ((.Some(mm), .None)),
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        }
     } else {
         (.None, .None)
     };
@@ -3490,7 +3728,7 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         p.last_fresh_certs = fin.1;
         return Val.Mesh(fin.0);
     }
-    fail LangErr { msg: "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5481-6357 arms minus ellipsoid/capsule) not ported" };
+    fail LangErr { msg: "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5566-6357 arms minus ellipsoid/capsule/revolve/arc_tube/tube/pipe/loft) not ported" };
 }
 
 // pipeline.rs:6690 — loud stub (D14): replaced by the sketch-op slice.
