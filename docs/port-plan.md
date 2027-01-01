@@ -667,11 +667,19 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
 
 ## WP-12 — Satellites: sheet + fem (phase-1 scope, §12.1)
 
-- **Status**: **sheet slice landed 0b2b508** — `src/sat/sheet.blood` + `sheet_tests.blood`
-  (gate: check --all-errors ok, native 576/576; bend goldens, exact SheetError texts via
-  shortest-Display parity, u_bracket unfold/DXF/fold/STEP integration green; STEP rides the
-  step_scene surfaces fast path; deviations SD-S1..SD-S12 in the module header). Remaining:
-  fem (sculta-fem lib.rs, 787 ln) + CLI bend/materials/unfold/fold usage parity (WP-09).
+- **Status**: **COMPLETE (phase-1 scope)** — sheet slice landed 0b2b508 + stamp d2d63d2
+  (`src/sat/sheet.blood` + `sheet_tests.blood`; gate: check --all-errors ok, native 576/576;
+  bend goldens, exact SheetError texts via shortest-Display parity, u_bracket unfold/DXF/fold/STEP
+  integration green; STEP rides the step_scene surfaces fast path; deviations SD-S1..SD-S12 in the
+  module header). fem slice landed f8db9b4 + stamp (this entry): `src/sat/fem.blood` (1190 ln) +
+  `src/sat/fem_tests.blood` — sculta-fem lib.rs :13-787 full port (FemError Display parity, 9-material
+  table, BoundaryPlane aliases, H8 element engine with Wilson-Taylor mode condensation, Moller-Trumbore
+  voxelization, area-weighted load spread, Jacobi-PCG, corner-averaged von Mises, summary format);
+  ROOT-CAUSE FIX: stress accumulation paired d_mat[row][k] with strain[row] instead of strain[k]
+  (rust lib.rs:720-723) — goldens verified against a faithful pure-python mirror of lib.rs (all 9
+  rust test goldens reproduced). Deviations F1-F10 in the module header. Gate at f8db9b4:
+  check --all-errors ok, native 585/585 (576 baseline + 9 fem pins). Remaining (out of this card's
+  scope): CLI bend/materials/unfold/fold + materials/check usage parity — WP-09 CLI card (t_0b594766).
 
 - **Ports**: `sculta-sheet` → `src/sat/sheet.blood` (SheetMaterial, compute_bend/K-factor,
   unfold→FlatPattern+to_r12_dxf, fold→FoldedSheet+to_step_bytes, CLI bend/materials/unfold/fold),
