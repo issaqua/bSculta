@@ -2054,6 +2054,72 @@ priv fn ec_f64_disp(v: f64) -> str {
     return out
 }
 
+// pipeline.rs:8806 — parse_opt_scales (owned Val variant; same error text)
+priv fn ec_parse_opt_scales(v_o: Option<Val>, ctx: str) -> Option<Vec<f64>> fails { LangErr } {
+    let out: Option<Vec<f64>> = .None
+    if v_o is .Some(v) {
+        if v is .List(items) {
+            let svec: Vec<f64> = Vec.with_capacity(items.len())
+            for it in items {
+                svec.push(Val.as_num(it, ctx)?)
+            }
+            out = .Some(svec)
+        } else {
+            fail LangErr { msg: "${ctx}: scales must be a list of numbers" }
+        }
+    }
+    return out
+}
+
+// pipeline.rs:8819 — parse_sweep_cap (trim+lowercase like the Rust original)
+priv fn ec_parse_sweep_cap(v_o: Option<Val>, ctx: str) -> SweepCap fails { LangErr } {
+    let cap: SweepCap = SweepCap.Flat
+    if v_o is .Some(v) {
+        let s: str = Val.as_str(v, ctx)?
+        let low: str = std.text.ascii_lower_str(s)
+        let t: str = std.text.trim(low)
+        if t == "flat" {
+            cap = SweepCap.Flat
+        } else if t == "round" {
+            cap = SweepCap.Round
+        } else if t == "round_tip" || t == "roundtip" {
+            cap = SweepCap.RoundTip
+        } else {
+            fail LangErr { msg: "${ctx}: unknown cap style '${s}' (expected \"flat\", \"round\", or \"round_tip\")" }
+        }
+    }
+    return cap
+}
+
+// pipeline.rs:8835 — parse_dir_vec (vec3 value or axis/face name)
+priv fn ec_parse_dir_vec(v: Val, ctx: str) -> Vec3 fails { LangErr } {
+    let vr_r: Result<Vec3, LangErr> = try { Val.as_vec3(v.clone(), ctx)? }
+    if vr_r is .Ok(vec) {
+        return vec
+    }
+    let s: str = Val.as_str(v, ctx)?
+    let low: str = std.text.ascii_lower_str(std.text.trim(s))
+    if low == "x" || low == "+x" || low == "right" {
+        return Vec3.new(1.0, 0.0, 0.0)
+    }
+    if low == "-x" || low == "left" {
+        return Vec3.new(-1.0, 0.0, 0.0)
+    }
+    if low == "y" || low == "+y" || low == "back" {
+        return Vec3.new(0.0, 1.0, 0.0)
+    }
+    if low == "-y" || low == "front" {
+        return Vec3.new(0.0, -1.0, 0.0)
+    }
+    if low == "z" || low == "+z" || low == "top" {
+        return Vec3.new(0.0, 0.0, 1.0)
+    }
+    if low == "-z" || low == "bottom" {
+        return Vec3.new(0.0, 0.0, -1.0)
+    }
+    fail LangErr { msg: "${ctx}: expected direction vector (x,y,z) or axis/face name (x, y, z, top, bottom, front, back, left, right), got '${s}'" }
+}
+
 priv fn ec_get_num_any(pos: Vec<Val>, kw: KwArgs, ctx: str, idx: u64, keys: Vec<str>, def: Option<f64>) -> f64 fails { LangErr } {
     let ki: u64 = 0;
     while ki < keys.len() {
@@ -3568,38 +3634,11 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         if se_o is .Some(sv) {
             scale_end = Val.as_num(sv, ctx)?;
         }
-        let scales: Option<Vec<f64>> = .None;
-        let sc_o: Option<Val> = KwArgs.get(kw, "scales");
-        if sc_o is .Some(sv) {
-            if sv is .List(items) {
-                let svec: Vec<f64> = Vec.with_capacity(items.len());
-                for it in items {
-                    svec.push(Val.as_num(it, ctx)?);
-                }
-                scales = .Some(svec);
-            } else {
-                fail LangErr { msg: "${ctx}: scales must be a list of numbers" };
-            }
-        }
+        let scales: Option<Vec<f64>> = ec_parse_opt_scales(KwArgs.get(kw, "scales"), ctx)?;
         if has_scale_end && scales is .Some(_) {
             fail LangErr { msg: "${ctx}: pass either 'scales' or 'scale_end'/'taper', not both" };
         }
-        let cap: SweepCap = SweepCap.Flat;
-        let cp_o: Option<Val> = KwArgs.get(kw, "cap");
-        if cp_o is .Some(cv) {
-            let s: str = Val.as_str(cv, ctx)?;
-            let low: str = std.text.ascii_lower_str(s);
-            let t: str = std.text.trim(low);
-            if t == "flat" {
-                cap = SweepCap.Flat;
-            } else if t == "round" {
-                cap = SweepCap.Round;
-            } else if t == "round_tip" || t == "roundtip" {
-                cap = SweepCap.RoundTip;
-            } else {
-                fail LangErr { msg: "${ctx}: unknown cap style '${s}' (expected \"flat\", \"round\", or \"round_tip\")" };
-            }
-        }
+        let cap: SweepCap = ec_parse_sweep_cap(KwArgs.get(kw, "cap"), ctx)?;
         if scales is .Some(_) || cap != SweepCap.Flat || (scale_end - 1.0).abs() > 1e-6 {
             let tt_r: Result<PolyMesh, MeshErr> = try { make_tube_tapered(pts, r, segs, closed, scale_end, scales, cap, op_id)? };
             match tt_r {
@@ -3719,6 +3758,357 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
             Result.Ok(mm) => ((.Some(mm), .None)),
             Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
         }
+    } else if name == "sheet" {
+        let rv_o: Option<Val> = KwArgs.get_any(kw, ["rows", "grid", "points", "pts"].to_vec());
+        let have_rows: bool = false;
+        let rows_v: Val = .Num(0.0);
+        if rv_o is .Some(rv) {
+            rows_v = rv;
+            have_rows = true;
+        } else if pos.len() > 0 {
+            rows_v = pos[0].clone();
+            have_rows = true;
+        }
+        if !have_rows {
+            fail LangErr { msg: "${ctx}: missing 3D point grid [[(x,y,z),...], ...]" };
+        }
+        let grid: Vec<Vec<Vec3>> = Vec.new();
+        if rows_v is .List(row_vals) {
+            for rv2 in row_vals {
+                grid.push(Val.as_vec3_list(rv2, ctx)?);
+            }
+        } else {
+            fail LangErr { msg: "${ctx}: rows must be a list of 3D point lists" };
+        }
+        let open: bool = false;
+        let op_o: Option<Val> = KwArgs.get(kw, "open");
+        if op_o is .Some(ov) {
+            open = Val.as_bool(ov, ctx)?;
+        }
+        let thickness: f64 = ec_get_num_any(pos, kw, ctx, 1, ["thickness", "t", "wall"].to_vec(), .Some(if open { 0.0 } else { 0.02 }))?;
+        let wrap_u: bool = false;
+        let wu_o: Option<Val> = KwArgs.get_any(kw, ["wrap_u", "closed"].to_vec());
+        if wu_o is .Some(wv) {
+            wrap_u = Val.as_bool(wv, ctx)?;
+        } else if pos.len() > 2 {
+            wrap_u = Val.as_bool(pos[2].clone(), ctx)?;
+        }
+        if open {
+            if thickness > 1e-6 {
+                fail LangErr { msg: "${ctx}: open=true produces a single-sided zero-thickness sheet (pass t=0 or omit t)" };
+            }
+            let so_r: Result<PolyMesh, MeshErr> = try { make_sheet_open(grid, wrap_u, op_id)? };
+            match so_r {
+                Result.Ok(mm) => ((.Some(mm), .None)),
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        } else {
+            if thickness.abs() <= 1e-6 {
+                fail LangErr { msg: "${ctx}: sheet thickness must be > 0 (or pass open=true for a single-sided open sheet outside --strict)" };
+            }
+            let sm_r: Result<PolyMesh, MeshErr> = try { make_sheet(grid, thickness, wrap_u, op_id)? };
+            match sm_r {
+                Result.Ok(mm) => ((.Some(mm), .None)),
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        }
+    } else if name == "facets" {
+        let pv_o: Option<Val> = KwArgs.get_any(kw, ["points", "pts", "verts"].to_vec());
+        let have_pts: bool = false;
+        let pts_v: Val = .Num(0.0);
+        if pv_o is .Some(pv) {
+            pts_v = pv;
+            have_pts = true;
+        } else if pos.len() > 0 {
+            pts_v = pos[0].clone();
+            have_pts = true;
+        }
+        if !have_pts {
+            fail LangErr { msg: "${ctx}: missing 3D corner points [(x,y,z), ...]" };
+        }
+        let points: Vec<Vec3> = Val.as_vec3_list(pts_v, ctx)?;
+        let fv_o: Option<Val> = KwArgs.get(kw, "faces");
+        let have_faces: bool = false;
+        let faces_v: Val = .Num(0.0);
+        if fv_o is .Some(fv) {
+            faces_v = fv;
+            have_faces = true;
+        } else if pos.len() > 1 {
+            faces_v = pos[1].clone();
+            have_faces = true;
+        }
+        if !have_faces {
+            fail LangErr { msg: "${ctx}: missing face index list [(i0,i1,i2,...), ...]" };
+        }
+        let face_indices: Vec<Vec<u64>> = Vec.new();
+        if faces_v is .List(face_rows) {
+            let fi: u64 = 0;
+            for row in face_rows {
+                let idxs2: Vec<f64> = Vec.new();
+                if row is .Num3(triangle) {
+                    idxs2.push(triangle[0]);
+                    idxs2.push(triangle[1]);
+                    idxs2.push(triangle[2]);
+                } else if row is .List(items) {
+                    for v in items {
+                        idxs2.push(Val.as_num(v, ctx)?);
+                    }
+                } else {
+                    fail LangErr { msg: "${ctx}: face ${fi} must be a tuple/list of vertex indices" };
+                }
+                let fv2: Vec<u64> = Vec.with_capacity(idxs2.len());
+                for raw in idxs2 {
+                    // Rust `raw.fract() != 0.0` integer test via to_i64 round-trip
+                    // (blood f64 has no fract); huge values saturate in to_i64 —
+                    // Rust would wrap `as usize`; parity harness has no such case.
+                    if !raw.is_finite() || raw < 0.0 || raw.to_i64().to_f64() != raw {
+                        fail LangErr { msg: "${ctx}: face ${fi} vertex index must be a non-negative integer (got ${ec_f64_disp(raw)})" };
+                    }
+                    fv2.push(raw.to_u64());
+                }
+                face_indices.push(fv2);
+                fi += 1;
+            }
+        } else {
+            fail LangErr { msg: "${ctx}: faces must be a list of vertex-index tuples/lists" };
+        }
+        let thickness: Option<f64> = .None;
+        let th_o: Option<Val> = KwArgs.get_any(kw, ["thickness", "t", "wall"].to_vec());
+        let have_th: bool = false;
+        let th_v: Val = .Num(0.0);
+        if th_o is .Some(tv) {
+            th_v = tv;
+            have_th = true;
+        } else if pos.len() > 2 {
+            th_v = pos[2].clone();
+            have_th = true;
+        }
+        if have_th {
+            thickness = .Some(Val.as_num(th_v, ctx)?);
+        }
+        let offset: f64 = 0.0;
+        let of_o: Option<Val> = KwArgs.get(kw, "offset");
+        if of_o is .Some(ov2) {
+            offset = Val.as_num(ov2, ctx)?;
+        }
+        let face_tags: Option<Vec<str>> = .None;
+        let tg_o: Option<Val> = KwArgs.get(kw, "tags");
+        if tg_o is .Some(tv2) {
+            if tv2 is .List(items) {
+                let tags: Vec<str> = Vec.with_capacity(items.len());
+                for item in items {
+                    tags.push(Val.as_str(item, ctx)?);
+                }
+                face_tags = .Some(tags);
+            } else {
+                fail LangErr { msg: "${ctx}: tags must be a list of tag strings" };
+            }
+        }
+        let fc_r: Result<PolyMesh, MeshErr> = try { make_facets(points, face_indices, thickness, offset, face_tags, op_id)? };
+        match fc_r {
+            Result.Ok(mm) => ((.Some(mm), .None)),
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        }
+    } else if name == "thread" || name == "helix" {
+        // canonical radius+turns form or metric diameter+length form (#859)
+        let has_major_diam: bool = KwArgs.contains_key(kw, "major");
+        let has_minor_diam: bool = KwArgs.contains_key(kw, "minor");
+        let r_min: f64 = 0.0;
+        let r_maj: f64 = 0.0;
+        let pitch: f64 = 0.0;
+        if has_major_diam || has_minor_diam {
+            let r_maj_opt: Option<f64> = .None;
+            let mj_o: Option<Val> = KwArgs.get(kw, "major");
+            if mj_o is .Some(mv) {
+                r_maj_opt = .Some(Val.as_num(mv, ctx)? * 0.5);
+            } else {
+                let cand: Option<Val> = KwArgs.get(kw, "r_major");
+                if cand is .None {
+                    cand = KwArgs.get(kw, "r_maj");
+                }
+                if cand is .None {
+                    cand = KwArgs.get(kw, "r_out");
+                }
+                if cand is .None {
+                    cand = KwArgs.get(kw, "r1");
+                }
+                if cand is .None && pos.len() > 1 {
+                    cand = .Some(pos[1].clone());
+                }
+                if cand is .Some(cv) {
+                    r_maj_opt = .Some(Val.as_num(cv, ctx)?);
+                }
+            }
+            let r_min_opt: Option<f64> = .None;
+            let mn_o: Option<Val> = KwArgs.get(kw, "minor");
+            if mn_o is .Some(nv) {
+                r_min_opt = .Some(Val.as_num(nv, ctx)? * 0.5);
+            } else {
+                let cand: Option<Val> = KwArgs.get(kw, "r_minor");
+                if cand is .None {
+                    cand = KwArgs.get(kw, "r_min");
+                }
+                if cand is .None {
+                    cand = KwArgs.get(kw, "r_in");
+                }
+                if cand is .None {
+                    cand = KwArgs.get(kw, "r0");
+                }
+                if cand is .None {
+                    cand = KwArgs.get(kw, "r");
+                }
+                if cand is .None && pos.len() > 0 {
+                    cand = .Some(pos[0].clone());
+                }
+                if cand is .Some(cv) {
+                    r_min_opt = .Some(Val.as_num(cv, ctx)?);
+                }
+            }
+            if r_maj_opt is .Some(rm) {
+                r_maj = rm;
+            } else if r_min_opt is .Some(rn) {
+                r_maj = rn * 1.15;
+            } else {
+                fail LangErr { msg: "${ctx}: missing thread major/minor radius or diameter" };
+            }
+            let pitch_o: Option<Val> = KwArgs.get(kw, "pitch");
+            if pitch_o is .None {
+                pitch_o = KwArgs.get(kw, "p");
+            }
+            if pitch_o is .None && pos.len() > 2 {
+                pitch_o = .Some(pos[2].clone());
+            }
+            if pitch_o is .Some(pv) {
+                pitch = Val.as_num(pv, ctx)?;
+            } else {
+                let base: f64 = if r_min_opt is .Some(rn) { rn } else { r_maj * 0.85 };
+                pitch = base * 0.3;
+            }
+            if r_min_opt is .Some(rn) {
+                r_min = rn;
+            } else {
+                // ISO 68-1 metric thread depth = (5/8)*(sqrt(3)/2)*pitch
+                let derived: f64 = r_maj - 0.541265877365 * pitch;
+                if !derived.is_finite() || derived <= 1e-6 {
+                    fail LangErr { msg: "${ctx}: thread pitch (${ec_f64_disp(pitch)}) is too large for major diameter (${ec_f64_disp(r_maj * 2.0)})" };
+                }
+                r_min = derived;
+            }
+        } else {
+            r_min = ec_get_num_any(pos, kw, ctx, 0, ["r_minor", "r_min", "r_in", "r0", "r"].to_vec(), .None)?;
+            r_maj = ec_get_num_any(pos, kw, ctx, 1, ["r_major", "r_maj", "r_out", "r1"].to_vec(), .Some(r_min * 1.15))?;
+            pitch = ec_get_num_any(pos, kw, ctx, 2, ["pitch", "p"].to_vec(), .Some(r_min * 0.3))?;
+        }
+        let turns: f64 = 4.0;
+        let turns_o: Option<Val> = KwArgs.get(kw, "turns");
+        if turns_o is .None {
+            turns_o = KwArgs.get(kw, "n");
+        }
+        if turns_o is .None && pos.len() > 3 {
+            turns_o = .Some(pos[3].clone());
+        }
+        if turns_o is .Some(tv) {
+            turns = Val.as_num(tv, ctx)?;
+        } else {
+            let len_o: Option<Val> = KwArgs.get(kw, "length");
+            if len_o is .None {
+                len_o = KwArgs.get(kw, "h");
+            }
+            if len_o is .None {
+                len_o = KwArgs.get(kw, "height");
+            }
+            if len_o is .Some(lv) {
+                let len: f64 = Val.as_num(lv, ctx)?;
+                if !len.is_finite() || len <= 1e-6 || !pitch.is_finite() || pitch <= 1e-6 {
+                    fail LangErr { msg: "${ctx}: thread length (${ec_f64_disp(len)}) and pitch (${ec_f64_disp(pitch)}) must be positive" };
+                }
+                turns = len / pitch;
+            }
+        }
+        let segs: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 4, ["segs", "segments"].to_vec(), .Some(28.0))?, ctx)?;
+        warn_if_clamped(mut p.scene, "thread", "segs", segs, 12, 96);
+        if turns.is_finite() && turns * THREAD_RINGS_PER_PITCH.to_f64() > THREAD_MAX_RINGS.to_f64() {
+            let per: f64 = THREAD_MAX_RINGS.to_f64() / turns;
+            let turns_full: u64 = THREAD_MAX_RINGS / THREAD_RINGS_PER_PITCH;
+            // Rust `{per:.1}` — round to 1 decimal via x10 round (ties differ
+            // from Rust ties-even only at exact .x5 boundaries; unreachable
+            // here: per = 2048/turns with turns > 256)
+            let per_i: u64 = (per * 10.0).round().to_u64();
+            Scene.push_warning(mut p.scene, "thread: turns=${ec_f64_disp(turns)} exceeds full resolution (${turns_full} turns); only ${per_i / 10}.${per_i % 10} rings per pitch, the profile is under-sampled: stack shorter thread() segments");
+        }
+        let th_r: Result<PolyMesh, MeshErr> = try { make_thread(r_min, r_maj, pitch, turns, segs, op_id)? };
+        match th_r {
+            Result.Ok(mm) => ((.Some(mm), .None)),
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        }
+    } else if name == "sweep" {
+        let have_prof: bool = false;
+        let prof_v: Val = .Num(0.0);
+        let pf_o: Option<Val> = KwArgs.get(kw, "profile");
+        if pf_o is .Some(pv) {
+            prof_v = pv;
+            have_prof = true;
+        } else if pos.len() > 0 {
+            prof_v = pos[0].clone();
+            have_prof = true;
+        }
+        if !have_prof {
+            fail LangErr { msg: "${ctx}: missing 2D profile" };
+        }
+        let prof: Vec<(f64, f64)> = Val.as_vec2_list(prof_v, ctx)?;
+        let have_path: bool = false;
+        let path_v: Val = .Num(0.0);
+        let pa_o: Option<Val> = KwArgs.get(kw, "path");
+        if pa_o is .Some(pv) {
+            path_v = pv;
+            have_path = true;
+        } else if pos.len() > 1 {
+            path_v = pos[1].clone();
+            have_path = true;
+        }
+        if !have_path {
+            fail LangErr { msg: "${ctx}: missing 3D path" };
+        }
+        let path: Vec<Vec3> = Val.as_vec3_list(path_v, ctx)?;
+        let closed: bool = false;
+        let cl_o: Option<Val> = KwArgs.get(kw, "closed");
+        if cl_o is .Some(cv) {
+            closed = Val.as_bool(cv, ctx)?;
+        }
+        let has_scale_end: bool = KwArgs.contains_key(kw, "scale_end") || KwArgs.contains_key(kw, "taper");
+        let scale_end: f64 = 1.0;
+        let se_o: Option<Val> = KwArgs.get_any(kw, ["scale_end", "taper"].to_vec());
+        if se_o is .Some(sv) {
+            scale_end = Val.as_num(sv, ctx)?;
+        }
+        let scales: Option<Vec<f64>> = ec_parse_opt_scales(KwArgs.get(kw, "scales"), ctx)?;
+        if has_scale_end && scales is .Some(_) {
+            fail LangErr { msg: "${ctx}: pass either 'scales' or 'scale_end'/'taper', not both" };
+        }
+        let cap: SweepCap = ec_parse_sweep_cap(KwArgs.get(kw, "cap"), ctx)?;
+        let twist_deg: f64 = 0.0;
+        let tw_o: Option<Val> = KwArgs.get_any(kw, ["twist", "twist_deg"].to_vec());
+        if tw_o is .Some(tv) {
+            twist_deg = Val.as_num(tv, ctx)?;
+        }
+        let up: Option<Vec3> = .None;
+        let up_o: Option<Val> = KwArgs.get(kw, "up");
+        if up_o is .Some(uv) {
+            up = .Some(ec_parse_dir_vec(uv, ctx)?);
+        }
+        if scales is .Some(_) || cap != SweepCap.Flat || (scale_end - 1.0).abs() > 1e-6 || twist_deg.abs() > 1e-6 {
+            let sa_r: Result<PolyMesh, MeshErr> = try { make_sweep_advanced_ex(prof, path, scale_end, scales, twist_deg, closed, up, cap, op_id)? };
+            match sa_r {
+                Result.Ok(mm) => ((.Some(mm), .None)),
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        } else {
+            let sw_r: Result<PolyMesh, MeshErr> = try { make_sweep_with_up(prof, path, closed, up, op_id)? };
+            match sw_r {
+                Result.Ok(mm) => ((.Some(mm), .None)),
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        }
     } else {
         (.None, .None)
     };
@@ -3728,7 +4118,7 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         p.last_fresh_certs = fin.1;
         return Val.Mesh(fin.0);
     }
-    fail LangErr { msg: "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5566-6357 arms minus ellipsoid/capsule/revolve/arc_tube/tube/pipe/loft) not ported" };
+    fail LangErr { msg: "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5906-6289 arms: text3d/gear/bevel_gear/worm/heightfield/conform/merge/hull/nurbs_surface/load family) not ported" };
 }
 
 // pipeline.rs:6690 — loud stub (D14): replaced by the sketch-op slice.

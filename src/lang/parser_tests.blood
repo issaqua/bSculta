@@ -546,7 +546,7 @@ test "parser: E3a primitive arm error texts (pipeline.rs:5340-5477)" {
     assert e2_err("icosphere(1, 2.5)") == "line 1: icosphere(): icosphere subdivision levels must be whole numbers >= 0 and at most 1e9 (got 2.5)"
     assert e2_err("torus(1, 3)") == "line 1: torus(): torus minor radius (r=3) must be less than the major radius (R=1)"
     // non-E3b arm falls through to the loud tail with the E3b-window text
-    assert e2_err("sweep(1)") == "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5566-6357 arms minus ellipsoid/capsule/revolve/arc_tube/tube/pipe/loft) not ported"
+    assert e2_err("gear(1)") == "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :5906-6289 arms: text3d/gear/bevel_gear/worm/heightfield/conform/merge/hull/nurbs_surface/load family) not ported"
 }
 
 // ---- slice E3b: revolve/arc_tube/tube/pipe/loft arms (pipeline.rs :5481-5650) ----
@@ -589,4 +589,32 @@ test "parser: E3b loft-family arm error texts (pipeline.rs:5481-5650)" {
     assert e2_err("loft([1, 2])") == "line 1: loft(): each loft section must be (z, [(x,y), ...])"
     assert e2_err("tube([(0, 0, 0), (0, 0, 2)], cap=\"bogus\")") == "line 1: tube(): unknown cap style 'bogus' (expected \"flat\", \"round\", or \"round_tip\")"
     assert e2_err("tube([(0, 0, 0), (0, 0, 2)], scale_end=2, scales=[1, 2])") == "line 1: tube(): pass either 'scales' or 'scale_end'/'taper', not both"
+}
+
+// ---- slice E3c1: sheet/facets/thread/sweep arms (pipeline.rs :5650-5905) ----
+
+test "parser: E3c1 sheet/facets/thread/sweep arms produce meshes (pipeline.rs:5650-5905)" {
+    let out: str = ""
+    let m1: str = try { let v = e2_eval("sheet([[(0, 0, 0), (1, 0, 0)], [(0, 1, 0), (1, 1, 0)]])") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m1}\n"
+    let m2: str = try { let v = e2_eval("facets([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [(0, 1, 2, 3)], 0.2)") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m2}\n"
+    let m3: str = try { let v = e2_eval("thread(1, 2, 0.5, 2)") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m3}\n"
+    let m4: str = try { let v = e2_eval("sweep([(0, 0), (1, 0), (1, 1)], [(0, 0, 0), (0, 0, 3)])") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m4}\n"
+    // counts pinned from the ported builders: sheet 2x2 grid t=0.02 -> 8/6
+    // (4 top + 4 bottom verts; top + bottom + 4 side quads); facets quad
+    // t=0.2 -> 8/6 (extruded corners; top + bottom + 4 sides); thread(1,2,0.5,2)
+    // segs=28 default -> 476/450 (17 rings x 28 = turns*8+1; 448 side quads
+    // + 2 caps); sweep open 3-pt profile x 2-pt path -> 6/5
+    assert out == "8/6\n8/6\n476/450\n6/5\n"
+}
+
+test "parser: E3c1 sheet/facets/thread/sweep arm error texts (pipeline.rs:5650-5905)" {
+    assert e2_err("sheet()") == "line 1: sheet(): missing 3D point grid [[(x,y,z),...], ...]"
+    assert e2_err("facets()") == "line 1: facets(): missing 3D corner points [(x,y,z), ...]"
+    assert e2_err("sweep()") == "line 1: sweep(): missing 2D profile"
+    assert e2_err("sheet([[(0, 0, 0), (1, 0, 0)], [(0, 1, 0), (1, 1, 0)]], open=true, t=0.1)") == "line 1: sheet(): open=true produces a single-sided zero-thickness sheet (pass t=0 or omit t)"
+    assert e2_err("thread(major=1, length=0)") == "line 1: thread(): thread length (0) and pitch (0.1275) must be positive"
 }
