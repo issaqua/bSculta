@@ -3821,35 +3821,35 @@ pub fn Scene.add_extrude_2d(mut s: Scene, name: str, pts: Vec<(f64, f64)>, z0: f
 // --- ops (WP-04; extrude/inset/bevel also carry selector sibling types) ---
 
 pub fn Scene.extrude(_s: Scene, _target: str, _sel: SceneFaceSelectorPlaceholder, _dist: f64, _dir: Option<Vec3>) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "extrude: TODO(WP-04) ops::extrude_faces not ported" };
+    fail SceneError.OpFailed { msg: "extrude: compact arm routes to a Scene stub (recorded deviation D2 — compact op integration); ops.blood:154 extrude_faces ported + parser.blood:6730 dispatches directly" };
 }
 
 pub fn Scene.inset(_s: Scene, _target: str, _sel: SceneFaceSelectorPlaceholder, _amount: f64, _depth: f64) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "inset: TODO(WP-04) ops::inset_faces not ported" };
+    fail SceneError.OpFailed { msg: "inset: compact arm routes to a Scene stub (recorded deviation D2 — compact op integration); ops.blood:439 inset_faces ported + parser.blood:6755 dispatches directly" };
 }
 
 pub fn Scene.bevel(_s: Scene, _target: str, _sel: SceneEdgeSelectorPlaceholder, _width: f64, _segments: u64) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "bevel: TODO(WP-04) ops::bevel_edges_with_warning not ported" };
+    fail SceneError.OpFailed { msg: "bevel: compact arm routes to a Scene stub (recorded deviation D2 — compact op integration); ops.blood:6047 bevel_edges_with_warning ported + parser.blood:6660 dispatches directly" };
 }
 
 pub fn Scene.subsurf(_s: Scene, _target: str, _levels: u64) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "subsurf: TODO(WP-04) ops::subsurf_catmull_clark not ported" };
+    fail SceneError.OpFailed { msg: "subsurf: compact arm routes to a Scene stub (recorded deviation D2 — compact op integration); ops.blood:1403 subsurf_catmull_clark ported + parser.blood:6786 dispatches directly" };
 }
 
 pub fn Scene.shell(_s: Scene, _target: str, _thickness: f64, _open_top: bool) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "shell: TODO(WP-04) ops::shell_solid not ported" };
+    fail SceneError.OpFailed { msg: "shell: compact arm routes to a Scene stub (recorded deviation D2 — compact op integration); ops.blood:2743 shell_solid ported + parser.blood:6709 dispatches directly" };
 }
 
 pub fn Scene.mirror(_s: Scene, _target: str, _axis: str, _union_with_orig: bool) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "mirror: TODO(WP-04) ops::mirror_mesh not ported" };
+    fail SceneError.OpFailed { msg: "mirror: compact arm routes to a Scene stub (recorded deviation D2 — compact op integration); ops.blood:1177 mirror_mesh ported + parser.blood:6969 dispatches directly" };
 }
 
 pub fn Scene.array_linear(_s: Scene, _target: str, _count: u64, _step: Vec3, _union_all: bool) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "array_linear: TODO(WP-04) ops::array_linear_bounded not ported" };
+    fail SceneError.OpFailed { msg: "array_linear: compact arm routes to a Scene stub (recorded deviation D2 — compact op integration); ops.blood:1214 array_linear_bounded ported + parser.blood:7001 dispatches directly" };
 }
 
 pub fn Scene.array_radial(_s: Scene, _target: str, _count: u64, _union_all: bool) -> SceneInv fails { SceneError } {
-    fail SceneError.OpFailed { msg: "array_radial: TODO(WP-04) ops::array_radial_ex_bounded not ported" };
+    fail SceneError.OpFailed { msg: "array_radial: compact arm routes to a Scene stub (recorded deviation D2 — compact op integration); ops.blood:1286 array_radial_ex_bounded ported + parser.blood:7001 dispatches directly" };
 }
 
 // --- instances (WP-07 / sibling invariants) ---
