@@ -554,12 +554,24 @@ test "parser: E4b-1 mat fast path assigns clamped material (pipeline.rs:7283-753
     assert m.faces[0].mat_id == 0
 }
 
-test "parser: E4b-1 loud stub + usage hint parity (pipeline.rs:7533, lib.rs:172-181)" {
-    // inner op family stays loud until E4b-2; bevel has NO entry in rust's op_usage_hint
-    // table (lib.rs:227-266), so attach_topic_usage_hint leaves the stub text untouched
-    // (pipeline.rs:1390-1397). The fabricated bevel hint the pin used to carry was a
-    // transcription artifact — the table is now generated verbatim from lib.rs.
-    assert e2_err("box(6, 6, 6) | bevel(0.5)") == "apply_pipe_op_inner('bevel'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2)"
+test "parser: E4b-2a bevel arm real dispatch + stub coverage (pipeline.rs:7599-7640, :7533 fallback)" {
+    // bevel(0.5) — pos[0] is Num, Val.as_str fails with rust's exact text
+    // (pipeline.rs:498 "${ctx}: expected string" == val.blood:276); bevel has NO
+    // entry in rust's op_usage_hint table (lib.rs:227-266), so attach leaves the
+    // text untouched (pipeline.rs:1390-1397).
+    assert e2_err("box(6, 6, 6) | bevel(0.5)") == "line 1: | bevel(): expected string"
+    // real bevel: vertical edges with width -> mesh with faces back
+    let v = e2_eval("box(6, 6, 6) | bevel(vertical, 0.5)")?
+    if v is .Mesh(m) {
+        assert m.faces.len() > 0
+    } else {
+        fail bsculpta.LangErr { msg: "bevel op-call did not produce a mesh" }
+    }
+    // missing width text (selector parsed, no width kwarg or positional)
+    assert e2_err("box(6, 6, 6) | bevel(vertical)") == "line 1: | bevel(): missing width"
+    // unported arms stay loud with the pinned stub text; intent IS in the rust
+    // hint table, so the wrapper appends its verbatim suffix (lib.rs:258).
+    assert e2_err("box(6, 6, 6) | intent(\"seated\")") == "apply_pipe_op_inner('intent'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2) (usage: intent(\"seated\"|\"reveal\"|\"display\"|\"sheet\"))"
 }
 
 test "parser: E4b-1 at= batch limit exact text (pipeline.rs:7099-7112)" {

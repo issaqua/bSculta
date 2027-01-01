@@ -5149,7 +5149,7 @@ pub fn Parser.apply_pipe_op_certified(mut p: Parser, mesh: PolyMesh, known_certs
             if !has_tex {
                 Parser.apply_mat_op_fast(mut p, mesh, op_name, pos, kw, line)?
             } else {
-                Parser.apply_pipe_op_inner(p, mesh, op_name, pos, kw, line)?
+                Parser.apply_pipe_op_inner(mut p, mesh, op_name, pos, kw, line)?
             }
         };
         match inner_r {
@@ -5159,7 +5159,7 @@ pub fn Parser.apply_pipe_op_certified(mut p: Parser, mesh: PolyMesh, known_certs
     }
     // :6926-6934 metadata ops -> inner
     if op_name == "color" || op_name == "smooth" || op_name == "flat" || op_name == "pivot" || op_name == "decal_anchor" || op_name == "anchor" || op_name == "group" {
-        let in_r: Result<PolyMesh, LangErr> = try { Parser.apply_pipe_op_inner(p, mesh, op_name, pos, kw, line)? };
+        let in_r: Result<PolyMesh, LangErr> = try { Parser.apply_pipe_op_inner(mut p, mesh, op_name, pos, kw, line)? };
         match in_r {
             Result.Ok(m) => return (m, known_certs.clone(), known_checks.clone()),
             Result.Err(e) => fail LangErr { msg: attach_topic_usage_hint(op_name, e.msg) },
@@ -5236,7 +5236,7 @@ pub fn Parser.apply_pipe_op_certified(mut p: Parser, mesh: PolyMesh, known_certs
             Result.Err(e) => fail LangErr { msg: attach_topic_usage_hint(op_name, e.msg) },
         }
     } else {
-        let in_r: Result<PolyMesh, LangErr> = try { Parser.apply_pipe_op_inner(p, mesh, op_name, pos, kw, line)? };
+        let in_r: Result<PolyMesh, LangErr> = try { Parser.apply_pipe_op_inner(mut p, mesh, op_name, pos, kw, line)? };
         match in_r {
             Result.Ok(m) => return (m, preserved.0, preserved.1),
             Result.Err(e) => fail LangErr { msg: attach_topic_usage_hint(op_name, e.msg) },
@@ -5731,11 +5731,176 @@ priv fn pl_opt_num(pos: Vec<Val>, i: u64) -> Option<f64> {
     return .None;
 }
 
-/// pipeline.rs:7533-7540+ — apply_pipe_op_inner: LOUD STUB until slice E4b-2 (the inner
-/// op family — bevel/shell/offset/extrude/decimate/... — spans pipeline.rs :7533-8805 plus
-/// helper parses :8806-9356). Every non-boolean, non-translate, non-mat op-call arm routes
-/// through here and fails loudly with a TODO anchor (port-plan standing rule 3).
-pub fn Parser.apply_pipe_op_inner(_p: Parser, mesh: PolyMesh, op_name: str, _pos: Vec<Val>, _kw: KwArgs, _line: u64) -> PolyMesh fails { LangErr } {
+/// pipeline.rs:7533-8805 — apply_pipe_op_inner: head guards (:7542-7551) + op
+/// dispatch. Slice E4b-2a ports the arms whose core functions are already
+/// blood-side (hull/merge/offset/bevel/shell/extrude/inset); every other arm
+/// stays loud with the stub text until E4b-2b/c. Guards mirror rust exactly
+/// (allowed-kwarg check, then positional count, then op_id) — the certified
+/// fast paths guard inside their own fns (translate :5261-5264), so no double
+/// check happens for ops that bypass inner.
+pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, pos: Vec<Val>, kw: KwArgs, line: u64) -> PolyMesh fails { LangErr } {
+    // pipeline.rs:7542-7551 — ctx + guards + op_id
+    let ctx: str = "line ${line}: | ${op_name}()";
+    if allowed_pipe_kwargs(op_name) is .Some(allowed) {
+        check_allowed_kwargs(kw, allowed, ctx)?;
+    }
+    check_positional_count(pos.len(), max_pipe_positional(op_name), allowed_pipe_kwargs(op_name), ctx)?;
+    let op_id: u32 = Scene.next_op(mut p.scene).to_u32();
+
+    if op_name == "hull" {
+        // pipeline.rs:7553-7554 — convex_hull_points(&mesh.verts, op_id)
+        let hull_r: (Option<PolyMesh>, Option<str>) = try { (.Some(convex_hull_points(mesh.verts.clone(), op_id)?), .None) } catch { e => (.None, .Some(e.msg)) };
+        if hull_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        return hull_r.0.unwrap_or(PolyMesh.new());
+    }
+    if op_name == "merge" {
+        // pipeline.rs:7555 — pass-through (mesh collection happens upstream)
+        return mesh.clone();
+    }
+    if op_name == "offset" {
+        // pipeline.rs:7590-7598
+        let kw_d_opt: Option<Val> = KwArgs.get_any(kw, ["d", "dist", "distance", "offset"].to_vec());
+    let d_opt: Option<Val> = if kw_d_opt is .Some(_) { kw_d_opt.clone() } else { pl_pos_get(pos, 0) };
+        if d_opt is .None {
+            fail LangErr { msg: "${ctx}: missing offset distance" };
+        }
+        let d: f64 = Val.as_num(d_opt.unwrap_or(.Bool(false)), ctx)?;
+        let off_r: (Option<PolyMesh>, Option<str>) = try { (.Some(offset_mesh(mesh.clone(), d, op_id)?), .None) } catch { e => (.None, .Some(e.msg)) };
+        if off_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        return off_r.0.unwrap_or(PolyMesh.new());
+    }
+    if op_name == "bevel" {
+        // pipeline.rs:7599-7640 — edges selector (kw first, then pos[0]; #859:
+        // with edges/select kwarg the positionals start at width), width,
+        // segs (whole_count), shape (default 0.5), warning loc via current_target.
+        let kw_sel: Option<Val> = KwArgs.get_any(kw, ["edges", "select"].to_vec());
+        let has_sel: bool = kw_sel is .Some(_);
+        let w_pos: u64 = if has_sel { 0 } else { 1 };
+        let sel_opt: Option<Val> = if has_sel { kw_sel.clone() } else { pl_pos_get(pos, 0) };
+        if sel_opt is .None {
+            fail LangErr { msg: "${ctx}: missing edges selector" };
+        }
+        let sel_s: str = Val.as_str(sel_opt.unwrap_or(.Bool(false)), ctx)?;
+        let sel_p: Result<EdgeSelector, SelErr> = try { EdgeSelector.parse_simple(sel_s)? };
+        match sel_p {
+            Result.Ok(sel) => {
+                let kw_w_opt: Option<Val> = KwArgs.get_any(kw, ["w", "width", "r", "radius"].to_vec());
+    let w_opt: Option<Val> = if kw_w_opt is .Some(_) { kw_w_opt.clone() } else { pl_pos_get(pos, w_pos) };
+                if w_opt is .None {
+                    fail LangErr { msg: "${ctx}: missing width" };
+                }
+                let w: f64 = Val.as_num(w_opt.unwrap_or(.Bool(false)), ctx)?;
+                let kw_segs_opt: Option<Val> = KwArgs.get_any(kw, ["segs", "segments"].to_vec());
+    let segs_opt: Option<Val> = if kw_segs_opt is .Some(_) { kw_segs_opt.clone() } else { pl_pos_get(pos, w_pos + 1) };
+                let segs_f: f64 = 1.0;
+                if segs_opt is .Some(sv) {
+                    segs_f = Val.as_num(sv, ctx)?;
+                }
+                let segs: u64 = whole_count(segs_f, ctx)?;
+                let kw_shape_opt: Option<Val> = KwArgs.get(kw, "shape");
+    let shape_opt: Option<Val> = if kw_shape_opt is .Some(_) { kw_shape_opt.clone() } else { pl_pos_get(pos, w_pos + 2) };
+                let shape: f64 = 0.5;
+                if shape_opt is .Some(shv) {
+                    shape = Val.as_num(shv, ctx)?;
+                }
+                let bv_r: Result<(PolyMesh, Option<str>), MeshErr> = try { bevel_edges_with_shape(mesh.clone(), sel, w, segs, shape, op_id)? };
+                match bv_r {
+                    Result.Ok(t) => {
+                        if t.1 is .Some(msg) {
+                            let loc: str = if p.current_target is .Some(tv) { "line ${line} ('${tv}'): ${msg}" } else { "line ${line}: ${msg}" };
+                            Scene.push_warning(mut p.scene, loc);
+                        }
+                        return t.0;
+                    },
+                    Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+                }
+            },
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        }
+    }
+    if op_name == "shell" {
+        // pipeline.rs:7641-7651 — thickness (kw t|thickness|wall, then pos[0]),
+        // open_top (kw, then pos[1], default true)
+        let kw_t_opt: Option<Val> = KwArgs.get_any(kw, ["t", "thickness", "wall"].to_vec());
+    let t_opt: Option<Val> = if kw_t_opt is .Some(_) { kw_t_opt.clone() } else { pl_pos_get(pos, 0) };
+        if t_opt is .None {
+            fail LangErr { msg: "${ctx}: missing thickness" };
+        }
+        let t: f64 = Val.as_num(t_opt.unwrap_or(.Bool(false)), ctx)?;
+        let kw_ot_opt: Option<Val> = KwArgs.get(kw, "open_top");
+    let ot_opt: Option<Val> = if kw_ot_opt is .Some(_) { kw_ot_opt.clone() } else { pl_pos_get(pos, 1) };
+        let open_top: bool = true;
+        if ot_opt is .Some(ov) {
+            open_top = Val.as_bool(ov, ctx)?;
+        }
+        let sh_r: (Option<PolyMesh>, Option<str>) = try { (.Some(shell_solid(mesh.clone(), t, open_top, op_id)?), .None) } catch { MeshErr { msg: em } => (.None, .Some(em)), BoolErr { msg: em } => (.None, .Some(em)) };
+        if sh_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        return sh_r.0.unwrap_or(PolyMesh.new());
+    }
+    if op_name == "extrude" {
+        // pipeline.rs:7652-7662 — faces selector + dist
+        let kw_sel_opt: Option<Val> = KwArgs.get(kw, "faces");
+    let sel_opt: Option<Val> = if kw_sel_opt is .Some(_) { kw_sel_opt.clone() } else { pl_pos_get(pos, 0) };
+        if sel_opt is .None {
+            fail LangErr { msg: "${ctx}: missing faces selector" };
+        }
+        let sel_s: str = Val.as_str(sel_opt.unwrap_or(.Bool(false)), ctx)?;
+        let sel_p: Result<FaceSelector, SelErr> = try { FaceSelector.parse_simple(sel_s)? };
+        let sel: FaceSelector = match sel_p {
+            Result.Ok(s2) => s2,
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        };
+        let kw_dist_opt: Option<Val> = KwArgs.get_any(kw, ["dist", "d"].to_vec());
+    let dist_opt: Option<Val> = if kw_dist_opt is .Some(_) { kw_dist_opt.clone() } else { pl_pos_get(pos, 1) };
+        if dist_opt is .None {
+            fail LangErr { msg: "${ctx}: missing dist" };
+        }
+        let dist: f64 = Val.as_num(dist_opt.unwrap_or(.Bool(false)), ctx)?;
+        let ex_r: (Option<PolyMesh>, Option<str>) = try { (.Some(extrude_faces(mesh.clone(), sel, dist, .None, op_id)?), .None) } catch { e => (.None, .Some(e.msg)) };
+        if ex_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        return ex_r.0.unwrap_or(PolyMesh.new());
+    }
+    if op_name == "inset" {
+        // pipeline.rs:7663-7677 — faces selector + amount + depth (default 0.0)
+        let kw_sel_opt: Option<Val> = KwArgs.get(kw, "faces");
+    let sel_opt: Option<Val> = if kw_sel_opt is .Some(_) { kw_sel_opt.clone() } else { pl_pos_get(pos, 0) };
+        if sel_opt is .None {
+            fail LangErr { msg: "${ctx}: missing faces selector" };
+        }
+        let sel_s: str = Val.as_str(sel_opt.unwrap_or(.Bool(false)), ctx)?;
+        let sel_p: Result<FaceSelector, SelErr> = try { FaceSelector.parse_simple(sel_s)? };
+        let sel: FaceSelector = match sel_p {
+            Result.Ok(s2) => s2,
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        };
+        let kw_amt_opt: Option<Val> = KwArgs.get_any(kw, ["amt", "amount"].to_vec());
+    let amt_opt: Option<Val> = if kw_amt_opt is .Some(_) { kw_amt_opt.clone() } else { pl_pos_get(pos, 1) };
+        if amt_opt is .None {
+            fail LangErr { msg: "${ctx}: missing amount" };
+        }
+        let amt: f64 = Val.as_num(amt_opt.unwrap_or(.Bool(false)), ctx)?;
+        let kw_dep_opt: Option<Val> = KwArgs.get(kw, "depth");
+    let dep_opt: Option<Val> = if kw_dep_opt is .Some(_) { kw_dep_opt.clone() } else { pl_pos_get(pos, 2) };
+        let depth: f64 = 0.0;
+        if dep_opt is .Some(dv) {
+            depth = Val.as_num(dv, ctx)?;
+        }
+        let in_r: (Option<PolyMesh>, Option<str>) = try { (.Some(inset_faces(mesh.clone(), sel, amt, depth, op_id)?), .None) } catch { e => (.None, .Some(e.msg)) };
+        if in_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        return in_r.0.unwrap_or(PolyMesh.new());
+    }
+    // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c) — the text is
+    // the pinned stub text, so unported-op pins keep passing unchanged.
     fail LangErr { msg: "apply_pipe_op_inner('${op_name}'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2)" };
     return mesh;
 }
