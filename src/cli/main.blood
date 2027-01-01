@@ -276,8 +276,8 @@ struct EvalArgs {
     in_file: Option<str>,
     scene: bool,
     out_list: Vec<str>,
-    unit_label: Option<str>,
     no_fs: bool,
+    cli_faces: Option<u64>,
 }
 
 fn eval_ladder(args: Vec<str>, is_lint: bool) -> Result<EvalArgs, u8> needs { std.sys.Stdio } {
@@ -290,8 +290,8 @@ fn eval_ladder(args: Vec<str>, is_lint: bool) -> Result<EvalArgs, u8> needs { st
     let in_file: Option<str> = .None
     let scene = false
     let out_list: Vec<str> = Vec.new()
-    let unit_label: Option<str> = .None
     let no_fs = false
+    let cli_faces: Option<u64> = .None
     let i: u64 = 1
     let options_ended = false
     while i < args.len() {
@@ -396,7 +396,6 @@ fn eval_ladder(args: Vec<str>, is_lint: bool) -> Result<EvalArgs, u8> needs { st
             match bsculpta.Unit.parse(uv.clone()) {
                 .Ok(u) => {
                     unit = .Some(u)
-                    unit_label = .Some(bsculpta.Unit.symbol(u))
                 }
                 .Err(_) => {
                     // rust text not pinned by any parity row — honest generic exit 2
@@ -435,6 +434,16 @@ fn eval_ladder(args: Vec<str>, is_lint: bool) -> Result<EvalArgs, u8> needs { st
             i += 1
             continue
         }
+        if arg == "--max-faces" {
+            // cli/main.rs:908-921 ladder; cfg_positive_flag is the shared text source
+            // (config.blood). CLI-15b golden: the budget text fires later at scene
+            // add-part time, not here — this arm only parses + validates the flag.
+            let raw_o: Option<str> = if i + 1 < args.len() { .Some(args[i + 1].clone()) } else { .None }
+            let pv: u64 = try { cfg_positive_flag("--max-faces", raw_o)? } catch { CfgErr { msg } => { let _ = err_line("ERR: ${msg}"); return .Err(2) } }
+            cli_faces = .Some(pv)
+            i += 2
+            continue
+        }
         if arg == "--callouts" || arg == "--report-disjoint" || arg == "--raw-box" || arg == "--aa" {
             i += 1
             continue
@@ -446,7 +455,7 @@ fn eval_ladder(args: Vec<str>, is_lint: bool) -> Result<EvalArgs, u8> needs { st
         in_file = .Some(arg.clone())
         i += 1
     }
-    .Ok(EvalArgs { dialect, unit, strict, as_json, critique, profile, in_file, scene, out_list, unit_label, no_fs })
+    .Ok(EvalArgs { dialect, unit, strict, as_json, critique, profile, in_file, scene, out_list, no_fs, cli_faces })
 }
 
 // last '.' byte index in s; len(s) when absent (caller treats ext as "")
@@ -501,7 +510,7 @@ fn read_source(args: EvalArgs) -> Result<str, str> needs { std.sys.Fs, std.sys.S
     }
 }
 
-fn run_eval_like(args: Vec<str>, cmd: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { LangErr } {
+fn run_eval_like(args: Vec<str>, cmd: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env } fails { LangErr } {
     let ea = match eval_ladder(args, cmd == "lint") {
         .Ok(ea) => ea,
         .Err(code) => return code,
@@ -514,6 +523,19 @@ fn run_eval_like(args: Vec<str>, cmd: str) -> u8 needs { std.sys.Stdio, std.sys.
         }
     }
     let scene0 = bsculpta.Scene.new()
+    // CLI-15a: --no-fs disables filesystem imports (scene.rs allow_fs_import gate,
+    // resolve_import_path sandbox branch — exact text pinned by the CLI-15a golden).
+    if ea.no_fs {
+        scene0.allow_fs_import = false
+    }
+    // CLI-15b + CLI-21 twin: import-limit trio (defaults < env < --max-faces flag)
+    // sets the per-part safety budget. Rust reads a process-global at Scene::new
+    // (scene.rs:456 max_import_faces()); blood has no mutable global, so the resolved
+    // limit is threaded into the scene here — config.blood cfg_resolve_limits owns
+    // the precedence, scene.blood:3570 enforces max_faces_per_part at add-part time.
+    let env_snap: std.sys.EnvMap = std.sys.Env.snapshot()
+    let lim: imp_limits = cfg_resolve_limits(env_snap, .None, ea.cli_faces)
+    scene0.max_faces_per_part = lim.max_faces
     let res = bsculpta.eval_script_typed(mut scene0, ea.dialect, source, ea.unit)
     match res {
         .Err(le) => {
@@ -549,25 +571,12 @@ fn run_eval_like(args: Vec<str>, cmd: str) -> u8 needs { std.sys.Stdio, std.sys.
                 }
                 return 0
             }
-            // rust main.rs report tail: header gains " unit=<sym>" when --unit is
-            // set (CLI-14a golden: "OK [T] parts=1 unit=mm").
-            let text_out: str = match ea.unit_label {
-                .Some(lbl) => {
-                    let t: str = obs.text.clone()
-                    let tn: u64 = t.len()
-                    let hi = 0u64
-                    loop {
-                        if hi >= tn || t[hi..hi + 1] == "\n" {
-                            break
-                        }
-                        hi += 1
-                    }
-                    let hdr: str = if hi <= tn { t[0..hi].clone() } else { t.clone() }
-                    let rest: str = if hi < tn { t[hi..].clone() } else { "" }
-                    std.text.concat(std.text.concat(hdr, " ${lbl}"), rest)
-                }
-                .None => obs.text.clone(),
-            }
+            // scene.report() already appends " unit=<sym>" to the header when
+            // scene.unit != default (scene.rs:4177-4179; mirrored scene.blood:3283).
+            // rust main.rs does NOT re-append it — the CLI-14a golden is
+            // "OK [T] parts=1 unit=mm" (once). The earlier tail-append duplicated
+            // the symbol ("unit=mm mm"); removed (certification finding CLI-14a).
+            let text_out: str = obs.text.clone()
             if ea.as_json {
                 // rust main.rs:1298 to_value(&obs): serde struct declaration order
                 // (scene.rs:348-366): ok, boolean_approximate, elapsed_ms, parts,

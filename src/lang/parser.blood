@@ -5493,7 +5493,11 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
             (.Some(Scene.load_asset_mesh_with_warnings(mut p.scene, path_or_key, yup, mut w_am)?), .None)
         } catch { e => (.None, .Some(e)) };
         if am_r.1 is .Some(se) {
-            fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+            // rust load_asset_mesh_with_warnings returns Result<_, String> — raw
+            // "{ctx}: {e}" wrap, NO "operation failed:" prefix (CLI-15a golden).
+            // SceneError::OpFailed.msg carries that exact String (resolve_import_path
+            // sandbox branch); pl_asset_raw_msg mirrors the sibling arms (:5090/:5218).
+            fail LangErr { msg: "${ctx}: ${pl_asset_raw_msg(se)}" };
         }
         let mesh0: PolyMesh = am_r.0.unwrap_or(PolyMesh.new());
         if do_union {
