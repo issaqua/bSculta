@@ -1,0 +1,188 @@
+/// Stamp: developer@task/t_d5b1e45e
+/// WP-09 slice A — sculta-lang `lib.rs` facade: Dialect parse + the
+/// eval_script_with_unit_typed chain that the CLI (and MCP server) drive.
+///
+/// Sources (pinned bytes, read in full before writing):
+///   sculta/crates/sculta-lang/src/lib.rs:31-60   LangError enum + Display + from_scene
+///   sculta/crates/sculta-lang/src/lib.rs:66-157  BOM strip, repair annotation arm
+///   sculta/crates/sculta-lang/src/lib.rs:160-204 eval_script_core, is_invariant_violation_err
+///   repo src/lang/parser.blood:514 map_scene_err — parser wraps scene errors with its
+///   own "line N:" context; the facade passes parser LangErr through verbatim so
+///   parity row CLI-05c's "ERR: line 1: invariant violation on 'a': ..." holds.
+///
+/// Deviations (blood-port-rules recorded):
+///   - D4 val.blood: LangError collapses to LangErr{msg}. Both Display arms reduce to
+///     the same string (from_scene typed arm == Message arm display), and
+///     is_invariant_violation is lib.rs:202's substring test verbatim.
+///   - G-03: no storing captured closures; transaction is explicit begin/commit/abort
+///     (scene.blood:2669+ pattern, scene_tests BH-TX pins). The repair callback is an
+///     inline closure literal over `unit` passed straight into annotate (blood closure
+///     contract: capturing closures are direct call arguments only — repair_tests:62
+///     shape); the 400ms budget is hoisted to the call site (same observable outcome:
+///     an over-budget callback means annotate keeps the original msg).
+///   - Repair scratch scene (lib.rs:121-124 base clone): rebuilt as Scene.new() + unit
+///     because Scene has no Clone — the CLI evaluates once per process from an empty
+///     scene, so the rolled-back state equals fresh + unit. Recorded deviation.
+///   - accept_boolean_nudges("eval: nested Boolean", ...) (lib.rs:108-110) is absorbed
+///     by the parser's per-op nudge path (parser.blood:5986, scene.rs:1107 port) —
+///     WP-06 deviation, not re-applied here.
+///   - observe_with_pre_snapshot is fallible in blood (SceneError) while rust infallible
+///     post-commit: wrapped as Message("eval: ...") via from_scene, no fabricated rollback.
+namespace bsculpta
+
+@derive(Eq)
+pub enum ScultaDialect { Pipe, Compact }
+
+/// lib.rs:195-207 Dialect::parse_name — exact alias sets, no case folding; the error
+/// carries the original string (parity: `unknown dialect 'PIPE' (use 'pipe' or 'compact')`).
+pub fn sculta_dialect_parse_name(name: str) -> Result<ScultaDialect, str> {
+    if name == "pipe" || name == "sculta-pipe" || name == "a" || name == "default" {
+        return .Ok(ScultaDialect.Pipe)
+    }
+    if name == "compact" || name == "dsl" || name == "sculta-dsl" || name == "b" {
+        return .Ok(ScultaDialect.Compact)
+    }
+    return .Err("unknown dialect '$name' (use 'pipe' or 'compact')")
+}
+
+pub fn sculta_dialect_is_pipe(d: ScultaDialect) -> bool {
+    return match d {
+        ScultaDialect.Pipe => true,
+        ScultaDialect.Compact => false,
+    }
+}
+
+/// lib.rs:67 — strip_prefix('\u{FEFF}'): one UTF-8 BOM (EF BB BF) at the start only.
+priv fn facade_strip_bom(src: str) -> str {
+    if src.len() >= 3 {
+        let tb: [u8] = src
+        if tb[0] == 0xEFu8 && tb[1] == 0xBBu8 && tb[2] == 0xBFu8 {
+            return src[3..].clone()
+        }
+    }
+    return src.clone()
+}
+
+/// lib.rs:160-204 eval_script_core — one transactional eval + observation.
+/// On any error the transaction is aborted first (rust with_transaction_observe rolls
+/// back), then the LangErr propagates with its own context intact.
+pub fn eval_script_core(mut s: Scene, dialect: ScultaDialect, src: str, unit: Option<Unit>) -> Result<SceneObservation, LangErr> needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    // lib.rs:162-163 t0 wall clock (parity rows mask timing; f64 ms like Rust's as_secs_f64*1000)
+    let t0_ns: i64 = std.sys.Clock.wall().ns
+    let tx: SceneTransaction = Scene.begin_transaction(s)
+    // lib.rs:164-165 optional starting unit inside the same undo/rollback boundary
+    if unit is .Some(u) {
+        s.unit = u
+    }
+    // lib.rs:166-167 require_unperturbed_session -> from_scene("eval", e)
+    let pre: Result<bool, SceneError> = try { Scene.require_unperturbed_session(s)?; Result<bool, SceneError>.Ok(true) } catch { se => Result<bool, SceneError>.Err(se) }
+    if pre is .Err(se) {
+        Scene.abort_transaction(mut s, tx)
+        return .Err(LangErr.from_scene("eval", se))
+    }
+    // lib.rs:168-170 notes/warnings drained; subsurf seam warnings cleared
+    Scene.take_notes(mut s)
+    Scene.take_warnings(mut s)
+    s.subsurf_seam_warnings = Vec.new()
+    // lib.rs:171-186 dialect run
+    if sculta_dialect_is_pipe(dialect) {
+        let pr: Result<(), LangErr> = try {
+            let toks: Vec<(Tok, u64)> = tokenize(src)?
+            let p: Parser = Parser.new(toks, move s)
+            let run_res: Result<(), LangErr> = try { Parser.run(mut p)?; Result<(), LangErr>.Ok(()) } catch { le => Result<(), LangErr>.Err(le) }
+            // s always restored from p.scene (valid on both paths); abort then restores
+            // from the transaction snapshot — identical to rust's closure rollback.
+            s = p.scene
+            match run_res {
+                .Err(le0) => {
+                    Scene.abort_transaction(mut s, tx)
+                    Result<(), LangErr>.Err(le0)
+                }
+                .Ok(_) => {
+                    Result<(), LangErr>.Ok(())
+                }
+            }
+        } catch { le => {
+            // tokenize failure only — s untouched (Parser.new not reached), abort in place
+            Scene.abort_transaction(mut s, tx)
+            Result<(), LangErr>.Err(le)
+        } }
+        if pr is .Err(le) {
+            return .Err(le)
+        }
+    } else {
+        // lib.rs:174-183 — invariant sniff wraps with empty context/part; Display
+        // then reads ": invariant violation on '': <reason> (auto-rolled back)".
+        let cr: Result<(), LangErr> = try { eval_compact_inner(mut s, src)?; Result<(), LangErr>.Ok(()) } catch { ce => Result<(), LangErr>.Err(ce) }
+        if cr is .Err(ce) {
+            Scene.abort_transaction(mut s, tx)
+            if LangErr.is_invariant_violation(ce) {
+                return .Err(LangErr { msg: ": invariant violation on '': ${ce.msg} (auto-rolled back)" })
+            }
+            return .Err(ce)
+        }
+    }
+    // lib.rs:188-199 commit, observe, drain notes/warnings again (mirror order exactly)
+    Scene.commit_transaction(mut s, tx)
+    let ms: f64 = (std.sys.Clock.wall().ns - t0_ns).to_f64() / 1000000.0
+    let obs_res: Result<(SceneObservation, Scene), SceneError> = try { Result<(SceneObservation, Scene), SceneError>.Ok(s.observe_with_pre_snapshot(ms, tx.pre_snapshot)?) } catch { se => Result<(SceneObservation, Scene), SceneError>.Err(se) }
+    match obs_res {
+        .Ok(pair) => {
+            s = pair.1
+            Scene.take_notes(mut s)
+            Scene.take_warnings(mut s)
+            return .Ok(pair.0)
+        }
+        // rust has no failure path here (observe is infallible after commit); wrap as
+        // Message("eval: ...") rather than fabricating a rollback — deviation recorded above.
+        .Err(se) => {
+            return .Err(LangErr.from_scene("eval", se))
+        }
+    }
+}
+
+/// lib.rs:66-157 eval_script_with_unit_typed — BOM strip + Pipe-only repair annotation.
+/// Repair runs only on failure (lib.rs:114-116 comment): verified `; fix: <line>` is
+/// appended by repair.annotate when a patched re-eval succeeds.
+pub fn eval_script_typed(mut s: Scene, dialect: ScultaDialect, src: str, unit: Option<Unit>) -> Result<SceneObservation, LangErr> needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    let src2: str = facade_strip_bom(src)
+    let started_ns: i64 = std.sys.Clock.wall().ns
+    let core_res: Result<SceneObservation, LangErr> = eval_script_core(mut s, dialect, src2, unit)
+    match core_res {
+        .Ok(obs) => {
+            return .Ok(obs)
+        }
+        .Err(le) => {
+            // lib.rs:117: Err(LangError::Message(msg)) if dialect == Dialect::Pipe —
+            // the collapsed D4 form sniffs via the lib.rs:202 substring test.
+            // lib.rs:127-130 budget: rust checks `started.elapsed()` inside the callback
+            // per invocation; hoisted here (same observable outcome — an over-budget
+            // callback error means annotate keeps the original msg, so skipping annotate
+            // yields the identical string) and avoids closure-capture of `started_ns`.
+            if sculta_dialect_is_pipe(dialect) && !LangErr.is_invariant_violation(le) {
+                let now_ns2: i64 = std.sys.Clock.wall().ns
+                if (now_ns2 - started_ns) <= 400000000 {
+                    // lib.rs:120-135 scratch verification callback — inline closure literal
+                    // (blood closure contract: capturing closures are direct call arguments,
+                    // never stored/returned; repair_tests.blood:62 shape). Scratch copy never
+                    // reads local files (#902). Scene rebuilt as new()+unit because Scene has
+                    // no Clone — CLI is one eval per process from empty, so rolled-back == fresh.
+                    let fixed: str = annotate(src2, le.msg, { (patched: str) -> Result<(), str> => {
+                        let sc2: Scene = Scene.new()
+                        if unit is .Some(u) {
+                            sc2.unit = u
+                        }
+                        sc2.allow_fs_import = false
+                        let r: Result<SceneObservation, LangErr> = eval_script_core(mut sc2, ScultaDialect.Pipe, patched, unit)
+                        match r {
+                            .Ok(_) => Result<(), str>.Ok(()),
+                            .Err(le2) => Result<(), str>.Err(le2.msg),
+                        }
+                    } })
+                    return .Err(LangErr { msg: fixed })
+                }
+            }
+            return .Err(le)
+        }
+    }
+}

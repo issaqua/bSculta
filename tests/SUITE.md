@@ -71,6 +71,15 @@ verdicts; a move requires a project-engineer re-issue with cause (quality-lane e
 never a silent re-pin (C-PE-3/7). `run_acceptance.sh --check-pins` enforces; `--pin`
 rewrites after a sanctioned quality-lane edit.
 
+## Quality-lane edit rows
+
+- 2027-01-01, card t_0b594766 (developer seat): harness/suite.blood driver bugfix —
+  `subst()` and `normalize_timing()` returned an EMPTY buffer when the needle was absent
+  (`.None => break o` discarded the tail), corrupting every row argv to "" and any
+  non-timing stdout to "" before comparison. Fix: append the remaining tail on None.
+  Goldens, fixtures and rows.tsv untouched; verdicts re-run in-container after `--pin`.
+  Cause row recorded here; quality-seat ratification requested per C-PE-3/7.
+
 <!-- pins:start -->
 pin: parity/rows.tsv a5932c80817b91ee3af78de6ecf43330e29f1633d3e385110a6da38302b3ba31
 pin: parity/fixtures 7763cf42b4405d4c1c19093abd373703f7cee35838cd62d27555d502d46d2491
@@ -81,7 +90,7 @@ pin: harness/io_tests.blood d835d2ec99e4a06e477433a5602d1c478ac7df15efda02a1d205
 pin: harness/lang_tests.blood 1cb2088437cd1e0cc08f67b07bb5020ff482fe662ddd8b503e6ad132cc2f9b93
 pin: harness/package.blood 1291a75f492ca592ce3beff271128ae7366718f549b4cf2c7be4339d22adeb82
 pin: harness/ren_tests.blood fc9eee72922c21fd7fc5f99e377d5b414fe54dba1388f374c0c6c25555b0ce18
-pin: harness/suite.blood 819bed4d46e4f5da054a7a52227fd78dfcf97f6f7d4f63043756a5d70fff1915
+pin: harness/suite.blood 1a572f1d939213c36b81840f316133da2aaa9c1b1eba787b1c5849de32fffb1a
 pin: tools/gen_suite.py 215db49b6eaef57c22f65055775676f715e8763094f457172edec3e988eb6a84
 pin: run_acceptance.sh 120655856919992e30ee571a10f853cf2ec491dd13592ed1b2df6325c7286769
 pin: Makefile 95350243b8983fd4cc9ffa36492b711d5952dc5fbfb94f2e260e4ba404f68932

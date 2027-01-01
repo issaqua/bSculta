@@ -1,0 +1,18 @@
+/// Stamp: developer@task/t_0b594766
+/// WP-09 slice B — binary entry point. Makefile ENTRY ?= src/main.blood; the
+/// parity suite resolves ./bsculpta (built from this entry). Each `pub fn main()`
+/// is a program (blood-ref docs/guide/packages.md:26).
+namespace bsculpta
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    // std.sys.Host bundles every machine layer (blood-ref language.md:258:
+    // Fs, Clock, Env, Stdio, Tty, Random, ...) — listing members alongside it
+    // trips ambiguous_provider (same service twice). std.os.Libc is NOT a
+    // Host member; add it only if a runtime path demands it.
+    provide { std.sys.Host } {
+        // run() fails { LangErr } (obs_json chord TODO / vanished-key chains).
+        // The rust top level never raises these on pinned rows; loud ERR +
+        // exit 1 rather than a silent trap. try only catches `?`-raised fails.
+        try { bsculpta.run()? } catch { LangErr { msg: e } => { std.sys.Stdio.eprintln("ERR: $e"); 1 } }
+    }
+}

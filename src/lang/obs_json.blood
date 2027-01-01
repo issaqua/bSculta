@@ -1,0 +1,139 @@
+/// Stamp: developer@task/t_0b594766
+/// WP-09 slice B — observation JSON serialisation for `sculta eval --json`.
+/// Rust contract (scene.rs:348-366 serde derive + main.rs:1298 to_value):
+/// field order ok, boolean_approximate, elapsed_ms, parts (BTreeMap -> sorted
+/// keys), diff, warnings, sections (skip empty), chord_features (skip empty),
+/// text. Golden CLI-04b pins the exact bytes.
+///
+/// Encoding strategy (deviates from hand-rolled concat — the first cut did):
+/// std.json ObjectBuilder preserves insertion order (mesh.blood jobj pattern,
+/// green at 587/587); Value.from_f64 is the serde_json shortest-round-trip
+/// byte layout (std/json.blood:809-810); string escaping is the encoder's job.
+/// MeshInvariants field order == SceneInv decl order == golden order
+/// (scene.blood:165-186: ... bbox_min, bbox_max, size, tags).
+namespace bsculpta
+
+fn jbool(b: bool) -> std.json.Value {
+    return .Bool { value: b }
+}
+
+fn jstr(s: str) -> std.json.Value {
+    return .Str { value: s.clone() }
+}
+
+fn jlist_str(v: Vec<str>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let k: u64 = 0
+    while k < v.len() {
+        b.push(jstr(v[k]))
+        k += 1
+    }
+    return .List { items: b }
+}
+
+fn bbox_json(b: [f64; 3]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(std.json.Value.from_f64(b[0]))
+    items.push(std.json.Value.from_f64(b[1]))
+    items.push(std.json.Value.from_f64(b[2]))
+    return .List { items: items }
+}
+
+/// str sort comparator — BTreeMap byte-order parity (probed shape, repro/probe.blood).
+fn str_lt(a: str, b: str) -> std.Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+fn tags_json(t: Map<str, u64>) -> std.json.Value fails { LangErr } {
+    let keys: Vec<str> = std.Map.keys(t)
+    keys.sort_by(|a: str, b: str| -> std.Ordering { str_lt(a, b) })
+    let o: std.json.ObjectBuilder = std.json.object()
+    let k: u64 = 0
+    while k < keys.len() {
+        let key: str = keys[k]
+        match Map.lookup(t, key) {
+            .Some(v) => o.push(key.clone(), std.json.Value.from_u64(v)),
+            .None => fail LangErr { msg: "obs_json: tags key vanished between keys() and lookup()" }
+        }
+        k += 1
+    }
+    return std.json.ObjectBuilder.finish(o)
+}
+
+fn inv_json(i: SceneInv) -> std.json.Value fails { LangErr } {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.push("verts", std.json.Value.from_u64(i.verts))
+    o.push("edges", std.json.Value.from_u64(i.edges))
+    o.push("faces", std.json.Value.from_u64(i.faces))
+    o.push("tris", std.json.Value.from_u64(i.tris))
+    o.push("euler", std.json.Value.from_i64(i.euler))
+    o.push("genus", std.json.Value.from_i64(i.genus))
+    o.push("watertight", jbool(i.watertight))
+    o.push("consistent_winding", jbool(i.consistent_winding))
+    o.push("non_manifold_edges", std.json.Value.from_u64(i.non_manifold_edges))
+    o.push("non_manifold_verts", std.json.Value.from_u64(i.non_manifold_verts))
+    o.push("boundary_edges", std.json.Value.from_u64(i.boundary_edges))
+    o.push("degenerate_faces", std.json.Value.from_u64(i.degenerate_faces))
+    o.push("nan_verts", std.json.Value.from_u64(i.nan_verts))
+    o.push("components", std.json.Value.from_u64(i.components))
+    o.push("signed_volume", std.json.Value.from_f64(i.signed_volume))
+    o.push("volume", std.json.Value.from_f64(i.volume))
+    o.push("surface_area", std.json.Value.from_f64(i.surface_area))
+    o.push("bbox_min", bbox_json(i.bbox_min))
+    o.push("bbox_max", bbox_json(i.bbox_max))
+    o.push("size", bbox_json(i.size))
+    o.push("tags", tags_json(i.tags)?)
+    return std.json.ObjectBuilder.finish(o)
+}
+
+fn parts_json(p: Map<str, SceneInv>) -> std.json.Value fails { LangErr } {
+    let keys: Vec<str> = std.Map.keys(p)
+    keys.sort_by(|a: str, b: str| -> std.Ordering { str_lt(a, b) })
+    let o: std.json.ObjectBuilder = std.json.object()
+    let k: u64 = 0
+    while k < keys.len() {
+        let key: str = keys[k]
+        match Map.lookup(p, key) {
+            .Some(inv) => o.push(key.clone(), inv_json(inv)?),
+            .None => fail LangErr { msg: "obs_json: parts key vanished between keys() and lookup()" }
+        }
+        k += 1
+    }
+    return std.json.ObjectBuilder.finish(o)
+}
+
+pub fn obs_json_lint(o: SceneObservation, clean: bool) -> str fails { LangErr } {
+    // CLI-10b golden shape: sorted keys boolean_approximate, clean, contacts,
+    // findings, warnings. findings engine not ported — always empty (TODO WP-09).
+    let empty: Vec<str> = Vec.new()
+    let root: std.json.ObjectBuilder = std.json.object()
+    root.push("boolean_approximate", jbool(o.boolean_approximate))
+    root.push("clean", jbool(clean))
+    root.push("contacts", jlist_str(empty.clone()))
+    root.push("findings", jlist_str(empty))
+    root.push("warnings", jlist_str(o.warnings.clone()))
+    return std.json.Value.encode(std.json.ObjectBuilder.finish(root))
+}
+
+pub fn obs_json(o: SceneObservation) -> str fails { LangErr } {
+    let root: std.json.ObjectBuilder = std.json.object()
+    root.push("ok", jbool(o.ok))
+    root.push("boolean_approximate", jbool(o.boolean_approximate))
+    root.push("elapsed_ms", std.json.Value.from_f64(o.elapsed_ms))
+    root.push("parts", parts_json(o.parts)?)
+    root.push("diff", jstr(o.diff.clone()))
+    root.push("warnings", jlist_str(o.warnings.clone()))
+    if o.sections.len() > 0 {
+        root.push("sections", jlist_str(o.sections.clone()))
+    }
+    if o.chord_features.len() > 0 {
+        // TODO(WP-09 gap #880): ChordFeatureReport serialisation not ported.
+        // Loud stub per port-plan rule 3; no pinned parity row exercises
+        // non-empty chord_features (goldens omit the key entirely).
+        fail LangErr { msg: "TODO(WP-09 #880): chord_features serialisation not ported" }
+    }
+    root.push("text", jstr(o.text.clone()))
+    return std.json.Value.encode(std.json.ObjectBuilder.finish(root))
+}

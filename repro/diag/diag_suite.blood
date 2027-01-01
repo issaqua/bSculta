@@ -1,0 +1,19 @@
+namespace suite
+test "diag suite 01b" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let row: Row = Row { id: "CLI-01b", argv: ["--version".clone()], env_add: [], mask_timing: false, mask_paths: false, cmp_stdout: false, exp_exit: 0, exit_any: [], files_out: [], files_absent: [], repeat: false }
+        try { run_row(row)? } catch {
+            RowError { reason } => { std.sys.Fs.write("/tmp/diag_r1.txt", std.bytes.of_str(reason))? }
+            _ => ?
+        }
+    }
+}
+test "diag suite 04a" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let row: Row = Row { id: "CLI-04a", argv: ["eval".clone(), "{FIX}/scripts/box.blood".clone()], env_add: [], mask_timing: true, mask_paths: false, cmp_stdout: true, exp_exit: 0, exit_any: [], files_out: [], files_absent: [], repeat: false }
+        try { run_row(row)? } catch {
+            RowError { reason } => { std.sys.Fs.write("/tmp/diag_r2.txt", std.bytes.of_str(reason))? }
+            _ => ?
+        }
+    }
+}

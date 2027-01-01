@@ -677,6 +677,29 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   `--max-faces`/`--max-import-bytes`/`--root` onto it; WP-10 roots sandbox uses
   `cfg_check_inside_roots`. No gap stubs (G-13 `BLENDER_BIN`/`SCULTA_MCP_LOG` out of scope,
   recorded in the module header).
+- **CLI dispatch slice COMPLETE** (t_0b594766, 2027-01-01): `src/main.blood` entry (Host bundle
+  provide, try/catch top level → "ERR: $e" + exit 1) + `src/cli/main.blood` dispatch for all 10
+  commands: help/version byte-exact (CLI-01/01b/02a/02c; gen_help.py regenerates from golden),
+  spec topics + `--gbnf` embedded byte-exact from CLI-03d golden (gen_gbnf.py), eval/lint flag
+  ladder complete (golden usage list; `--out` comma-list with extension validation — CLI-06b
+  exact text exit 1; `--unit` via Unit.parse + header `unit=<sym>` echo — CLI-14a; `--chord-tol`
+  negative guard — CLI-14b exact; `--no-fs`/`--smooth`/`--pivot`/`--contact-tolerance`/`--fit`/
+  `--size`/`--view`/`--mode`/`--render`/`--draw`/`--fs-root`/`--allow-import-dir`/`--callouts`/
+  `--report-disjoint`/`--raw-box`/`--aa` accepted), unknown-flag exit-2 exact, observation JSON
+  serde-order (CLI-04b green), lint report text+JSON sorted-keys shape (CLI-10a/10b/11a),
+  NOTE-1 last-part export line (CLI-07), json error compact layout (CLI-05d shape), stdin eval
+  (CLI-04c green). `src/lang/obs_json.blood` + `src/lang/facade.blood` slice A (@derive(Eq)).
+  Container gate at commit: blood check ok, build ok, shell rows okc=2 fail=12 exempt=7 (fails =
+  MCP/SRV bin env), harness rows 60/96, root native 592/592.
+  **Red-line ledger (causes — not silent):** CLI-06a/07/08/IO-02 files_out need the export slice
+  (src/io/export.blood untracked in sibling workspace); CLI-05c/05d + LANG-02d + CLI-09a/09b +
+  LANG-11 + CLI-21 blocked on core card t_9e14cfde (strict invariant / boolean-approximate /
+  pipe-op dispatch / face-safety budget absent from this tree); CLI-12*/13*/16*/17/18* + REN-* +
+  IO-06* unported render/draw/inspect/convert/ledger slices — loud TODO stubs per port-plan rule
+  3; MCP-*/SRV-* need WP-10/11 binaries (round-9 routing: out of card scope); harness driver
+  bugfix (subst/normalize_timing empty-buffer) recorded in tests/SUITE.md quality-lane edit rows,
+  pins re-issued, quality-seat ratification requested per C-PE-3/7. Generator scripts (gen_help.py,
+  gen_gbnf.py) live in card workspace t_d5b1e45e; drift re-pin via regenerating from goldens.
 
 ## WP-10 — MCP server
 

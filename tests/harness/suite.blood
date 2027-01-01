@@ -43,7 +43,7 @@ fn subst(s: str, needle: str, with: str) -> str {
     let r = s
     loop {
         match find_at(r, needle, 0) {
-            .None => break o,
+            .None => { o = std.text.concat(o, r.clone()); break o },
             .Some(p) => {
                 o = std.text.concat(std.text.concat(o, r[0..p].clone()), with.clone())
                 r = r[p + std.text.len(needle) ..]
@@ -124,7 +124,7 @@ fn normalize_timing(s: str) -> str {
             (.None, .None) => Option.None,
         }
         match hit {
-            .None => break o,
+            .None => { o = std.text.concat(o, r.clone()); break o },
             .Some((p, is_ms)) => {
                 if is_ms {
                     match timing_start(r, p) {

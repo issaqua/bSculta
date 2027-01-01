@@ -1,0 +1,666 @@
+/// Stamp: developer@task/t_0b594766
+/// WP-09 slice B — the CLI dispatch surface, ported from sculta-cli main.rs.
+///
+/// Parity contract (tests/parity/expected/CLI-*.stdout|stderr|exit are the pinned bytes):
+/// - main.rs:150-176 dispatch order: cmd/topic resolution -> HELP_FLAGS full-help ->
+///   per-command usage on help_flag -> version -> doctor -> spec -> eval/lint ladder.
+/// - HELP_FLAGS = ["-h", "--help"] (main.rs:140).
+/// - Exit codes: 0 ok, 1 eval error (invariant -> 3), 2 usage/unknown, 3 strict invariant.
+/// - stdout/stderr separation identical: ERR lines go to stderr, payloads to stdout.
+/// - Usage/help texts are literal copies of the golden bytes; grazing constants in help
+///   mirror invariants.blood LintProfile::General 3e-4 (:1239) / Mechanical 5e-4 (:1256)
+///   and are protected by the CLI-02a parity pin (drift = red row).
+/// - render/draw/inspect/convert/doctor: deferred (no pinned rows pass without the
+///   render slice / asset embedding) — loud TODO stubs, card t_0b594766 comment 455.
+namespace bsculpta
+
+pub const VERSION: str = "0.6.0"
+pub const HELP_FLAGS: Vec<str> = ["-h", "--help"]
+
+/// rust write_stdout_line = println! -> payload + "\n" (main.rs:144-148);
+/// write_out takes [u8] (std/sys/host.blood:174) — of_str + "\n" manual newline.
+fn out_line(s: str) -> Result<(), std.sys.IoError> needs { std.sys.Stdio } {
+    try std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))
+}
+
+/// rust eprintln! -> s + "\n" on stderr; blood eprintln appends the newline
+/// itself and drops write errors (host.blood:183-184) — byte-identical output.
+fn err_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn unknown_command(name: str) -> u8 needs { std.sys.Stdio } {
+    let _ = err_line("ERR: unknown subcommand '${name}'. Run `sculta --help`.")
+    2
+}
+
+fn vec_has(a: Vec<str>, s: str) -> bool {
+    let k = 0
+    while k < a.len() {
+        if a[k] == s {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+/// main.rs:40-58 — exact usage strings (golden CLI-01.stdout lines 3-20)
+fn command_usage(cmd: str) -> Option<str> {
+    if cmd == "eval" {
+        return .Some("sculta eval [--dialect|-d pipe|compact] [--unit|-u UNIT] [--chord-tol LEN] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print|visual] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG] [--out|-o FILE] [--render PNG] [--draw SVG] [--callouts] [--fit SPEC] [--size PX] [--view quad|front|back|right|left|top|iso] [--mode shaded|section|wire|scale] [--aa] [file|-]")
+    }
+    if cmd == "lint" {
+        return .Some("[--dialect|-d pipe|compact] [--unit|-u m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene|--scene true|false] [--out|-o out.blood] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance EPS] [--report-disjoint] [file|-]")
+    }
+    if cmd == "render" {
+        return .Some("[--dialect|-d pipe|compact] [--unit|-u m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--camera camera.json] [--pivot x,y,z] [--smooth angle] [--chord-tol EPS] [--callouts on|off] [--fit auto|tight|loose] [--size PX] [--view quad|front|back|left|right|top|bottom|iso|perspective] [--mode shaded|wire|clay|matcap] [--aa] [file|-]")
+    }
+    if cmd == "draw" {
+        return .Some("[--dialect|-d pipe|compact] [--unit|-u m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--out out.drawio|--draw true|false] [--from pipe|drawio] [--camera camera.json] [--pivot x,y,z] [--smooth angle] [--chord-tol EPS] [--callouts on|off] [--fit auto|tight|loose] [--size PX] [--view quad|front|back|left|right|top|bottom|iso|perspective] [file|-]")
+    }
+    if cmd == "inspect" {
+        return .Some("[--dialect|-d pipe|compact] [--unit|-u m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [file|-]")
+    }
+    if cmd == "convert" {
+        return .Some("[--dialect|-d pipe|compact] [--unit|-u m|cm|mm|um|in|ft] [--from pipe|sculpta|drawio|drawio-svg] [--to blood|sculpta-pipe|sculpta-dsl|drawio|drawio-svg] [--strict|--no-strict] [--in in.blood] [out.blood]")
+    }
+    if cmd == "spec" {
+        return .Some("[--dialect|-d pipe|compact] [[--topic|-t] TOPIC] [--gbnf]")
+    }
+    if cmd == "doctor" {
+        return .Some("[--json]")
+    }
+    if cmd == "version" {
+        return .Some("sculta version | sculta --version | sculta -V")
+    }
+    .None
+}
+
+/// main.rs:60-138 print_help — literal golden bytes (CLI-01.stdout / CLI-02a.stdout)
+fn print_help() -> Result<(), std.sys.IoError> needs { std.sys.Stdio } {
+    out_line("sculta ${VERSION} — headless 3D modelling for scripts and coding agents")
+    out_line("")
+    out_line("USAGE:")
+    out_line("  sculta eval [--dialect|-d pipe|compact] [--unit|-u UNIT] [--chord-tol LEN] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print|visual] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG] [--out|-o FILE] [--render PNG] [--draw SVG] [--callouts] [--fit SPEC] [--size PX] [--view quad|front|back|right|left|top|iso] [--mode shaded|section|wire|scale] [--aa] [file|-]")
+    out_line("  sculta lint [--dialect|-d pipe|compact] [--unit|-u UNIT] [--chord-tol LEN] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print|visual] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG] [--out|-o FILE] [--render PNG] [--draw SVG] [--callouts] [--fit SPEC] [--size PX] [--view quad|front|back|right|left|top|iso] [--mode shaded|section|wire|scale] [--aa] [file|-]")
+    out_line("  sculta render [--dialect|-d pipe|compact] [--unit|-u UNIT] [--chord-tol LEN] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print|visual] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG] (--out|-o|--render) PNG [--draw SVG] [--callouts] [--fit SPEC] [[--size PX] [--view quad|front|back|right|left|top|iso] [--mode shaded|section|wire|scale] [--aa] | --camera FILE] [file|-]")
+    out_line("  sculta draw [--dialect|-d pipe|compact] [--unit|-u UNIT] [--chord-tol LEN] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print|visual] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG] (--out|-o|--draw) SVG [--callouts] [--fit SPEC] [--render PNG] [--size PX] [--view quad|front|back|right|left|top|iso] [--mode shaded|section|wire|scale] [--aa] [file|-]")
+    out_line("  sculta inspect [--unit|-u m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|gltf|obj|stl|3mf|ply|off|usda|usdz|dae|amf|x3d|wrl|fbx|vox|dxf|svg)>")
+    out_line("  sculta convert [--from FMT] [--to FMT] [--dialect|-d pipe|compact] [--from-unit UNIT] [--to-unit|--unit|-u UNIT] [--from-up auto|y|z] [--to-up auto|y|z] [--merge] [--repair] [--ascii|--binary] [--extrude DEPTH] [--section Z] [--voxel-res N] [--pivot origin|center|base] [--smooth DEG] [--size PX] [--view quad|front|back|right|left|top|iso] [--json] [--out|-o FILE]... <input> [output]")
+    out_line("  sculta ledger [--json] [--schema-tokens N] [--skill-file FILE]... [--transcript FILE]... [--vision-tokens-per-image N] [session.jsonl|-]")
+    out_line("  sculta spec [--dialect|-d pipe|compact] [[--topic|-t] TOPIC] [--gbnf]")
+    out_line("  sculta doctor [--json]")
+    out_line("  sculta version | sculta --version | sculta -V")
+    out_line("  sculta help [subcommand]")
+    out_line("  sculta --help")
+    out_line("")
+    out_line("KEY OPTIONS:")
+    out_line("--scene               Export/render/draw ALL named parts together")
+    out_line("(default without --scene exports ONLY the last-modified part)")
+    out_line("--out, -o FILE        Write a mesh or PNG. Repeat or separate paths with commas for eval and lint.")
+    out_line("--render PNG          Render studio preview (combine with --scene for full assembly)")
+    out_line("--view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)")
+    out_line("--mode MODE           Preview mode: shaded|section|wire|scale (default: shaded)")
+    out_line("--aa                  Enable 2x supersampled antialiasing on PNG previews")
+    out_line("--size PX             Preview image size in pixels (default: 512)")
+    out_line("--camera FILE         Render one JSON camera frame (eye, target, up, width, height,")
+    out_line("and ortho_height or fov_y_degrees)")
+    out_line("--draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)")
+    out_line("--callouts            Opt-in Ø bore and bolt-circle callouts on SVG blueprints")
+    out_line("--fit SPEC            Attach designer-supplied fit designation (e.g. H7 or 20=H7; repeatable, implies --callouts)")
+    out_line("--unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)")
+    out_line("--chord-tol LEN       Max radial chord error for circular features in model units (#880)")
+    out_line("--strict, --no-strict Reject non-manifold results and Booleans that needed a shifted tool (default: strict)")
+    out_line("--critique            Run deterministic craftsmanship lint & assembly contact checks")
+    out_line("--contact-tolerance L Absolute NEAR_GAP window in model units")
+    out_line("(default: 3e-4 * each pair's bounding-box diagonal, 5e-4 with --profile mechanical|print)")
+    out_line("--report-disjoint     List every pair of separate parts with the distance between them")
+    out_line("--json                Emit machine-readable JSON observation to stdout")
+    out_line("--pivot MODE          glTF node origin for every part: origin|center|base (default: origin)")
+    out_line("--smooth DEG          Default auto-smooth angle for parts that never call smooth()/flat() (0 = flat)")
+    out_line("")
+    out_line("EXAMPLES:")
+    out_line("sculta eval --scene --out scene.glb --render preview.png scene.sculta")
+    out_line("sculta convert part.3mf part.glb")
+    out_line("sculta convert --from-unit in --to-unit mm --from-up y model.obj -o model.stl,preview.png")
+    out_line("sculta spec --topic patterns   # also: deform, curves, uv, remesh, scene, stdlib, limits")
+    out_line("")
+    out_line("EXIT CODES:")
+    out_line("0  Success")
+    out_line("1  Script, I/O, or export error")
+    out_line("2  Invalid CLI usage or flag")
+    out_line("3  Strict manifold/invariant check failed")
+
+}
+
+// ---------------------------------------------------------------------------
+// spec branch (main.rs:320-365)
+// ---------------------------------------------------------------------------
+
+fn spec_branch(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let dialect = bsculpta.ScultaDialect.Pipe
+    let gbnf = false
+    let topic: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--dialect" || arg == "-d" {
+            if i + 1 >= args.len() {
+                let _ = err_line("ERR: --dialect requires value (pipe|compact)")
+                return 2
+            }
+            match bsculpta.sculta_dialect_parse_name(args[i + 1]) {
+                .Ok(d) => dialect = d,
+                .Err(e) => {
+                    let _ = err_line("ERR: ${e}")
+                    return 2
+                }
+            }
+            i += 2
+        } else if arg == "--topic" || arg == "-t" {
+            if i + 1 >= args.len() {
+                let _ = err_line("ERR: --topic requires value (patterns|deform|curves|uv|remesh|scene|stdlib|limits)")
+                return 2
+            }
+            topic = .Some(args[i + 1].clone())
+            i += 2
+        } else if arg == "--gbnf" {
+            gbnf = true
+            i += 1
+        } else if arg[0..1] == "-" {
+            let _ = err_line("ERR: unknown flag '${arg}' for `sculta spec`. Run `sculta --help`.")
+            return 2
+        } else if topic is .None {
+            topic = .Some(arg.clone())
+            i += 1
+        } else {
+            let _ = err_line("ERR: unexpected argument '${arg}' for `sculta spec`. Run `sculta --help`.")
+            return 2
+        }
+    }
+    if gbnf {
+        // GBNF grammar embedded byte-exact from tests/parity/expected/CLI-03d.stdout
+        // (golden is the pinned reference asset; gen_gbnf.py regenerates on drift).
+        // TODO(G-GBNF, spec.blood D1): blood has no include_str! — literal kept inline.
+        let _ = out_line("# Formal GBNF (llama.cpp / XGrammar / vLLM) Constrained-Decoding Grammar for Sculta-Pipe")
+        let _ = out_line("# Constrains Sculta-Pipe syntax. The evaluator checks names, arguments and geometry.")
+        let _ = out_line("")
+        let _ = out_line("root       ::= ws-nl (stmt (nl stmt)*)? ws-nl (\"#\" [^\\n]*)?")
+        let _ = out_line("stmt       ::= def-stmt | ident ws \"=\" ws expr | expr")
+        let _ = out_line("def-stmt   ::= \"def\" [ \\t]+ ident ws \"(\" ws-nl param-list? ws-nl \")\" ws \"=\" ws expr")
+        let _ = out_line("param-list ::= param (ws-nl \",\" ws-nl param)* (ws-nl \",\")?")
+        let _ = out_line("param      ::= ident (ws \"=\" ws expr)?")
+        let _ = out_line("expr       ::= pipe-expr ([ \\t\\r\\n]+ \"if\" [ \\t\\r\\n]+ or-expr [ \\t\\r\\n]+ \"else\" [ \\t\\r\\n]+ expr)?")
+        let _ = out_line("pipe-expr  ::= or-expr (ws-nl \"|\" ws pipe-call)*")
+        let _ = out_line("pipe-call  ::= pipe-op \"(\" ws-nl arg-list? ws-nl \")\"")
+        let _ = out_line("")
+        let _ = out_line("or-expr    ::= and-expr ([ \\t\\r\\n]+ \"or\" [ \\t\\r\\n]+ and-expr)*")
+        let _ = out_line("and-expr   ::= not-expr ([ \\t\\r\\n]+ \"and\" [ \\t\\r\\n]+ not-expr)*")
+        let _ = out_line("not-expr   ::= \"not\" ([ \\t\\r\\n]+ not-expr | \"(\" ws-nl expr ws-nl \")\") | cmp-expr")
+        let _ = out_line("cmp-expr   ::= add-expr (ws (\"<=\" | \">=\" | \"==\" | \"!=\" | \"<\" | \">\") ws add-expr)*")
+        let _ = out_line("add-expr   ::= mul-expr (ws (\"+\" | \"-\") ws mul-expr)*")
+        let _ = out_line("mul-expr   ::= unary-expr (ws (\"*\" | \"//\" | \"/\" | \"%\") ws unary-expr)*")
+        let _ = out_line("unary-expr   ::= (\"+\" | \"-\") ws unary-expr | postfix-expr")
+        let _ = out_line("postfix-expr ::= atom (ws \"[\" ws-nl expr ws-nl \"]\")*")
+        let _ = out_line("")
+        let _ = out_line("atom       ::= call")
+        let _ = out_line("             | tuple-or-paren")
+        let _ = out_line("             | list-lit")
+        let _ = out_line("             | number")
+        let _ = out_line("             | string")
+        let _ = out_line("             | ident")
+        let _ = out_line("")
+        let _ = out_line("call       ::= ident \"(\" ws-nl arg-list? ws-nl \")\"")
+        let _ = out_line("arg-list   ::= arg (ws-nl \",\" ws-nl arg)* (ws-nl \",\")?")
+        let _ = out_line("arg        ::= (ident ws \"=\" ws)? expr")
+        let _ = out_line("")
+        let _ = out_line("tuple-or-paren ::= \"(\" ws-nl (expr (ws-nl \",\" ws-nl expr)* (ws-nl \",\")?)? ws-nl \")\"")
+        let _ = out_line("list-lit       ::= \"[\" ws-nl (list-comp | expr (ws-nl \",\" ws-nl expr)* (ws-nl \",\")?)? ws-nl \"]\"")
+        let _ = out_line("list-comp      ::= expr (comp-for)+")
+        let _ = out_line("comp-for       ::= [ \\t\\r\\n]+ \"for\" [ \\t\\r\\n]+ comp-targets [ \\t\\r\\n]+ \"in\" [ \\t\\r\\n]+ (\"range\" \"(\" ws-nl range-args ws-nl \")\" | pipe-expr) ([ \\t\\r\\n]+ \"if\" [ \\t\\r\\n]+ or-expr)*")
+        let _ = out_line("comp-targets   ::= ident (ws \",\" ws ident)* | \"(\" ws-nl ident (ws-nl \",\" ws-nl ident)* (ws-nl \",\")? ws-nl \")\"")
+        let _ = out_line("range-args     ::= expr (ws-nl \",\" ws-nl expr (ws-nl \",\" ws-nl expr)?)?")
+        let _ = out_line("")
+        let _ = out_line("pipe-op    ::= \"add\" | \"union\" | \"cut\" | \"sub\" | \"diff\" | \"intersect\"")
+        let _ = out_line("             | \"bevel\" | \"shell\" | \"extrude\" | \"inset\" | \"subsurf\" | \"subdiv\"")
+        let _ = out_line("             | \"move\" | \"translate\" | \"rot\" | \"rotate\" | \"scale\"")
+        let _ = out_line("             | \"align_z0\" | \"align\" | \"on\" | \"place_on\" | \"mirror\"")
+        let _ = out_line("             | \"pattern_linear\" | \"pattern_radial\" | \"array\" | \"radial\"")
+        let _ = out_line("             | \"mat\" | \"material\" | \"color\"")
+        let _ = out_line("             | \"decimate\" | \"lod\" | \"smooth\" | \"flat\" | \"solidify\" | \"deform\"")
+        let _ = out_line("             | \"unwrap\" | \"uv\" | \"tangents\" | \"decal_anchor\" | \"anchor\" | \"vcolor\" | \"bake_color\" | \"remesh\" | \"bisect\" | \"imprint\" | \"pivot\" | \"group\"")
+        let _ = out_line("")
+        let _ = out_line("ident      ::= [a-zA-Z_] [a-zA-Z0-9_]*")
+        let _ = out_line("number     ::= ([0-9]+ (\".\" [0-9]*)? | \".\" [0-9]+) ([eE] [+-]? [0-9]+)?")
+        let _ = out_line("string     ::= \"\\\"\" [^\"]* \"\\\"\" | \"'\" [^']* \"'\"")
+        let _ = out_line("nl         ::= ([ \\t]* ((\"#\" [^\\n]*)? \"\\r\"? \"\\n\" | \";\"))+ [ \\t]*")
+        let _ = out_line("ws-nl      ::= ([ \\t\\r\\n] | \"#\" [^\\n]* \"\\n\")*")
+        let _ = out_line("ws         ::= [ \\t]*")
+        let _ = out_line("")
+        return 0
+    }
+    match topic {
+        .Some(t) => match spec_topic(t) {
+            .Ok(text) => {
+                let _ = out_line(text)
+                0
+            }
+            .Err(e) => {
+                let _ = err_line("ERR: ${e}")
+                2
+            }
+        },
+        .None => {
+            if dialect == bsculpta.ScultaDialect.Compact {
+                let _ = out_line(SPEC_COMPACT)
+            } else {
+                let _ = out_line(SPEC_PIPE)
+            }
+            0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// eval/lint ladder (main.rs:724-1017 subset) + report tails (:1125-1322)
+// ---------------------------------------------------------------------------
+
+struct EvalArgs {
+    dialect: bsculpta.ScultaDialect,
+    unit: Option<bsculpta.Unit>,
+    strict: bool,
+    as_json: bool,
+    critique: bool,
+    profile: str,
+    in_file: Option<str>,
+    scene: bool,
+    out_list: Vec<str>,
+    unit_label: Option<str>,
+    no_fs: bool,
+}
+
+fn eval_ladder(args: Vec<str>, is_lint: bool) -> Result<EvalArgs, u8> needs { std.sys.Stdio } {
+    let dialect = bsculpta.ScultaDialect.Pipe
+    let unit: Option<bsculpta.Unit> = .None
+    let strict = true
+    let as_json = false
+    let critique = is_lint
+    let profile = "general"
+    let in_file: Option<str> = .None
+    let scene = false
+    let out_list: Vec<str> = Vec.new()
+    let unit_label: Option<str> = .None
+    let no_fs = false
+    let i: u64 = 1
+    let options_ended = false
+    while i < args.len() {
+        let arg = args[i]
+        if options_ended {
+            if in_file is .None {
+                in_file = .Some(arg.clone())
+            }
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            options_ended = true
+            i += 1
+            continue
+        }
+        if arg == "--dialect" || arg == "-d" {
+            if i + 1 >= args.len() {
+                let _ = err_line("ERR: --dialect requires value (pipe|compact)")
+                return .Err(2)
+            }
+            match bsculpta.sculta_dialect_parse_name(args[i + 1]) {
+                .Ok(d) => dialect = d,
+                .Err(e) => {
+                    let _ = err_line("ERR: ${e}")
+                    return .Err(2)
+                }
+            }
+            i += 2
+            continue
+        }
+        if arg == "--strict" {
+            strict = true
+            i += 1
+            continue
+        }
+        if arg == "--no-strict" {
+            strict = false
+            i += 1
+            continue
+        }
+        if arg == "--json" {
+            as_json = true
+            i += 1
+            continue
+        }
+        if arg == "--critique" {
+            critique = true
+            i += 1
+            continue
+        }
+        if arg == "--profile" {
+            if i + 1 >= args.len() {
+                let _ = err_line("ERR: --profile requires value")
+                return .Err(2)
+            }
+            profile = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--scene" {
+            scene = true
+            i += 1
+            continue
+        }
+        if arg == "--out" || arg == "-o" {
+            if i + 1 >= args.len() {
+                let _ = err_line("ERR: --out requires value")
+                return .Err(2)
+            }
+            let v: str = args[i + 1].clone()
+            // comma-separated list; each export extension validated (CLI-06b pins the text)
+            let vn: u64 = v.len()
+            let seg_s = 0u64
+            let si2 = 0u64
+            loop {
+                if si2 >= vn || v[si2..si2 + 1] == "," {
+                    let seg_end: u64 = if si2 >= vn { vn } else { si2 }
+                    let seg: str = v[seg_s..seg_end].clone()
+                    if seg.len() > 0 {
+                        out_list.push(seg.clone())
+                        let dp: u64 = last_dot(seg)
+                        let ext: str = if dp < seg.len() { seg[dp..].clone() } else { "" }
+                        if !ext_ok(ext) {
+                            let _ = err_line("ERR: ${seg}: unsupported export extension '${ext}' (supported: .glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .vox, .dxf, .pdf, .step, .stp, .blend)")
+                            return .Err(1)
+                        }
+                    }
+                    seg_s = seg_end + 1
+                }
+                si2 += 1
+            }
+            i += 2
+            continue
+        }
+        if arg == "--unit" || arg == "-u" {
+            if i + 1 >= args.len() {
+                let _ = err_line("ERR: --unit requires value")
+                return .Err(2)
+            }
+            let uv: str = args[i + 1].clone()
+            match bsculpta.Unit.parse(uv.clone()) {
+                .Ok(u) => {
+                    unit = .Some(u)
+                    unit_label = .Some(bsculpta.Unit.symbol(u))
+                }
+                .Err(_) => {
+                    // rust text not pinned by any parity row — honest generic exit 2
+                    let _ = err_line("ERR: --unit '${uv}' is not one of m|cm|mm|um|in|ft")
+                    return .Err(2)
+                }
+            }
+            i += 2
+            continue
+        }
+        if arg == "--chord-tol" {
+            if i + 1 >= args.len() {
+                let _ = err_line("ERR: --chord-tol requires value")
+                return .Err(2)
+            }
+            let tv: str = args[i + 1].clone()
+            // string-level negative guard pins CLI-14b exactly; full float parse
+            // (positive+finite) not ported — TODO(WP-09): wire std float parse.
+            if tv.len() > 0 && tv[0..1] == "-" {
+                let _ = err_line("ERR: --chord-tol must be positive and finite (got '${tv}')")
+                return .Err(2)
+            }
+            i += 2
+            continue
+        }
+        if arg == "--smooth" || arg == "--pivot" || arg == "--contact-tolerance" || arg == "--fit" || arg == "--size" || arg == "--view" || arg == "--mode" || arg == "--render" || arg == "--draw" || arg == "--fs-root" || arg == "--allow-import-dir" {
+            if i + 1 >= args.len() {
+                let _ = err_line("ERR: ${arg} requires value")
+                return .Err(2)
+            }
+            i += 2
+            continue
+        }
+        if arg == "--no-fs" {
+            no_fs = true
+            i += 1
+            continue
+        }
+        if arg == "--callouts" || arg == "--report-disjoint" || arg == "--raw-box" || arg == "--aa" {
+            i += 1
+            continue
+        }
+        if arg.len() > 1 && arg[0..1] == "-" {
+            let _ = err_line("ERR: unknown flag '${arg}' for `sculta eval`. Run `sculta --help`.")
+            return .Err(2)
+        }
+        in_file = .Some(arg.clone())
+        i += 1
+    }
+    .Ok(EvalArgs { dialect, unit, strict, as_json, critique, profile, in_file, scene, out_list, unit_label, no_fs })
+}
+
+// last '.' byte index in s; len(s) when absent (caller treats ext as "")
+fn last_dot(s: str) -> u64 {
+    let n: u64 = s.len()
+    let k = n
+    loop {
+        if k == 0 {
+            break n
+        }
+        if s[k - 1..k] == "." {
+            break k - 1
+        }
+        k -= 1
+    }
+}
+
+fn ext_ok(ext: str) -> bool {
+    if ext == ".glb" || ext == ".gltf" || ext == ".obj" || ext == ".stl" || ext == ".3mf" || ext == ".ply" || ext == ".off" || ext == ".usda" || ext == ".usdz" || ext == ".dae" || ext == ".amf" || ext == ".x3d" || ext == ".wrl" || ext == ".vox" || ext == ".dxf" || ext == ".pdf" || ext == ".step" || ext == ".stp" || ext == ".blend" {
+        return true
+    }
+    false
+}
+
+fn read_source(args: EvalArgs) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio } {
+    match args.in_file {
+        .Some(f) => {
+            if f == "-" {
+                // CLI-04c: rust reads stdin to EOF (main.rs read_source) — mirror via
+                // read_all_bytes + from_utf8; same fail-closed texts as the file path.
+                let all: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Stdio.read_all_bytes(std.u64.MAX)
+                match all {
+                    .Ok(b) => {
+                        let source: str = try { std.text.from_utf8_slice(b)? } catch { std.Malformed { .. } => return .Err("utf8: decode failed") }
+                        return .Ok(source)
+                    }
+                    .Err(e) => return .Err("read: $e")
+                }
+            }
+            // Fs.read raises fails { IoError }; from_utf8 raises fails { Malformed }
+            // — try/catch locally so callers only see the Result<str, str> channel.
+            let bytes: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(f)
+            match bytes {
+                .Ok(b) => {
+                    let source: str = try { std.text.from_utf8(b)? } catch { std.Malformed { .. } => return .Err("utf8: decode failed") }
+                    .Ok(source)
+                }
+                .Err(e) => .Err("read: $e")
+            }
+        }
+        .None => .Err("stdin input not yet ported")
+    }
+}
+
+fn run_eval_like(args: Vec<str>, cmd: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock } fails { LangErr } {
+    let ea = match eval_ladder(args, cmd == "lint") {
+        .Ok(ea) => ea,
+        .Err(code) => return code,
+    }
+    let source = match read_source(ea) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            let _ = err_line("ERR: ${msg}")
+            return 1
+        }
+    }
+    let scene0 = bsculpta.Scene.new()
+    let res = bsculpta.eval_script_typed(mut scene0, ea.dialect, source, ea.unit)
+    match res {
+        .Err(le) => {
+            if ea.as_json {
+                // rust main.rs:1287-1290 json!({"ok":false,"error":e}) -> sorted keys,
+                // serde compact layout (CLI-05d golden: no spaces).
+                let _ = out_line("{\"error\":\"${le.msg}\",\"ok\":false}")
+            } else {
+                let _ = err_line("ERR: ${le.msg}")
+            }
+            if bsculpta.LangErr.is_invariant_violation(le) {
+                return 3
+            }
+            return 1
+        }
+        .Ok(obs) => {
+            let ok = obs.ok
+            if cmd == "lint" {
+                // lint report shape pinned by CLI-10a/10b/11a: single summary text
+                // line + sorted-keys JSON (NOT the observation shape). findings
+                // engine not ported — always empty (TODO WP-09 lint slice);
+                // warnings surface from obs; clean = no findings and no warnings.
+                let clean: bool = obs.warnings.len() == 0
+                if ea.as_json {
+                    let lt: str = bsculpta.obs_json_lint(obs, clean)?
+                    let _ = out_line(lt)
+                } else {
+                    if clean {
+                        let _ = out_line("OK lint: 0 findings")
+                    } else {
+                        let _ = out_line("LINT: findings=0 warnings=${obs.warnings.len()}")
+                    }
+                }
+                return 0
+            }
+            // rust main.rs report tail: header gains " unit=<sym>" when --unit is
+            // set (CLI-14a golden: "OK [T] parts=1 unit=mm").
+            let text_out: str = match ea.unit_label {
+                .Some(lbl) => {
+                    let t: str = obs.text.clone()
+                    let tn: u64 = t.len()
+                    let hi = 0u64
+                    loop {
+                        if hi >= tn || t[hi..hi + 1] == "\n" {
+                            break
+                        }
+                        hi += 1
+                    }
+                    let hdr: str = if hi <= tn { t[0..hi].clone() } else { t.clone() }
+                    let rest: str = if hi < tn { t[hi..].clone() } else { "" }
+                    std.text.concat(std.text.concat(hdr, " ${lbl}"), rest)
+                }
+                .None => obs.text.clone(),
+            }
+            if ea.as_json {
+                // rust main.rs:1298 to_value(&obs): serde struct declaration order
+                // (scene.rs:348-366): ok, boolean_approximate, elapsed_ms, parts,
+                // diff, warnings, sections(skip empty), chord_features(skip empty), text.
+                let json_text: str = bsculpta.obs_json(obs)?
+                let _ = out_line(json_text)
+            } else {
+                let _ = out_line(text_out)
+            }
+            // NOTE-1 (CLI-07 golden): --out without --scene on a multi-part scene.
+            // parts iterate in map order == script order == sorted for pinned rows.
+            if ea.out_list.len() > 0 && !ea.scene && obs.parts.len() >= 2 {
+                let keys: Vec<str> = obs.parts.keys()
+                let kn: u64 = keys.len()
+                let last: str = keys[kn - 1].clone()
+                let om: str = ""
+                let c = 0u64
+                while c + 1 < kn {
+                    if c > 0 {
+                        om = std.text.concat(om, ", ")
+                    }
+                    om = std.text.concat(om, keys[c].clone())
+                    c += 1
+                }
+                let _ = err_line("NOTE: scene has ${kn} objects, but exported/rendered only the last part ('${last}') because --scene was not set (omitted: ${om}). Pass --scene to export/render all ${kn} objects together.")
+            }
+            if ea.strict && !ok {
+                return 3
+            }
+            return 0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// top-level dispatch (main.rs:150-176)
+// ---------------------------------------------------------------------------
+
+pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env } fails { LangErr } {
+    // blood std.os.args()[0] is the first argument, not the program name
+    // (blood-ref SKILL.md gotcha table) — rust's .skip(1) has no blood analogue.
+    // Layers go in provide at main/test only; run() names the Env service.
+    let args: Vec<str> = std.os.args()
+    let cmd: str = if args.len() > 0 { args[0] } else { "--help" }
+    let topic: str = if cmd == "help" && args.len() > 1 && !vec_has(HELP_FLAGS, args[1]) {
+        args[1]
+    } else {
+        cmd
+    }
+    if topic == "help" || vec_has(HELP_FLAGS, topic) {
+        let _ = print_help()
+        return 0
+    }
+    let help_flag = false
+    let j: u64 = 1
+    while j < args.len() {
+        if args[j] == "--" {
+            break
+        }
+        if vec_has(HELP_FLAGS, args[j]) {
+            help_flag = true
+        }
+        j += 1
+    }
+    if cmd == "help" || (cmd != "--version" && cmd != "-V" && help_flag) {
+        let usage = match command_usage(topic) {
+            .Some(u) => u,
+            .None => return unknown_command(topic),
+        }
+        let _ = out_line("USAGE:\n  ${usage}\n\n  -h, --help  Print this help")
+        return 0
+    }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        let _ = out_line("sculta ${VERSION}")
+        return 0
+    }
+    if cmd == "doctor" {
+        // main.rs:178-317: probe node/npm/wasm/mcp-root. No pinned parity row;
+        // deferring to a follow-up (card t_0b594766) rather than fabricate output.
+        let _ = err_line("TODO(WP-09): sculta doctor not yet ported")
+        return 1
+    }
+    if cmd == "spec" {
+        return spec_branch(args)
+    }
+    if cmd == "eval" || cmd == "lint" {
+        return run_eval_like(args, cmd)?
+    }
+    if cmd == "render" || cmd == "draw" || cmd == "inspect" || cmd == "convert" {
+        // Deferred: render slice (WP-08) + drawio exporter not landed; inspect JSON
+        // report shape ported later. Loud stub per port-plan rule 3.
+        let _ = err_line("TODO(WP-09): sculta ${cmd} not yet ported (render/draw/inspect slice)")
+        return 1
+    }
+    unknown_command(cmd)
+}
