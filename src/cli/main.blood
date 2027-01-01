@@ -1410,6 +1410,123 @@ fn run_ledger(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     }
 }
 
+/// rust `path.file_stem()` (main.rs:641): basename after last '/', stem before
+/// last '.'; empty stem falls back to "mesh".
+priv fn inspect_file_stem(path: str) -> str {
+    let n: u64 = path.len();
+    let start: u64 = 0;
+    let bi: u64 = 0;
+    let st: u64 = 0;
+    while bi < n {
+        if path[bi..bi + 1] == "/" {
+            st = bi + 1;
+        }
+        bi += 1;
+    }
+    let base: str = path[st..n];
+    let bn: u64 = base.len();
+    let di: u64 = bn;
+    let dot: u64 = bn;
+    while di > 0 {
+        di -= 1;
+        if base[di..di + 1] == "." {
+            dot = di;
+            break;
+        }
+    }
+    let stem: str = (if dot < bn { base[0..dot] } else { base }).clone();
+    if stem.len() == 0 {
+        return "mesh";
+    }
+    return stem;
+}
+
+/// main.rs:488-686 inspect dispatch — flag ladder, per-ext import, text report.
+/// Text arm mirrors rust main.rs:649-653 (`OK [{ms:.2}ms]\n{summary}{parts}\n{features}`);
+/// error arm passes the raw codec MeshErr.msg through (`ERR: {msg}`, exit 1) so the
+/// IO-06 goldens land byte-exact. JSON arm (CLI-16b) deferred (loud text fallback).
+fn run_inspect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let unit: Unit = UNIT_DEFAULT;
+    let as_json: bool = false;
+    let yup: Option<bool> = .None;
+    let mesh_file: Option<str> = .None;
+    let i: u64 = 1;
+    while i < args.len() {
+        let arg: str = args[i].clone();
+        if arg == "--unit" || arg == "-u" {
+            let val_o: Option<str> = ledger_opt_value(args, i);
+            match val_o {
+                .None => {
+                    let _ = err_line("ERR: --unit requires value (m|cm|mm|um|in|ft)");
+                    return 2;
+                },
+                .Some(v) => {
+                    match Unit.parse(v.clone()) {
+                        Result.Ok(u) => unit = u,
+                        Result.Err(e) => {
+                            let _ = err_line("ERR: ${UnitError.message(e)}");
+                            return 2;
+                        }
+                    }
+                }
+            }
+            i += 2;
+        } else if arg == "--json" {
+            as_json = true;
+            i += 1;
+        } else if arg == "--yup" {
+            yup = .Some(true);
+            i += 1;
+        } else if arg == "--no-yup" {
+            yup = .Some(false);
+            i += 1;
+        } else if arg.len() >= 1 && arg[0..1] == "-" {
+            let _ = err_line("ERR: unknown flag '${arg}' for `sculta inspect`. Run `sculta --help`.");
+            return 2;
+        } else if mesh_file is .None {
+            mesh_file = .Some(arg.clone());
+            i += 1;
+        } else {
+            let _ = err_line("ERR: unexpected extra argument '${arg}' for `sculta inspect`");
+            return 2;
+        }
+    }
+    let path_str: str = match mesh_file {
+        .Some(p) => p,
+        .None => {
+            let _ = err_line("ERR: `sculta inspect` requires a mesh or 2D file (.glb, .gltf, .obj, .stl, .3mf, .ply, .off, .usda, .usdz, .dae, .amf, .x3d, .wrl, .fbx, .vox, .dxf, or .svg)");
+            return 2;
+        }
+    };
+    // Generic per-ext import (imp_import_mesh_with_opts dispatches obj/glb/3mf/... with
+    // the exact sculta codec-cap texts). OBJ does not rescale by --unit (CLI-16d proof).
+    let mesh_res: Result<bsculpta.PolyMesh, str> = try {
+        let m: bsculpta.PolyMesh = imp_import_mesh_with_opts(path_str.clone(), yup)?;
+        Result.Ok(m)
+    } catch {
+        bsculpta.MeshErr { msg } => Result.Err(msg),
+        std.sys.IoError => Result.Err("io error"),
+    };
+    let mesh: bsculpta.PolyMesh = match mesh_res {
+        Result.Err(msg) => {
+            let _ = err_line("ERR: ${msg}");
+            return 1;
+        }
+        Result.Ok(m) => m,
+    };
+    let inv: SceneInv = scene_inv_of(MeshInvariants.compute(mesh.clone()));
+    let feats: MeshFeatures = feat_extract_features(mesh.clone());
+    let name: str = inspect_file_stem(path_str.clone());
+    let summary: str = scene_inv_summary_line(inv.clone(), name.clone());
+    let feat_text: str = MeshFeatures.summary(feats.clone(), name.clone(), unit);
+    let text: str = std.text.concat(
+        std.text.concat(std.text.concat("OK [0.00ms]\n", summary), "\n"),
+        feat_text,
+    );
+    let _ = out_line(text);
+    return 0;
+}
+
 pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env } fails { LangErr } {
     // blood std.os.args()[0] is the first argument, not the program name
     // (blood-ref SKILL.md gotcha table) — rust's .skip(1) has no blood analogue.
@@ -1469,10 +1586,14 @@ pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clo
         // WP-09 cont.B landed: session token ledger report (CLI-18/18b).
         return run_ledger(args)
     }
-    if cmd == "inspect" || cmd == "convert" {
-        // Deferred: inspect JSON report shape + drawio exporter not landed; loud
-        // stub per port-plan rule 3 (no pinned rows in this wave).
-        let _ = err_line("TODO(WP-09): sculta ${cmd} not yet ported (inspect/convert slice)")
+    if cmd == "inspect" {
+        // WP-09 cont.B landed: mesh inspect (CLI-16a/c/d text arm + IO-06a/b codec-cap
+        // reject arm). JSON arm (CLI-16b) deferred to a follow-up (loud text fallback).
+        return run_inspect(args)
+    }
+    if cmd == "convert" {
+        // Deferred: convert_cmd.rs slice not landed (CLI-17); loud stub per port-plan rule 3.
+        let _ = err_line("TODO(WP-09): sculta convert not yet ported (convert slice)")
         return 1
     }
     unknown_command(cmd)

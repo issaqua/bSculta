@@ -3549,7 +3549,7 @@ pub fn Scene.add_part_decal_anchor(mut s: Scene, part: Option<str>, anchor: Deca
 
 /// sculta `MeshInvariants -> SceneInv` copy (tags Vec -> Map; the two shapes
 /// are otherwise field-identical).
-priv fn scene_inv_of(inv: MeshInvariants) -> SceneInv {
+pub fn scene_inv_of(inv: MeshInvariants) -> SceneInv {
     let tags: Map<str, u64> = Map.new();
     for t in inv.tags {
         std.Map.insert(mut tags, t.0.clone(), t.1);

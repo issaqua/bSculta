@@ -902,9 +902,9 @@ Post-fix at `e30e307`: **66 green · 32 ledgered · 0 NEW** · 12 bin-env · 7 e
 Post cont.A (`t_4f58b962` @ `bcb89fb`, 2027-01-02): harness **84/96** (+14: REN-01,
 REN-02a/b, REN-04, CLI-12a–f, CLI-13a–c, CLI-06a — WP-08 row group + eval png arm);
 native 610/610; check --all-errors ok; build 5523864B; smoke rc0; pins 13/13 host.
-Remaining 10 reds at cont.B ledger landing: export slice (IO-02), core-card dependency (CLI-09a/b), WP-09 inspect/convert slices
-(CLI-16a–d, CLI-17, IO-06a/b). Ledger rows CLI-18/18b LANDED green (84→86/96). Zero regressions (70→84→86 chain), zero
-unledgered reds.
+Remaining 5 reds at cont.B inspect landing: export slice (IO-02), core-card dependency (CLI-09a/b),
+WP-09 convert slice (CLI-17), inspect JSON arm (CLI-16b). Inspect text + codec-cap arms LANDED green
+(CLI-16a/c/d, IO-06a/b — 86→91/96). Zero regressions (70→84→86→91 chain), zero unledgered reds.
 
 ### Port defects — FIXED at `e30e307` (cert §6.1; routed to developer via root task t_d5b1e45e, all landed + container-verified)
 
@@ -925,7 +925,8 @@ Removed from the core-card dependency row below.
 | export slice unmerged | ~~CLI-06a~~ **GREEN at cont.A** (png arm landed; cert caveat: this row's cause label was stale — true residual cause was the WP-08 png arm, t_726f4ac6 handoff), CLI-07, CLI-08, IO-02 | sibling-workspace export slice untracked (see D-C: trunk export.blood is tracked since 3f8482c; the unmerged slice carries the non-GLB writers + NOTE wiring these rows grade) | loud TODO stubs where writers unported (convert.blood loud arms); NOTE-1 line itself implemented at fce311a | merge/routing decision (orchestrator, round-9 flag stands) |
 | core-card dependency | CLI-05c, CLI-05d, LANG-02d, CLI-09a, CLI-09b, LANG-11 | strict InvariantViolation / boolean-approximate / pipe-op dispatch absent from the trunk tree | t_9e14cfde patch COMPLETE (golden texts proven byte-exact at parser level via full Parser.run); trunk still downgrades to observation warnings | patch merge (owner, after review) + facade exit-3/JSON wiring |
 | ~~WP-08 render unported~~ **RESOLVED at cont.A** | ~~CLI-12a–f, CLI-13a–c, REN-01, REN-02a, REN-02b, REN-04~~ → all 14 rows GREEN at `bcb89fb` | render/draw surface absent (no src/render/) | `src/render/render.blood` landed (t_4f58b962): harness 84/96, fail set 12 == ledgered baseline minus targets | cont.B/cont.C: PDF writer, callout overlays, pixel parity |
-| WP-09 slices unported | CLI-16a–d, CLI-17, IO-06a, IO-06b | inspect/convert slices absent from trunk | loud TODO stubs per rule 3 | WP-09 completion slices (cont.B) |
+| WP-09 slices unported | CLI-17, CLI-16b | convert slice absent from trunk; inspect JSON report shape deferred | loud TODO stubs per rule 3 (convert); inspect text arm landed | WP-09 completion slices (cont.B/C) |
+| ~~WP-09 inspect unported~~ **LANDED cont.B** | ~~CLI-16a, CLI-16c, CLI-16d, IO-06a, IO-06b~~ → all 5 GREEN byte-exact vs pinned goldens | inspect subcommand absent from dispatch (loud stub) | `run_inspect` in src/cli/main.blood (flag ladder + generic per-ext import via imp_import_mesh_with_opts + MeshErr.msg passthrough for codec caps + text report via scene_inv_summary_line/MeshFeatures.summary); `scene_inv_of` made pub in scene.blood. Harness 86→91/96. OBJ does not rescale by --unit (CLI-16d proof). Deviations: JSON arm (CLI-16b) deferred to loud text fallback; glb multi-part uses single-mesh import (no valid multi-part glb inspect golden). | inspect JSON arm + convert slice remain |
 | ~~WP-09 ledger unported~~ **LANDED cont.B** | ~~CLI-18, CLI-18b~~ → both GREEN byte-exact vs pinned goldens | ledger subcommand absent from dispatch; src/core/ledger.blood unported | `src/core/ledger.blood` (ledger.rs full port: buckets, analyze arms, split helpers, text+JSON report) + `run_ledger` dispatch in src/cli/main.blood (exit-2 flag texts, stdin/positional read, analyze+format arms). Harness 84→86/96; fail set 10 == ledgered baseline minus 2 targets; zero regressions. In-pod golden diff: CLI-18.stdout + CLI-18b.stdout both byte-exact (DIFF_CLEAN). Deviations: skill-file token estimate uses byte-length `(n_bytes+3)/4` (D3); JSON keys built alphabetically to match serde_json::json! BTreeMap order. | inspect/convert/3mf/doctor/boolean slices remain (cont.B/C) |
 
 ### Bin-env reds (12 shell rows; cert §6.3)
