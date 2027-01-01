@@ -209,15 +209,21 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   is_invariant_violation(_err) on LangErr per val.blood D4 collapse; deviations
   D1-D7 in header) + `src/lang/parser_tests.blood` (4 parity tests; enter/leave
   test pins the Rust no-rollback-on-Err depth semantics). Commit 2e07829;
-  container gate: check ok, native 454/454. Sync note: the CTAR_EXCLUDE set now
+  container gate: check ok, native 454/454. Parser slice B landed —
+  `src/lang/parser.blood` statement layer (pipeline.rs :2245-2762:
+  run_stmts/run/parse_stmt/parse_def_stmt/parse_arg_expr/parse_assert_stmt;
+  deviations D8-D10 in header; the parse_pipe family is loud TODO(WP-06)
+  stubs — no silent wrong results) + `src/lang/parser_tests.blood` (5 parity
+  tests pinning def/error texts, reserved/for/if guards, arg_expr leaf fast
+  path and stub loudness). Commit a830027; container gate: check ok, native
+  459/459. Sync note: the CTAR_EXCLUDE set now
   also excludes tests/parity/expected + tests/harness + tests/tools (the root
   `blood check`/`blood test` gate consumes none of them; package.blood's
   unloaded glob needs fixtures/scripts present) — payload back under the 1 MB
-  ConfigMap cap. The plan's
+  ConfigMap cap (sync now uses gzip -9 in bin/cluster.sh to keep headroom). The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
-  foundation). Remaining: pipeline.rs run_stmts/run (:2245-2291) + parse_stmt
-  dispatch/expr parser/eval_call/apply_pipe_op families (:2358-9459),
-  compact.rs (609), repair.rs (894), lib.rs spec (663).
+  foundation). Remaining: pipeline.rs expression parser/eval_call/apply_pipe_op
+  families (:2762-9459), compact.rs (609), repair.rs (894), lib.rs spec (663).
 - **Acceptance criteria**:
   1. Spec parity: `spec` output (pipe, compact, 8 topics, usage hints) byte-identical to
      sculta golden; `--gbnf` byte-identical to asset. BH-LANG-11.
