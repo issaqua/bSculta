@@ -1,0 +1,1187 @@
+namespace bsculpta
+
+//! fem.blood — WP-12 satellite phase-1 port of sculta-fem/src/lib.rs (787 ln).
+//! Static linear-elastic 3D FEM: H8 voxel elements with Wilson-Taylor incompatible
+//! bending modes, 2x2x2 Gauss quadrature, Jacobi-preconditioned CG. Physics goldens
+//! in fem_tests.blood mirror fem_tests.rs (Euler-Bernoulli cantilever, axial bar,
+//! thin-beam bending ratios, detached-part non-convergence).
+//!
+//! Deviations (file-local series F):
+//!   F1: HashMap<(usize,usize,usize),usize> node map -> flat Vec<i64> sentinel array
+//!       keyed (ix*ny+iy)*nz+iz (bounded 48^3 = 110592; identical lookup semantics).
+//!   F2: get_node/on_plane/matvec closures -> inline loop bodies / module fns
+//!       (no capturing closures, G-03 precedent). matvec returns a fresh Vec
+//!       instead of writing an out param.
+//!   F3: rust 2D arrays [[f64;N];6] -> flat Vec<f64> with r*W+c indexing (blood
+//!       nested-array field assignment unproven); op order preserved verbatim for
+//!       bit-identical PCG trajectory.
+//!   F4: usize -> u64 throughout; .round() on non-negative x -> floor(x+0.5) via
+//!       comparison loop (blood has no floor/round found in repo).
+//!   F5: {:.1e} -> fem_sci1 (decade loop + 9.95 mantissa drift guard); only reached
+//!       when rel_res > 1e-6, never pinned byte-exact by rust tests (which assert
+//!       only summary.contains("did not converge")).
+//!   F6: {:.0} on yield (integer-valued constants) -> shortest compact Display.
+//!   F7: pap.is_nan() || pap <= 0.0 -> !(pap > 0.0) (IEEE NaN-safe equivalent).
+//!   F8: (0.0..=1.0).contains(&u) -> u >= 0.0 && u <= 1.0; powi(2) -> v*v.
+//!   F9: no serde; FemOptions constructed as full literals (helpers below default).
+//!   F10: f64::MAX test sentinel -> 1e300; NAN -> INFINITY - INFINITY (tests).
+
+// ---------------------------------------------------------------------------
+// error surface + materials (lib.rs:13-127)
+// ---------------------------------------------------------------------------
+
+pub enum FemError {
+    InvalidParam(str),
+    UnknownMaterial(str),
+    Solver(str),
+}
+
+// thiserror Display parity (lib.rs:15-20).
+pub fn fem_error_text(e: FemError) -> str {
+    let out: str = ""
+    if e is .InvalidParam(m) {
+        out.push("invalid FEM parameter: ")
+        out.push(m)
+    } else if e is .UnknownMaterial(m) {
+        out.push("unknown material '")
+        out.push(m)
+        out.push("'")
+    } else if e is .Solver(m) {
+        out.push("solver error: ")
+        out.push(m)
+    }
+    return out
+}
+
+pub struct FemMaterial {
+    pub id: str,
+    pub name: str,
+    pub youngs_modulus_mpa: f64,
+    pub poissons_ratio: f64,
+    pub yield_strength_mpa: f64,
+    pub density_kg_m3: f64,
+}
+
+priv fn fem_material_table() -> Vec<FemMaterial> {
+    let v: Vec<FemMaterial> = Vec.new()
+    v.push(FemMaterial { id: "alu6061", name: "Aluminum 6061-T6", youngs_modulus_mpa: 68900.0, poissons_ratio: 0.33, yield_strength_mpa: 276.0, density_kg_m3: 2700.0 })
+    v.push(FemMaterial { id: "steel1018", name: "Mild Steel 1018", youngs_modulus_mpa: 205000.0, poissons_ratio: 0.29, yield_strength_mpa: 370.0, density_kg_m3: 7870.0 })
+    v.push(FemMaterial { id: "steel304", name: "Stainless Steel 304", youngs_modulus_mpa: 193000.0, poissons_ratio: 0.29, yield_strength_mpa: 215.0, density_kg_m3: 8000.0 })
+    v.push(FemMaterial { id: "ti6al4v", name: "Titanium Ti-6Al-4V", youngs_modulus_mpa: 113800.0, poissons_ratio: 0.342, yield_strength_mpa: 880.0, density_kg_m3: 4430.0 })
+    v.push(FemMaterial { id: "pla", name: "PLA (3D Printed)", youngs_modulus_mpa: 3500.0, poissons_ratio: 0.36, yield_strength_mpa: 50.0, density_kg_m3: 1240.0 })
+    v.push(FemMaterial { id: "petg", name: "PETG (3D Printed)", youngs_modulus_mpa: 2100.0, poissons_ratio: 0.38, yield_strength_mpa: 45.0, density_kg_m3: 1270.0 })
+    v.push(FemMaterial { id: "abs", name: "ABS", youngs_modulus_mpa: 2300.0, poissons_ratio: 0.35, yield_strength_mpa: 40.0, density_kg_m3: 1040.0 })
+    v.push(FemMaterial { id: "nylon", name: "Nylon PA12", youngs_modulus_mpa: 2700.0, poissons_ratio: 0.39, yield_strength_mpa: 60.0, density_kg_m3: 1140.0 })
+    v.push(FemMaterial { id: "delrin", name: "Acetal (Delrin / POM)", youngs_modulus_mpa: 3100.0, poissons_ratio: 0.35, yield_strength_mpa: 68.0, density_kg_m3: 1410.0 })
+    return v
+}
+
+pub fn fem_list_materials() -> Vec<FemMaterial> {
+    return fem_material_table()
+}
+
+priv fn fem_ascii_lower(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        std.text.push_byte(mut out, std.text.ascii_lower(s.byte(i)))
+        i = i + 1
+    }
+    return out
+}
+
+pub fn fem_lookup_material(id: str) -> (Option<FemMaterial>, Option<FemError>) {
+    let key: str = fem_ascii_lower(std.text.trim(id))
+    let table: Vec<FemMaterial> = fem_material_table()
+    let i: u64 = 0
+    while i < table.len() {
+        if table[i].id == key {
+            return (.Some(table[i].clone()), .None)
+        }
+        i = i + 1
+    }
+    return (.None, .Some(FemError.UnknownMaterial(id.clone())))
+}
+
+// ---------------------------------------------------------------------------
+// boundary plane + options + report (lib.rs:129-240)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq)
+pub enum BoundaryPlane {
+    MinX,
+    MaxX,
+    MinY,
+    MaxY,
+    MinZ,
+    MaxZ,
+}
+
+pub fn fem_parse_boundary_plane(s: str) -> (Option<BoundaryPlane>, Option<FemError>) {
+    let key: str = fem_ascii_lower(std.text.trim(s))
+    if key == "min_x" || key == "-x" || key == "left" {
+        return (.Some(BoundaryPlane.MinX), .None)
+    }
+    if key == "max_x" || key == "+x" || key == "x" || key == "right" {
+        return (.Some(BoundaryPlane.MaxX), .None)
+    }
+    if key == "min_y" || key == "-y" || key == "front" {
+        return (.Some(BoundaryPlane.MinY), .None)
+    }
+    if key == "max_y" || key == "+y" || key == "y" || key == "back" {
+        return (.Some(BoundaryPlane.MaxY), .None)
+    }
+    if key == "min_z" || key == "-z" || key == "bottom" {
+        return (.Some(BoundaryPlane.MinZ), .None)
+    }
+    if key == "max_z" || key == "+z" || key == "z" || key == "top" {
+        return (.Some(BoundaryPlane.MaxZ), .None)
+    }
+    return (.None, .Some(FemError.InvalidParam(
+        "unknown boundary plane '${key}' (use min_x, max_x, min_y, max_y, min_z, max_z)".clone())))
+}
+
+pub struct FemOptions {
+    pub material: str,
+    pub fixed: BoundaryPlane,
+    pub load_face: BoundaryPlane,
+    pub force_n: [f64; 3],
+    pub max_grid_cells: u64,
+    pub min_grid_cells: u64,
+    pub scale_to_mm: f64,
+    pub target_safety_factor: f64,
+    pub displacement_limit_mm: Option<f64>,
+}
+
+pub const FEM_DEFAULT_GRID_CELLS: u64 = 32
+pub const FEM_DEFAULT_MIN_GRID_CELLS: u64 = 2
+pub const FEM_DEFAULT_DISPLACEMENT_RATIO: f64 = 0.01
+priv const FEM_PCG_TOLERANCE: f64 = 1e-7
+priv const FEM_CONVERGED_RESIDUAL: f64 = 1e-6
+
+pub fn fem_default_options(material: str, fixed: BoundaryPlane, load_face: BoundaryPlane, force_n: [f64; 3]) -> FemOptions {
+    return FemOptions {
+        material: material.clone(),
+        fixed: fixed.clone(),
+        load_face: load_face.clone(),
+        force_n: force_n,
+        max_grid_cells: FEM_DEFAULT_GRID_CELLS,
+        min_grid_cells: FEM_DEFAULT_MIN_GRID_CELLS,
+        scale_to_mm: 1.0,
+        target_safety_factor: 2.0,
+        displacement_limit_mm: .None,
+    }
+}
+
+pub struct FemReport {
+    pub material: str,
+    pub grid_dims: [u64; 3],
+    pub active_elements: u64,
+    pub active_nodes: u64,
+    pub dof_count: u64,
+    pub pcg_iterations: u64,
+    pub relative_residual: f64,
+    pub converged: bool,
+    pub max_displacement_mm: f64,
+    pub max_displacement_xyz_mm: [f64; 3],
+    pub displacement_limit_mm: f64,
+    pub max_von_mises_mpa: f64,
+    pub yield_strength_mpa: f64,
+    pub safety_factor: f64,
+    pub target_safety_factor: f64,
+    pub pass: bool,
+    pub summary: str,
+}
+
+// ---------------------------------------------------------------------------
+// element math (lib.rs:242-424) — flat arrays per F3, op order verbatim
+// ---------------------------------------------------------------------------
+
+// HEX_SIGNS as parallel sign arrays (lib.rs:242-251).
+priv fn fem_hex_sign_x(i: u64) -> f64 {
+    // order: (-,-,-) (+,-,-) (+,+,-) (-,+,-) (-,-,+) (+,-,+) (+,+,+) (-,+,+)
+    let neg: f64 = -1.0
+    let pos: f64 = 1.0
+    if i == 0 { return neg }
+    if i == 1 { return pos }
+    if i == 2 { return pos }
+    if i == 3 { return neg }
+    if i == 4 { return neg }
+    if i == 5 { return pos }
+    if i == 6 { return pos }
+    return neg
+}
+
+priv fn fem_hex_sign_y(i: u64) -> f64 {
+    let neg: f64 = -1.0
+    let pos: f64 = 1.0
+    if i == 0 { return neg }
+    if i == 1 { return neg }
+    if i == 2 { return pos }
+    if i == 3 { return pos }
+    if i == 4 { return neg }
+    if i == 5 { return neg }
+    if i == 6 { return pos }
+    return pos
+}
+
+priv fn fem_hex_sign_z(i: u64) -> f64 {
+    let neg: f64 = -1.0
+    let pos: f64 = 1.0
+    if i <= 3 { return neg }
+    return pos
+}
+
+// lib.rs:253-265 constitutive_d -> flat 6x6 (idx r*6+c).
+priv fn fem_constitutive_d(e_mpa: f64, nu: f64) -> Vec<f64> {
+    let lam: f64 = e_mpa * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
+    let mu: f64 = e_mpa / (2.0 * (1.0 + nu))
+    let c0: f64 = lam + 2.0 * mu
+    let d: Vec<f64> = Vec.new()
+    let r: u64 = 0
+    while r < 6 {
+        let c: u64 = 0
+        while c < 6 {
+            let v: f64 = if r == c && r < 3 { c0 } else if r == c { mu } else { 0.0 }
+            d.push(v)
+            c = c + 1
+        }
+        r = r + 1
+    }
+    // exact rust layout: diag rows 0-2 = c0, diag rows 3-5 = mu, off-diag rows 0-2 cols 0-2 = lam
+    let i: u64 = 0
+    while i < 3 {
+        let j: u64 = 0
+        while j < 3 {
+            d[i * 6 + j] = if i == j { c0 } else { lam }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return d
+}
+
+// lib.rs:269-279 set_strain_columns -> flat writes; W = column count (24 or 9).
+priv fn fem_set_strain_columns(mut b: Vec<f64>, col: u64, dx: f64, dy: f64, dz: f64, w: u64) {
+    b[0 * w + col] = dx
+    b[1 * w + col + 1] = dy
+    b[2 * w + col + 2] = dz
+    b[3 * w + col] = dy
+    b[3 * w + col + 1] = dx
+    b[4 * w + col + 1] = dz
+    b[4 * w + col + 2] = dy
+    b[5 * w + col] = dz
+    b[5 * w + col + 2] = dx
+}
+
+// lib.rs:282-293 strain_disp_b -> flat 6x24.
+priv fn fem_strain_disp_b(xi: f64, eta: f64, zeta: f64, h0: f64, h1: f64, h2: f64) -> Vec<f64> {
+    let b: Vec<f64> = Vec.new()
+    let z: u64 = 0
+    while z < 6 * 24 {
+        b.push(0.0)
+        z = z + 1
+    }
+    let i: u64 = 0
+    while i < 8 {
+        let sx: f64 = fem_hex_sign_x(i)
+        let sy: f64 = fem_hex_sign_y(i)
+        let sz: f64 = fem_hex_sign_z(i)
+        let gx: f64 = 0.25 * sx * (1.0 + sy * eta) * (1.0 + sz * zeta) / h0
+        let gy: f64 = 0.25 * (1.0 + sx * xi) * sy * (1.0 + sz * zeta) / h1
+        let gz: f64 = 0.25 * (1.0 + sx * xi) * (1.0 + sy * eta) * sz / h2
+        fem_set_strain_columns(mut b, 3 * i, gx, gy, gz, 24)
+        i = i + 1
+    }
+    return b
+}
+
+// lib.rs:296-304 strain_mode_g -> flat 6x9.
+priv fn fem_strain_mode_g(px: f64, py: f64, pz: f64, h0: f64, h1: f64, h2: f64) -> Vec<f64> {
+    let g: Vec<f64> = Vec.new()
+    let z: u64 = 0
+    while z < 6 * 9 {
+        g.push(0.0)
+        z = z + 1
+    }
+    let hs: Vec<f64> = [h0, h1, h2].to_vec()
+    let ps: Vec<f64> = [px, py, pz].to_vec()
+    let axis: u64 = 0
+    while axis < 3 {
+        let gv: f64 = -4.0 * ps[axis] / hs[axis]
+        if axis == 0 {
+            fem_set_strain_columns(mut g, 3 * axis, gv, 0.0, 0.0, 9)
+        } else if axis == 1 {
+            fem_set_strain_columns(mut g, 3 * axis, 0.0, gv, 0.0, 9)
+        } else {
+            fem_set_strain_columns(mut g, 3 * axis, 0.0, 0.0, gv, 9)
+        }
+        axis = axis + 1
+    }
+    return g
+}
+
+// lib.rs:307-320 add_atdb -> flat: out[R*C], a[6*R], d[6*6], b[6*C].
+priv fn fem_add_atdb(mut out: Vec<f64>, a: Vec<f64>, d_mat: Vec<f64>, b: Vec<f64>, r_count: u64, c_count: u64, weight: f64) {
+    let c: u64 = 0
+    while c < c_count {
+        // db[k] = sum_r' d_mat[k*6 + r'] * b[r'*c_count + c]   (rust db[r] = sum_k d[r][k]*b[k][c])
+        let db: Vec<f64> = Vec.new()
+        let k: u64 = 0
+        while k < 6 {
+            let acc: f64 = 0.0
+            let rp: u64 = 0
+            while rp < 6 {
+                acc = acc + d_mat[k * 6 + rp] * b[rp * c_count + c]
+                rp = rp + 1
+            }
+            db.push(acc)
+            k = k + 1
+        }
+        let r: u64 = 0
+        while r < r_count {
+            let acc2: f64 = 0.0
+            let k2: u64 = 0
+            while k2 < 6 {
+                acc2 = acc2 + a[k2 * r_count + r] * db[k2]
+                k2 = k2 + 1
+            }
+            out[r * c_count + c] = out[r * c_count + c] + weight * acc2
+            r = r + 1
+        }
+        c = c + 1
+    }
+}
+
+// lib.rs:334-386 HexElement::new -> (stiffness flat 24x24, corner_strain flat 8x6x24).
+priv fn fem_hex_element_new(h0: f64, h1: f64, h2: f64, d_mat: Vec<f64>) -> (Vec<f64>, Vec<f64>) {
+    let three: f64 = 3.0
+    let gp: f64 = 1.0 / three.sqrt()
+    let weight: f64 = 0.125 * h0 * h1 * h2
+    let stiffness: Vec<f64> = Vec.new()
+    let z: u64 = 0
+    while z < 24 * 24 {
+        stiffness.push(0.0)
+        z = z + 1
+    }
+    let k_mu: Vec<f64> = Vec.new()
+    z = 0
+    while z < 9 * 24 {
+        k_mu.push(0.0)
+        z = z + 1
+    }
+    let k_mm: Vec<f64> = Vec.new()
+    z = 0
+    while z < 9 * 9 {
+        k_mm.push(0.0)
+        z = z + 1
+    }
+    let i: u64 = 0
+    while i < 8 {
+        let sx: f64 = fem_hex_sign_x(i)
+        let sy: f64 = fem_hex_sign_y(i)
+        let sz: f64 = fem_hex_sign_z(i)
+        let px: f64 = gp * sx
+        let py: f64 = gp * sy
+        let pz: f64 = gp * sz
+        let b: Vec<f64> = fem_strain_disp_b(px, py, pz, h0, h1, h2)
+        let g: Vec<f64> = fem_strain_mode_g(px, py, pz, h0, h1, h2)
+        fem_add_atdb(mut stiffness, b.clone(), d_mat.clone(), b.clone(), 24, 24, weight)
+        fem_add_atdb(mut k_mu, g.clone(), d_mat.clone(), b.clone(), 9, 24, weight)
+        fem_add_atdb(mut k_mm, g.clone(), d_mat.clone(), g.clone(), 9, 9, weight)
+        i = i + 1
+    }
+    // modes = -k_mm^-1 k_mu * u; Gauss elimination without pivoting (k_mm pos def)
+    let modes: Vec<f64> = Vec.new()
+    i = 0
+    while i < 9 * 24 {
+        modes.push(0.0 - k_mu[i])
+        i = i + 1
+    }
+    let ei: u64 = 0
+    while ei < 9 {
+        let r: u64 = 0
+        while r < 9 {
+            if r != ei {
+                let factor: f64 = k_mm[r * 9 + ei] / k_mm[ei * 9 + ei]
+                let c: u64 = 0
+                while c < 9 {
+                    k_mm[r * 9 + c] = k_mm[r * 9 + c] - factor * k_mm[ei * 9 + c]
+                    c = c + 1
+                }
+                let c2: u64 = 0
+                while c2 < 24 {
+                    modes[r * 24 + c2] = modes[r * 24 + c2] - factor * modes[ei * 24 + c2]
+                    c2 = c2 + 1
+                }
+            }
+            r = r + 1
+        }
+        ei = ei + 1
+    }
+    let bi: u64 = 0
+    while bi < 9 {
+        let pivot: f64 = k_mm[bi * 9 + bi]
+        let c: u64 = 0
+        while c < 24 {
+            modes[bi * 24 + c] = modes[bi * 24 + c] / pivot
+            c = c + 1
+        }
+        bi = bi + 1
+    }
+    // stiffness += k_mu^T * modes
+    let r2: u64 = 0
+    while r2 < 24 {
+        let c2: u64 = 0
+        while c2 < 24 {
+            let acc: f64 = 0.0
+            let m: u64 = 0
+            while m < 9 {
+                acc = acc + k_mu[m * 24 + r2] * modes[m * 24 + c2]
+                m = m + 1
+            }
+            stiffness[r2 * 24 + c2] = stiffness[r2 * 24 + c2] + acc
+            c2 = c2 + 1
+        }
+        r2 = r2 + 1
+    }
+    // corner_strain[c] = strain_disp_b(corner) + g(corner)^T * modes  (flat 8x6x24)
+    let corner_strain: Vec<f64> = Vec.new()
+    let ci: u64 = 0
+    while ci < 8 {
+        let sx: f64 = fem_hex_sign_x(ci)
+        let sy: f64 = fem_hex_sign_y(ci)
+        let sz: f64 = fem_hex_sign_z(ci)
+        let strain: Vec<f64> = fem_strain_disp_b(sx, sy, sz, h0, h1, h2)
+        let g: Vec<f64> = fem_strain_mode_g(sx, sy, sz, h0, h1, h2)
+        let row: u64 = 0
+        while row < 6 {
+            let c: u64 = 0
+            while c < 24 {
+                let acc: f64 = 0.0
+                let m: u64 = 0
+                while m < 9 {
+                    acc = acc + g[row * 9 + m] * modes[m * 24 + c]
+                    m = m + 1
+                }
+                strain[row * 24 + c] = strain[row * 24 + c] + acc
+                c = c + 1
+            }
+            row = row + 1
+        }
+        let s: u64 = 0
+        while s < strain.len() {
+            corner_strain.push(strain[s])
+            s = s + 1
+        }
+        ci = ci + 1
+    }
+    return (stiffness, corner_strain)
+}
+
+// lib.rs:388-416 point_inside_tris (Moller-Trumbore parity ray).
+priv fn fem_point_inside_tris(p: Vec3, v0s: Vec<Vec3>, v1s: Vec<Vec3>, v2s: Vec<Vec3>) -> bool {
+    let dir: Vec3 = Vec3.new(1.0, 1.317e-4, 2.719e-4).normalized()
+    let hits: u64 = 0
+    let i: u64 = 0
+    while i < v0s.len() {
+        let e1: Vec3 = Vec3.sub(v1s[i], v0s[i])
+        let e2: Vec3 = Vec3.sub(v2s[i], v0s[i])
+        let h: Vec3 = Vec3.cross(dir, e2)
+        let a: f64 = Vec3.dot(e1, h)
+        if a.abs() >= 1e-12 {
+            let f: f64 = 1.0 / a
+            let s: Vec3 = Vec3.sub(p, v0s[i])
+            let u: f64 = f * Vec3.dot(s, h)
+            if u >= 0.0 && u <= 1.0 {
+                let q: Vec3 = Vec3.cross(s, e1)
+                let v: f64 = f * Vec3.dot(dir, q)
+                if !(v < 0.0 || u + v > 1.0) {
+                    let t: f64 = f * Vec3.dot(e2, q)
+                    if t > 1e-9 {
+                        hits = hits + 1
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return hits % 2 == 1
+}
+
+// lib.rs:419-424 von_mises.
+priv fn fem_von_mises(sx: f64, sy: f64, sz: f64, txy: f64, tyz: f64, tzx: f64) -> f64 {
+    let inner: f64 = 0.5 * ((sx - sy) * (sx - sy) + (sy - sz) * (sy - sz) + (sz - sx) * (sz - sx))
+        + 3.0 * (txy * txy + tyz * tyz + tzx * tzx)
+    let clamped: f64 = if inner > 0.0 { inner } else { 0.0 }
+    return clamped.sqrt()
+}
+
+// ---------------------------------------------------------------------------
+// helpers (F4/F5/F7)
+// ---------------------------------------------------------------------------
+
+priv fn fem_clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+// rust .round() on non-negative x = floor(x + 0.5); floor via comparison loop.
+priv fn fem_round_u64(x: f64) -> u64 {
+    let y: f64 = x + 0.5
+    let i: u64 = 0
+    while (i.to_f64()) + 1.0 <= y {
+        i = i + 1
+    }
+    return i
+}
+
+priv fn fem_disp_f64(v: f64) -> str {
+    let out: str = ""
+    std.text.push_f64_shortest_compact(mut out, v)
+    return out
+}
+
+priv fn fem_f6(v: f64, n: u8) -> str {
+    let out: str = ""
+    std.text.push_f64_ties_even(mut out, v, n)
+    return out
+}
+
+// rust {:.1e} with mantissa drift guard (F5).
+priv fn fem_sci1(v: f64) -> str {
+    let x: f64 = v
+    let e: i64 = 0
+    while x >= 10.0 {
+        x = x / 10.0
+        e = e + 1
+    }
+    while x < 1.0 {
+        x = x * 10.0
+        e = e - 1
+    }
+    if x >= 9.95 {
+        x = x / 10.0
+        e = e + 1
+    }
+    let out: str = ""
+    std.text.push_f64_ties_even(mut out, x, 1)
+    out.push("e")
+    if e < 0 {
+        out.push("-")
+        std.text.push_u64(mut out, (0 - e).to_u64())
+    } else {
+        std.text.push_u64(mut out, e.to_u64())
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// solve_static_fem (lib.rs:427-787)
+// ---------------------------------------------------------------------------
+
+pub fn fem_solve_static_fem(mesh: PolyMesh, opts: FemOptions) -> (Option<FemReport>, Option<FemError>) {
+    if mesh.faces.len() == 0 {
+        return (.None, .Some(FemError.InvalidParam("mesh has no faces".clone())))
+    }
+    if opts.fixed == opts.load_face {
+        return (.None, .Some(FemError.InvalidParam("fixed support face and load face must be different".clone())))
+    }
+    if !opts.scale_to_mm.is_finite() || opts.scale_to_mm <= 1e-9 {
+        return (.None, .Some(FemError.InvalidParam("scale_to_mm must be > 0".clone())))
+    }
+    let force_finite: bool = true
+    let fi: u64 = 0
+    while fi < 3 {
+        if !opts.force_n[fi].is_finite() {
+            force_finite = false
+        }
+        fi = fi + 1
+    }
+    if !force_finite {
+        return (.None, .Some(FemError.InvalidParam("force_n must be finite".clone())))
+    }
+    let f_mag: f64 = (opts.force_n[0] * opts.force_n[0] + opts.force_n[1] * opts.force_n[1] + opts.force_n[2] * opts.force_n[2]).sqrt()
+    if f_mag < 1e-12 {
+        return (.None, .Some(FemError.InvalidParam("applied force cannot be zero".clone())))
+    }
+    if opts.displacement_limit_mm is .Some(lim) {
+        if !lim.is_finite() || lim <= 0.0 {
+            return (.None, .Some(FemError.InvalidParam("displacement_limit_mm must be > 0".clone())))
+        }
+    }
+    let (mat_o, mat_e): (Option<FemMaterial>, Option<FemError>) = fem_lookup_material(opts.material.clone())
+    if mat_e is .Some(e) {
+        return (.None, .Some(e.clone()))
+    }
+    let mat: FemMaterial = mat_o ?? FemMaterial { id: "", name: "", youngs_modulus_mpa: 0.0, poissons_ratio: 0.0, yield_strength_mpa: 0.0, density_kg_m3: 0.0 }
+    let bb: Aabb = PolyMesh.aabb(mesh.clone())
+    if !bb.is_valid() {
+        return (.None, .Some(FemError.InvalidParam("mesh has invalid bounding box".clone())))
+    }
+    let s: f64 = opts.scale_to_mm
+    let min_p: Vec3 = bb.min.scale(s)
+    let sz: Vec3 = bb.size().scale(s)
+    let max_dim: f64 = sz.x.max(sz.y).max(sz.z)
+    if max_dim < 1e-6 {
+        return (.None, .Some(FemError.InvalidParam("degenerate zero-size mesh".clone())))
+    }
+    let max_cells: u64 = fem_clamp_u64(opts.max_grid_cells, 4, 48)
+    let min_cells: u64 = fem_clamp_u64(opts.min_grid_cells, 2, 8)
+    let nx_r: u64 = fem_round_u64((sz.x / max_dim) * (max_cells.to_f64()))
+    let nx: u64 = if nx_r < min_cells { min_cells } else { nx_r }
+    let ny_r: u64 = fem_round_u64((sz.y / max_dim) * (max_cells.to_f64()))
+    let ny: u64 = if ny_r < min_cells { min_cells } else { ny_r }
+    let nz_r: u64 = fem_round_u64((sz.z / max_dim) * (max_cells.to_f64()))
+    let nz: u64 = if nz_r < min_cells { min_cells } else { nz_r }
+    let hx: f64 = sz.x / (nx.to_f64())
+    let hy: f64 = sz.y / (ny.to_f64())
+    let hz: f64 = sz.z / (nz.to_f64())
+
+    // triangle fan per face, scaled (lib.rs:478-487)
+    let v0s: Vec<Vec3> = Vec.new()
+    let v1s: Vec<Vec3> = Vec.new()
+    let v2s: Vec<Vec3> = Vec.new()
+    let fci: u64 = 0
+    while fci < mesh.faces.len() {
+        let fc: Face = mesh.faces[fci]
+        if fc.verts.len() >= 3 {
+            let base: Vec3 = mesh.verts[fc.verts[0]].scale(s)
+            let k: u64 = 1
+            while k + 1 < fc.verts.len() {
+                v0s.push(base.clone())
+                v1s.push(mesh.verts[fc.verts[k]].scale(s))
+                v2s.push(mesh.verts[fc.verts[k + 1]].scale(s))
+                k = k + 1
+            }
+        }
+        fci = fci + 1
+    }
+
+    // voxel grid + node internment (F1: flat sentinel array)
+    let cell_count: u64 = (nx + 1) * (ny + 1) * (nz + 1)
+    let node_ids: Vec<i64> = Vec.new()
+    let ci: u64 = 0
+    while ci < cell_count {
+        node_ids.push(-1)
+        ci = ci + 1
+    }
+    let node_px: Vec<u64> = Vec.new()
+    let node_py: Vec<u64> = Vec.new()
+    let node_pz: Vec<u64> = Vec.new()
+    let elements: Vec<Vec<u64>> = Vec.new()
+    let ix: u64 = 0
+    while ix < nx {
+        let cx: f64 = min_p.x + ((ix.to_f64()) + 0.5) * hx
+        let iy: u64 = 0
+        while iy < ny {
+            let cy: f64 = min_p.y + ((iy.to_f64()) + 0.5) * hy
+            let iz: u64 = 0
+            while iz < nz {
+                let cz: f64 = min_p.z + ((iz.to_f64()) + 0.5) * hz
+                if fem_point_inside_tris(Vec3.new(cx, cy, cz), v0s.clone(), v1s.clone(), v2s.clone()) {
+                    // get_node inline for the 8 corners (F2)
+                    let en: Vec<u64> = Vec.new()
+                    let corner: u64 = 0
+                    let corners: Vec<[u64; 3]> = [
+                        [ix, iy, iz], [ix + 1, iy, iz], [ix + 1, iy + 1, iz], [ix, iy + 1, iz],
+                        [ix, iy, iz + 1], [ix + 1, iy, iz + 1], [ix + 1, iy + 1, iz + 1], [ix, iy + 1, iz + 1],
+                    ].to_vec()
+                    while corner < 8 {
+                        let cix: u64 = corners[corner][0]
+                        let ciy: u64 = corners[corner][1]
+                        let ciz: u64 = corners[corner][2]
+                        let key: u64 = (cix * (ny + 1) + ciy) * (nz + 1) + ciz
+                        let existing: i64 = node_ids[key]
+                        let nid: u64 = if existing >= 0 {
+                            existing.to_u64()
+                        } else {
+                            let new_id: u64 = node_px.len()
+                            node_ids[key] = new_id.to_i64()
+                            node_px.push(cix)
+                            node_py.push(ciy)
+                            node_pz.push(ciz)
+                            new_id
+                        }
+                        en.push(nid)
+                        corner = corner + 1
+                    }
+                    elements.push(en)
+                }
+                iz = iz + 1
+            }
+            iy = iy + 1
+        }
+        ix = ix + 1
+    }
+    if elements.len() == 0 {
+        return (.None, .Some(FemError.Solver("voxelization produced 0 solid elements (mesh may be open or too thin for grid)".clone())))
+    }
+
+    let n_nodes: u64 = node_px.len()
+    let n_dof: u64 = n_nodes * 3
+    // on_plane inline per node (F2)
+    let fixed_dof: Vec<bool> = Vec.new()
+    let di: u64 = 0
+    while di < n_dof {
+        fixed_dof.push(false)
+        di = di + 1
+    }
+    let fixed_nodes: u64 = 0
+    let nid: u64 = 0
+    while nid < n_nodes {
+        let on: bool = if opts.fixed is .MinX { node_px[nid] == 0 }
+            else if opts.fixed is .MaxX { node_px[nid] == nx }
+            else if opts.fixed is .MinY { node_py[nid] == 0 }
+            else if opts.fixed is .MaxY { node_py[nid] == ny }
+            else if opts.fixed is .MinZ { node_pz[nid] == 0 }
+            else { node_pz[nid] == nz }
+        if on {
+            fixed_dof[3 * nid] = true
+            fixed_dof[3 * nid + 1] = true
+            fixed_dof[3 * nid + 2] = true
+            fixed_nodes = fixed_nodes + 1
+        }
+        nid = nid + 1
+    }
+    if fixed_nodes == 0 {
+        return (.None, .Some(FemError.Solver("no active mesh nodes found on fixed boundary plane".clone())))
+    }
+
+    // area-weighted load spread (lib.rs:562-588)
+    let load_share: Vec<f64> = Vec.new()
+    nid = 0
+    while nid < n_nodes {
+        load_share.push(0.0)
+        nid = nid + 1
+    }
+    let loaded_faces: u64 = 0
+    let ei: u64 = 0
+    while ei < elements.len() {
+        let el: Vec<u64> = elements[ei]
+        let on_face: Vec<bool> = Vec.new()
+        let a: u64 = 0
+        while a < 8 {
+            let on: bool = if opts.load_face is .MinX { node_px[el[a]] == 0 }
+                else if opts.load_face is .MaxX { node_px[el[a]] == nx }
+                else if opts.load_face is .MinY { node_py[el[a]] == 0 }
+                else if opts.load_face is .MaxY { node_py[el[a]] == ny }
+                else if opts.load_face is .MinZ { node_pz[el[a]] == 0 }
+                else { node_pz[el[a]] == nz }
+            on_face.push(on)
+            a = a + 1
+        }
+        let count: u64 = 0
+        a = 0
+        while a < 8 {
+            if on_face[a] {
+                count = count + 1
+            }
+            a = a + 1
+        }
+        if count == 4 {
+            loaded_faces = loaded_faces + 1
+            a = 0
+            while a < 8 {
+                if on_face[a] {
+                    load_share[el[a]] = load_share[el[a]] + 0.25
+                }
+                a = a + 1
+            }
+        }
+        ei = ei + 1
+    }
+    if loaded_faces == 0 {
+        return (.None, .Some(FemError.Solver("no active mesh nodes found on loaded boundary plane".clone())))
+    }
+    let f_vec: Vec<f64> = Vec.new()
+    nid = 0
+    while nid < n_dof {
+        f_vec.push(0.0)
+        nid = nid + 1
+    }
+    nid = 0
+    while nid < n_nodes {
+        if !fixed_dof[3 * nid] {
+            let axis: u64 = 0
+            while axis < 3 {
+                f_vec[3 * nid + axis] = opts.force_n[axis] * load_share[nid] / (loaded_faces.to_f64())
+                axis = axis + 1
+            }
+        }
+        nid = nid + 1
+    }
+
+    let d_mat: Vec<f64> = fem_constitutive_d(mat.youngs_modulus_mpa, mat.poissons_ratio)
+    let (ke, corner_strain): (Vec<f64>, Vec<f64>) = fem_hex_element_new(hx, hy, hz, d_mat.clone())
+
+    // diagonal + Jacobi preconditioner (lib.rs:594-614)
+    let diag: Vec<f64> = Vec.new()
+    nid = 0
+    while nid < n_dof {
+        diag.push(0.0)
+        nid = nid + 1
+    }
+    ei = 0
+    while ei < elements.len() {
+        let el: Vec<u64> = elements[ei]
+        let a: u64 = 0
+        while a < 8 {
+            let base_g: u64 = 3 * el[a]
+            let base_l: u64 = 3 * a
+            diag[base_g] = diag[base_g] + ke[base_l * 24 + base_l]
+            diag[base_g + 1] = diag[base_g + 1] + ke[(base_l + 1) * 24 + base_l + 1]
+            diag[base_g + 2] = diag[base_g + 2] + ke[(base_l + 2) * 24 + base_l + 2]
+            a = a + 1
+        }
+        ei = ei + 1
+    }
+    let inv_diag: Vec<f64> = Vec.new()
+    let i2: u64 = 0
+    while i2 < n_dof {
+        if fixed_dof[i2] || diag[i2].abs() < 1e-18 {
+            inv_diag.push(0.0)
+        } else {
+            inv_diag.push(1.0 / diag[i2])
+        }
+        i2 = i2 + 1
+    }
+
+    let u_vec: Vec<f64> = Vec.new()
+    nid = 0
+    while nid < n_dof {
+        u_vec.push(0.0)
+        nid = nid + 1
+    }
+    let r_vec: Vec<f64> = f_vec.clone()
+    let z_vec: Vec<f64> = Vec.new()
+    i2 = 0
+    while i2 < n_dof {
+        z_vec.push(r_vec[i2] * inv_diag[i2])
+        i2 = i2 + 1
+    }
+    let p_vec: Vec<f64> = z_vec.clone()
+    let ap_vec: Vec<f64> = Vec.new()
+    i2 = 0
+    while i2 < n_dof {
+        ap_vec.push(0.0)
+        i2 = i2 + 1
+    }
+
+    let f_norm: f64 = 0.0
+    i2 = 0
+    while i2 < n_dof {
+        f_norm = f_norm + f_vec[i2] * f_vec[i2]
+        i2 = i2 + 1
+    }
+    f_norm = f_norm.sqrt()
+    if f_norm <= 0.0 {
+        return (.None, .Some(FemError.Solver("the load acts only on fixed nodes, so there is nothing to solve".clone())))
+    }
+    let rz: f64 = 0.0
+    i2 = 0
+    while i2 < n_dof {
+        rz = rz + r_vec[i2] * z_vec[i2]
+        i2 = i2 + 1
+    }
+    let max_iters: u64 = fem_clamp_u64(n_dof * 4, 400, 20000)
+    let iters: u64 = 0
+    let it: u64 = 1
+    while it <= max_iters {
+        iters = it
+        // matvec inline (F2/F3): ap = K p, fixed dofs zeroed
+        let zi: u64 = 0
+        while zi < n_dof {
+            ap_vec[zi] = 0.0
+            zi = zi + 1
+        }
+        let pe: Vec<f64> = Vec.new()
+        zi = 0
+        while zi < 24 {
+            pe.push(0.0)
+            zi = zi + 1
+        }
+        ei = 0
+        while ei < elements.len() {
+            let el: Vec<u64> = elements[ei]
+            let a: u64 = 0
+            while a < 8 {
+                let g: u64 = 3 * el[a]
+                pe[3 * a] = p_vec[g]
+                pe[3 * a + 1] = p_vec[g + 1]
+                pe[3 * a + 2] = p_vec[g + 2]
+                a = a + 1
+            }
+            let r: u64 = 0
+            while r < 24 {
+                let sum: f64 = 0.0
+                let c: u64 = 0
+                while c < 24 {
+                    sum = sum + ke[r * 24 + c] * pe[c]
+                    c = c + 1
+                }
+                let g: u64 = 3 * el[r / 3] + (r % 3)
+                ap_vec[g] = ap_vec[g] + sum
+                r = r + 1
+            }
+            ei = ei + 1
+        }
+        i2 = 0
+        while i2 < n_dof {
+            if fixed_dof[i2] {
+                ap_vec[i2] = 0.0
+            }
+            i2 = i2 + 1
+        }
+        // pap
+        let pap: f64 = 0.0
+        i2 = 0
+        while i2 < n_dof {
+            pap = pap + p_vec[i2] * ap_vec[i2]
+            i2 = i2 + 1
+        }
+        // F7: !(pap > 0.0) covers NaN, zero, negative
+        if !(pap > 0.0) {
+            break
+        }
+        let alpha: f64 = rz / pap
+        let r_sq: f64 = 0.0
+        i2 = 0
+        while i2 < n_dof {
+            u_vec[i2] = u_vec[i2] + alpha * p_vec[i2]
+            r_vec[i2] = r_vec[i2] - alpha * ap_vec[i2]
+            r_sq = r_sq + r_vec[i2] * r_vec[i2]
+            i2 = i2 + 1
+        }
+        if r_sq.sqrt() / f_norm < FEM_PCG_TOLERANCE {
+            break
+        }
+        let rz_new: f64 = 0.0
+        i2 = 0
+        while i2 < n_dof {
+            z_vec[i2] = r_vec[i2] * inv_diag[i2]
+            rz_new = rz_new + r_vec[i2] * z_vec[i2]
+            i2 = i2 + 1
+        }
+        let beta: f64 = rz_new / rz
+        i2 = 0
+        while i2 < n_dof {
+            p_vec[i2] = z_vec[i2] + beta * p_vec[i2]
+            i2 = i2 + 1
+        }
+        rz = rz_new
+        it = it + 1
+    }
+
+    // true residual recompute (lib.rs:688-692)
+    let zi3: u64 = 0
+    let ap_final: Vec<f64> = Vec.new()
+    zi3 = 0
+    while zi3 < n_dof {
+        ap_final.push(0.0)
+        zi3 = zi3 + 1
+    }
+    ei = 0
+    while ei < elements.len() {
+        let el: Vec<u64> = elements[ei]
+        let pe2: Vec<f64> = Vec.new()
+        zi3 = 0
+        while zi3 < 24 {
+            pe2.push(0.0)
+            zi3 = zi3 + 1
+        }
+        let a: u64 = 0
+        while a < 8 {
+            let g: u64 = 3 * el[a]
+            pe2[3 * a] = u_vec[g]
+            pe2[3 * a + 1] = u_vec[g + 1]
+            pe2[3 * a + 2] = u_vec[g + 2]
+            a = a + 1
+        }
+        let r: u64 = 0
+        while r < 24 {
+            let sum: f64 = 0.0
+            let c: u64 = 0
+            while c < 24 {
+                sum = sum + ke[r * 24 + c] * pe2[c]
+                c = c + 1
+            }
+            let g: u64 = 3 * el[r / 3] + (r % 3)
+            ap_final[g] = ap_final[g] + sum
+            r = r + 1
+        }
+        ei = ei + 1
+    }
+    i2 = 0
+    while i2 < n_dof {
+        if fixed_dof[i2] {
+            ap_final[i2] = 0.0
+        }
+        i2 = i2 + 1
+    }
+    let rel_num: f64 = 0.0
+    i2 = 0
+    while i2 < n_dof {
+        let diff: f64 = f_vec[i2] - ap_final[i2]
+        rel_num = rel_num + diff * diff
+        i2 = i2 + 1
+    }
+    let rel_res: f64 = rel_num.sqrt() / f_norm
+    let converged: bool = rel_res <= FEM_CONVERGED_RESIDUAL
+
+    let max_disp: f64 = 0.0
+    let max_xyz: [f64; 3] = [0.0, 0.0, 0.0]
+    nid = 0
+    while nid < n_nodes {
+        let dx: f64 = u_vec[3 * nid]
+        let dy: f64 = u_vec[3 * nid + 1]
+        let dz: f64 = u_vec[3 * nid + 2]
+        let mag: f64 = (dx * dx + dy * dy + dz * dz).sqrt()
+        if mag > max_disp {
+            max_disp = mag
+            max_xyz = [dx, dy, dz]
+        }
+        nid = nid + 1
+    }
+
+    // corner-averaged nodal stress (lib.rs:707-731)
+    let node_stress: Vec<f64> = Vec.new()
+    nid = 0
+    while nid < n_nodes * 6 {
+        node_stress.push(0.0)
+        nid = nid + 1
+    }
+    let node_elements: Vec<f64> = Vec.new()
+    nid = 0
+    while nid < n_nodes {
+        node_elements.push(0.0)
+        nid = nid + 1
+    }
+    let ue: Vec<f64> = Vec.new()
+    let zi2: u64 = 0
+    while zi2 < 24 {
+        ue.push(0.0)
+        zi2 = zi2 + 1
+    }
+    ei = 0
+    while ei < elements.len() {
+        let el: Vec<u64> = elements[ei]
+        let a: u64 = 0
+        while a < 8 {
+            let g: u64 = 3 * el[a]
+            ue[3 * a] = u_vec[g]
+            ue[3 * a + 1] = u_vec[g + 1]
+            ue[3 * a + 2] = u_vec[g + 2]
+            a = a + 1
+        }
+        let c: u64 = 0
+        while c < 8 {
+            let nid2: u64 = el[c]
+            let base: u64 = c * 144
+            // rust lib.rs:720: strain[k] = sum_col corner_strain[c][k][col] * ue[col]
+            let strain_v: Vec<f64> = Vec.new()
+            let sk: u64 = 0
+            while sk < 6 {
+                let sr: f64 = 0.0
+                let col: u64 = 0
+                while col < 24 {
+                    sr = sr + corner_strain[base + sk * 24 + col] * ue[col]
+                    col = col + 1
+                }
+                strain_v.push(sr)
+                sk = sk + 1
+            }
+            // rust lib.rs:721-723: node_stress[nid][row] += sum_k d_mat[row][k] * strain[k]
+            let row: u64 = 0
+            while row < 6 {
+                let acc: f64 = 0.0
+                let k: u64 = 0
+                while k < 6 {
+                    acc = acc + d_mat[row * 6 + k] * strain_v[k]
+                    k = k + 1
+                }
+                node_stress[nid2 * 6 + row] = node_stress[nid2 * 6 + row] + acc
+                row = row + 1
+            }
+            node_elements[nid2] = node_elements[nid2] + 1.0
+            c = c + 1
+        }
+        ei = ei + 1
+    }
+    let max_vm: f64 = 0.0
+    nid = 0
+    while nid < n_nodes {
+        let ne: f64 = node_elements[nid]
+        let vm: f64 = fem_von_mises(
+            node_stress[nid * 6 + 0] / ne,
+            node_stress[nid * 6 + 1] / ne,
+            node_stress[nid * 6 + 2] / ne,
+            node_stress[nid * 6 + 3] / ne,
+            node_stress[nid * 6 + 4] / ne,
+            node_stress[nid * 6 + 5] / ne)
+        if vm > max_vm {
+            max_vm = vm
+        }
+        nid = nid + 1
+    }
+
+    let sf: f64 = if max_vm > 1e-12 { mat.yield_strength_mpa / max_vm } else { std.f64.INFINITY }
+    let displacement_limit_mm: f64 = opts.displacement_limit_mm ?? (max_dim * FEM_DEFAULT_DISPLACEMENT_RATIO)
+    let strong_enough: bool = sf >= opts.target_safety_factor
+    let stiff_enough: bool = max_disp <= displacement_limit_mm
+    let pass: bool = converged && strong_enough && stiff_enough
+
+    let summary: str = if converged {
+        let verdict: str = if strong_enough && stiff_enough { "PASS" }
+            else if !strong_enough && stiff_enough { "FAIL (safety factor)" }
+            else if strong_enough && !stiff_enough { "FAIL (displacement)" }
+            else { "FAIL (safety factor, displacement)" }
+        let out: str = ""
+        out.push(mat.name.clone())
+        out.push(": max disp=")
+        out.push(fem_f6(max_disp, 4))
+        out.push(" mm (limit ")
+        out.push(fem_f6(displacement_limit_mm, 4))
+        out.push("), max von Mises=")
+        out.push(fem_f6(max_vm, 2))
+        out.push(" MPa (yield ")
+        out.push(fem_disp_f64(mat.yield_strength_mpa))
+        out.push(" MPa), SF=")
+        out.push(fem_f6(sf, 2))
+        out.push(" (target ")
+        out.push(fem_f6(opts.target_safety_factor, 2))
+        out.push(") -> ")
+        out.push(verdict)
+        out
+    } else {
+        let out: str = ""
+        out.push(mat.name.clone())
+        out.push(": solver did not converge (residual ")
+        out.push(fem_sci1(rel_res))
+        out.push(" after ")
+        std.text.push_u64(mut out, iters)
+        out.push(" iterations), so stress and displacement are not reliable; check that the loaded face is connected to the fixed face, or try a smaller max_grid_cells -> FAIL (not converged)")
+        out
+    }
+
+    return (.Some(FemReport {
+        material: mat.id.clone(),
+        grid_dims: [nx, ny, nz],
+        active_elements: elements.len(),
+        active_nodes: n_nodes,
+        dof_count: n_dof,
+        pcg_iterations: iters,
+        relative_residual: rel_res,
+        converged: converged,
+        max_displacement_mm: max_disp,
+        max_displacement_xyz_mm: max_xyz,
+        displacement_limit_mm: displacement_limit_mm,
+        max_von_mises_mpa: max_vm,
+        yield_strength_mpa: mat.yield_strength_mpa,
+        safety_factor: sf,
+        target_safety_factor: opts.target_safety_factor,
+        pass: pass,
+        summary: summary,
+    }), .None)
+}

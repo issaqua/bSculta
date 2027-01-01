@@ -1,0 +1,283 @@
+namespace bsculpta
+
+// ---- fem pins (WP-12 satellite phase-1).
+// Mirrors sculta-fem/tests/fem_tests.rs: cantilever Euler-Bernoulli goldens (:5-54),
+// axial bar exact formula (:56-85), detached-part non-convergence (:101-128),
+// displacement fail + relaxed pass (:130-145), mm-scale default limit (:147-155),
+// linear scaling (:157-167), invalid limits (:169-179), thin-beam bending ratios
+// (:181-203), weak-beam safety-factor fail (:205-219).
+
+priv fn fem_ends_with(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    let start: u64 = s.len() - suffix.len()
+    return s[start..s.len()] == suffix
+}
+
+// rust append_mesh equivalent: offset-copy verts/faces into base (F10 note).
+priv fn fem_merge_offset(base: PolyMesh, other: PolyMesh, dx: f64) -> PolyMesh {
+    let moved: PolyMesh = PolyMesh.translate(mut other.clone(), Vec3.new(dx, 0.0, 0.0))
+    let out: PolyMesh = base.clone()
+    let off: u64 = out.verts.len()
+    let vi: u64 = 0
+    while vi < moved.verts.len() {
+        out.verts.push(moved.verts[vi])
+        vi = vi + 1
+    }
+    let fi: u64 = 0
+    while fi < moved.faces.len() {
+        let lf: Face = moved.faces[fi]
+        let fv: Vec<u64> = Vec.new()
+        let k: u64 = 0
+        while k < lf.verts.len() {
+            fv.push(lf.verts[k] + off)
+            k = k + 1
+        }
+        out.faces.push(Face { verts: fv, lineage: lf.lineage, tags: Vec.new(), op_id: lf.op_id, mat_id: lf.mat_id, uvs: Vec.new(), colors: Vec.new(), surface: lf.surface })
+        fi = fi + 1
+    }
+    return out
+}
+
+test "fem cantilever beam matches euler-bernoulli and safety factor" {
+    assert fem_list_materials().len() >= 9
+    let (alu_o, alu_e): (Option<FemMaterial>, Option<FemError>) = fem_lookup_material("alu6061")
+    if alu_e is .Some(e) {
+        assert fem_error_text(e) == "unknown material 'alu6061'"
+        return
+    }
+    let alu_yield: f64 = if alu_o is .Some(m) { m.yield_strength_mpa } else { 0.0 }
+    let beam: PolyMesh = make_box(100.0, 10.0, 10.0, 1)
+    let opts: FemOptions = fem_default_options("alu6061", BoundaryPlane.MinX, BoundaryPlane.MaxX, [0.0, 0.0, -100.0])
+    let opts2: FemOptions = opts.clone()
+    opts2.max_grid_cells = 24
+    opts2.min_grid_cells = 4
+    let (rep_o, rep_e): (Option<FemReport>, Option<FemError>) = fem_solve_static_fem(beam.clone(), opts2.clone())
+    if rep_e is .Some(e) {
+        assert false
+        return
+    }
+    let rep: FemReport = rep_o ?? FemReport { material: "", grid_dims: [0, 0, 0], active_elements: 0, active_nodes: 0, dof_count: 0, pcg_iterations: 0, relative_residual: 0.0, converged: false, max_displacement_mm: 0.0, max_displacement_xyz_mm: [0.0, 0.0, 0.0], displacement_limit_mm: 0.0, max_von_mises_mpa: 0.0, yield_strength_mpa: 0.0, safety_factor: 0.0, target_safety_factor: 0.0, pass: false, summary: "" }
+    assert rep.pass
+    assert rep.relative_residual < 1e-6
+    assert rep.max_displacement_mm >= 0.56 && rep.max_displacement_mm <= 0.60
+    assert rep.max_von_mises_mpa >= 57.0 && rep.max_von_mises_mpa <= 63.0
+    assert (rep.safety_factor - (alu_yield / rep.max_von_mises_mpa)).abs() < 1e-6
+    // PLA same beam under 100 N must FAIL SF >= 2 and deflect >15x more
+    let pla_opts: FemOptions = opts2.clone()
+    pla_opts.material = "pla"
+    let (pla_o, pla_e): (Option<FemReport>, Option<FemError>) = fem_solve_static_fem(beam.clone(), pla_opts.clone())
+    if pla_e is .Some(e) {
+        assert false
+        return
+    }
+    let pla_rep: FemReport = pla_o ?? rep
+    assert !pla_rep.pass
+    assert pla_rep.max_displacement_mm > rep.max_displacement_mm * 15.0
+}
+
+test "fem axial bar tension matches exact formula" {
+    let bar: PolyMesh = make_box(50.0, 10.0, 10.0, 1)
+    let opts: FemOptions = fem_default_options("steel1018", BoundaryPlane.MinX, BoundaryPlane.MaxX, [10000.0, 0.0, 0.0])
+    let opts2: FemOptions = opts.clone()
+    opts2.max_grid_cells = 10
+    opts2.min_grid_cells = 2
+    let (rep_o, rep_e): (Option<FemReport>, Option<FemError>) = fem_solve_static_fem(bar.clone(), opts2.clone())
+    if rep_e is .Some(e) {
+        assert false
+        return
+    }
+    let rep: FemReport = rep_o ?? FemReport { material: "", grid_dims: [0, 0, 0], active_elements: 0, active_nodes: 0, dof_count: 0, pcg_iterations: 0, relative_residual: 0.0, converged: false, max_displacement_mm: 0.0, max_displacement_xyz_mm: [0.0, 0.0, 0.0], displacement_limit_mm: 0.0, max_von_mises_mpa: 0.0, yield_strength_mpa: 0.0, safety_factor: 0.0, target_safety_factor: 0.0, pass: false, summary: "" }
+    assert rep.pass
+    assert (rep.max_displacement_mm - 0.02439).abs() < 0.0005
+    assert (rep.max_von_mises_mpa - 100.0).abs() < 15.0
+}
+
+test "fem load on detached piece never passes" {
+    let parts: PolyMesh = make_box(20.0, 10.0, 10.0, 1)
+    let loaded: PolyMesh = parts.clone()
+    parts = fem_merge_offset(parts, loaded, 60.0)
+    let materials: Vec<str> = ["steel1018", "pla"].to_vec()
+    let forces: Vec<f64> = [1e-6f64, 1e-3, 1.0, 1000.0].to_vec()
+    let mi: u64 = 0
+    while mi < materials.len() {
+        let fi: u64 = 0
+        while fi < forces.len() {
+            let force: f64 = forces[fi]
+            let dirs: Vec<[f64; 3]> = [[force, 0.0, 0.0], [0.0, 0.0, 0.0 - force]].to_vec()
+            let di: u64 = 0
+            while di < dirs.len() {
+                let opts: FemOptions = fem_default_options(materials[mi].clone(), BoundaryPlane.MinX, BoundaryPlane.MaxX, dirs[di])
+                opts.max_grid_cells = 12
+                opts.min_grid_cells = 2
+                opts.displacement_limit_mm = .Some(1e300)
+                opts.target_safety_factor = 1e-300
+                let (rep_o, rep_e): (Option<FemReport>, Option<FemError>) = fem_solve_static_fem(parts.clone(), opts.clone())
+                if rep_e is .Some(e) {
+                    assert false
+                    return
+                }
+                let rep: FemReport = rep_o ?? FemReport { material: "", grid_dims: [0, 0, 0], active_elements: 0, active_nodes: 0, dof_count: 0, pcg_iterations: 0, relative_residual: 0.0, converged: false, max_displacement_mm: 0.0, max_displacement_xyz_mm: [0.0, 0.0, 0.0], displacement_limit_mm: 0.0, max_von_mises_mpa: 0.0, yield_strength_mpa: 0.0, safety_factor: 0.0, target_safety_factor: 0.0, pass: false, summary: "" }
+                assert !rep.converged
+                assert !rep.pass
+                assert rep.summary.contains("did not converge")
+                di = di + 1
+            }
+            fi = fi + 1
+        }
+        mi = mi + 1
+    }
+}
+
+test "fem strong flexible beam fails on displacement" {
+    let beam: PolyMesh = make_box(100.0, 10.0, 10.0, 1)
+    let opts: FemOptions = fem_default_options("pla", BoundaryPlane.MinX, BoundaryPlane.MaxX, [0.0, 0.0, -30.0])
+    opts.max_grid_cells = 24
+    opts.min_grid_cells = 4
+    let (rep_o, rep_e): (Option<FemReport>, Option<FemError>) = fem_solve_static_fem(beam.clone(), opts.clone())
+    if rep_e is .Some(e) {
+        assert false
+        return
+    }
+    let rep: FemReport = rep_o ?? FemReport { material: "", grid_dims: [0, 0, 0], active_elements: 0, active_nodes: 0, dof_count: 0, pcg_iterations: 0, relative_residual: 0.0, converged: false, max_displacement_mm: 0.0, max_displacement_xyz_mm: [0.0, 0.0, 0.0], displacement_limit_mm: 0.0, max_von_mises_mpa: 0.0, yield_strength_mpa: 0.0, safety_factor: 0.0, target_safety_factor: 0.0, pass: false, summary: "" }
+    assert rep.converged
+    assert rep.safety_factor >= 2.0
+    assert (rep.displacement_limit_mm - 1.0).abs() < 1e-9
+    assert rep.max_displacement_mm > 1.0
+    assert !rep.pass
+    assert fem_ends_with(rep.summary, "FAIL (displacement)")
+    let relaxed: FemOptions = opts.clone()
+    relaxed.displacement_limit_mm = .Some(5.0)
+    let (rel_o, rel_e): (Option<FemReport>, Option<FemError>) = fem_solve_static_fem(beam.clone(), relaxed.clone())
+    if rel_e is .Some(e) {
+        assert false
+        return
+    }
+    let rel_rep: FemReport = rel_o ?? rep
+    assert rel_rep.pass
+}
+
+test "fem default displacement limit follows mm scale" {
+    let beam: PolyMesh = make_box(0.1, 0.01, 0.01, 1)
+    let opts: FemOptions = fem_default_options("alu6061", BoundaryPlane.MinX, BoundaryPlane.MaxX, [0.0, 0.0, -100.0])
+    opts.max_grid_cells = 24
+    opts.min_grid_cells = 4
+    opts.scale_to_mm = 1000.0
+    let (rep_o, rep_e): (Option<FemReport>, Option<FemError>) = fem_solve_static_fem(beam.clone(), opts.clone())
+    if rep_e is .Some(e) {
+        assert false
+        return
+    }
+    let rep: FemReport = rep_o ?? FemReport { material: "", grid_dims: [0, 0, 0], active_elements: 0, active_nodes: 0, dof_count: 0, pcg_iterations: 0, relative_residual: 0.0, converged: false, max_displacement_mm: 0.0, max_displacement_xyz_mm: [0.0, 0.0, 0.0], displacement_limit_mm: 0.0, max_von_mises_mpa: 0.0, yield_strength_mpa: 0.0, safety_factor: 0.0, target_safety_factor: 0.0, pass: false, summary: "" }
+    assert (rep.displacement_limit_mm - 1.0).abs() < 1e-9
+    assert rep.pass
+}
+
+test "fem light loads converge and scale linearly" {
+    let beam: PolyMesh = make_box(100.0, 10.0, 10.0, 1)
+    let base: FemOptions = fem_default_options("steel1018", BoundaryPlane.MinX, BoundaryPlane.MaxX, [0.0, 0.0, -1.0])
+    base.max_grid_cells = 24
+    base.min_grid_cells = 4
+    let (full_o, full_e): (Option<FemReport>, Option<FemError>) = fem_solve_static_fem(beam.clone(), base.clone())
+    if full_e is .Some(e) {
+        assert false
+        return
+    }
+    let full: FemReport = full_o ?? FemReport { material: "", grid_dims: [0, 0, 0], active_elements: 0, active_nodes: 0, dof_count: 0, pcg_iterations: 0, relative_residual: 0.0, converged: false, max_displacement_mm: 0.0, max_displacement_xyz_mm: [0.0, 0.0, 0.0], displacement_limit_mm: 0.0, max_von_mises_mpa: 0.0, yield_strength_mpa: 0.0, safety_factor: 0.0, target_safety_factor: 0.0, pass: false, summary: "" }
+    let forces: Vec<f64> = [1e-2f64, 1e-5, 1e-8].to_vec()
+    let fi: u64 = 0
+    while fi < forces.len() {
+        let force: f64 = forces[fi]
+        let opts: FemOptions = base.clone()
+        opts.force_n = [0.0, 0.0, 0.0 - force]
+        let (rep_o, rep_e): (Option<FemReport>, Option<FemError>) = fem_solve_static_fem(beam.clone(), opts.clone())
+        if rep_e is .Some(e) {
+            assert false
+            return
+        }
+        let rep: FemReport = rep_o ?? full
+        assert rep.converged
+        assert rep.pass
+        let expected: f64 = full.max_displacement_mm * force
+        assert (rep.max_displacement_mm / expected - 1.0).abs() < 1e-4
+        fi = fi + 1
+    }
+}
+
+test "fem invalid displacement limits are rejected" {
+    let beam: PolyMesh = make_box(100.0, 10.0, 10.0, 1)
+    let limits: Vec<f64> = [0.0f64, -1.0, std.f64.INFINITY - std.f64.INFINITY, std.f64.INFINITY].to_vec()
+    let li: u64 = 0
+    while li < limits.len() {
+        let opts: FemOptions = fem_default_options("steel1018", BoundaryPlane.MinX, BoundaryPlane.MaxX, [0.0, 0.0, -1.0])
+        opts.max_grid_cells = 24
+        opts.min_grid_cells = 4
+        opts.displacement_limit_mm = .Some(limits[li])
+        let (rep_o, rep_e): (Option<FemReport>, Option<FemError>) = fem_solve_static_fem(beam.clone(), opts.clone())
+        if rep_o is .Some(r) {
+            assert false
+            return
+        }
+        if rep_e is .Some(e) {
+            if e is .InvalidParam(m) {
+                assert m.len() > 0
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        li = li + 1
+    }
+}
+
+test "fem thin beams match bending theory on default and coarse grids" {
+    let length: f64 = 100.0
+    let width: f64 = 10.0
+    let force: f64 = 5.0
+    let heights: Vec<f64> = [10.0f64, 5.0, 3.0].to_vec()
+    let grids: Vec<u64> = [20u64, 32].to_vec()
+    let hi: u64 = 0
+    while hi < heights.len() {
+        let height: f64 = heights[hi]
+        let stress: f64 = 6.0 * force * length / (width * height * height)
+        let sag: f64 = 4.0 * force * (length * length * length) / (3500.0 * width * (height * height * height))
+        let gi: u64 = 0
+        while gi < grids.len() {
+            let grid: u64 = grids[gi]
+            let opts: FemOptions = fem_default_options("pla", BoundaryPlane.MinX, BoundaryPlane.MaxX, [0.0, 0.0, 0.0 - force])
+            opts.max_grid_cells = grid
+            opts.min_grid_cells = 2
+            let (rep_o, rep_e): (Option<FemReport>, Option<FemError>) = fem_solve_static_fem(make_box(length, width, height, 1), opts.clone())
+            if rep_e is .Some(e) {
+                assert false
+                return
+            }
+            let rep: FemReport = rep_o ?? FemReport { material: "", grid_dims: [0, 0, 0], active_elements: 0, active_nodes: 0, dof_count: 0, pcg_iterations: 0, relative_residual: 0.0, converged: false, max_displacement_mm: 0.0, max_displacement_xyz_mm: [0.0, 0.0, 0.0], displacement_limit_mm: 0.0, max_von_mises_mpa: 0.0, yield_strength_mpa: 0.0, safety_factor: 0.0, target_safety_factor: 0.0, pass: false, summary: "" }
+            assert rep.converged
+            let stress_ratio: f64 = rep.max_von_mises_mpa / stress
+            let sag_ratio: f64 = rep.max_displacement_mm / sag
+            assert (stress_ratio - 1.0).abs() < 0.06
+            assert (sag_ratio - 1.0).abs() < 0.06
+            gi = gi + 1
+        }
+        hi = hi + 1
+    }
+}
+
+test "fem weak beam in bending fails on safety factor" {
+    let beam: PolyMesh = make_box(100.0, 10.0, 10.0, 1)
+    let opts: FemOptions = fem_default_options("pla", BoundaryPlane.MinX, BoundaryPlane.MaxX, [0.0, 0.0, -60.0])
+    opts.max_grid_cells = 32
+    opts.min_grid_cells = 2
+    opts.displacement_limit_mm = .Some(100.0)
+    let (rep_o, rep_e): (Option<FemReport>, Option<FemError>) = fem_solve_static_fem(beam.clone(), opts.clone())
+    if rep_e is .Some(e) {
+        assert false
+        return
+    }
+    let rep: FemReport = rep_o ?? FemReport { material: "", grid_dims: [0, 0, 0], active_elements: 0, active_nodes: 0, dof_count: 0, pcg_iterations: 0, relative_residual: 0.0, converged: false, max_displacement_mm: 0.0, max_displacement_xyz_mm: [0.0, 0.0, 0.0], displacement_limit_mm: 0.0, max_von_mises_mpa: 0.0, yield_strength_mpa: 0.0, safety_factor: 0.0, target_safety_factor: 0.0, pass: false, summary: "" }
+    assert rep.safety_factor >= 1.3 && rep.safety_factor <= 1.5
+    assert fem_ends_with(rep.summary, "FAIL (safety factor)")
+}
