@@ -2019,6 +2019,16 @@ pub fn Scene.push_note(mut s: Scene, note: str) {
     s.query_notes.push(note.clone());
 }
 
+// spatial.rs:1036-1043 — section(...) records a structured SectionReport.
+// D15: blood meta.section_reports is Vec<str> (placeholder design at :476-477);
+// store the pre-rendered summary text in both query_notes and section_reports —
+// Observation.sections (:3269) then renders identical text to Rust's rendering.
+pub fn Scene.push_section(mut s: Scene, part: str, rep: SectionReport) {
+    let summ: str = SectionReport.summary(rep, part);
+    s.query_notes.push(summ.clone());
+    s.meta.section_reports.push(summ);
+}
+
 pub fn Scene.push_warning(mut s: Scene, warn: str) {
     s.eval_warnings.push(warn.clone());
 }
@@ -3827,10 +3837,6 @@ pub fn Scene.clearance_analytic(_s: Scene, _a: str, _b: str) -> SceneAnalyticCle
 
 pub fn Scene.section_z(_s: Scene, _part: str, _z: f64) -> SceneSectionReportPlaceholder fails { SceneError } {
     fail SceneError.OpFailed { msg: "section_z: TODO(WP-07) spatial::section_z not ported" };
-}
-
-pub fn Scene.push_section(_s: Scene, _part: str, _report: SceneSectionReportPlaceholder) fails { SceneError } {
-    fail SceneError.OpFailed { msg: "push_section: TODO(WP-07) spatial::SectionReport not ported" };
 }
 
 pub fn Scene.lint(_s: Scene, _opts: SceneLintOptions) -> SceneLintReport fails { SceneError } {

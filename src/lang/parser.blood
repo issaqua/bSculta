@@ -3098,23 +3098,49 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         let kw2: KwArgs = KwArgs { pairs: kept };
         return Parser.apply_sketch_pipe_op(mut p, first, name, rest, kw2, line)?;
     } else if name == "section" {
-        // pipeline.rs:4668-4712 — spatial::section_z unported (WP-07).
+        // pipeline.rs:4668-4719 — full port (spatial.blood spatial_section_z + Scene.push_section, WP-07).
         let pv: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else if KwArgs.contains_key(kw, "part") { KwArgs.get(kw, "part") } else { KwArgs.get(kw, "p") };
         if pv is .None {
             fail LangErr { msg: "${ctx}: missing part" };
         }
         let sm: PolyMesh = Val.as_mesh(pv.unwrap_or(Val.Num(0.0)), ctx)?;
+        // pipeline.rs:4670-4692 — part_name = literal identifier token of the arg (ArgNames),
+        // same resolution as the features arm; fallback "part".
+        let part_name_o: Option<str> = if pos.len() > 0 {
+            if arg_names.pos.len() > 0 { arg_names.pos[0].clone() } else { .None }
+        } else if std.Map.lookup(arg_names.kw, "part") is .Some(pn1) {
+            .Some(pn1)
+        } else if std.Map.lookup(arg_names.kw, "p") is .Some(pn2) {
+            .Some(pn2)
+        } else {
+            .None
+        };
+        let part_name: str = part_name_o ?? "part";
         let zv: Option<Val> = if KwArgs.contains_key(kw, "z") { KwArgs.get(kw, "z") } else if pos.len() > 1 { .Some(pos[1].clone()) } else { .None };
         if zv is .Some(iv) {
             if iv is .List(zitems) {
                 if zitems.len() > MAX_COMP_ITERS {
                     fail LangErr { msg: "${ctx}: height list length (${zitems.len()}) exceeds limit (${MAX_COMP_ITERS})" };
                 }
-                fail LangErr { msg: "${ctx}: TODO(WP-07) spatial::section_z not ported (pipeline.rs :4668)" };
+                // pipeline.rs:4701-4709 — per-item section + push_section; return areas list.
+                let areas: Vec<Val> = Vec.new();
+                let zi: u64 = 0;
+                while zi < zitems.len() {
+                    let z_i: f64 = Val.as_num(zitems[zi], ctx)?;
+                    let rep: SectionReport = spatial_section_z(sm, z_i);
+                    areas.push(Val.Num(rep.area));
+                    Scene.push_section(mut p.scene, part_name, rep);
+                    zi += 1;
+                }
+                return Val.List(areas);
             }
         }
+        // pipeline.rs:4712-4718 — scalar path (re-reads z via get_num; zv ignored per match arm).
         let z: f64 = ec_get_num(pos, kw, ctx, 1, "z", .Some(0.0))?;
-        fail LangErr { msg: "${ctx}: TODO(WP-07) spatial::section_z not ported (pipeline.rs :4668)" };
+        let rep: SectionReport = spatial_section_z(sm, z);
+        let area: f64 = rep.area;
+        Scene.push_section(mut p.scene, part_name, rep);
+        return Val.Num(area);
     } else if name == "range" {
         // pipeline.rs:4713-4720 — full port (pipe_expand_range landed in slice E).
         let has_kw: bool = !KwArgs.is_empty(kw);

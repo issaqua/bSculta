@@ -484,7 +484,10 @@ test "parser: E2 between/slope (pipeline.rs:5139-5164)" {
 }
 
 test "parser: E2 loud stubs for unported deps (WP-05/06/07 arms)" {
-    assert e2_err("section(box(1, 1, 1), 0.5)") == "line 1: section(): TODO(WP-07) spatial::section_z not ported (pipeline.rs :4668)"
+    // WP-07 section arm landed (pipeline.rs:4668-4719 full port): scalar form returns area.
+    assert e2_err("section()") == "line 1: section(): missing part"
+    let sv1: bsculpta.Val = e2_eval("section(box(1, 1, 1), 0.0)")?;
+    if sv1 is .Num(snum1) { assert snum1 == 1.0 } else { assert false }
     // WP-07 features arm landed: box(1,1,1) → 6 coplanar patches → planes(6) + cylinders(0) = 6.
     let fv1: bsculpta.Val = e2_eval("features(box(1, 1, 1))")?;
     if fv1 is .Num(v1) { assert v1 == 6.0 } else { assert false }
