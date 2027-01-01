@@ -129,11 +129,13 @@ pub fn uv_split_connected_components(faces: Vec<u64>, face_nbrs: Vec<Vec<u64>>) 
     }
     let seen: Set<u64> = Set.new();
     let comps: Vec<Vec<u64>> = Vec.new();
-    let q: Vec<u64> = Vec.new();
     for start in faces {
         if !seen.insert(move start) {
             continue;
         }
+        // Fresh queue per component: rust drains the VecDeque fully per BFS
+        // (pop_front until empty); a shared vec re-processes prior comps' faces.
+        let q: Vec<u64> = Vec.new();
         q.push(move start);
         let comp: Vec<u64> = Vec.new();
         let qh: u64 = 0;
@@ -3808,4 +3810,1460 @@ pub fn uv_slice_existing_chart_uvs(mesh: PolyMesh, parent: Chart, sub_faces: Vec
     let sliced: Chart = uv_orient_and_normalize_chart(mesh, sub_faces, face_local_verts, mut new_uvs, area_3d, bad_res.0, .None);
     sliced.analytic_iso = parent.analytic_iso;
     return .Some(sliced);
+}
+
+// ============================================================================
+// SLICE 3 — uv.rs :2774-4016 verbatim-port: MaxRects packer, split-cut candidate
+// generation, unwrap_lscm engine, indexed_islands, box_uv projection.
+// Deviations (D1-D22 above remain in force):
+//   D23 rust thread::scope parallel blocks (:3358-3406 large-chart batching,
+//       :3460-3525 split-candidate eval) skipped -> sequential. Order-equivalence
+//       proof: the batch pops unsolved FRONT entries, solves each with a pure fn
+//       of the read-only mesh, then push_front in reverse restoring exact FIFO;
+//       pre-solved charts are consumed identically. Split-eval: the parallel path
+//       takes the strict min over all jobs; the sequential cut_limit pruning
+//       (gain_limit.min(best)) never discards a strict winner (pruned jobs have
+//       sum_bb >= cut_limit >= best_so_far), ties resolve first-in-order both ways.
+//       Wall-time only; outputs bit-identical.
+//   D24 Result<T,String> -> (Option<T>, Option<str>) / Option<str> (None=Ok) per
+//       spatial D18 precedent; parser caller wraps exact error texts.
+//   D25 rust total_cmp f64 ordering -> std.Ord.cmp: packer sizes are finite by
+//       construction (folded charts are repaired/halved before Pass 2; bbox
+//       normalize yields 0, never NaN).
+//   D26 rust order_descending const-generic closure keys -> precomputed key Vecs
+//       + tuple-carrying sort (closures cannot capture); idx-ascending tiebreak
+//       reproduces rust stable-sort insertion order exactly.
+//   D27 oracle_out Option<&mut Vec<..>> -> (collect_oracle: bool, mut Vec<..>)
+//       view param; mutations visible to caller.
+//   D28 u64 wrapping_add == plain + (two's complement mod 2^64), identical bits.
+// ============================================================================
+
+/// Packed rectangle with precomputed far corners (uv.rs:2774-2788).
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub x1: f64,
+    pub y1: f64,
+}
+
+pub fn uv_rect_new(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    return Rect { x: x, y: y, w: w, h: h, x1: x + w, y1: y + h };
+}
+
+/// Reusable packer scratch (uv.rs:2790-2806); capacities n*4+16 / n.
+pub struct PackScratch {
+    pub free: Vec<Rect>,
+    pub next_free: Vec<Rect>,
+    pub is_new: Vec<bool>,
+    pub used: Vec<Rect>,
+}
+
+pub fn uv_pack_scratch_new(n: u64) -> PackScratch {
+    let cap: u64 = n * 4 + 16;
+    return PackScratch {
+        free: Vec.with_capacity(cap),
+        next_free: Vec.with_capacity(cap),
+        is_new: Vec.with_capacity(cap),
+        used: Vec.with_capacity(n),
+    };
+}
+
+/// MaxRects heuristic selector (uv.rs:2808-2815).
+pub enum PackHeuristic {
+    Bssf,
+    Blsf,
+    Baf,
+    Bl,
+    Cp,
+}
+
+/// Try packing rectangles into [0, bin] x [0, bin] with a given sort order +
+/// MaxRects heuristic (uv.rs:2817-2946 verbatim: best-fit over free rects with
+/// both rotations, Cp contact scoring against used rects, split-on-overlap with
+/// new-rect-only containment pruning).
+pub fn uv_try_pack_single(
+    sizes: Vec<(f64, f64)>,
+    order: Vec<u64>,
+    heur: PackHeuristic,
+    bin: f64,
+    pad: f64,
+    mut scratch: PackScratch,
+) -> Option<Vec<(f64, f64, bool)>> {
+    scratch.free.clear();
+    scratch.free.push(uv_rect_new(0.0, 0.0, bin, bin));
+    scratch.used.clear();
+    let placed: Vec<(f64, f64, bool)> = Vec.filled(sizes.len(), (0.0, 0.0, false));
+    let is_cp: bool = match heur {
+        .Cp => true,
+        _ => false,
+    };
+
+    for idx in order {
+        let rw: f64 = sizes[idx].0 + pad;
+        let rh: f64 = sizes[idx].1 + pad;
+        let best_p1: f64 = std.f64.INFINITY;
+        let best_p2: f64 = std.f64.INFINITY;
+        let best_pos: Option<(f64, f64, f64, f64, bool)> = .None;
+
+        for fr in scratch.free {
+            let cand_list: Vec<(f64, f64, bool)> = [(rw, rh, false), (rh, rw, true)];
+            for cand in cand_list {
+                let cand_w: f64 = cand.0;
+                let cand_h: f64 = cand.1;
+                let cand_rot: bool = cand.2;
+                if cand_w <= fr.w + 1e-9 && cand_h <= fr.h + 1e-9 {
+                    // Cp contact perimeter (uv.rs:2846-2863); computed only when Cp
+                    // is selected — rust computes it inside the arm, values identical.
+                    let contact: f64 = 0.0;
+                    if is_cp {
+                        let cx1: f64 = fr.x + cand_w;
+                        let cy1: f64 = fr.y + cand_h;
+                        if fr.x < 1e-6 || (cx1 - bin).abs() < 1e-6 {
+                            contact += cand_h;
+                        }
+                        if fr.y < 1e-6 || (cy1 - bin).abs() < 1e-6 {
+                            contact += cand_w;
+                        }
+                        let ui: u64 = 0;
+                        while ui < scratch.used.len() {
+                            let u: Rect = scratch.used[ui];
+                            if (u.x - cx1).abs() < 1e-5 || (u.x1 - fr.x).abs() < 1e-5 {
+                                let ov: f64 = u.y1.min(cy1) - u.y.max(fr.y);
+                                if ov > 0.0 {
+                                    contact += ov;
+                                }
+                            }
+                            if (u.y - cy1).abs() < 1e-5 || (u.y1 - fr.y).abs() < 1e-5 {
+                                let ov2: f64 = u.x1.min(cx1) - u.x.max(fr.x);
+                                if ov2 > 0.0 {
+                                    contact += ov2;
+                                }
+                            }
+                            ui += 1;
+                        }
+                    }
+                    let (p1, p2): (f64, f64) = match heur {
+                        .Bssf => ((fr.w - cand_w).min(fr.h - cand_h), (fr.w - cand_w).max(fr.h - cand_h)),
+                        .Blsf => ((fr.w - cand_w).max(fr.h - cand_h), (fr.w - cand_w).min(fr.h - cand_h)),
+                        .Baf => (fr.w * fr.h - cand_w * cand_h, (fr.w - cand_w).min(fr.h - cand_h)),
+                        .Bl => (fr.y + cand_h, fr.x),
+                        .Cp => (-contact, (fr.w - cand_w).min(fr.h - cand_h)),
+                    };
+                    if p1 < best_p1 - 1e-9 || ((p1 - best_p1).abs() <= 1e-9 && p2 < best_p2) {
+                        best_p1 = p1;
+                        best_p2 = p2;
+                        best_pos = .Some((fr.x, fr.y, cand_w, cand_h, cand_rot));
+                    }
+                }
+            }
+        }
+
+        if best_pos.is_none() {
+            return .None;
+        }
+        let bp: (f64, f64, f64, f64, bool) = best_pos ?? (0.0, 0.0, 0.0, 0.0, false);
+        let px: f64 = bp.0;
+        let py: f64 = bp.1;
+        let pw: f64 = bp.2;
+        let ph: f64 = bp.3;
+        placed[idx] = (px + pad * 0.5, py + pad * 0.5, bp.4);
+        if is_cp {
+            scratch.used.push(uv_rect_new(px, py, pw, ph));
+        }
+
+        let px1: f64 = px + pw;
+        let py1: f64 = py + ph;
+        scratch.next_free.clear();
+        scratch.is_new.clear();
+        for fr in scratch.free {
+            if px >= fr.x1 - 1e-9 || px1 <= fr.x + 1e-9 || py >= fr.y1 - 1e-9 || py1 <= fr.y + 1e-9 {
+                scratch.next_free.push(fr.clone());
+                scratch.is_new.push(false);
+                continue;
+            }
+            if px > fr.x + 1e-9 {
+                let w: f64 = px - fr.x;
+                if w >= 1e-6 && fr.h >= 1e-6 {
+                    scratch.next_free.push(uv_rect_new(fr.x, fr.y, w, fr.h));
+                    scratch.is_new.push(true);
+                }
+            }
+            if px1 < fr.x1 - 1e-9 {
+                let w: f64 = fr.x1 - px1;
+                if w >= 1e-6 && fr.h >= 1e-6 {
+                    scratch.next_free.push(uv_rect_new(px1, fr.y, w, fr.h));
+                    scratch.is_new.push(true);
+                }
+            }
+            if py > fr.y + 1e-9 {
+                let h: f64 = py - fr.y;
+                if fr.w >= 1e-6 && h >= 1e-6 {
+                    scratch.next_free.push(uv_rect_new(fr.x, fr.y, fr.w, h));
+                    scratch.is_new.push(true);
+                }
+            }
+            if py1 < fr.y1 - 1e-9 {
+                let h: f64 = fr.y1 - py1;
+                if fr.w >= 1e-6 && h >= 1e-6 {
+                    scratch.next_free.push(uv_rect_new(fr.x, py1, fr.w, h));
+                    scratch.is_new.push(true);
+                }
+            }
+        }
+        // Unsplit rects were mutually non-contained last step and cannot be
+        // contained by any strictly smaller new split sub-rect; prune only new
+        // rects (uv.rs:2919-2943).
+        scratch.free.clear();
+        let nf2: u64 = scratch.next_free.len();
+        let i2: u64 = 0;
+        while i2 < nf2 {
+            let a: Rect = scratch.next_free[i2];
+            if !scratch.is_new[i2] {
+                scratch.free.push(a);
+                i2 += 1;
+                continue;
+            }
+            let ax_lo: f64 = a.x + 1e-9;
+            let ay_lo: f64 = a.y + 1e-9;
+            let ax1_hi: f64 = a.x1 - 1e-9;
+            let ay1_hi: f64 = a.y1 - 1e-9;
+            let contained: bool = false;
+            let j2: u64 = 0;
+            while j2 < nf2 {
+                if i2 != j2 {
+                    let b: Rect = scratch.next_free[j2];
+                    if b.x <= ax_lo && b.y <= ay_lo && b.x1 >= ax1_hi && b.y1 >= ay1_hi {
+                        contained = true;
+                    }
+                }
+                j2 += 1;
+            }
+            if !contained {
+                scratch.free.push(a);
+            }
+            i2 += 1;
+        }
+    }
+    return .Some(placed);
+}
+
+/// Descending stable order over precomputed key vectors (D26): k1 desc, then k2
+/// desc, then index asc == rust stable sort_by_key over key tuples.
+pub fn uv_order_descending_keys(k1: Vec<f64>, k2: Vec<f64>) -> Vec<u64> {
+    let n: u64 = k1.len();
+    let triples: Vec<(f64, f64, u64)> = Vec.with_capacity(n);
+    let ti: u64 = 0;
+    while ti < n {
+        triples.push((k1[ti], k2[ti], ti));
+        ti += 1;
+    }
+    triples.sort_by(|a: (f64, f64, u64), b: (f64, f64, u64)| -> std.Ordering {
+        let c1: std.Ordering = std.Ord.cmp(b.0, a.0);
+        if c1 != std.Ordering.Equal {
+            return c1;
+        }
+        let c2: std.Ordering = std.Ord.cmp(b.1, a.1);
+        if c2 != std.Ordering.Equal {
+            return c2;
+        }
+        return std.Ord.cmp(a.2, b.2);
+    });
+    let order: Vec<u64> = Vec.with_capacity(n);
+    for t in triples {
+        order.push(t.2);
+    }
+    return order;
+}
+
+/// Multi-strategy MaxRects packer (uv.rs:2959-3038 verbatim): policy-predicted
+/// (sort, heuristic) first, then 6 sort orders x 4 fast heuristics, ContactPoint
+/// for compact sets, deterministic 2-opt swaps for 4..=28 charts.
+pub fn uv_try_pack_maxrects(sizes: Vec<(f64, f64)>, bin: f64, pad: f64, policy: UvPolicy) -> Option<Vec<(f64, f64, bool)>> {
+    let n: u64 = sizes.len();
+    let scratch: PackScratch = uv_pack_scratch_new(n);
+    // Six strategy key vectors (uv.rs:2965-2972); single-key strategies use a
+    // constant zero second key so the tiebreak chain is a no-op (D26).
+    let z: f64 = 0.0;
+    let k1s: Vec<f64> = Vec.with_capacity(n);
+    let k2s: Vec<f64> = Vec.with_capacity(n);
+    let si: u64 = 0;
+    while si < n {
+        let w: f64 = sizes[si].0;
+        let h: f64 = sizes[si].1;
+        k1s.push(w.max(h));
+        k1s.push(w * h);
+        k1s.push(w + h);
+        k1s.push((w - h).abs());
+        k1s.push(w.min(h));
+        k1s.push(w.max(h) / w.min(h).max(1e-6));
+        k2s.push(w * h);
+        k2s.push(z);
+        k2s.push(z);
+        k2s.push(w * h);
+        k2s.push(w.max(h));
+        k2s.push(w * h);
+        si += 1;
+    }
+    // Layout: k1s/k2s are face-major with 6 strategy keys per face; strat_k1/s
+    // below rebuild contiguous per-strategy slices.
+    let all_ords: Vec<Vec<u64>> = Vec.with_capacity(6);
+    let strat_k1: Vec<Vec<f64>> = Vec.with_capacity(6);
+    let strat_k2: Vec<Vec<f64>> = Vec.with_capacity(6);
+    let si2: u64 = 0;
+    while si2 < 6 {
+        let a: Vec<f64> = Vec.with_capacity(n);
+        let b: Vec<f64> = Vec.with_capacity(n);
+        let fj: u64 = 0;
+        while fj < n {
+            a.push(k1s[6 * fj + si2]);
+            b.push(k2s[6 * fj + si2]);
+            fj += 1;
+        }
+        strat_k1.push(a);
+        strat_k2.push(b);
+        si2 += 1;
+    }
+    let sti: u64 = 0;
+    while sti < 6 {
+        all_ords.push(uv_order_descending_keys(strat_k1[sti], strat_k2[sti]));
+        sti += 1;
+    }
+
+    let p_sort: u64 = std.num.min(policy.primary_sort.to_u64(), all_ords.len() - 1);
+    let p_heur: PackHeuristic = match policy.primary_heur {
+        0 => PackHeuristic.Bssf,
+        1 => PackHeuristic.Blsf,
+        2 => PackHeuristic.Baf,
+        3 => PackHeuristic.Bl,
+        _ => PackHeuristic.Cp,
+    };
+    let is_cp0: bool = match p_heur {
+        .Cp => true,
+        _ => false,
+    };
+    if !is_cp0 || n <= 36 {
+        let p: Option<Vec<(f64, f64, bool)>> = uv_try_pack_single(sizes, all_ords[p_sort], p_heur, bin, pad, mut scratch);
+        if p.is_some() {
+            return p;
+        }
+    }
+
+    // Fast heuristics first (uv.rs:2988-3005), skipping the already-tried pair.
+    let oi: u64 = 0;
+    while oi < all_ords.len() {
+        let hi: u64 = 0;
+        while hi < 4 {
+            let heur: PackHeuristic = match hi {
+                0 => PackHeuristic.Bssf,
+                1 => PackHeuristic.Blsf,
+                2 => PackHeuristic.Baf,
+                _ => PackHeuristic.Bl,
+            };
+            if !(oi == p_sort && hi == policy.primary_heur.to_u64()) {
+                let p: Option<Vec<(f64, f64, bool)>> = uv_try_pack_single(sizes, all_ords[oi], heur, bin, pad, mut scratch);
+                if p.is_some() {
+                    return p;
+                }
+            }
+            hi += 1;
+        }
+        oi += 1;
+    }
+    // ContactPoint for compact sets (uv.rs:3006-3015).
+    if n <= 36 {
+        let cp_ords: Vec<u64> = [1, 0, 2];
+        for oi2 in cp_ords {
+            if !(oi2 == p_sort && is_cp0) {
+                let p: Option<Vec<(f64, f64, bool)>> = uv_try_pack_single(sizes, all_ords[oi2], PackHeuristic.Cp, bin, pad, mut scratch);
+                if p.is_some() {
+                    return p;
+                }
+            }
+        }
+    }
+    // Deterministic local 2-opt order swap search (uv.rs:3016-3036); LCG constants
+    // verbatim; blood traps on plain u64 overflow, so wrapping_add is mandatory (D28 corrected).
+    let perm_trials: u64 = policy.perm_trials;
+    if n >= 4 && n <= 28 && perm_trials > 0 {
+        let ord: Vec<u64> = all_ords[1].clone();
+        let seed: u64 = 0x9E3779B97F4A7C15 ^ n;
+        let t: u64 = 0;
+        while t < perm_trials {
+            seed = std.u64.wrapping_add(std.u64.wrapping_mul(seed, 6364136223846793005), 1442695040888963407);
+            let i2: u64 = (seed >> 33) % n;
+            seed = std.u64.wrapping_add(std.u64.wrapping_mul(seed, 6364136223846793005), 1442695040888963407);
+            let j2: u64 = (seed >> 33) % n;
+            if i2 != j2 {
+                let tmp: u64 = ord[i2];
+                ord[i2] = ord[j2];
+                ord[j2] = tmp;
+                let p1: Option<Vec<(f64, f64, bool)>> = uv_try_pack_single(sizes, ord, PackHeuristic.Bssf, bin, pad, mut scratch);
+                if p1.is_some() {
+                    return p1;
+                }
+                let p2: Option<Vec<(f64, f64, bool)>> = uv_try_pack_single(sizes, ord, PackHeuristic.Baf, bin, pad, mut scratch);
+                if p2.is_some() {
+                    return p2;
+                }
+                let tmp2: u64 = ord[i2];
+                ord[i2] = ord[j2];
+                ord[j2] = tmp2;
+            }
+            t += 1;
+        }
+    }
+    return .None;
+}
+
+/// A single candidate 2D chart split cut (uv.rs:3040-3046): 4 axes x 7 fracs = 28,
+/// cheap O(F_chart) features + score_split_cut pre-rank.
+pub struct CutCandidate {
+    pub axis: u64,
+    pub cut_val: f64,
+    pub feats: Vec<f32>,
+    pub score: i32,
+}
+
+/// Offline oracle sample for training the int4 chart split-cut pre-ranker
+/// (uv.rs:3048-3059). exact_gain = (parent_bb - sum_child_bb)/parent_bb post-LSCM,
+/// or -1.0 when the cut produced a folded child.
+pub struct SplitOracleCandidate {
+    pub feats: Vec<f32>,
+    pub exact_gain: f64,
+}
+
+pub struct SplitOracleGroup {
+    pub candidates: Vec<SplitOracleCandidate>,
+}
+
+/// Cut axes: U, V, +45 deg, -45 deg (uv.rs:3061-3066); FRAC_1_SQRT_2 as full
+/// decimal expansion so blood's nearest-f64 rounding reproduces the rust const
+/// bit for bit.
+pub const UV_CUT_AXES: Vec<(f64, f64, f64, f64)> = [
+    (1.0, 0.0, 0.0, 1.0),
+    (0.0, 1.0, -1.0, 0.0),
+    (0.70710678118654752440084436210484903928483593768847403658831161826, 0.70710678118654752440084436210484903928483593768847403658831161826, -0.70710678118654752440084436210484903928483593768847403658831161826, 0.70710678118654752440084436210484903928483593768847403658831161826),
+    (0.70710678118654752440084436210484903928483593768847403658831161826, -0.70710678118654752440084436210484903928483593768847403658831161826, 0.70710678118654752440084436210484903928483593768847403658831161826, 0.70710678118654752440084436210484903928483593768847403658831161826),
+];
+
+/// Fast non-planar curvature check (uv.rs:3292-3313). rust gates this on
+/// cfg(not(wasm32)); blood has no wasm target — ported unconditionally (D23
+/// makes it unused by the sequential engine, kept for API completeness).
+pub fn uv_chart_faces_are_curved(prep: UvMeshPrep, faces: Vec<u64>) -> bool {
+    let ref_n: Option<Vec3> = .None;
+    for fi in faces {
+        let fnm: Vec3 = prep.face_n[fi];
+        if Vec3.len_sq(fnm) <= 1e-18 {
+            continue;
+        }
+        match ref_n {
+            .None => {
+                ref_n = .Some(fnm);
+            }
+            .Some(rn) => {
+                if Vec3.dot(fnm, rn) <= 0.999 {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// Up to 28 candidate cuts (4 axes x 7 fracs) on a concave chart, cheap O(F_chart)
+/// features + score_split_cut pre-rank (uv.rs:3070-3216 verbatim; generation order
+/// axis-major then frac order — the stable score sort below preserves it).
+pub fn uv_generate_cut_candidates(
+    ch: Chart,
+    face_a: Vec<f64>,
+    ch_bb: f64,
+    area3: f64,
+    fill: f64,
+    depth: u64,
+    min_child_faces: u64,
+) -> Vec<CutCandidate> {
+    let nf: u64 = ch.faces.len();
+    let max_wh: f64 = ch.w.max(ch.h).max(1e-9);
+    let area3_safe: f64 = area3.max(1e-12);
+
+    // Precompute per-face UV centroid + 3D area once (uv.rs:3084-3096).
+    let f_uv_c: Vec<[f64; 2]> = Vec.with_capacity(nf);
+    let f_area: Vec<f64> = Vec.with_capacity(nf);
+    let pf_i: u64 = 0;
+    while pf_i < nf {
+        let fi: u64 = ch.faces[pf_i];
+        let lv: Vec<u64> = ch.face_local_verts[pf_i];
+        let inv_k: f64 = 1.0 / std.num.max(lv.len(), 1u64).to_f64();
+        let su2: f64 = 0.0;
+        let sv2: f64 = 0.0;
+        for v in lv {
+            su2 += ch.uvs[v][0];
+            sv2 += ch.uvs[v][1];
+        }
+        f_uv_c.push([su2 * inv_k, sv2 * inv_k]);
+        f_area.push(face_a[fi]);
+        pf_i += 1;
+    }
+
+    let cands: Vec<CutCandidate> = Vec.with_capacity(28);
+    let f_p: Vec<f64> = Vec.filled(nf, 0.0);
+    let f_q: Vec<f64> = Vec.filled(nf, 0.0);
+    let f_pmin: Vec<f64> = Vec.filled(nf, 0.0);
+    let f_pmax: Vec<f64> = Vec.filled(nf, 0.0);
+    let f_qmin: Vec<f64> = Vec.filled(nf, 0.0);
+    let f_qmax: Vec<f64> = Vec.filled(nf, 0.0);
+
+    let axi: u64 = 0;
+    while axi < UV_CUT_AXES.len() {
+        let ax4: (f64, f64, f64, f64) = UV_CUT_AXES[axi];
+        let dx: f64 = ax4.0;
+        let dy: f64 = ax4.1;
+        let qx: f64 = ax4.2;
+        let qy: f64 = ax4.3;
+        let lo_p: f64 = std.f64.INFINITY;
+        let hi_p: f64 = std.f64.NEG_INFINITY;
+        let lo_q: f64 = std.f64.INFINITY;
+        let hi_q: f64 = std.f64.NEG_INFINITY;
+        let lfi0: u64 = 0;
+        while lfi0 < nf {
+            let cp: f64 = f_uv_c[lfi0][0] * dx + f_uv_c[lfi0][1] * dy;
+            let cq: f64 = f_uv_c[lfi0][0] * qx + f_uv_c[lfi0][1] * qy;
+            f_p[lfi0] = cp;
+            f_q[lfi0] = cq;
+            let pmn: f64 = std.f64.INFINITY;
+            let pmx: f64 = std.f64.NEG_INFINITY;
+            let qmn: f64 = std.f64.INFINITY;
+            let qmx: f64 = std.f64.NEG_INFINITY;
+            for v in ch.face_local_verts[lfi0] {
+                let p: f64 = ch.uvs[v][0] * dx + ch.uvs[v][1] * dy;
+                let q: f64 = ch.uvs[v][0] * qx + ch.uvs[v][1] * qy;
+                pmn = pmn.min(p);
+                pmx = pmx.max(p);
+                qmn = qmn.min(q);
+                qmx = qmx.max(q);
+            }
+            f_pmin[lfi0] = pmn;
+            f_pmax[lfi0] = pmx;
+            f_qmin[lfi0] = qmn;
+            f_qmax[lfi0] = qmx;
+            lo_p = lo_p.min(pmn);
+            hi_p = hi_p.max(pmx);
+            lo_q = lo_q.min(qmn);
+            hi_q = hi_q.max(qmx);
+            lfi0 += 1;
+        }
+        let span_p: f64 = (hi_p - lo_p).max(1e-9);
+        let span_q: f64 = (hi_q - lo_q).max(1e-9);
+        let slab_half: f64 = span_p * 0.055;
+
+        let fracs: Vec<f64> = SPLIT_FRACS;
+        for frac in fracs {
+            let cut_val: f64 = lo_p + span_p * frac;
+            let l_cnt: u64 = 0;
+            let r_cnt: u64 = 0;
+            let l_area: f64 = 0.0;
+            let r_area: f64 = 0.0;
+            let slab_area: f64 = 0.0;
+            let cross_cnt: u64 = 0;
+            let l_pmn: f64 = std.f64.INFINITY;
+            let l_pmx: f64 = std.f64.NEG_INFINITY;
+            let l_qmn: f64 = std.f64.INFINITY;
+            let l_qmx: f64 = std.f64.NEG_INFINITY;
+            let r_pmn: f64 = std.f64.INFINITY;
+            let r_pmx: f64 = std.f64.NEG_INFINITY;
+            let r_qmn: f64 = std.f64.INFINITY;
+            let r_qmx: f64 = std.f64.NEG_INFINITY;
+            let c_qmn: f64 = std.f64.INFINITY;
+            let c_qmx: f64 = std.f64.NEG_INFINITY;
+
+            let lfi1: u64 = 0;
+            while lfi1 < nf {
+                let a: f64 = f_area[lfi1];
+                if f_p[lfi1] <= cut_val {
+                    l_cnt += 1;
+                    l_area += a;
+                    l_pmn = l_pmn.min(f_pmin[lfi1]);
+                    l_pmx = l_pmx.max(f_pmax[lfi1]);
+                    l_qmn = l_qmn.min(f_qmin[lfi1]);
+                    l_qmx = l_qmx.max(f_qmax[lfi1]);
+                } else {
+                    r_cnt += 1;
+                    r_area += a;
+                    r_pmn = r_pmn.min(f_pmin[lfi1]);
+                    r_pmx = r_pmx.max(f_pmax[lfi1]);
+                    r_qmn = r_qmn.min(f_qmin[lfi1]);
+                    r_qmx = r_qmx.max(f_qmax[lfi1]);
+                }
+                if (f_p[lfi1] - cut_val).abs() <= slab_half {
+                    slab_area += a;
+                }
+                if f_pmin[lfi1] <= cut_val && f_pmax[lfi1] >= cut_val {
+                    cross_cnt += 1;
+                    c_qmn = c_qmn.min(f_qmin[lfi1]);
+                    c_qmx = c_qmx.max(f_qmax[lfi1]);
+                }
+                lfi1 += 1;
+            }
+            if l_cnt < min_child_faces || r_cnt < min_child_faces {
+                continue;
+            }
+            let l_bb: f64 = ((l_pmx - l_pmn).max(1e-7) * (l_qmx - l_qmn).max(1e-7)).max(1e-9);
+            let r_bb: f64 = ((r_pmx - r_pmn).max(1e-7) * (r_qmx - r_qmn).max(1e-7)).max(1e-9);
+            let aabb_gain: f64 = ((ch_bb - (l_bb + r_bb)) / ch_bb).clamp(-0.5, 1.0);
+            let cross_span_fill: f64 = if c_qmn <= c_qmx {
+                ((c_qmx - c_qmn) / span_q).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+
+            let nf_f: f64 = nf.to_f64();
+            let depth_f: f64 = depth.to_f64();
+            let feats: Vec<f32> = [
+                frac.to_f32(),
+                ((frac - 0.5).abs() * 2.0).to_f32(),
+                (if axi >= 2 { 1.0f64 } else { 0.0f64 }).to_f32(),
+                (span_p / max_wh).clamp(0.0, 1.5).to_f32(),
+                (l_area / area3_safe).clamp(0.0, 1.0).to_f32(),
+                ((std.num.min(l_cnt, r_cnt).to_f64() / nf_f) * 2.0).clamp(0.0, 1.0).to_f32(),
+                (l_bb / ch_bb).clamp(0.0, 1.5).to_f32(),
+                (r_bb / ch_bb).clamp(0.0, 1.5).to_f32(),
+                aabb_gain.to_f32(),
+                (l_area / l_bb).clamp(0.0, 1.0).to_f32(),
+                (r_area / r_bb).clamp(0.0, 1.0).to_f32(),
+                (slab_area / area3_safe).clamp(0.0, 1.0).to_f32(),
+                cross_span_fill.to_f32(),
+                (cross_cnt.to_f64() / nf_f).clamp(0.0, 1.0).to_f32(),
+                fill.clamp(0.0, 1.0).to_f32(),
+                (depth_f / 5.0).clamp(0.0, 1.0).to_f32(),
+            ];
+            let score: i32 = uv_score_split_cut(feats.clone());
+            cands.push(CutCandidate { axis: axi, cut_val: cut_val, feats: feats, score: score });
+        }
+        axi += 1;
+    }
+    return cands;
+}
+
+/// Partition a chart's faces by centroid projection along the cut axis
+/// (uv.rs:3218-3238 verbatim): proj <= cut_val -> a_faces, else b_faces.
+pub fn uv_partition_chart_by_cut(ch: Chart, axis: u64, cut_val: f64) -> (Vec<u64>, Vec<u64>) {
+    let ax4: (f64, f64, f64, f64) = UV_CUT_AXES[axis];
+    let dx: f64 = ax4.0;
+    let dy: f64 = ax4.1;
+    let a_faces: Vec<u64> = Vec.new();
+    let b_faces: Vec<u64> = Vec.new();
+    let lfi: u64 = 0;
+    while lfi < ch.faces.len() {
+        let fi: u64 = ch.faces[lfi];
+        let lv: Vec<u64> = ch.face_local_verts[lfi];
+        let inv_k: f64 = 1.0 / std.num.max(lv.len(), 1u64).to_f64();
+        let su2: f64 = 0.0;
+        let sv2: f64 = 0.0;
+        for v in lv {
+            su2 += ch.uvs[v][0];
+            sv2 += ch.uvs[v][1];
+        }
+        let proj: f64 = (su2 * dx + sv2 * dy) * inv_k;
+        if proj <= cut_val {
+            a_faces.push(fi);
+        } else {
+            b_faces.push(fi);
+        }
+        lfi += 1;
+    }
+    return (a_faces, b_faces);
+}
+
+/// The unwrap engine (uv.rs:3315-3759 verbatim, sequential per D23): Pass 1 solves
+/// every chart (analytic/grid shortcuts skipped when collecting oracle — rust :3323-3330),
+/// repairs folded charts by distance-halving, splits wasteful concave outlines via the
+/// 28-cut pre-ranked Top-3 (exact LSCM per cut, gain_limit pruning); Pass 2 shortens
+/// long charts, multi-strategy MaxRects binary search, writes clamped [0,1]^2 UVs onto
+/// mesh.faces[fi].uvs and computes UvStats.
+pub fn uv_unwrap_lscm_inner(
+    mut mesh: PolyMesh,
+    prep: UvMeshPrep,
+    angle_deg: f64,
+    margin: f32,
+    policy: UvPolicy,
+    collect_oracle: bool,
+    mut oracle_out: Vec<SplitOracleGroup>,
+) -> (Option<UvStats>, Option<str>) {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        return (.None, .Some("unwrap: empty mesh"));
+    }
+    let claimed: Vec<bool> = Vec.new();
+    let charts: Vec<Chart> = Vec.new();
+    if !collect_oracle {
+        let ext: (Vec<bool>, Vec<Chart>) = uv_extract_analytic_curved_charts(mesh, prep);
+        claimed = ext.0;
+        charts = ext.1;
+        let grid_charts: Vec<Chart> = uv_extract_structured_quad_grid_charts(mesh, prep, mut claimed, angle_deg);
+        for gc in grid_charts {
+            charts.push(gc.clone());
+        }
+    } else {
+        claimed = Vec.filled(mesh.faces.len(), false);
+        charts = Vec.new();
+    }
+    let chart_face_lists: Vec<Vec<u64>> = uv_segment_charts(mesh, prep, claimed, angle_deg, policy.seed_dot_min, policy.absorb_small);
+    let face_nbrs: Vec<Vec<u64>> = prep.face_nbrs;
+    let total_mesh_area: f64 = prep.total_area;
+
+    // Pass 1: solve every chart, divide the folded ones, then try to split wasteful outlines.
+    let pending: Vec<(Vec<u64>, Option<Chart>, u64)> = Vec.new();
+    let head: u64 = 0;
+    for fl in chart_face_lists {
+        pending.push((fl.clone(), .None, 0));
+    }
+    let split_fill_thresh: f64 = policy.split_fill_thresh;
+    let split_min_faces: u64 = policy.split_min_faces;
+    let split_gain_ratio: f64 = policy.split_gain_ratio;
+    let split_max_depth: u64 = policy.split_max_depth;
+    let waste_frac: f64 = policy.waste_frac;
+    let min_child_faces: u64 = if split_min_faces <= 4 { 1 } else { 2 };
+
+    while head < pending.len() {
+        let entry: (Vec<u64>, Option<Chart>, u64) = pending[head];
+        head += 1;
+        let fl: Vec<u64> = entry.0;
+        let depth: u64 = entry.2;
+        let ch: Chart = match entry.1 {
+            .Some(c) => c.clone(),
+            .None => uv_solve_chart_lscm(mesh, prep, fl),
+        };
+
+        // Repair: a folded chart is halved until every part unfolds.
+        if ch.bad_tris > 0 {
+            if fl.len() == 1 {
+                let relaid: Chart = uv_convex_face_chart(mesh, prep, fl[0]);
+                if relaid.bad_tris < ch.bad_tris {
+                    charts.push(relaid);
+                } else {
+                    charts.push(ch);
+                }
+                continue;
+            }
+            let halves: (Vec<u64>, Vec<u64>) = uv_halve_by_distance(prep, fl);
+            let comps_a: Vec<Vec<u64>> = uv_split_connected_components(halves.0, face_nbrs);
+            for comp in comps_a {
+                pending.push((comp.clone(), .None, depth + 1));
+            }
+            let comps_b: Vec<Vec<u64>> = uv_split_connected_components(halves.1, face_nbrs);
+            for comp in comps_b {
+                pending.push((comp.clone(), .None, depth + 1));
+            }
+            continue;
+        }
+
+        // Concave-outline bisection: 28-cut pre-ranking via score_split_cut, exact
+        // LSCM only on the Top-3 ranked cuts (uv.rs:3432-3590; parallel blocks skipped per D23).
+        let ch_bb: f64 = (ch.w * ch.h).max(1e-9);
+        let area3: f64 = 0.0;
+        for fi in ch.faces {
+            area3 += prep.face_a[fi];
+        }
+        let fill: f64 = area3 / ch_bb;
+        let waste_significant: bool = (ch_bb - area3) > waste_frac * total_mesh_area.max(1e-6);
+        if depth < split_max_depth && ch.faces.len() >= std.num.max(split_min_faces, 2) && fill < split_fill_thresh && waste_significant {
+            let cands: Vec<CutCandidate> = uv_generate_cut_candidates(ch, prep.face_a, ch_bb, area3, fill, depth, min_child_faces);
+            // Stable descending score sort; ties keep generation order (rust sort_by_key(Reverse(score)) is stable).
+            let triples: Vec<(i32, u64)> = Vec.with_capacity(cands.len());
+            let ci: u64 = 0;
+            while ci < cands.len() {
+                triples.push((cands[ci].score, ci));
+                ci += 1;
+            }
+            triples.sort_by(|a: (i32, u64), b: (i32, u64)| -> std.Ordering {
+                let c: std.Ordering = std.Ord.cmp(b.0, a.0);
+                if c != std.Ordering.Equal {
+                    return c;
+                }
+                return std.Ord.cmp(a.1, b.1);
+            });
+            let sorted: Vec<CutCandidate> = Vec.with_capacity(cands.len());
+            for tr in triples {
+                sorted.push(cands[tr.1].clone());
+            }
+            cands = sorted;
+
+            let eval_limit: u64 = if collect_oracle { cands.len() } else { std.num.min(cands.len(), 3) };
+            let oracle_cands: Vec<SplitOracleCandidate> = Vec.new();
+            let gain_limit: f64 = ch_bb * split_gain_ratio;
+            let p_pad: f64 = 0.0050 * ch.w.max(ch.h);
+            let best_sum: Option<f64> = .None;
+            let best_comps: Vec<(Vec<u64>, Chart)> = Vec.new();
+            let ki: u64 = 0;
+            while ki < eval_limit {
+                let cand: CutCandidate = cands[ki].clone();
+                let halves2: (Vec<u64>, Vec<u64>) = uv_partition_chart_by_cut(ch, cand.axis, cand.cut_val);
+                if halves2.0.len() < min_child_faces || halves2.1.len() < min_child_faces {
+                    ki += 1;
+                    continue;
+                }
+                let cut_limit: f64 = match best_sum {
+                    .Some(b) => std.num.min(gain_limit, b),
+                    .None => gain_limit,
+                };
+                let comps: Vec<(Vec<u64>, Chart)> = Vec.new();
+                let sum_bb: f64 = 0.0;
+                let any_bad: bool = false;
+                let pruned: bool = false;
+                let break_halves: bool = false;
+                let hli: u64 = 0;
+                while hli < 2 && !break_halves {
+                    let half: Vec<u64> = if hli == 0 { halves2.0 } else { halves2.1 };
+                    let comp_lists: Vec<Vec<u64>> = uv_split_connected_components(half, face_nbrs);
+                    let cli: u64 = 0;
+                    while cli < comp_lists.len() {
+                        let sub: Chart = uv_solve_chart_lscm(mesh, prep, comp_lists[cli]);
+                        if sub.bad_tris > 0 {
+                            any_bad = true;
+                            break;
+                        }
+                        sum_bb += (sub.w + p_pad) * (sub.h + p_pad);
+                        if !collect_oracle && sum_bb >= cut_limit {
+                            pruned = true;
+                            break;
+                        }
+                        comps.push((comp_lists[cli].clone(), sub));
+                        cli += 1;
+                    }
+                    if any_bad || pruned {
+                        break_halves = true;
+                    }
+                    hli += 1;
+                }
+                if collect_oracle {
+                    let exact_gain: f64 = if any_bad { -1.0 } else { ((ch_bb - sum_bb) / ch_bb).clamp(-1.0, 1.0) };
+                    oracle_cands.push(SplitOracleCandidate { feats: cand.feats, exact_gain: exact_gain });
+                }
+                let better: bool = match best_sum {
+                    .None => true,
+                    .Some(b) => sum_bb < b,
+                };
+                if !any_bad && !pruned && sum_bb < gain_limit && better {
+                    best_sum = .Some(sum_bb);
+                    best_comps = comps;
+                }
+                ki += 1;
+            }
+            if collect_oracle && oracle_cands.len() >= 4 {
+                oracle_out.push(SplitOracleGroup { candidates: oracle_cands });
+            }
+            if best_sum.is_some() {
+                for bc in best_comps {
+                    pending.push((bc.0.clone(), .Some(bc.1.clone()), depth + 1));
+                }
+                continue;
+            }
+        }
+        charts.push(ch);
+    }
+
+    // Pass 2: slice charts that would dictate the atlas size on their own.
+    let charts2: Vec<Chart> = uv_shorten_long_charts(mesh, prep, charts, policy);
+
+    let sizes: Vec<(f64, f64)> = Vec.with_capacity(charts2.len());
+    let total_rect_area: f64 = 0.0;
+    let max_dim: f64 = 0.0;
+    for c in charts2 {
+        sizes.push((c.w, c.h));
+        total_rect_area += c.w * c.h;
+        max_dim = max_dim.max(c.w.max(c.h));
+    }
+    // Guard NaN/non-finite margins and cap fractional margin so N * m_frac^2 <= 0.45.
+    let m_frac: f64 = if margin.to_f64().is_finite() { margin.to_f64().clamp(0.0, 0.05) } else { 0.0 };
+    if sizes.len() > 0 && m_frac > 0.0 {
+        let max_feasible: f64 = (0.45 / sizes.len().to_f64()).sqrt();
+        if m_frac > max_feasible {
+            m_frac = max_feasible;
+        }
+    }
+
+    // Multi-strategy MaxRects binary search (uv.rs:3614-3670 verbatim).
+    let lo: f64 = total_rect_area.sqrt().max(max_dim) * 0.96;
+    let hi: f64 = (total_rect_area.sqrt() * 2.5).max(max_dim * 2.0) + 1e-4;
+    let grow_steps: u64 = 0;
+    let mr_pack: Option<Vec<(f64, f64, bool)>> = uv_try_pack_maxrects(sizes.clone(), hi, hi * m_frac, policy);
+    while mr_pack.is_none() {
+        hi *= 1.5;
+        grow_steps += 1;
+        if !hi.is_finite() || grow_steps >= 64 {
+            // Fall back to zero padding with a guaranteed finite shelf bound.
+            m_frac = 0.0;
+            let sum_max: f64 = 0.0;
+            for s in sizes {
+                sum_max += s.0.max(s.1);
+            }
+            hi = sum_max.max(1e-3) * 1.1;
+            break;
+        }
+        mr_pack = uv_try_pack_maxrects(sizes.clone(), hi, hi * m_frac, policy);
+    }
+    // Pack with bin + pad virtual space so outer edges don't waste an extra full margin.
+    mr_pack = uv_try_pack_maxrects(sizes.clone(), hi + hi * m_frac, hi * m_frac, policy);
+    if mr_pack.is_none() {
+        m_frac = 0.0;
+        let sum_max2: f64 = 0.0;
+        for s in sizes {
+            sum_max2 += s.0.max(s.1);
+        }
+        hi = sum_max2.max(1e-3) * 1.1;
+        mr_pack = uv_try_pack_maxrects(sizes.clone(), hi, 0.0, policy);
+    }
+    if mr_pack.is_none() {
+        // Ultimate non-panicking strip fallback (uv.rs:3637-3647).
+        let x: f64 = 0.0;
+        let out: Vec<(f64, f64, bool)> = Vec.with_capacity(sizes.len());
+        for s in sizes {
+            out.push((x, 0.0, false));
+            x += s.0;
+        }
+        hi = x.max(max_dim).max(1e-4);
+        mr_pack = .Some(out);
+    }
+    let best_bin: f64 = hi;
+    let mr_final: Vec<(f64, f64, bool)> = mr_pack ?? Vec.new();
+    let bs: u64 = 0;
+    while bs < 16 {
+        let mid: f64 = 0.5 * (lo + hi);
+        let pad: f64 = mid * m_frac;
+        let p: Option<Vec<(f64, f64, bool)>> = uv_try_pack_maxrects(sizes.clone(), mid + pad, pad, policy);
+        match p {
+            .Some(pv) => {
+                // Verify all placed islands fit within [0, mid] after removing outer half-pad.
+                let ok: bool = true;
+                let pi: u64 = 0;
+                while pi < pv.len() {
+                    let nx: f64 = pv[pi].0 - pad * 0.5;
+                    let ny: f64 = pv[pi].1 - pad * 0.5;
+                    let wh: (f64, f64) = if pv[pi].2 { (sizes[pi].1, sizes[pi].0) } else { sizes[pi] };
+                    if !(nx >= -1e-9 && ny >= -1e-9 && nx + wh.0 <= mid + 1e-6 && ny + wh.1 <= mid + 1e-6) {
+                        ok = false;
+                    }
+                    pi += 1;
+                }
+                if ok {
+                    let shifted: Vec<(f64, f64, bool)> = Vec.with_capacity(pv.len());
+                    for t in pv {
+                        shifted.push(((t.0 - pad * 0.5).max(0.0), (t.1 - pad * 0.5).max(0.0), t.2));
+                    }
+                    mr_final = shifted;
+                    best_bin = mid;
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            .None => {
+                lo = mid;
+            }
+        }
+        bs += 1;
+    }
+
+    let inv_bin: f64 = 1.0 / best_bin.max(1e-9);
+    let total_uv_area: f64 = 0.0;
+    let stretch_sum: f64 = 0.0;
+    let max_stretch: f64 = 1.0;
+    let tri_cnt: u64 = 0;
+    let inverted_tris: u64 = 0;
+    let density_sum: f64 = 0.0;
+    let density_sq_sum: f64 = 0.0;
+    let density_w_sum: f64 = 0.0;
+    let ci2: u64 = 0;
+    while ci2 < charts2.len() {
+        let chart: Chart = charts2[ci2];
+        let bp: (f64, f64, bool) = mr_final[ci2];
+        let ox: f64 = bp.0;
+        let oy: f64 = bp.1;
+        let rot: bool = bp.2;
+        let packed_uv: Vec<[f32; 2]> = Vec.with_capacity(chart.uvs.len());
+        for uv2 in chart.uvs {
+            let u: f64 = uv2[0];
+            let v: f64 = uv2[1];
+            // rust match rot 0/1/2/_ (uv.rs:3690-3695); best_pack rot is 0/1 only — arms 2/_ unreachable.
+            let (ru, rv): (f64, f64) = if rot { (v, chart.w - u) } else { (u, v) };
+            let pu: f32 = ((ox + ru) * inv_bin).clamp(0.0, 1.0).to_f32();
+            let pv2: f32 = ((oy + rv) * inv_bin).clamp(0.0, 1.0).to_f32();
+            packed_uv.push([pu, pv2]);
+        }
+        let lfi: u64 = 0;
+        while lfi < chart.faces.len() {
+            let fi: u64 = chart.faces[lfi];
+            let lv: Vec<u64> = chart.face_local_verts[lfi];
+            let face_uvs: Vec<[f32; 2]> = Vec.with_capacity(lv.len());
+            for lvi in lv {
+                face_uvs.push(packed_uv[lvi]);
+            }
+            // UV area, conformal stretch, texel-density CV metrics (uv.rs:3704-3738).
+            for t in PolyMesh.triangulate_face_corners(mesh, fi) {
+                let ca: u64 = t[0];
+                let cb: u64 = t[1];
+                let cc: u64 = t[2];
+                let ua: [f32; 2] = face_uvs[ca];
+                let ub: [f32; 2] = face_uvs[cb];
+                let uc: [f32; 2] = face_uvs[cc];
+                let du1: f64 = ub[0].to_f64() - ua[0].to_f64();
+                let dv1: f64 = ub[1].to_f64() - ua[1].to_f64();
+                let du2: f64 = uc[0].to_f64() - ua[0].to_f64();
+                let dv2: f64 = uc[1].to_f64() - ua[1].to_f64();
+                let signed_a: f64 = 0.5 * (du1 * dv2 - du2 * dv1);
+                if signed_a < -1e-10 {
+                    inverted_tris += 1;
+                }
+                let uv_a: f64 = signed_a.abs();
+                total_uv_area += uv_a;
+                let fv: Vec<u64> = mesh.faces[fi].verts;
+                let va: Vec3 = mesh.verts[fv[ca]];
+                let vb: Vec3 = mesh.verts[fv[cb]];
+                let vc: Vec3 = mesh.verts[fv[cc]];
+                let a3: f64 = 0.5 * Vec3.len(Vec3.cross(Vec3.sub(vb, va), Vec3.sub(vc, va)));
+                if a3 > 1e-12 && uv_a > 1e-12 {
+                    let rho: f64 = (uv_a / a3).sqrt();
+                    density_sum += a3 * rho;
+                    density_sq_sum += a3 * rho * rho;
+                    density_w_sum += a3;
+                    // Conformal stretch via ratio of singular values (L2 stretch proxy).
+                    let e1_3: f64 = Vec3.len_sq(Vec3.sub(vb, va));
+                    let e2_3: f64 = Vec3.len_sq(Vec3.sub(vc, va));
+                    let e3_3: f64 = Vec3.len_sq(Vec3.sub(vc, vb));
+                    let du3: f64 = uc[0].to_f64() - ub[0].to_f64();
+                    let dv3: f64 = uc[1].to_f64() - ub[1].to_f64();
+                    // rust powi(2) == x*x bit-for-bit.
+                    let e1_2: f64 = du1 * du1 + dv1 * dv1;
+                    let e2_2: f64 = du2 * du2 + dv2 * dv2;
+                    let e3_2: f64 = du3 * du3 + dv3 * dv3;
+                    let q3: f64 = (e1_3 + e2_3 + e3_3) / (4.0f64 * 3.0f64.sqrt() * a3);
+                    let q2: f64 = (e1_2 + e2_2 + e3_2) / (4.0f64 * 3.0f64.sqrt() * uv_a);
+                    let ratio: f64 = (q2 / q3.max(1e-9)).max(q3 / q2.max(1e-9)).clamp(1.0, 20.0);
+                    stretch_sum += ratio;
+                    max_stretch = max_stretch.max(ratio);
+                    tri_cnt += 1;
+                }
+            }
+            mesh.faces[fi].uvs = face_uvs;
+            lfi += 1;
+        }
+        ci2 += 1;
+    }
+
+    let texel_cv: f64 = if density_w_sum > 1e-12 && density_sum > 1e-12 {
+        let mean_rho: f64 = density_sum / density_w_sum;
+        let var_rho: f64 = (density_sq_sum / density_w_sum - mean_rho * mean_rho).max(0.0);
+        var_rho.sqrt() / mean_rho
+    } else {
+        0.0
+    };
+    let stats: UvStats = UvStats {
+        charts: charts2.len(),
+        utilization: total_uv_area.clamp(0.0, 1.0),
+        mean_stretch: if tri_cnt > 0 { stretch_sum / tri_cnt.to_f64() } else { 1.0 },
+        max_stretch: max_stretch,
+        inverted_tris: inverted_tris,
+        texel_cv: texel_cv,
+    };
+    return (.Some(stats), .None);
+}
+
+/// Public unwrap entry (uv.rs:3243-3258): policy arm via the cached int4 predictor,
+/// then the engine. D24: Err(String) -> (.None, .Some(text)).
+pub fn uv_unwrap_lscm(mut mesh: PolyMesh, angle_deg: f64, margin: f32) -> (Option<UvStats>, Option<str>) {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        return (.None, .Some("unwrap: empty mesh"));
+    }
+    let prep: UvMeshPrep = uv_prep_new(mesh);
+    let arm: u64 = uv_predict_policy_arm_cached(mesh, angle_deg, prep.face_n, prep.face_c, prep.face_a, prep.total_area, prep.adj);
+    let policy: UvPolicy = UV_POLICY_ARMS[arm];
+    let oracle_tmp: Vec<SplitOracleGroup> = Vec.new();
+    return uv_unwrap_lscm_inner(mut mesh, prep, angle_deg, margin, policy, false, mut oracle_tmp);
+}
+
+/// Unwrap with an explicit policy (uv.rs:3261-3272).
+pub fn uv_unwrap_lscm_with_policy(mut mesh: PolyMesh, angle_deg: f64, margin: f32, policy: UvPolicy) -> (Option<UvStats>, Option<str>) {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        return (.None, .Some("unwrap: empty mesh"));
+    }
+    let prep: UvMeshPrep = uv_prep_new(mesh);
+    let oracle_tmp: Vec<SplitOracleGroup> = Vec.new();
+    return uv_unwrap_lscm_inner(mut mesh, prep, angle_deg, margin, policy, false, mut oracle_tmp);
+}
+
+/// Collect exact 28-cut ground-truth split groups across Pass 1 concave charts
+/// (uv.rs:3276-3290; offline training data for the int4 split-cut pre-ranker).
+pub fn uv_collect_split_oracle_groups(mesh: PolyMesh, angle_deg: f64, margin: f32, policy: UvPolicy) -> Vec<SplitOracleGroup> {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        return Vec.new();
+    }
+    let clone: PolyMesh = mesh.clone();
+    let prep: UvMeshPrep = uv_prep_new(clone);
+    let groups: Vec<SplitOracleGroup> = Vec.new();
+    uv_unwrap_lscm_inner(mut clone, prep, angle_deg, margin, policy, true, mut groups);
+    return groups;
+}
+
+/// Partition mesh faces into UV islands for an existing per-corner UV layer + explicit
+/// seam flags (uv.rs:3770-3876 verbatim, #905). `uv`/`cut` are flat per-corner slices
+/// (length == sum of face.verts.len()). Two faces sharing an opposite half-edge join only
+/// when neither side marks the edge cut and both shared endpoints have identical f32-exact
+/// UV samples. Rejects: mismatched slice lengths, non-finite UVs, <3-vert faces, out-of-range
+/// vertex indices, degenerate (a==b) edges, repeated vertices in a face, duplicate directed
+/// half-edges. D29: rust HashMap<(usize,usize),..> -> parallel arrays with linear-scan
+/// insert-duplicate detection + twin lookup; error ordering and adjacency sets identical
+/// (rust sorts+dedups each face's nbrs, so HashMap iteration order is unobservable).
+pub fn uv_indexed_islands(mesh: PolyMesh, uv: Vec<[f32; 2]>, cut: Vec<bool>) -> (Option<Vec<Vec<u64>>>, Option<str>) {
+    let nf: u64 = mesh.faces.len();
+    let nv: u64 = mesh.verts.len();
+    let total_corners: u64 = 0;
+    for f in mesh.faces {
+        total_corners += f.verts.len();
+    }
+    if uv.len() != total_corners {
+        let msg: str = "indexed_islands: expected ";
+        std.text.push_u64(mut msg, total_corners);
+        std.text.push(mut msg, " UV corners, got ");
+        std.text.push_u64(mut msg, uv.len());
+        return (.None, .Some(msg));
+    }
+    if cut.len() != total_corners {
+        let msg: str = "indexed_islands: expected ";
+        std.text.push_u64(mut msg, total_corners);
+        std.text.push(mut msg, " cut flags, got ");
+        std.text.push_u64(mut msg, cut.len());
+        return (.None, .Some(msg));
+    }
+    let ci: u64 = 0;
+    while ci < uv.len() {
+        if !uv[ci][0].is_finite() || !uv[ci][1].is_finite() {
+            let msg: str = "indexed_islands: non-finite UV at corner ";
+            std.text.push_u64(mut msg, ci);
+            return (.None, .Some(msg));
+        }
+        ci += 1;
+    }
+
+    // Directed half-edge map (a, b) -> (fi, uv_a, uv_b, cut).
+    let he_keys: Vec<(u64, u64)> = Vec.new();
+    let he_fi: Vec<u64> = Vec.new();
+    let he_uva: Vec<[f32; 2]> = Vec.new();
+    let he_uvb: Vec<[f32; 2]> = Vec.new();
+    let he_cut: Vec<bool> = Vec.new();
+    let corner_offset: u64 = 0;
+    let fi_i: u64 = 0;
+    while fi_i < nf {
+        let fv: Vec<u64> = mesh.faces[fi_i].verts;
+        let n: u64 = fv.len();
+        if n < 3 {
+            let msg: str = "indexed_islands: face ";
+            std.text.push_u64(mut msg, fi_i);
+            std.text.push(mut msg, " has fewer than 3 vertices");
+            return (.None, .Some(msg));
+        }
+        let ii: u64 = 0;
+        while ii < n {
+            let a: u64 = fv[ii];
+            let b: u64 = fv[(ii + 1) % n];
+            if a >= nv || b >= nv {
+                let msg: str = "indexed_islands: vertex index out of range on face ";
+                std.text.push_u64(mut msg, fi_i);
+                return (.None, .Some(msg));
+            }
+            if a == b {
+                let msg: str = "indexed_islands: degenerate edge on face ";
+                std.text.push_u64(mut msg, fi_i);
+                return (.None, .Some(msg));
+            }
+            // Reject duplicate vertices within a single simple polygon (rust verts[i+1..].contains(&a)).
+            let jj: u64 = ii + 1;
+            while jj < n {
+                if fv[jj] == a {
+                    let msg: str = "indexed_islands: repeated vertex ";
+                    std.text.push_u64(mut msg, a);
+                    std.text.push(mut msg, " in face ");
+                    std.text.push_u64(mut msg, fi_i);
+                    return (.None, .Some(msg));
+                }
+                jj += 1;
+            }
+            let ca: u64 = corner_offset + ii;
+            let cb: u64 = corner_offset + (ii + 1) % n;
+            // Duplicate directed edge (rust HashMap::insert -> Some).
+            let dup: bool = false;
+            let ki: u64 = 0;
+            while ki < he_keys.len() {
+                if he_keys[ki].0 == a && he_keys[ki].1 == b {
+                    dup = true;
+                }
+                ki += 1;
+            }
+            if dup {
+                let msg: str = "indexed_islands: duplicate directed edge (";
+                std.text.push_u64(mut msg, a);
+                std.text.push(mut msg, ", ");
+                std.text.push_u64(mut msg, b);
+                std.text.push(mut msg, ")");
+                return (.None, .Some(msg));
+            }
+            he_keys.push((a, b));
+            he_fi.push(fi_i);
+            he_uva.push(uv[ca]);
+            he_uvb.push(uv[cb]);
+            he_cut.push(cut[ca]);
+            ii += 1;
+        }
+        corner_offset += n;
+    }
+
+    // Adjacency: half-edge (a,b) with a <= b joins twin (b,a)'s face when neither side is
+    // cut and both endpoint UVs match exactly. rust uv.rs:3842 compares corner-a UVs across
+    // the pair (uv1_a == uv2_a) and corner-b UVs (uv1_b == uv2_b).
+    let face_nbrs: Vec<Vec<u64>> = Vec.new();
+    let ni: u64 = 0;
+    while ni < nf {
+        face_nbrs.push(Vec.new());
+        ni += 1;
+    }
+    let hi: u64 = 0;
+    while hi < he_keys.len() {
+        let a: u64 = he_keys[hi].0;
+        let b: u64 = he_keys[hi].1;
+        if a > b {
+            hi += 1;
+            continue;
+        }
+        let twin_ix: Option<u64> = .None;
+        let ti: u64 = 0;
+        while ti < he_keys.len() {
+            if he_keys[ti].0 == b && he_keys[ti].1 == a {
+                twin_ix = .Some(ti);
+            }
+            ti += 1;
+        }
+        if twin_ix.is_some() {
+            let t: u64 = twin_ix ?? 0;
+            let f1: u64 = he_fi[hi];
+            let f2: u64 = he_fi[t];
+            if f1 != f2 && !he_cut[hi] && !he_cut[t] && he_uva[hi] == he_uvb[t] && he_uvb[hi] == he_uva[t] {
+                face_nbrs[f1].push(f2);
+                face_nbrs[f2].push(f1);
+            }
+        }
+        hi += 1;
+    }
+    // Sort + dedup per face (rust sort_unstable + dedup -> sorted unique set).
+    let fi2: u64 = 0;
+    while fi2 < nf {
+        let nbrs: Vec<u64> = face_nbrs[fi2];
+        nbrs.sort_by(|a: u64, b: u64| -> std.Ordering { std.Ord.cmp(a, b) });
+        let ded: Vec<u64> = Vec.with_capacity(nbrs.len());
+        let di: u64 = 0;
+        while di < nbrs.len() {
+            if di == 0 || nbrs[di] != nbrs[di - 1] {
+                ded.push(nbrs[di]);
+            }
+            di += 1;
+        }
+        face_nbrs[fi2] = ded;
+        fi2 += 1;
+    }
+
+    // BFS components in start order, each comp sorted (rust :3853-3874).
+    let seen: Vec<bool> = Vec.filled(nf, false);
+    let islands: Vec<Vec<u64>> = Vec.new();
+    let start: u64 = 0;
+    while start < nf {
+        if seen[start] {
+            start += 1;
+            continue;
+        }
+        seen[start] = true;
+        let comp: Vec<u64> = Vec.new();
+        let q: Vec<u64> = Vec.new();
+        q.push(start);
+        let qi: u64 = 0;
+        while qi < q.len() {
+            let cur: u64 = q[qi];
+            qi += 1;
+            comp.push(cur);
+            let nb_i: u64 = 0;
+            while nb_i < face_nbrs[cur].len() {
+                let nb: u64 = face_nbrs[cur][nb_i];
+                if !seen[nb] {
+                    seen[nb] = true;
+                    q.push(nb);
+                }
+                nb_i += 1;
+            }
+        }
+        comp.sort_by(|a: u64, b: u64| -> std.Ordering { std.Ord.cmp(a, b) });
+        islands.push(comp);
+        start += 1;
+    }
+    return (.Some(islands), .None);
+}
+
+/// Box-project UVs with optional grain axis ('x'|'y'|'z' as codepoint) and optional atlas
+/// sub-rectangle rect=(u0,v0,u1,v1) (uv.rs:3901-4016 verbatim, #67/#167). Grain faces map
+/// cross-grain U into [u0,u1] while keeping V in world units so tiling strips never stretch
+/// along their length. D24: Err(String) -> Option<str> (None = Ok).
+pub fn uv_box_uv_project_ex(
+    mut mesh: PolyMesh,
+    scale: f64,
+    axis: Option<u32>,
+    atlas_rect: Option<[f64; 4]>,
+) -> Option<str> {
+    if !scale.is_finite() || scale <= 0.0 {
+        let msg: str = "box_uv: scale must be finite and > 0 (got ";
+        std.text.push_f64_shortest(mut msg, scale);
+        std.text.push(mut msg, ")");
+        return .Some(msg);
+    }
+    let grain_cp: Option<u32> = .None;
+    if axis.is_some() {
+        let ax: u32 = axis ?? 0;
+        // to_ascii_lowercase then 'x'..='z' range check (uv.rs:3911); error prints original char.
+        let lo: u32 = if ax >= 65u32 && ax <= 90u32 { ax + 32u32 } else { ax };
+        if !(lo >= 120u32 && lo <= 122u32) {
+            let eb: std.text.Builder = std.text.Builder.new();
+            std.text.Builder.push_str(mut eb, "box_uv: axis must be x, y, or z (got '");
+            std.text.Builder.push_char(mut eb, std.text.Char(ax));
+            std.text.Builder.push_str(mut eb, "')");
+            return .Some(std.text.Builder.finish(eb));
+        }
+        grain_cp = .Some(lo);
+    }
+    if atlas_rect.is_some() {
+        let r: [f64; 4] = atlas_rect ?? [0.0, 0.0, 0.0, 0.0];
+        let all_fin: bool = r[0].is_finite() && r[1].is_finite() && r[2].is_finite() && r[3].is_finite();
+        if !all_fin || r[2] <= r[0] || r[3] <= r[1] {
+            return .Some("box_uv: rect=(u0, v0, u1, v1) must be finite with u1 > u0 and v1 > v0");
+        }
+    }
+    if mesh.faces.len() == 0 {
+        return .Some("box_uv: empty mesh");
+    }
+    let fi: u64 = 0;
+    while fi < mesh.faces.len() {
+        let fv: Vec<u64> = mesh.faces[fi].verts;
+        let n: u64 = fv.len();
+        if n < 3 {
+            fi += 1;
+            continue;
+        }
+        // Newell's method normal (robust for non-triangular planar polygons).
+        let nx: f64 = 0.0;
+        let ny: f64 = 0.0;
+        let nz: f64 = 0.0;
+        let i2: u64 = 0;
+        while i2 < n {
+            let pa: Vec3 = mesh.verts[fv[i2]];
+            let pb: Vec3 = mesh.verts[fv[(i2 + 1) % n]];
+            nx += (pa.y - pb.y) * (pa.z + pb.z);
+            ny += (pa.z - pb.z) * (pa.x + pb.x);
+            nz += (pa.x - pb.x) * (pa.y + pb.y);
+            i2 += 1;
+        }
+        let axv: f64 = nx.abs();
+        let ayv: f64 = ny.abs();
+        let azv: f64 = nz.abs();
+        let raw_uvs: Vec<(f64, f64)> = Vec.with_capacity(n);
+        let is_grain_face: bool = false;
+        let g: u32 = grain_cp ?? 255u32;
+        if grain_cp.is_some() {
+            let dom_along_grain: bool = if g == 120u32 {
+                axv >= ayv && axv >= azv
+            } else if g == 121u32 {
+                ayv >= axv && ayv >= azv
+            } else {
+                azv >= axv && azv >= ayv
+            };
+            if !dom_along_grain {
+                is_grain_face = true;
+                for vi in fv {
+                    let p: Vec3 = mesh.verts[vi];
+                    let uv_pair: (f64, f64) = if g == 120u32 {
+                        (if azv >= ayv { p.y } else { p.z }, p.x)
+                    } else if g == 121u32 {
+                        (if azv >= axv { p.x } else { p.z }, p.y)
+                    } else {
+                        (if axv >= ayv { p.y } else { p.x }, p.z)
+                    };
+                    raw_uvs.push((uv_pair.0 * scale, uv_pair.1 * scale));
+                }
+            }
+        }
+        if raw_uvs.len() == 0 {
+            for vi in fv {
+                let p: Vec3 = mesh.verts[vi];
+                let uv_pair: (f64, f64) = if azv >= axv && azv >= ayv {
+                    if nz >= 0.0 {
+                        (p.x * scale, p.y * scale)
+                    } else {
+                        ((0.0 - p.x) * scale, p.y * scale)
+                    }
+                } else if axv >= ayv {
+                    if nx >= 0.0 {
+                        (p.y * scale, p.z * scale)
+                    } else {
+                        ((0.0 - p.y) * scale, p.z * scale)
+                    }
+                } else if ny >= 0.0 {
+                    ((0.0 - p.x) * scale, p.z * scale)
+                } else {
+                    (p.x * scale, p.z * scale)
+                };
+                raw_uvs.push(uv_pair);
+            }
+        }
+        let uvs: Vec<[f32; 2]> = Vec.with_capacity(n);
+        if atlas_rect.is_some() {
+            let r: [f64; 4] = atlas_rect ?? [0.0, 0.0, 0.0, 0.0];
+            let u0: f64 = r[0];
+            let v0: f64 = r[1];
+            let u1: f64 = r[2];
+            let v1: f64 = r[3];
+            let min_u: f64 = std.f64.INFINITY;
+            let max_u: f64 = std.f64.NEG_INFINITY;
+            let min_v: f64 = std.f64.INFINITY;
+            let max_v: f64 = std.f64.NEG_INFINITY;
+            for t in raw_uvs {
+                min_u = min_u.min(t.0);
+                max_u = max_u.max(t.0);
+                min_v = min_v.min(t.1);
+                max_v = max_v.max(t.1);
+            }
+            let du: f64 = (max_u - min_u).max(1e-9);
+            let dv: f64 = (max_v - min_v).max(1e-9);
+            for t in raw_uvs {
+                let nu: f64 = u0 + ((t.0 - min_u) / du) * (u1 - u0);
+                let nv2: f64 = if is_grain_face {
+                    // Preserve world-scale tiling along the grain axis.
+                    v0 + t.1
+                } else {
+                    v0 + ((t.1 - min_v) / dv) * (v1 - v0)
+                };
+                uvs.push([nu.to_f32(), nv2.to_f32()]);
+            }
+        } else {
+            for t in raw_uvs {
+                uvs.push([t.0.to_f32(), t.1.to_f32()]);
+            }
+        }
+        mesh.faces[fi].uvs = uvs;
+        fi += 1;
+    }
+    return .None;
+}
+
+/// World-scale box/triplanar projection entry (uv.rs:3881-3883).
+pub fn uv_box_uv_project(mut mesh: PolyMesh, scale: f64) -> Option<str> {
+    return uv_box_uv_project_ex(mut mesh, scale, .None, .None);
+}
+
+/// Box projection with optional atlas sub-rectangle remap (uv.rs:3887-3893, #167).
+pub fn uv_box_uv_project_rect(mut mesh: PolyMesh, scale: f64, atlas_rect: Option<[f64; 4]>) -> Option<str> {
+    return uv_box_uv_project_ex(mut mesh, scale, .None, atlas_rect);
 }

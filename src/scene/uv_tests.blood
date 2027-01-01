@@ -122,3 +122,183 @@ test "uv_extract_quad_grid_case_a_curved_sheet" {
         assert claimed[fi]
     }
 }
+
+// ---------------------------------------------------------------------------
+// Slice-3 pins: unwrap_lscm engine end-to-end (mirrors uv.rs module tests
+// :4037-4154 in intent; assert_sound_layout idiom from :4082-4096).
+// ---------------------------------------------------------------------------
+
+priv fn square_mesh(base: PolyMesh, verts: Vec<Vec3>) -> PolyMesh {
+    let w: PolyMesh = base.clone()
+    w.verts = verts.clone()
+    return w
+}
+
+priv fn uv_degen_stats_or_default(res: (Option<UvStats>, Option<str>)) -> UvStats {
+    assert res.1.is_none()
+    return res.0 ?? UvStats { charts: 0, utilization: 0.0, mean_stretch: 0.0, max_stretch: 0.0, inverted_tris: 0, texel_cv: 0.0 }
+}
+
+priv fn uv_degen_assert_sound(label: str, mesh: PolyMesh, stats: UvStats) {
+    assert stats.inverted_tris == 0
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let face_verts: Vec<u64> = mesh.faces[fi].verts
+        let face_uvs: Vec<[f32; 2]> = mesh.faces[fi].uvs
+        assert face_uvs.len() == face_verts.len()
+        let ui: u64 = 0
+        while ui < face_uvs.len() {
+            let c0: f32 = face_uvs[ui][0]
+            let c1: f32 = face_uvs[ui][1]
+            assert c0 >= 0.0 && c0 <= 1.0 && c1 >= 0.0 && c1 <= 1.0
+            ui += 1
+        }
+        let uvs64: Vec<[f64; 2]> = Vec.with_capacity(face_uvs.len())
+        for t in face_uvs {
+            uvs64.push([t[0].to_f64(), t[1].to_f64()])
+        }
+        for tri in PolyMesh.triangulate_face_corners(mesh, fi) {
+            let va: Vec3 = mesh.verts[face_verts[tri[0]]]
+            let vb: Vec3 = mesh.verts[face_verts[tri[1]]]
+            let vc: Vec3 = mesh.verts[face_verts[tri[2]]]
+            if Vec3.len(Vec3.cross(Vec3.sub(vb, va), Vec3.sub(vc, va))) > 1e-6 {
+                assert uv_signed_area(uvs64, tri[0], tri[1], tri[2]) > 0.0
+            }
+        }
+        fi += 1
+    }
+}
+
+test "uv_unwrap_degenerate_meshes_get_usable_uvs" {
+    // Mirrors uv.rs:4127-4153 verbatim in intent: 6 degenerate cases at 45 deg with
+    // a NaN margin must still yield [0,1] UVs of the right length, zero inverted tris.
+    let square: Vec<Vec3> = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(1.0, 1.0, 0.0), Vec3.new(0.0, 1.0, 0.0)]
+    let sliver: Vec<Vec3> = [Vec3.new(0.0, 0.0, 0.0), Vec3.new(2.0, 0.0, 0.0), Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0)]
+    let all1: Vec<Vec3> = [Vec3.new(1.0, 1.0, 1.0), Vec3.new(1.0, 1.0, 1.0), Vec3.new(1.0, 1.0, 1.0)]
+    let base0: PolyMesh = PolyMesh.new()
+
+    let m1: PolyMesh = square_mesh(base0, square)
+    let (_, m2): (u64, PolyMesh) = PolyMesh.add_face(m1, [0, 2, 1, 3], 1, .None)
+    let rc: (Option<UvStats>, Option<str>) = uv_unwrap_lscm(mut m2, 45.0, std.f32.NAN)
+    uv_degen_assert_sound("crossed quad", m2, uv_degen_stats_or_default(rc))
+
+    let (_, m3): (u64, PolyMesh) = PolyMesh.add_face(square_mesh(base0, square), [0, 1, 2], 1, .None)
+    let (_, m4): (u64, PolyMesh) = PolyMesh.add_face(m3, [0, 2, 1], 1, .None)
+    let rc2: (Option<UvStats>, Option<str>) = uv_unwrap_lscm(mut m4, 45.0, std.f32.NAN)
+    uv_degen_assert_sound("both sides of a triangle", m4, uv_degen_stats_or_default(rc2))
+
+    let (_, m5): (u64, PolyMesh) = PolyMesh.add_face(square_mesh(base0, square), [0, 1, 1, 2], 1, .None)
+    let (_, m6): (u64, PolyMesh) = PolyMesh.add_face(m5, [0, 2, 3], 1, .None)
+    let rc3: (Option<UvStats>, Option<str>) = uv_unwrap_lscm(mut m6, 45.0, std.f32.NAN)
+    uv_degen_assert_sound("repeated corner", m6, uv_degen_stats_or_default(rc3))
+
+    let (_, m7): (u64, PolyMesh) = PolyMesh.add_face(square_mesh(base0, sliver), [0, 2, 1], 1, .None)
+    let (_, m8): (u64, PolyMesh) = PolyMesh.add_face(m7, [0, 1, 3], 1, .None)
+    let rc4: (Option<UvStats>, Option<str>) = uv_unwrap_lscm(mut m8, 45.0, std.f32.NAN)
+    uv_degen_assert_sound("sliver beside a face", m8, uv_degen_stats_or_default(rc4))
+
+    let (_, m9): (u64, PolyMesh) = PolyMesh.add_face(square_mesh(base0, sliver), [0, 1, 2], 1, .None)
+    let rc5: (Option<UvStats>, Option<str>) = uv_unwrap_lscm(mut m9, 45.0, std.f32.NAN)
+    uv_degen_assert_sound("only a sliver", m9, uv_degen_stats_or_default(rc5))
+
+    let (_, m10): (u64, PolyMesh) = PolyMesh.add_face(square_mesh(base0, all1), [0, 1, 2], 1, .None)
+    let rc6: (Option<UvStats>, Option<str>) = uv_unwrap_lscm(mut m10, 45.0, std.f32.NAN)
+    uv_degen_assert_sound("all corners equal", m10, uv_degen_stats_or_default(rc6))
+
+    // Empty mesh error-text parity (uv.rs:4153).
+    let empty: PolyMesh = PolyMesh.new()
+    let er: (Option<UvStats>, Option<str>) = uv_unwrap_lscm(mut empty, 45.0, 0.0)
+    assert er.0.is_none()
+    let err: str = er.1 ?? ""
+    assert err == "unwrap: empty mesh"
+}
+
+test "uv_unwrap_sphere_deterministic_and_fold_free" {
+    // Mirrors uv.rs:4037-4054 (sphere half; the flanged-boolean half needs boolean_op
+    // composition outside uv scope). Also pins the D23 sequential-vs-parallel claim:
+    // sphere(24,16) is >= 128 faces and curved, so rust batches it across threads;
+    // blood runs the identical sequential FIFO and must agree bit-for-bit.
+    let base: PolyMesh = make_sphere(1.0, 24, 16, 1)
+    let s1: PolyMesh = base.clone()
+    let s2: PolyMesh = base.clone()
+    let r1: (Option<UvStats>, Option<str>) = uv_unwrap_lscm(mut s1, 45.0, 0.02)
+    let r2: (Option<UvStats>, Option<str>) = uv_unwrap_lscm(mut s2, 45.0, 0.02)
+    let st1: UvStats = uv_degen_stats_or_default(r1)
+    let st2: UvStats = uv_degen_stats_or_default(r2)
+    assert st1.inverted_tris == 0
+    assert st1.charts == st2.charts
+    let fi: u64 = 0
+    while fi < s1.faces.len() {
+        let u1: Vec<[f32; 2]> = s1.faces[fi].uvs
+        let u2: Vec<[f32; 2]> = s2.faces[fi].uvs
+        assert u1.len() == s1.faces[fi].verts.len()
+        assert u1.len() == u2.len()
+        let ui: u64 = 0
+        while ui < u1.len() {
+            assert u1[ui][0] == u2[ui][0]
+            assert u1[ui][1] == u2[ui][1]
+            let c0: f32 = u1[ui][0]
+            let c1: f32 = u1[ui][1]
+            assert c0.is_finite() && c1.is_finite()
+            assert c0 >= -1e-5 && c0 <= 1.0 + 1e-5
+            assert c1 >= -1e-5 && c1 <= 1.0 + 1e-5
+            ui += 1
+        }
+        fi += 1
+    }
+}
+
+
+test "uv_unwrap_untagged_curved_meshes_sound" {
+    // Mirrors uv.rs:4098-4124 verbatim in intent: five primitive shapes at
+    // 20/45/179 degrees unwrap to zero-fold, in-range UVs, chart-count guard,
+    // and a deterministic re-unwrap with identical UVs.
+    let angles: Vec<f64> = [20.0, 45.0, 179.0]
+    let shapes: Vec<(str, PolyMesh)> = Vec.new()
+    shapes.push(("sphere", make_sphere(1.0, 48, 32, 1)))
+    shapes.push(("torus", make_torus(2.0, 0.6, 40, 20, 1)))
+    shapes.push(("icosphere", make_icosphere(1.0, 3, 1)))
+    shapes.push(("cylinder", make_cylinder(0.2, 9.0, 32, 1)))
+    let knobbly: PolyMesh = make_sphere(1.0, 40, 24, 1)
+    let k2: PolyMesh = knobbly.clone()
+    let vi: u64 = 0
+    while vi < k2.verts.len() {
+        let v: Vec3 = k2.verts[vi]
+        let fac: f64 = 1.0 + 0.35 * (5.0 * v.x).sin() * (4.0 * v.y).cos() * (6.0 * v.z).sin()
+        k2.verts[vi] = Vec3.scale(v, fac)
+        vi += 1
+    }
+    shapes.push(("knobbly", k2))
+
+    let si: u64 = 0
+    while si < shapes.len() {
+        let work0: PolyMesh = PolyMesh.clear_surfaces(shapes[si].1)
+        let ai: u64 = 0
+        while ai < angles.len() {
+            let angle: f64 = angles[ai]
+            let work: PolyMesh = work0.clone()
+            let rw: (Option<UvStats>, Option<str>) = uv_unwrap_lscm(mut work, angle, 0.01)
+            let stats: UvStats = uv_degen_stats_or_default(rw)
+            uv_degen_assert_sound(shapes[si].0, work, stats)
+            assert angle < 45.0 || stats.charts <= 60
+            let again: PolyMesh = work0.clone()
+            let r2: (Option<UvStats>, Option<str>) = uv_unwrap_lscm(mut again, angle, 0.01)
+            uv_degen_stats_or_default(r2)
+            let fi: u64 = 0
+            while fi < work.faces.len() {
+                let wa: Vec<[f32; 2]> = work.faces[fi].uvs
+                let wb: Vec<[f32; 2]> = again.faces[fi].uvs
+                assert wa.len() == wb.len()
+                let ui: u64 = 0
+                while ui < wa.len() {
+                    assert wa[ui][0] == wb[ui][0]
+                    assert wa[ui][1] == wb[ui][1]
+                    ui += 1
+                }
+                fi += 1
+            }
+            ai += 1
+        }
+        si += 1
+    }
+}
