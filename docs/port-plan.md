@@ -228,10 +228,24 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   param — blood stored closures cannot capture) + `src/lang/repair_tests.blood`
   (5 parity tests: rewrite rules, helpers, annotate fix+note / for-block hint /
   unchanged-on-failed-verify). Commit 23490df; container gate: check ok, native
-  464/464. The plan's
+  464/464. Parser slice C landed — `src/lang/parser.blood` expression parser
+  (pipeline.rs :2762-3551 + :4001-4194: parse_pipe/parse_pipe_impl/
+  parse_pipe_certified_tracked/parse_ternary(_certified)/eval_ternary_certified/
+  parse_or/parse_and/skip_bool_rhs/parse_not_certified/finish_comparison/
+  parse_add/parse_mul/parse_unary/parse_power/parse_postfix/parse_atom/
+  find_ternary_if/skip_expr_tokens/find_list_comp_for/try_peek_paren_lambda/
+  scan_lambda_body_end/pos+kw buffers/parse_call_args(_impl); deviations D11-D14
+  in header — powf→std.f64.pow, swap_remove→element read + pool capacity checks
+  dropped, bool_read_depth decrement dropped + scene opcache stubs swallowed to
+  None/(None,None) per D13, eval-side family stays loud TODO(WP-06) stubs per
+  D14) + 2 slice-B tests rewritten to pin real behaviour + 6 slice-C parity
+  tests (arithmetic fold, string join #445 + byte budget, unknown-identifier
+  edit-distance hint, duplicate keyword arg, list index out of range, op-name
+  after pipe). Commit a629c97; container gate: check ok, native 470/470. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
-  foundation). Remaining: pipeline.rs expression parser/eval_call/apply_pipe_op
-  families (:2762-9459), compact.rs (609), lib.rs spec (663).
+  foundation). Remaining: pipeline.rs eval-side family (eval_call/eval_macro_call/
+  eval_lambda/parse_list_comp/scan_comp_filter_end/apply_pipe_op*/apply_sketch_pipe_op/
+  mesh_or_union + :4208-9459 op dispatch), compact.rs (609), lib.rs spec (663).
 - **Acceptance criteria**:
   1. Spec parity: `spec` output (pipe, compact, 8 topics, usage hints) byte-identical to
      sculta golden; `--gbnf` byte-identical to asset. BH-LANG-11.
