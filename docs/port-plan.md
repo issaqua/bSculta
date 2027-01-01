@@ -262,9 +262,21 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   nested execution loud (run_stmts moves the Parser), D20 load_csv/load_json
   behind read_sandboxed_asset_bytes stub, D21 spatial/sketch2d dispatch loud
   with exact downstream stub texts) + 9 slice-E2 parity tests. Commit 2a0d0aa;
-  container gate: check ok, native 492/492, refused=0. The plan's
+  container gate: check ok, native 492/492, refused=0. Parser slice E3a
+  landed — eval_call_inner primitive arms (pipeline.rs :5338-5481 +
+  :6110-6136: box, cyl/cylinder/prism, cone/frustum, sphere, icosphere,
+  torus, ellipsoid, capsule; ec_finish_placement trailing placement —
+  rot, at single+batch with union-on-overlap and face-limit gate, z0
+  drop-to-floor; helpers ec_aabb_overlaps/ec_cert_pair/ec_cert_st/
+  ec_make_icosphere) + primitives.blood f64-display parity fix
+  (prim_f64_disp at torus/revolve/extrude_2d/pipe/loft messages —
+  found by the E3a torus error-text test) + 2 slice-E3a tests (pinned
+  mesh counts + error texts). Commits 445ff69 + b3d9294; container
+  gate: check ok, native 494/494. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
-  foundation). Remaining: pipeline.rs eval_call_inner E3 primitive arms (:5338-6357) +
+  foundation). Remaining: pipeline.rs eval_call_inner E3b+ arms
+  (:5481-6357 minus ellipsoid/capsule — revolve/arc_tube/tube/pipe/loft/
+  sheet/facets/thread/sweep/text3d/gear/… loud tail) +
   apply_pipe_op*/apply_sketch_pipe_op/mesh_or_union family (:6690-9459 op dispatch),
   compact.rs (609), lib.rs spec (663).
 - **Acceptance criteria**:
