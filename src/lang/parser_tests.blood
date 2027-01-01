@@ -189,3 +189,101 @@ test "parser: op name after pipe must be identifier (pipeline.rs:2985-2991)" {
     let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
     assert e == "line 1: expected op name after '|', got number '5'"
 }
+
+// ---- slice D: eval-side core (pipeline.rs :3576-4108) ----
+
+test "parser: macro call evaluates body (pipeline.rs:3897-3997)" {
+    let toks = bsculpta.tokenize("def sq(a) = a * a")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    bsculpta.Parser.parse_stmt(mut p)?
+    assert p.macros.len() == 1
+    p.toks = bsculpta.tokenize("sq(3)")?
+    p.pos = 0
+    let v = bsculpta.Parser.parse_pipe(mut p)?
+    let n: f64 = bsculpta.Val.as_num(v, "t")?
+    assert n == 9.0
+}
+
+test "parser: macro missing required argument (pipeline.rs:3964-3968)" {
+    let toks = bsculpta.tokenize("def sq(a) = a * a")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    bsculpta.Parser.parse_stmt(mut p)?
+    p.toks = bsculpta.tokenize("sq()")?
+    p.pos = 0
+    let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "line 1: sq(): missing required argument 'a'"
+}
+
+test "parser: macro recursion depth limit (pipeline.rs:3905-3910)" {
+    let toks = bsculpta.tokenize("def f(a) = f(a)")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    bsculpta.Parser.parse_stmt(mut p)?
+    p.toks = bsculpta.tokenize("f(1)")?
+    p.pos = 0
+    let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "line 1: f(): macro call depth exceeds limit (16). Check for recursion or flatten nested def calls"
+}
+
+test "parser: list comprehension over list (pipeline.rs:3615-3841)" {
+    let toks = bsculpta.tokenize("[x * 2 for x in [1, 2, 3]]")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let v = bsculpta.Parser.parse_pipe(mut p)?
+    let n_items: u64 = 0
+    let n0: f64 = 0.0
+    let n2: f64 = 0.0
+    if v is .List(items) {
+        n_items = items.len()
+        n0 = bsculpta.Val.as_num(items[0], "t")?
+        n2 = bsculpta.Val.as_num(items[2], "t")?
+    }
+    assert n_items == 3
+    assert n0 == 2.0
+    assert n2 == 6.0
+}
+
+test "parser: list comprehension range + filter (pipeline.rs:3764-3827)" {
+    let toks = bsculpta.tokenize("[x for x in range(1, 10) if x > 5]")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let v = bsculpta.Parser.parse_pipe(mut p)?
+    let n_items: u64 = 0
+    let n0: f64 = 0.0
+    if v is .List(items) {
+        n_items = items.len()
+        n0 = bsculpta.Val.as_num(items[0], "t")?
+    }
+    assert n_items == 4
+    assert n0 == 6.0
+}
+
+test "parser: comprehension missing iterable (pipeline.rs:3694-3699)" {
+    let toks = bsculpta.tokenize("[x for x in]")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "line 1: list comprehension: missing iterable expression after 'in'"
+}
+
+test "parser: resolve_callable texts (pipeline.rs:4053-4074)" {
+    let p = bsculpta.Parser.new([(bsculpta.Tok.Eof, 1)], bsculpta.Scene.new())
+    let e: str = try { let _l = bsculpta.Parser.resolve_callable(p, bsculpta.Val.Num(1.0), "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "ctx: fn= expects a lambda like `(p, n) -> ...` or a `def` function name"
+    let e2: str = try { let _l = bsculpta.Parser.resolve_callable(p, bsculpta.Val.Str("zz"), "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e2 == "ctx: fn=\"zz\" is not a defined macro (pass a lambda like fn=(p, n) -> ... or define `def zz(p, n) = ...`)"
+}
+
+test "parser: eval_lambda binds args + body (pipeline.rs:4076-4108)" {
+    let toks = bsculpta.tokenize("(a) -> a + 1")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let v = bsculpta.Parser.parse_pipe(mut p)?
+    let lam_o: Option<bsculpta.LambdaDef> = .None
+    if v is .Lambda(l) {
+        lam_o = .Some(bsculpta.LambdaDef { params: l.params.clone(), toks: l.toks.clone(), body_start: l.body_start, body_end: l.body_end })
+    }
+    assert lam_o is .Some(_)
+    let args: Vec<bsculpta.Val> = [bsculpta.Val.Num(2.0)]
+    let out_n: f64 = 0.0
+    if lam_o is .Some(lam) {
+        let r = bsculpta.Parser.eval_lambda(mut p, lam, args, 1)?
+        out_n = bsculpta.Val.as_num(r, "t")?
+    }
+    assert out_n == 3.0
+}

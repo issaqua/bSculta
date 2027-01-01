@@ -29,10 +29,15 @@
 //   pipeline.rs:3551-3574   find_list_comp_for
 //   pipeline.rs:4001-4051   try_peek_paren_lambda / scan_lambda_body_end
 //   pipeline.rs:4111-4194   pos/kw buffer pools + parse_call_args(_impl)
-// Deferred (eval side — loud TODO(WP-06) stubs land here and are replaced when
-// the eval slice ports): eval_call/eval_call_inner (:4196-6357), eval_macro_call
-// (:3897-4001), parse_list_comp/scan_comp_filter_end (:3576-3897),
-// apply_pipe_op(_certified)/apply_sketch_pipe_op/mesh_or_union (:6690-7034+).
+// Port map (slice D — eval-side core: macro calls, lambdas, comprehensions):
+//   pipeline.rs:3576-3613   scan_comp_filter_end
+//   pipeline.rs:3615-3841   parse_list_comp (+ CompClause struct, eval_clauses recursion)
+//   pipeline.rs:3845-3895   parse_comp_names
+//   pipeline.rs:3897-3997   eval_macro_call
+//   pipeline.rs:4053-4108   resolve_callable / eval_lambda
+// Deferred (still loud TODO(WP-06) stubs): eval_call/eval_call_inner
+// (:4196-6357), apply_pipe_op(_certified)/apply_sketch_pipe_op/mesh_or_union
+// (:6690-7034+).
 //
 // Deviations:
 //   D1  Rust `Parser<'a>` holds `&'a mut Scene` + `Arc<[(Tok, usize)]>`; blood Parser
@@ -79,10 +84,26 @@
 //       (part_certificates_for_arc / part_checks_for_arc, scene.blood
 //       TODO(WP-02-opcache)) are caught -> None/(None, None), mirroring Rust's
 //       None/Err `unwrap_or` arms.
-//   D14 (slice C) the eval-side family (eval_call, eval_macro_call,
-//       parse_list_comp, apply_pipe_op_certified, apply_sketch_pipe_op,
-//       mesh_or_union) stays loud TODO(WP-06) stubs — the parse family lands
-//       first; statements needing them fail loudly at the stub boundary.
+//   D14 (slice C) the eval-side family stayed loud TODO(WP-06) stubs while the
+//       parse family landed first. Superseded by slice D for the
+//       macro/lambda/comprehension core (eval_macro_call, parse_list_comp,
+//       scan_comp_filter_end, parse_comp_names, resolve_callable, eval_lambda
+//       land); eval_call_inner (builtin dispatch, :4208-6357) and the pipe-op
+//       apply family stay stubbed; eval_call's macro-first dispatch (:4218)
+//       lands in slice D.
+//   D15 (slice D) Rust's eval_clauses closure threads `parser`/`out` and returns
+//       Result; blood's module fn takes `mut p` + `mut out: Vec<Val>` params and
+//       wraps the per-item loop in try/catch so the post-loop
+//       `locals.truncate(mark)` runs on both Ok and Err paths (Rust's step_res
+//       does the same). Rust `pos.drain(..)` -> indexed read + `call_pos.clone()`
+//       into pos_buf (drain is unobservable: pos_buf is recycled, never read).
+//   D16 (slice D) Rust `eval_call` wraps `eval_call_inner` with
+//       `attach_topic_usage_hint(name, err)` (:1390-1397: appends "(usage: ...)"
+//       when op_usage_hint has a table entry and the error lacks "usage:").
+//       Blood's eval_call does the macro-first dispatch (:4218) and fails loudly
+//       for builtins; the hint wrapper unifies with eval_call_inner in slice E.
+//       Macro-call errors bypass the hint until then — op_usage_hint is a
+//       builtin-name table, and `def` rejects redefining built-in names.
 
 namespace bsculpta
 
@@ -1318,14 +1339,506 @@ pub fn Parser.find_list_comp_for(p: Parser) -> Option<u64> {
     return .None;
 }
 
-// pipeline.rs:3615 — loud stub (D14): replaced by the comprehension slice.
-pub fn Parser.parse_list_comp(mut p: Parser, start: u64, for_pos: u64, line: u64) -> Val fails { LangErr } {
-    fail LangErr { msg: "parse_list_comp: TODO(WP-06) list comprehension (pipeline.rs :3615+) not ported" };
+// pipeline.rs:3621-3628 — comprehension clause (D15: owned fields; Rust nests
+// the struct inside parse_list_comp, blood has no local structs).
+pub struct CompClause {
+    pub var_names: Vec<str>,
+    pub unpack: bool,
+    pub iter_start: u64,
+    pub iter_end: u64,
+    pub is_range: bool,
+    pub filters: Vec<(u64, u64)>,
 }
 
-// pipeline.rs:3897 — loud stub (D14): replaced by the macro-call slice.
-pub fn Parser.eval_macro_call(mut p: Parser, op_name: str, mdef: MacroDef, call_pos: Vec<Val>, kw_args: KwArgs, line: u64) -> Val fails { LangErr } {
-    fail LangErr { msg: "eval_macro_call: TODO(WP-06) macro call evaluation (pipeline.rs :3897+) not ported" };
+// pipeline.rs:3576-3613 — scan a comprehension filter to its end token.
+pub fn Parser.scan_comp_filter_end(p: Parser, start: u64, line: u64) -> u64 fails { LangErr } {
+    let k: u64 = start;
+    let p_depth: u64 = 0;
+    let b_depth: u64 = 0;
+    while k < p.toks.len() {
+        let tk: Tok = p.toks[k].0.clone();
+        if tk == Tok.Eof {
+            fail LangErr { msg: "line ${line}: unclosed '[' in list comprehension" };
+        } else if tk == Tok.LParen {
+            p_depth = p_depth + 1;
+        } else if tk == Tok.RParen {
+            if p_depth == 0 {
+                let l2: u64 = p.toks[k].1;
+                fail LangErr { msg: "line ${l2}: unexpected ')' in list comprehension" };
+            }
+            p_depth = p_depth - 1;
+        } else if tk == Tok.LBracket {
+            b_depth = b_depth + 1;
+        } else if tk == Tok.RBracket {
+            if b_depth == 0 {
+                break;
+            }
+            b_depth = b_depth - 1;
+        } else if tk is .Ident(s) && p_depth == 0 && b_depth == 0 && (s == "if" || s == "for") {
+            break;
+        }
+        k = k + 1;
+    }
+    if p_depth != 0 || b_depth != 0 {
+        fail LangErr { msg: "line ${line}: unclosed delimiter in comprehension filter" };
+    }
+    if k == start {
+        fail LangErr { msg: "line ${line}: list comprehension: missing condition after 'if'" };
+    }
+    return k;
+}
+
+// pipeline.rs:3845-3895 — loop names between `for` and `in` (+ unpack flag).
+pub fn Parser.parse_comp_names(mut p: Parser, ctx: str) -> (Vec<str>, bool) fails { LangErr } {
+    let in_parens: bool = Parser.peek(p) == Tok.LParen;
+    if in_parens {
+        Parser.advance(mut p);
+    }
+    let names: Vec<str> = Vec.new();
+    let unpack: bool = false;
+    let after: str = if in_parens { "'('" } else { "'for'" };
+    let done: bool = false;
+    while !done {
+        let stop: bool = false;
+        if in_parens && unpack && Parser.peek(p) == Tok.RParen {
+            stop = true;
+        }
+        if !stop {
+            let nb: Tok = Parser.bump(mut p);
+            let name_ok: bool = false;
+            let nm: str = "";
+            if nb is .Ident(s) {
+                let reserved: bool = s == "for" || s == "in" || s == "def" || s == "if" || s == "else" || s == "and" || s == "or" || s == "not";
+                if !reserved {
+                    name_ok = true;
+                    nm = s.clone();
+                }
+            }
+            if name_ok {
+                let dup: bool = false;
+                let ni: u64 = 0;
+                while ni < names.len() {
+                    if names[ni] == nm {
+                        dup = true;
+                    }
+                    ni = ni + 1;
+                }
+                if dup {
+                    fail LangErr { msg: "${ctx}: loop variable '${nm}' is named twice" };
+                }
+                names.push(nm.clone());
+            } else {
+                let d: str = Tok.describe(nb);
+                fail LangErr { msg: "${ctx}: expected loop variable name after ${after}, got ${d}" };
+            }
+            if Parser.peek(p) != Tok.Comma {
+                done = true;
+            } else {
+                Parser.advance(mut p);
+                unpack = true;
+                after = "','";
+            }
+        }
+    }
+    if in_parens {
+        let fb: Tok = Parser.bump(mut p);
+        if fb != Tok.RParen {
+            let d: str = Tok.describe(fb);
+            let jn: str = std.text.join(names, ", ");
+            fail LangErr { msg: "${ctx}: expected ',' or ')' after loop variable '${jn}', got ${d}" };
+        }
+    }
+    return (names, unpack);
+}
+
+// pipeline.rs:3733-3834 — comprehension driver (D15: closure -> module fn).
+pub fn Parser.eval_clauses(mut p: Parser, clauses: Vec<CompClause>, clause_idx: u64, body_start: u64, for_pos: u64, ctx: str, mut out: Vec<Val>) -> () fails { LangErr } {
+    if clause_idx == clauses.len() {
+        p.comp_steps = p.comp_steps + 1;
+        if p.comp_steps > MAX_TOTAL_COMP_STEPS {
+            fail LangErr { msg: "${ctx}: total list comprehension iterations exceed limit (${MAX_TOTAL_COMP_STEPS}). Reduce nested comprehension size, use array()/radial()/inst(), or split across eval calls" };
+        }
+        p.pos = body_start;
+        let item_val: Val = Parser.parse_pipe(mut p)?;
+        if p.pos != for_pos {
+            let d: str = Tok.describe(Parser.peek(p));
+            let l2: u64 = Parser.line(p);
+            fail LangErr { msg: "line ${l2}: unexpected ${d} before 'for' in list comprehension" };
+        }
+        out.push(item_val);
+        return ();
+    }
+    p.pos = clauses[clause_idx].iter_start;
+    let items: Vec<Val> = Vec.new();
+    if clauses[clause_idx].is_range {
+        Parser.advance(mut p); // "range"
+        let call_t: (Vec<Val>, KwArgs) = Parser.parse_call_args(mut p)?;
+        let r_pos: Vec<Val> = call_t.0;
+        let r_kw: KwArgs = call_t.1;
+        if p.pos != clauses[clause_idx].iter_end {
+            let d: str = Tok.describe(Parser.peek(p));
+            let l2: u64 = Parser.line(p);
+            fail LangErr { msg: "line ${l2}: unexpected ${d} in list comprehension iterable" };
+        }
+        let has_kw: bool = !KwArgs.is_empty(r_kw);
+        Parser.recycle_kw_buf(mut p, r_kw);
+        items = pipe_expand_range(r_pos, has_kw, MAX_COMP_ITERS, ctx)?;
+    } else {
+        let ot: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = Parser.parse_or_certified(mut p)?;
+        let iter_val: Val = ot.0;
+        if p.pos != clauses[clause_idx].iter_end {
+            let d: str = Tok.describe(Parser.peek(p));
+            let l2: u64 = Parser.line(p);
+            fail LangErr { msg: "line ${l2}: unexpected ${d} in list comprehension iterable" };
+        }
+        items = pipe_expect_comp_list(iter_val, MAX_COMP_ITERS, ctx)?;
+    }
+    let locals_mark: u64 = p.locals.len();
+    let item_count: u64 = items.len();
+    let loop_r: Option<LangErr> = try {
+        let ii: u64 = 0;
+        while ii < items.len() {
+            let item: Val = items[ii].clone();
+            std.Vec.truncate(mut p.locals, locals_mark);
+            if !clauses[clause_idx].unpack {
+                p.locals.push((clauses[clause_idx].var_names[0].clone(), item));
+            } else {
+                let values: Vec<Val> = pipe_unpack_comp_item(item, clauses[clause_idx].var_names.len(), ii, item_count, ctx)?;
+                let vi: u64 = 0;
+                while vi < clauses[clause_idx].var_names.len() && vi < values.len() {
+                    p.locals.push((clauses[clause_idx].var_names[vi].clone(), values[vi].clone()));
+                    vi = vi + 1;
+                }
+            }
+            let keep: bool = true;
+            let fi: u64 = 0;
+            while fi < clauses[clause_idx].filters.len() {
+                let f_start: u64 = clauses[clause_idx].filters[fi].0;
+                let f_end: u64 = clauses[clause_idx].filters[fi].1;
+                p.pos = f_start;
+                let ct: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = Parser.parse_or_certified(mut p)?;
+                let cond_val: Val = ct.0;
+                if p.pos != f_end {
+                    let d: str = Tok.describe(Parser.peek(p));
+                    let l2: u64 = Parser.line(p);
+                    fail LangErr { msg: "line ${l2}: unexpected ${d} in list comprehension filter" };
+                }
+                if !val_is_truthy(cond_val) {
+                    keep = false;
+                    break;
+                }
+                fi = fi + 1;
+            }
+            if keep {
+                Parser.eval_clauses(mut p, clauses, clause_idx + 1, body_start, for_pos, ctx, mut out)?;
+            }
+            ii = ii + 1;
+        }
+        .None
+    } catch { e => .Some(e) };
+    std.Vec.truncate(mut p.locals, locals_mark);
+    if loop_r is .Some(e) {
+        fail LangErr { msg: e.msg };
+    }
+    return ();
+}
+
+// pipeline.rs:3615-3841 — list comprehension parse + driver.
+pub fn Parser.parse_list_comp(mut p: Parser, body_start: u64, for_pos: u64, line: u64) -> Val fails { LangErr } {
+    let ctx: str = "line ${line}: list comprehension";
+    if body_start == for_pos {
+        fail LangErr { msg: "${ctx}: missing expression before 'for'" };
+    }
+    let clauses: Vec<CompClause> = Vec.new();
+    p.pos = for_pos;
+    while Parser.peek(p) is .Ident(s) && s == "for" {
+        Parser.enter(mut p)?;
+        Parser.advance(mut p); // 'for'
+        let cn_r: (Option<(Vec<str>, bool)>, Option<LangErr>) = try {
+            (.Some(Parser.parse_comp_names(mut p, ctx)?), .None)
+        } catch { e => (.None, .Some(e)) };
+        if cn_r.1 is .Some(e) {
+            let li: u64 = 0;
+            while li <= clauses.len() {
+                Parser.leave(mut p);
+                li = li + 1;
+            }
+            fail LangErr { msg: e.msg };
+        }
+        let var_names: Vec<str> = Vec.new();
+        let unpack: bool = false;
+        if cn_r.0 is .Some(cn) {
+            var_names = cn.0;
+            unpack = cn.1;
+        }
+        let ib: Tok = Parser.bump(mut p);
+        let in_ok: bool = ib is .Ident(s) && s == "in";
+        if !in_ok {
+            let d: str = Tok.describe(ib);
+            let jn: str = std.text.join(var_names, ", ");
+            let li: u64 = 0;
+            while li <= clauses.len() {
+                Parser.leave(mut p);
+                li = li + 1;
+            }
+            fail LangErr { msg: "${ctx}: expected 'in' after '${jn}', got ${d}" };
+        }
+        let iter_start: u64 = p.pos;
+        let is_range: bool = Parser.peek(p) is .Ident(s) && s == "range" && p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].0 == Tok.LParen;
+        let p_depth: u64 = 0;
+        let b_depth: u64 = 0;
+        let iter_end_o: Option<u64> = .None;
+        while p.pos < p.toks.len() {
+            let tk: Tok = Parser.peek(p);
+            if tk == Tok.Eof {
+                break;
+            } else if tk == Tok.LParen {
+                p_depth = p_depth + 1;
+            } else if tk == Tok.RParen {
+                if p_depth > 0 {
+                    p_depth = p_depth - 1;
+                }
+            } else if tk == Tok.LBracket {
+                b_depth = b_depth + 1;
+            } else if tk == Tok.RBracket && p_depth == 0 && b_depth == 0 {
+                iter_end_o = .Some(p.pos);
+                break;
+            } else if tk == Tok.RBracket {
+                if b_depth > 0 {
+                    b_depth = b_depth - 1;
+                }
+            } else if tk is .Ident(s) && p_depth == 0 && b_depth == 0 && (s == "for" || s == "if") {
+                iter_end_o = .Some(p.pos);
+                break;
+            }
+            Parser.advance(mut p);
+        }
+        let end_pos: u64 = 0;
+        let have_end: bool = false;
+        if iter_end_o is .Some(ep) {
+            end_pos = ep;
+            have_end = true;
+        }
+        if !have_end {
+            let li: u64 = 0;
+            while li <= clauses.len() {
+                Parser.leave(mut p);
+                li = li + 1;
+            }
+            fail LangErr { msg: "${ctx}: missing closing ']' in list comprehension" };
+        }
+        if iter_start == end_pos {
+            let li: u64 = 0;
+            while li <= clauses.len() {
+                Parser.leave(mut p);
+                li = li + 1;
+            }
+            fail LangErr { msg: "${ctx}: missing iterable expression after 'in'" };
+        }
+        let filters: Vec<(u64, u64)> = Vec.new();
+        while Parser.peek(p) is .Ident(s) && s == "if" {
+            let if_line: u64 = Parser.line(p);
+            Parser.advance(mut p); // 'if'
+            let f_start: u64 = p.pos;
+            let sf_r: (Option<u64>, Option<LangErr>) = try {
+                (.Some(Parser.scan_comp_filter_end(p, f_start, if_line)?), .None)
+            } catch { e => (.None, .Some(e)) };
+            if sf_r.1 is .Some(e) {
+                let li: u64 = 0;
+                while li <= clauses.len() {
+                    Parser.leave(mut p);
+                    li = li + 1;
+                }
+                fail LangErr { msg: e.msg };
+            }
+            let f_end: u64 = 0;
+            if sf_r.0 is .Some(fe) {
+                f_end = fe;
+            }
+            filters.push((f_start, f_end));
+            p.pos = f_end;
+        }
+        clauses.push(CompClause { var_names: var_names, unpack: unpack, iter_start: iter_start, iter_end: end_pos, is_range: is_range, filters: filters });
+    }
+    let close_r: Option<LangErr> = try {
+        Parser.expect(mut p, Tok.RBracket)?;
+        .None
+    } catch { e => .Some(e) };
+    let li: u64 = 0;
+    while li < clauses.len() {
+        Parser.leave(mut p);
+        li = li + 1;
+    }
+    if close_r is .Some(e) {
+        fail LangErr { msg: e.msg };
+    }
+    let after_bracket: u64 = p.pos;
+    let out: Vec<Val> = Vec.new();
+    let eval_r: Option<LangErr> = try {
+        Parser.eval_clauses(mut p, clauses, 0, body_start, for_pos, ctx, mut out)?;
+        .None
+    } catch { e => .Some(e) };
+    p.pos = after_bracket;
+    if eval_r is .Some(e) {
+        fail LangErr { msg: e.msg };
+    }
+    return Val.List(out);
+}
+
+// pipeline.rs:3897-3997 — macro call evaluation.
+pub fn Parser.eval_macro_call(mut p: Parser, op_name: str, mdef: MacroDef, call_pos: Vec<Val>, move kw: KwArgs, line: u64) -> Val fails { LangErr } {
+    if p.macro_depth >= MAX_MACRO_DEPTH {
+        fail LangErr { msg: "line ${line}: ${op_name}(): macro call depth exceeds limit (${MAX_MACRO_DEPTH}). Check for recursion or flatten nested def calls" };
+    }
+    p.macro_calls = p.macro_calls + 1;
+    if p.macro_calls > MAX_MACRO_CALLS {
+        fail LangErr { msg: "line ${line}: ${op_name}(): total macro calls exceed limit (${MAX_MACRO_CALLS}). Reuse one _proto mesh with at=[...] or inst() instead of calling a macro per copy" };
+    }
+    if call_pos.len() > mdef.params.len() {
+        fail LangErr { msg: "line ${line}: ${op_name}(): takes at most ${mdef.params.len()} positional argument(s), got ${call_pos.len()}" };
+    }
+    if !KwArgs.is_empty(kw) {
+        let mctx: str = "line ${line}: ${op_name}()";
+        let param_names: Vec<str> = Vec.new();
+        for pr in mdef.params {
+            param_names.push(pr.name.clone());
+        }
+        check_allowed_kwargs(kw, param_names, mctx)?;
+        let pi: u64 = 0;
+        for pr in mdef.params {
+            if pi < call_pos.len() && KwArgs.contains_key(kw, pr.name) {
+                fail LangErr { msg: "${mctx}: parameter '${pr.name}' passed both positionally and by keyword" };
+            }
+            pi = pi + 1;
+        }
+    }
+    let saved_toks: Vec<(Tok, u64)> = p.toks.clone();
+    p.toks = mdef.toks.clone();
+    let saved_pos: u64 = p.pos;
+    let locals_mark: u64 = p.locals.len();
+    p.macro_depth = p.macro_depth + 1;
+    let pos_buf: Vec<Val> = call_pos.clone();
+    let body_r: (Option<Val>, Option<LangErr>) = try {
+        let pi2: u64 = 0;
+        let pr_i: u64 = 0;
+        while pr_i < mdef.params.len() {
+            let val_o: Option<Val> = .None;
+            if pi2 < pos_buf.len() {
+                val_o = .Some(pos_buf[pi2].clone());
+                pi2 = pi2 + 1;
+            } else {
+                let kv: Option<Val> = KwArgs.remove(mut kw, mdef.params[pr_i].name);
+                if kv is .Some(v) {
+                    val_o = .Some(v);
+                } else if mdef.params[pr_i].default_range is .Some(dr) {
+                    p.pos = dr.0;
+                    let v: Val = Parser.parse_pipe(mut p)?;
+                    if p.pos != dr.1 {
+                        let d: str = Tok.describe(Parser.peek(p));
+                        let l2: u64 = Parser.line(p);
+                        fail LangErr { msg: "line ${l2}: unexpected ${d} in default value for parameter '${mdef.params[pr_i].name}'" };
+                    }
+                    val_o = .Some(v);
+                } else {
+                    fail LangErr { msg: "line ${line}: ${op_name}(): missing required argument '${mdef.params[pr_i].name}'" };
+                }
+            }
+            if val_o is .Some(vv) {
+                p.locals.push((mdef.params[pr_i].name.clone(), vv.clone()));
+            }
+            pr_i = pr_i + 1;
+        }
+        p.pos = mdef.body_start;
+        let pt: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = Parser.parse_pipe_certified_tracked(mut p)?;
+        let val2: Val = pt.0;
+        if p.pos != mdef.body_end {
+            let d: str = Tok.describe(Parser.peek(p));
+            let l2: u64 = Parser.line(p);
+            fail LangErr { msg: "line ${l2}: unexpected ${d} in body of macro '${op_name}'" };
+        }
+        let fcr: Option<(bool, bool, bool)> = .None;
+        if val2 is .Mesh(_) && pt.1 is .Some(t) {
+            fcr = .Some((t.0, t.1, pt.3));
+        }
+        p.last_fresh_certs = fcr;
+        (.Some(val2), .None)
+    } catch { e => (.None, .Some(e)) };
+    Parser.recycle_pos_buf(mut p, pos_buf);
+    Parser.recycle_kw_buf(mut p, kw);
+    std.Vec.truncate(mut p.locals, locals_mark);
+    p.toks = saved_toks;
+    p.pos = saved_pos;
+    if p.macro_depth > 0 {
+        p.macro_depth = p.macro_depth - 1;
+    }
+    if body_r.1 is .Some(e) {
+        fail LangErr { msg: e.msg };
+    }
+    return body_r.0.unwrap_or(Val.Num(0.0));
+}
+
+// pipeline.rs:4053-4074 — resolve a `fn=` value to a callable LambdaDef.
+pub fn Parser.resolve_callable(p: Parser, val: Val, ctx: str) -> LambdaDef fails { LangErr } {
+    if val is .Lambda(l) {
+        return LambdaDef { params: l.params.clone(), toks: l.toks.clone(), body_start: l.body_start, body_end: l.body_end };
+    }
+    if val is .Str(name) {
+        let mi: u64 = 0;
+        let found: bool = false;
+        while mi < p.macros.len() {
+            if p.macros[mi].0 == name {
+                found = true;
+                break;
+            }
+            mi = mi + 1;
+        }
+        if found {
+            let mpr: Vec<str> = Vec.new();
+            for pr in p.macros[mi].1.params {
+                mpr.push(pr.name.clone());
+            }
+            return LambdaDef { params: mpr, toks: p.macros[mi].1.toks.clone(), body_start: p.macros[mi].1.body_start, body_end: p.macros[mi].1.body_end };
+        }
+        fail LangErr { msg: "${ctx}: fn=\"${name}\" is not a defined macro (pass a lambda like fn=(p, n) -> ... or define `def ${name}(p, n) = ...`)" };
+    }
+    fail LangErr { msg: "${ctx}: fn= expects a lambda like `(p, n) -> ...` or a `def` function name" };
+}
+
+// pipeline.rs:4076-4108 — evaluate an inline lambda body.
+pub fn Parser.eval_lambda(mut p: Parser, lam: LambdaDef, args: Vec<Val>, line: u64) -> Val fails { LangErr } {
+    if p.macro_depth >= MAX_MACRO_DEPTH {
+        fail LangErr { msg: "line ${line}: lambda evaluation depth exceeds limit (${MAX_MACRO_DEPTH})" };
+    }
+    let saved_toks: Vec<(Tok, u64)> = p.toks.clone();
+    p.toks = lam.toks.clone();
+    let saved_pos: u64 = p.pos;
+    let locals_mark: u64 = p.locals.len();
+    p.macro_depth = p.macro_depth + 1;
+    let body_r: (Option<Val>, Option<LangErr>) = try {
+        let ai: u64 = 0;
+        while ai < lam.params.len() && ai < args.len() {
+            p.locals.push((lam.params[ai].clone(), args[ai].clone()));
+            ai = ai + 1;
+        }
+        p.pos = lam.body_start;
+        let val: Val = Parser.parse_pipe(mut p)?;
+        if p.pos != lam.body_end {
+            let d: str = Tok.describe(Parser.peek(p));
+            let l2: u64 = Parser.line(p);
+            fail LangErr { msg: "line ${l2}: unexpected ${d} in lambda body" };
+        }
+        (.Some(val), .None)
+    } catch { e => (.None, .Some(e)) };
+    std.Vec.truncate(mut p.locals, locals_mark);
+    p.toks = saved_toks;
+    p.pos = saved_pos;
+    if p.macro_depth > 0 {
+        p.macro_depth = p.macro_depth - 1;
+    }
+    if body_r.1 is .Some(e) {
+        fail LangErr { msg: e.msg };
+    }
+    return body_r.0.unwrap_or(Val.Num(0.0));
 }
 
 // pipeline.rs:4001-4025 — peek an inline lambda `(p, n) -> ...` (#167).
@@ -1469,9 +1982,27 @@ pub fn Parser.parse_call_args_impl(mut p: Parser, collect_names: bool) -> (Vec<V
     return (pos_args, kw_args, names);
 }
 
-// pipeline.rs:4196 — loud stub (D14): replaced by the call-eval slice.
-pub fn Parser.eval_call(mut p: Parser, name: str, pos: Vec<Val>, kw: KwArgs, arg_names: ArgNames, line: u64) -> Val fails { LangErr } {
-    fail LangErr { msg: "eval_call: TODO(WP-06) call evaluation (pipeline.rs :4196+) not ported" };
+// pipeline.rs:4196-4222 — call evaluation. eval_call_inner checks macros FIRST
+// (:4218) before the builtin fast paths; the builtin dispatch + eval_call_inner
+// land in slice E together with the attach_topic_usage_hint wrapper (D16).
+pub fn Parser.eval_call(mut p: Parser, name: str, pos: Vec<Val>, move kw: KwArgs, arg_names: ArgNames, line: u64) -> Val fails { LangErr } {
+    let mi: u64 = 0;
+    while mi < p.macros.len() {
+        if p.macros[mi].0 == name {
+            // Owned MacroDef rebuild: the view borrows p.macros and
+            // eval_macro_call needs `mut p` (MacroDef has no Clone in blood).
+            let mparams: Vec<MacroParam> = Vec.new();
+            for pr in p.macros[mi].1.params {
+                mparams.push(MacroParam { name: pr.name.clone(), default_range: pr.default_range });
+            }
+            let mtoks: Vec<(Tok, u64)> = p.macros[mi].1.toks.clone();
+            let mbs: u64 = p.macros[mi].1.body_start;
+            let mbe: u64 = p.macros[mi].1.body_end;
+            return Parser.eval_macro_call(mut p, name, MacroDef { toks: mtoks, params: mparams, body_start: mbs, body_end: mbe }, pos, move kw, line)?;
+        }
+        mi = mi + 1;
+    }
+    fail LangErr { msg: "eval_call: TODO(WP-06) call evaluation (pipeline.rs :4208+ eval_call_inner) not ported" };
 }
 
 // pipeline.rs:6690 — loud stub (D14): replaced by the sketch-op slice.
