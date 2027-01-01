@@ -1,0 +1,1663 @@
+// developer@task/t_2af99c74 — bSculta spatial constraint & geometric inspection (WP-07).
+// Port of sculta spatial.rs :1-2156 ("spatial constraint & geometric inspection queries
+// for LLM agents"): clearance/clearance_analytic, section_z, align_mesh/place_on_mesh,
+// swing/slide clearance, contact classification, assembly connectivity.
+//
+// Deviations (documented):
+// - D1: closest_pt_on_tri reuses boolean.blood:2280's copy of spatial.rs:192 (the
+//   WP-03 deviation already on record); spatial.blood does not redefine it.
+// - D2: serde attributes (rename_all/snake_case, skip_serializing_if, default) are
+//   dropped — blood has no serde derive on these report structs; field names carry
+//   the snake_case text where serialized by the scene JSON codec.
+// - D3: `&[a, b, c]` slice-pattern fast path in mesh_tris becomes a len() == 3 check
+//   with direct indexing (blood has no slice destructuring patterns).
+// - D4: `for [a, b, c] in tris` becomes index access over Vec<[u64; 3]>.
+// - D5: format! braces become std.text.push/push_f64_ties_even/push_u64 (ties-to-even
+//   == Rust {:.nf} per std/text/float.blood:370-375).
+// Stamp: developer@task/t_2af99c74/spatial
+namespace bsculpta
+
+// ---- spatial.rs :14-29: clearance source tag ----
+
+@derive(Copy, Eq) pub enum ClearanceSource {
+    Analytic,
+    Mesh,
+}
+
+pub fn ClearanceSource.as_str(src: ClearanceSource) -> str {
+    match src {
+        .Analytic => "analytic",
+        .Mesh => "mesh",
+    }
+}
+
+// ---- spatial.rs :31-83: analytic clearance report + summary ----
+
+pub struct AnalyticClearanceReport {
+    pub source: ClearanceSource,
+    pub min_distance: f64,
+    pub intersecting: bool,
+    pub flush_contact: bool,
+    /// |R_bore - R_shaft| when source == Analytic.
+    pub radius_diff: Option<f64>,
+    /// Perpendicular distance between bore and shaft axes when source == Analytic.
+    pub axis_offset: Option<f64>,
+    /// Exact analytic bore radius when source == Analytic.
+    pub bore_radius: Option<f64>,
+    /// Exact analytic shaft radius when source == Analytic.
+    pub shaft_radius: Option<f64>,
+    pub closest_a: [f64; 3],
+    pub closest_b: [f64; 3],
+    pub aabb_gap: [f64; 3],
+}
+
+pub fn AnalyticClearanceReport.summary(r: AnalyticClearanceReport, a_name: str, b_name: str) -> str {
+    let tag: str = ClearanceSource.as_str(r.source);
+    // spatial.rs:60-63 — " radius_diff={:.4} axis_offset={:.4}" only when both Some.
+    let ad: str = if r.radius_diff is .Some(rd) {
+        if r.axis_offset is .Some(ao) {
+            let a1: str = " radius_diff=";
+            std.text.push_f64_ties_even(mut a1, rd, 4);
+            std.text.push(mut a1, " axis_offset=");
+            std.text.push_f64_ties_even(mut a1, ao, 4);
+            a1
+        } else { "" }
+    } else { "" };
+    let s: str = "clearance(";
+    std.text.push(mut s, a_name);
+    std.text.push(mut s, ", ");
+    std.text.push(mut s, b_name);
+    std.text.push(mut s, ") [");
+    std.text.push(mut s, tag);
+    std.text.push(mut s, "]: ");
+    if r.intersecting {
+        std.text.push(mut s, "INTERSECTING (min_dist=0.0000");
+        std.text.push(mut s, ad);
+        std.text.push(mut s, ", aabb_gap=[");
+    } else if r.flush_contact {
+        std.text.push(mut s, "CONTACT (min_dist=0.0000");
+        std.text.push(mut s, ad);
+        std.text.push(mut s, ", aabb_gap=[");
+    } else {
+        std.text.push(mut s, "CLEAR min_dist=");
+        std.text.push_f64_ties_even(mut s, r.min_distance, 4);
+        std.text.push(mut s, ad);
+        std.text.push(mut s, " closest_a=[");
+        std.text.push_f64_ties_even(mut s, r.closest_a[0], 3);
+        std.text.push(mut s, ",");
+        std.text.push_f64_ties_even(mut s, r.closest_a[1], 3);
+        std.text.push(mut s, ",");
+        std.text.push_f64_ties_even(mut s, r.closest_a[2], 3);
+        std.text.push(mut s, "] closest_b=[");
+        std.text.push_f64_ties_even(mut s, r.closest_b[0], 3);
+        std.text.push(mut s, ",");
+        std.text.push_f64_ties_even(mut s, r.closest_b[1], 3);
+        std.text.push(mut s, ",");
+        std.text.push_f64_ties_even(mut s, r.closest_b[2], 3);
+        std.text.push(mut s, "]");
+        return s;
+    }
+    std.text.push_f64_ties_even(mut s, r.aabb_gap[0], 3);
+    std.text.push(mut s, ",");
+    std.text.push_f64_ties_even(mut s, r.aabb_gap[1], 3);
+    std.text.push(mut s, ",");
+    std.text.push_f64_ties_even(mut s, r.aabb_gap[2], 3);
+    std.text.push(mut s, "])");
+    return s;
+}
+
+// ---- spatial.rs :85-117: mesh clearance report + summary ----
+
+pub struct ClearanceReport {
+    pub min_distance: f64,
+    pub intersecting: bool,
+    pub flush_contact: bool,
+    pub closest_a: [f64; 3],
+    pub closest_b: [f64; 3],
+    pub aabb_gap: [f64; 3],
+}
+
+pub fn ClearanceReport.summary(r: ClearanceReport, a_name: str, b_name: str) -> str {
+    let s: str = "clearance(";
+    std.text.push(mut s, a_name);
+    std.text.push(mut s, ", ");
+    std.text.push(mut s, b_name);
+    std.text.push(mut s, "): ");
+    if r.intersecting {
+        std.text.push(mut s, "INTERSECTING (min_dist=0.0000, aabb_gap=[");
+    } else if r.flush_contact {
+        std.text.push(mut s, "CONTACT (min_dist=0.0000, aabb_gap=[");
+    } else {
+        std.text.push(mut s, "CLEAR min_dist=");
+        std.text.push_f64_ties_even(mut s, r.min_distance, 4);
+        std.text.push(mut s, " closest_a=[");
+        std.text.push_f64_ties_even(mut s, r.closest_a[0], 3);
+        std.text.push(mut s, ",");
+        std.text.push_f64_ties_even(mut s, r.closest_a[1], 3);
+        std.text.push(mut s, ",");
+        std.text.push_f64_ties_even(mut s, r.closest_a[2], 3);
+        std.text.push(mut s, "] closest_b=[");
+        std.text.push_f64_ties_even(mut s, r.closest_b[0], 3);
+        std.text.push(mut s, ",");
+        std.text.push_f64_ties_even(mut s, r.closest_b[1], 3);
+        std.text.push(mut s, ",");
+        std.text.push_f64_ties_even(mut s, r.closest_b[2], 3);
+        std.text.push(mut s, "]");
+        return s;
+    }
+    std.text.push_f64_ties_even(mut s, r.aabb_gap[0], 3);
+    std.text.push(mut s, ",");
+    std.text.push_f64_ties_even(mut s, r.aabb_gap[1], 3);
+    std.text.push(mut s, ",");
+    std.text.push_f64_ties_even(mut s, r.aabb_gap[2], 3);
+    std.text.push(mut s, "])");
+    return s;
+}
+
+// ---- spatial.rs :119-143: section report + summary ----
+
+pub struct SectionReport {
+    pub z: f64,
+    pub area: f64,
+    pub perimeter: f64,
+    pub loops: u64,
+    pub bbox_min: [f64; 2],
+    pub bbox_max: [f64; 2],
+    pub size: [f64; 2],
+}
+
+pub fn SectionReport.summary(r: SectionReport, name: str) -> str {
+    let s: str = "section(";
+    std.text.push(mut s, name);
+    std.text.push(mut s, ", z=");
+    std.text.push_f64_ties_even(mut s, r.z, 3);
+    std.text.push(mut s, "): loops=");
+    std.text.push_u64(mut s, r.loops);
+    std.text.push(mut s, " area=");
+    std.text.push_f64_ties_even(mut s, r.area, 4);
+    std.text.push(mut s, " perim=");
+    std.text.push_f64_ties_even(mut s, r.perimeter, 4);
+    std.text.push(mut s, " xy=[");
+    std.text.push_f64_ties_even(mut s, r.bbox_min[0], 3);
+    std.text.push(mut s, ",");
+    std.text.push_f64_ties_even(mut s, r.bbox_min[1], 3);
+    std.text.push(mut s, "]..[");
+    std.text.push_f64_ties_even(mut s, r.bbox_max[0], 3);
+    std.text.push(mut s, ",");
+    std.text.push_f64_ties_even(mut s, r.bbox_max[1], 3);
+    std.text.push(mut s, "] size=[");
+    std.text.push_f64_ties_even(mut s, r.size[0], 3);
+    std.text.push(mut s, ",");
+    std.text.push_f64_ties_even(mut s, r.size[1], 3);
+    std.text.push(mut s, "]");
+    return s;
+}
+
+// ---- spatial.rs :145-188: FastTri + mesh_tris + aabb_dist_sq ----
+
+pub struct FastTri {
+    v: [Vec3; 3],
+    aabb: Aabb,
+}
+
+pub fn spatial_tri_aabb(va: Vec3, vb: Vec3, vc: Vec3) -> Aabb {
+    return .{
+        min: Vec3.min(va, Vec3.min(vb, vc)),
+        max: Vec3.max(va, Vec3.max(vb, vc)),
+    };
+}
+
+// spatial.rs:150-180 — triangle fast path (len == 3, D3) + triangulate fallback (D4).
+priv fn mesh_tris(m: PolyMesh) -> Vec<FastTri> {
+    let out: Vec<FastTri> = Vec.with_capacity(m.faces.len() * 2);
+    let nf: u64 = m.faces.len();
+    let fi: u64 = 0;
+    while fi < nf {
+        let fv: Vec<u64> = m.faces[fi].verts;
+        if fv.len() == 3 {
+            let va: Vec3 = m.verts[fv[0]];
+            let vb: Vec3 = m.verts[fv[1]];
+            let vc: Vec3 = m.verts[fv[2]];
+            out.push(FastTri { v: [va, vb, vc], aabb: spatial_tri_aabb(va, vb, vc) });
+        } else {
+            let tris: Vec<[u64; 3]> = PolyMesh.triangulate_face(m, fi);
+            let ti: u64 = 0;
+            while ti < tris.len() {
+                let ta: u64 = tris[ti][0];
+                let tb: u64 = tris[ti][1];
+                let tc: u64 = tris[ti][2];
+                let va: Vec3 = m.verts[ta];
+                let vb: Vec3 = m.verts[tb];
+                let vc: Vec3 = m.verts[tc];
+                out.push(FastTri { v: [va, vb, vc], aabb: spatial_tri_aabb(va, vb, vc) });
+                ti += 1;
+            }
+        }
+        fi += 1;
+    }
+    return out;
+}
+
+// spatial.rs:183-188 — axis-separated AABB distance squared.
+priv fn aabb_dist_sq(a: Aabb, b: Aabb) -> f64 {
+    let dx: f64 = (a.min.x - b.max.x).max(b.min.x - a.max.x).max(0.0);
+    let dy: f64 = (a.min.y - b.max.y).max(b.min.y - a.max.y).max(0.0);
+    let dz: f64 = (a.min.z - b.max.z).max(b.min.z - a.max.z).max(0.0);
+    return dx * dx + dy * dy + dz * dz;
+}
+
+// ---- spatial.rs :234-248: closest barycentric on triangle ----
+// (closest_pt_on_tri itself lives in boolean.blood:2280 — D1.)
+
+pub fn closest_barycentric_on_tri(p: Vec3, t: [Vec3; 3]) -> Option<(f64, [f64; 3])> {
+    let q: Vec3 = closest_pt_on_tri(p, t[0], t[1], t[2]);
+    let e0: Vec3 = Vec3.sub(t[1], t[0]);
+    let e1: Vec3 = Vec3.sub(t[2], t[0]);
+    let e2: Vec3 = Vec3.sub(q, t[0]);
+    let d00: f64 = Vec3.dot(e0, e0);
+    let d01: f64 = Vec3.dot(e0, e1);
+    let d11: f64 = Vec3.dot(e1, e1);
+    let den: f64 = d00 * d11 - d01 * d01;
+    if !den.is_finite() || den.abs() <= 1e-300 {
+        return .None;
+    }
+    let d20: f64 = Vec3.dot(e2, e0);
+    let d21: f64 = Vec3.dot(e2, e1);
+    let w1: f64 = ((d11 * d20 - d01 * d21) / den).clamp(0.0, 1.0);
+    let w2: f64 = ((d00 * d21 - d01 * d20) / den).clamp(0.0, 1.0 - w1);
+    return .Some((Vec3.len_sq(Vec3.sub(q, p)), [1.0 - w1 - w2, w1, w2]));
+}
+// ---- spatial.rs :254-265: corner-color mixing ----
+
+// D8: the Rust `CornerColors` alias is inlined as [[f32; 4]; 3] (blood has no type aliases).
+// D5: `c[i][k] as f64` becomes .to_f64(); result .to_f32().
+pub fn mix_corner_colors(w: [f64; 3], c: [[f32; 4]; 3]) -> [f32; 4] {
+    // D5: closure capture rejected — explicit four-term expansion.
+    let m0: f64 = w[0] * c[0][0].to_f64() + w[1] * c[1][0].to_f64() + w[2] * c[2][0].to_f64();
+    let m1: f64 = w[0] * c[0][1].to_f64() + w[1] * c[1][1].to_f64() + w[2] * c[2][1].to_f64();
+    let m2: f64 = w[0] * c[0][2].to_f64() + w[1] * c[1][2].to_f64() + w[2] * c[2][2].to_f64();
+    let m3: f64 = w[0] * c[0][3].to_f64() + w[1] * c[1][3].to_f64() + w[2] * c[2][3].to_f64();
+    return [m0.to_f32(), m1.to_f32(), m2.to_f32(), m3.to_f32()];
+}
+
+// ---- spatial.rs :267-271: nearest corner color over triangle/color pairs ----
+// D9: the Rust iterator-of-pairs becomes a Vec of (triangle, corner-colors) pairs.
+
+pub fn nearest_corner_color(p: Vec3, tris: Vec<([Vec3; 3], [[f32; 4]; 3])>) -> Option<[f32; 4]> {
+    let bd: f64 = std.f64.INFINITY;
+    let bc: Option<[f32; 4]> = .None;
+    let ti: u64 = 0;
+    while ti < tris.len() {
+        let t: [Vec3; 3] = tris[ti].0;
+        let c: [[f32; 4]; 3] = tris[ti].1;
+        let w_o: Option<(f64, [f64; 3])> = closest_barycentric_on_tri(p, t);
+        if w_o is .Some(w) {
+            let d: f64 = w.0;
+            if bc is .None || d < bd {
+                bd = d;
+                bc = .Some(mix_corner_colors(w.1, c));
+            }
+        }
+        ti += 1;
+    }
+    return bc;
+}
+
+// ---- spatial.rs :273-334: CornerColorField ----
+
+pub struct CornerColorField {
+    pub tris: Vec<FastTri>,
+    pub colors: Vec<Option<[[f32; 4]; 3]>>,
+    pub bvh: Bvh4,
+}
+
+priv fn sp_u64_max(a: u64, b: u64) -> u64 {
+    if a >= b { a } else { b }
+}
+
+pub fn CornerColorField.of(m: PolyMesh) -> Option<CornerColorField> {
+    // colored(f): colors present and one per vertex.
+    let any_colored: bool = false;
+    let nf: u64 = m.faces.len();
+    let fi: u64 = 0;
+    while fi < nf {
+        let f: Face = m.faces[fi];
+        if !f.colors.is_empty() && f.colors.len() == f.verts.len() {
+            any_colored = true;
+        }
+        fi += 1;
+    }
+    if !any_colored {
+        return .None;
+    }
+    let tris: Vec<FastTri> = Vec.with_capacity(nf * 2);
+    let colors: Vec<Option<[[f32; 4]; 3]>> = Vec.with_capacity(nf * 2);
+    let fi: u64 = 0;
+    while fi < nf {
+        let f: Face = m.faces[fi];
+        let colored: bool = !f.colors.is_empty() && f.colors.len() == f.verts.len();
+        let corners: Vec<[u64; 3]> = PolyMesh.triangulate_face_corners(m, fi);
+        let ti: u64 = 0;
+        while ti < corners.len() {
+            let t: [u64; 3] = corners[ti];
+            let a: Vec3 = m.verts[f.verts[t[0]]];
+            let b: Vec3 = m.verts[f.verts[t[1]]];
+            let c: Vec3 = m.verts[f.verts[t[2]]];
+            tris.push(FastTri { v: [a, b, c], aabb: spatial_tri_aabb(a, b, c) });
+            if colored {
+                colors.push(.Some([f.colors[t[0]], f.colors[t[1]], f.colors[t[2]]]));
+            } else {
+                colors.push(.None);
+            }
+            ti += 1;
+        }
+        fi += 1;
+    }
+    let bvh: Bvh4 = spatial_bvh_build(tris);
+    return .Some(CornerColorField { tris, colors, bvh });
+}
+
+pub fn CornerColorField.color_near(f: CornerColorField, p: Vec3, inside: Vec3) -> Option<[f32; 4]> {
+    let ti_o: Option<u64> = spatial_nearest_tri(f.bvh, f.tris, inside);
+    if ti_o is .Some(ti) {
+        let w_o: Option<(f64, [f64; 3])> = closest_barycentric_on_tri(p, f.tris[ti].v);
+        if w_o is .Some(w) {
+            let c_o: Option<[[f32; 4]; 3]> = f.colors[ti];
+            if c_o is .Some(c) {
+                return .Some(mix_corner_colors(w.1, c));
+            }
+        }
+    }
+    return .None;
+}
+
+pub fn CornerColorField.paint(f: CornerColorField, mut out: PolyMesh) {
+    let nf: u64 = out.faces.len();
+    let fi: u64 = 0;
+    while fi < nf {
+        let fv: Vec<u64> = out.faces[fi].verts;
+        let inv_n: f64 = 1.0 / sp_u64_max(fv.len(), 1).to_f64();
+        let centroid: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+        let vi: u64 = 0;
+        while vi < fv.len() {
+            centroid = Vec3.add(centroid, out.verts[fv[vi]]);
+            vi += 1;
+        }
+        centroid = Vec3.scale(centroid, inv_n);
+        out.faces[fi].colors = Vec.new();
+        let vi: u64 = 0;
+        while vi < fv.len() {
+            let p: Vec3 = out.verts[fv[vi]];
+            let inside: Vec3 = Vec3.add(p, Vec3.scale(Vec3.sub(centroid, p), 0.01));
+            let c_o: Option<[f32; 4]> = CornerColorField.color_near(f, p, inside);
+            if c_o is .Some(c) {
+                out.faces[fi].colors.push(c);
+            } else {
+                out.faces[fi].colors = Vec.new();
+                break;
+            }
+            vi += 1;
+        }
+        fi += 1;
+    }
+}
+
+// ---- spatial.rs :336-376: closest points between segments ----
+
+pub fn closest_pts_seg_seg(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
+    let d1: Vec3 = Vec3.sub(q1, p1);
+    let d2: Vec3 = Vec3.sub(q2, p2);
+    let r: Vec3 = Vec3.sub(p1, p2);
+    let a: f64 = Vec3.len_sq(d1);
+    let e: f64 = Vec3.len_sq(d2);
+    let f: f64 = Vec3.dot(d2, r);
+    let st: (f64, f64) = if a <= 1e-14 && e <= 1e-14 {
+        (0.0, 0.0)
+    } else if a <= 1e-14 {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c: f64 = Vec3.dot(d1, r);
+        if e <= 1e-14 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b: f64 = Vec3.dot(d1, d2);
+            let denom: f64 = a * e - b * b;
+            let s0: f64 = if denom.abs() > 1e-14 { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 };
+            let t0: f64 = (b * s0 + f) / e;
+            if t0 < 0.0 {
+                ((-c / a).clamp(0.0, 1.0), 0.0)
+            } else if t0 > 1.0 {
+                (((b - c) / a).clamp(0.0, 1.0), 1.0)
+            } else {
+                (s0, t0)
+            }
+        }
+    };
+    let s: f64 = st.0;
+    let t: f64 = st.1;
+    return (Vec3.add(p1, Vec3.scale(d1, s)), Vec3.add(p2, Vec3.scale(d2, t)));
+}
+
+// ---- spatial.rs :378-411: transverse-segment piercing point ----
+
+pub fn piercing_point(edges: [Vec3; 3], face: [Vec3; 3]) -> Option<Vec3> {
+    let f0: Vec3 = face[0];
+    let f1: Vec3 = face[1];
+    let f2: Vec3 = face[2];
+    let e0: Vec3 = Vec3.sub(f1, f0);
+    let normal: Vec3 = Vec3.cross(e0, Vec3.sub(f2, f0));
+    let h0: f64 = Vec3.dot(Vec3.sub(edges[0], f0), normal);
+    let h1: f64 = Vec3.dot(Vec3.sub(edges[1], f0), normal);
+    let h2: f64 = Vec3.dot(Vec3.sub(edges[2], f0), normal);
+    if h0.min(h1).min(h2) > 0.0 || h0.max(h1).max(h2) < 0.0 {
+        return .None;
+    }
+    let heights: [f64; 3] = [h0, h1, h2];
+    let e1: Vec3 = Vec3.sub(f2, f1);
+    let e2: Vec3 = Vec3.sub(f0, f2);
+    let i: u64 = 0;
+    while i < 3 {
+        let j: u64 = if i + 1 < 3 { i + 1 } else { 0 };
+        let a: f64 = heights[i];
+        let b: f64 = heights[j];
+        if a == b || a.min(b) > 0.0 || a.max(b) < 0.0 {
+            i += 1;
+            continue;
+        }
+        let p: Vec3 = Vec3.lerp(edges[i], edges[j], a / (a - b));
+        if Vec3.dot(Vec3.cross(e0, Vec3.sub(p, f0)), normal) >= 0.0
+            && Vec3.dot(Vec3.cross(e1, Vec3.sub(p, f1)), normal) >= 0.0
+            && Vec3.dot(Vec3.cross(e2, Vec3.sub(p, f2)), normal) >= 0.0
+        {
+            return .Some(p);
+        }
+        i += 1;
+    }
+    return .None;
+}
+
+// ---- spatial.rs :413-419: point-to-AABB squared distance ----
+
+pub fn pt_aabb_dist_sq(p: Vec3, bb: Aabb) -> f64 {
+    let dx: f64 = (bb.min.x - p.x).max(p.x - bb.max.x).max(0.0);
+    let dy: f64 = (bb.min.y - p.y).max(p.y - bb.max.y).max(0.0);
+    let dz: f64 = (bb.min.z - p.z).max(p.z - bb.max.z).max(0.0);
+    return dx * dx + dy * dy + dz * dz;
+}
+
+// ---- spatial.rs :421-503: bounded triangle-triangle closest ----
+
+pub fn tri_tri_closest_bounded(t1: [Vec3; 3], bb1: Aabb, t2: [Vec3; 3], bb2: Aabb, limit_d2: f64) -> (f64, Vec3, Vec3) {
+    let best_d2: f64 = limit_d2;
+    let best_a: Vec3 = t1[0];
+    let best_b: Vec3 = t2[0];
+    let improved: bool = false;
+    // Vertex-to-triangle (6) with point-AABB lower-bound prune.
+    let k: u64 = 0;
+    while k < 3 {
+        let p: Vec3 = t1[k];
+        if pt_aabb_dist_sq(p, bb2) >= best_d2 {
+            k += 1;
+            continue;
+        }
+        let q: Vec3 = closest_pt_on_tri(p, t2[0], t2[1], t2[2]);
+        let d2: f64 = Vec3.len_sq(Vec3.sub(p, q));
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_a = p;
+            best_b = q;
+            improved = true;
+            if best_d2 == 0.0 {
+                return (0.0, best_a, best_b);
+            }
+        }
+        k += 1;
+    }
+    let k: u64 = 0;
+    while k < 3 {
+        let q: Vec3 = t2[k];
+        if pt_aabb_dist_sq(q, bb1) >= best_d2 {
+            k += 1;
+            continue;
+        }
+        let p: Vec3 = closest_pt_on_tri(q, t1[0], t1[1], t1[2]);
+        let d2: f64 = Vec3.len_sq(Vec3.sub(p, q));
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_a = p;
+            best_b = q;
+            improved = true;
+            if best_d2 == 0.0 {
+                return (0.0, best_a, best_b);
+            }
+        }
+        k += 1;
+    }
+    // Edge-to-edge (9) with per-edge AABB coarse prunes.
+    let e2_bb: [Aabb; 3] = [
+        Aabb { min: t2[0].min(t2[1]), max: t2[0].max(t2[1]) },
+        Aabb { min: t2[1].min(t2[2]), max: t2[1].max(t2[2]) },
+        Aabb { min: t2[2].min(t2[0]), max: t2[2].max(t2[0]) },
+    ];
+    let i: u64 = 0;
+    while i < 3 {
+        let a0: Vec3 = t1[i];
+        let a1: Vec3 = t1[if i + 1 < 3 { i + 1 } else { 0 }];
+        let e1_bb: Aabb = Aabb { min: a0.min(a1), max: a0.max(a1) };
+        if aabb_dist_sq(e1_bb, bb2) >= best_d2 {
+            i += 1;
+            continue;
+        }
+        let j: u64 = 0;
+        while j < 3 {
+            let eb2: Aabb = e2_bb[j];
+            if aabb_dist_sq(e1_bb, eb2) >= best_d2 {
+                j += 1;
+                continue;
+            }
+            let b0: Vec3 = t2[j];
+            let b1: Vec3 = t2[if j + 1 < 3 { j + 1 } else { 0 }];
+            let pq: (Vec3, Vec3) = closest_pts_seg_seg(a0, a1, b0, b1);
+            let d2: f64 = Vec3.len_sq(Vec3.sub(pq.0, pq.1));
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_a = pq.0;
+                best_b = pq.1;
+                improved = true;
+                if best_d2 == 0.0 {
+                    return (0.0, best_a, best_b);
+                }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    if improved {
+        return (best_d2, best_a, best_b);
+    }
+    return (limit_d2, best_a, best_b);
+}
+
+// ---- spatial.rs :505-519: angle-sum point-in-triangle-set ----
+
+pub fn point_inside_triangles(tris: Vec<[Vec3; 3]>, p: Vec3) -> bool {
+    let sum: f64 = 0.0;
+    let ti: u64 = 0;
+    while ti < tris.len() {
+        let t: [Vec3; 3] = tris[ti];
+        let a: Vec3 = Vec3.sub(t[0], p);
+        let b: Vec3 = Vec3.sub(t[1], p);
+        let c: Vec3 = Vec3.sub(t[2], p);
+        let la: f64 = Vec3.len(a);
+        let lb: f64 = Vec3.len(b);
+        let lc: f64 = Vec3.len(c);
+        let det: f64 = Vec3.dot(a, Vec3.cross(b, c));
+        let denom: f64 = la * lb * lc + Vec3.dot(a, b) * lc + Vec3.dot(b, c) * la + Vec3.dot(c, a) * lb;
+        sum = sum + 2.0 * det.atan2(denom);
+        ti += 1;
+    }
+    return (sum / (4.0 * std.f64.PI)).abs() > 0.5;
+}
+
+pub fn point_inside_tris(tris: Vec<FastTri>, p: Vec3) -> bool {
+    let vt: Vec<[Vec3; 3]> = Vec.with_capacity(tris.len());
+    let ti: u64 = 0;
+    while ti < tris.len() {
+        vt.push(tris[ti].v);
+        ti += 1;
+    }
+    return point_inside_triangles(vt, p);
+}
+
+// ---- spatial.rs :521-602: SpatialBvh queries (flattened to free fns over Bvh4) ----
+// D7: sculta's callback traversal with dynamic best pruning becomes fixed-best_init
+// candidate collection + exact per-candidate prune. Distances are identical; exact
+// tie ordering may differ from sculta's traversal order when candidates tie.
+// D10: closest_to_tri's mut-in-place best becomes value-in/value-out.
+
+pub fn spatial_bvh_build(tris: Vec<FastTri>) -> Bvh4 {
+    let n: u64 = tris.len();
+    let aabbs: Vec<Aabb> = Vec.with_capacity(n);
+    let ckeys: Vec<Vec3> = Vec.with_capacity(n);
+    let ti: u64 = 0;
+    while ti < n {
+        let ta: Aabb = tris[ti].aabb;
+        aabbs.push(ta);
+        ckeys.push(Vec3.add(ta.min, ta.max));
+        ti += 1;
+    }
+    return Bvh4.build(aabbs, ckeys);
+}
+
+pub fn spatial_query_overlap(bvh: Bvh4, q: Aabb) -> Vec<u32> {
+    return Bvh4.query_aabb(bvh, q, 0.0);
+}
+
+// spatial.rs:530-559 — returns (exact_contact_found, updated_best).
+pub fn spatial_closest_to_tri(bvh: Bvh4, tris_b: Vec<FastTri>, ta: FastTri, best: (f64, Vec3, Vec3)) -> (bool, (f64, Vec3, Vec3)) {
+    let cur_best: f64 = best.0;
+    let cur: (f64, Vec3, Vec3) = best;
+    let cands: Vec<u32> = Bvh4.traverse_closest(bvh, ta.aabb, false, cur_best);
+    let ci: u64 = 0;
+    while ci < cands.len() {
+        let bi: u64 = cands[ci].to_u64();
+        let tb: FastTri = tris_b[bi];
+        let lb: f64 = aabb_dist_sq(ta.aabb, tb.aabb);
+        if lb >= cur_best {
+            ci += 1;
+            continue;
+        }
+        if lb == 0.0 {
+            let pp_o: Option<Vec3> = piercing_point(ta.v, tb.v);
+            if pp_o is .Some(p) {
+                return (true, (0.0, p, p));
+            }
+            let pp2_o: Option<Vec3> = piercing_point(tb.v, ta.v);
+            if pp2_o is .Some(p) {
+                return (true, (0.0, p, p));
+            }
+        }
+        let cand: (f64, Vec3, Vec3) = tri_tri_closest_bounded(ta.v, ta.aabb, tb.v, tb.aabb, cur_best);
+        if cand.0 < cur_best {
+            cur_best = cand.0;
+            cur = cand;
+            if cur_best == 0.0 {
+                return (true, cand);
+            }
+        }
+        ci += 1;
+    }
+    return (false, cur);
+}
+
+// spatial.rs:568-587 — nearest triangle index to point p.
+// D7 note: best_init = INF disables root pruning; the scan is linear where sculta
+// prunes dynamically. Result distance identical; tie ordering may differ.
+pub fn spatial_nearest_tri(bvh: Bvh4, tris: Vec<FastTri>, p: Vec3) -> Option<u64> {
+    let pbb: Aabb = Aabb { min: p, max: p };
+    let best_d2: f64 = std.f64.INFINITY;
+    let best: Option<u64> = .None;
+    let cands: Vec<u32> = Bvh4.traverse_closest(bvh, pbb, false, best_d2);
+    let ci: u64 = 0;
+    while ci < cands.len() {
+        let ti: u64 = cands[ci].to_u64();
+        let t: FastTri = tris[ti];
+        if aabb_dist_sq(pbb, t.aabb) >= best_d2 {
+            ci += 1;
+            continue;
+        }
+        let q: Vec3 = closest_pt_on_tri(p, t.v[0], t.v[1], t.v[2]);
+        let d2: f64 = Vec3.len_sq(Vec3.sub(q, p));
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = .Some(ti);
+        }
+        ci += 1;
+    }
+    return best;
+}
+
+// spatial.rs:589-602 — point within max_d2 of any triangle.
+pub fn spatial_point_within_dist_sq(bvh: Bvh4, tris: Vec<FastTri>, p: Vec3, max_d2: f64) -> bool {
+    let pbb: Aabb = Aabb { min: p, max: p };
+    let cands: Vec<u32> = Bvh4.traverse_closest(bvh, pbb, true, max_d2);
+    let ci: u64 = 0;
+    while ci < cands.len() {
+        let ti: u64 = cands[ci].to_u64();
+        let t: FastTri = tris[ti];
+        if aabb_dist_sq(pbb, t.aabb) > max_d2 {
+            ci += 1;
+            continue;
+        }
+        let q: Vec3 = closest_pt_on_tri(p, t.v[0], t.v[1], t.v[2]);
+        if Vec3.len_sq(Vec3.sub(p, q)) <= max_d2 {
+            return true;
+        }
+        ci += 1;
+    }
+    return false;
+}
+
+// ---- spatial.rs :604-661: closest surfaces with optional BVH on b ----
+
+pub fn closest_surfaces_with_bvh(tris_a: Vec<FastTri>, tris_b: Vec<FastTri>, bvh_b: Option<Bvh4>, bounds_b: Aabb) -> (f64, Vec3, Vec3) {
+    let zero: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    if tris_a.len() == 0 || tris_b.len() == 0 {
+        return (std.f64.INFINITY, zero, zero);
+    }
+    if bvh_b is .Some(bvh) {
+        // Order a's triangles by lower bound to bounds_b (tightest first => early exit).
+        let order: Vec<(f64, u64)> = Vec.with_capacity(tris_a.len());
+        let ai: u64 = 0;
+        while ai < tris_a.len() {
+            order.push((aabb_dist_sq(tris_a[ai].aabb, bounds_b), ai));
+            ai += 1;
+        }
+        order.sort_by(|x: (f64, u64), y: (f64, u64)| -> std.Ordering { std.Ord.cmp(x.0, y.0) });
+        let best: (f64, Vec3, Vec3) = (std.f64.INFINITY, zero, zero);
+        let oi: u64 = 0;
+        while oi < order.len() {
+            let lb: f64 = order[oi].0;
+            if lb >= best.0 {
+                break;
+            }
+            let ai: u64 = order[oi].1;
+            let res: (bool, (f64, Vec3, Vec3)) = spatial_closest_to_tri(bvh, tris_b, tris_a[ai], best);
+            best = res.1;
+            if res.0 {
+                return best;
+            }
+            oi += 1;
+        }
+        return best;
+    }
+    let best: (f64, Vec3, Vec3) = (std.f64.INFINITY, zero, zero);
+    let ai: u64 = 0;
+    while ai < tris_a.len() {
+        let ta: FastTri = tris_a[ai];
+        if aabb_dist_sq(ta.aabb, bounds_b) >= best.0 {
+            ai += 1;
+            continue;
+        }
+        let bi: u64 = 0;
+        while bi < tris_b.len() {
+            let tb: FastTri = tris_b[bi];
+            let lower_bound: f64 = aabb_dist_sq(ta.aabb, tb.aabb);
+            if lower_bound >= best.0 {
+                bi += 1;
+                continue;
+            }
+            if lower_bound == 0.0 {
+                let pp_o: Option<Vec3> = piercing_point(ta.v, tb.v);
+                if pp_o is .Some(p) {
+                    return (0.0, p, p);
+                }
+                let pp2_o: Option<Vec3> = piercing_point(tb.v, ta.v);
+                if pp2_o is .Some(p) {
+                    return (0.0, p, p);
+                }
+            }
+            let candidate: (f64, Vec3, Vec3) = tri_tri_closest_bounded(ta.v, ta.aabb, tb.v, tb.aabb, best.0);
+            if candidate.0 < best.0 {
+                best = candidate;
+                if best.0 == 0.0 {
+                    return best;
+                }
+            }
+            bi += 1;
+        }
+        ai += 1;
+    }
+    return best;
+}
+
+// ---- spatial.rs :663-683: connected-component representatives ----
+
+pub fn compute_component_reps(m: PolyMesh) -> Vec<Vec3> {
+    let nv: u64 = m.verts.len();
+    let parents: Vec<u64> = Vec.with_capacity(nv);
+    let i: u64 = 0;
+    while i < nv {
+        parents.push(i);
+        i += 1;
+    }
+    let nf: u64 = m.faces.len();
+    let fi: u64 = 0;
+    while fi < nf {
+        let fv: Vec<u64> = m.faces[fi].verts;
+        let k: u64 = 0;
+        while k + 1 < fv.len() {
+            dsu_union(mut parents, fv[k], fv[k + 1]);
+            k += 1;
+        }
+        fi += 1;
+    }
+    let checked: Vec<bool> = Vec.filled(nv, false);
+    let reps: Vec<Vec3> = Vec.new();
+    let fi: u64 = 0;
+    while fi < nf {
+        let fv: Vec<u64> = m.faces[fi].verts;
+        if fv.len() == 0 {
+            fi += 1;
+            continue;
+        }
+        let vertex: u64 = fv[0];
+        let id: u64 = dsu_find(mut parents, vertex);
+        if !checked[id] {
+            checked[id] = true;
+            reps.push(m.verts[vertex]);
+        }
+        fi += 1;
+    }
+    return reps;
+}
+
+// ---- spatial.rs :685-703: containment via component representatives ----
+
+pub fn has_contained_component(m: PolyMesh, other: Vec<FastTri>, bounds: Aabb) -> bool {
+    let reps: Vec<Vec3> = compute_component_reps(m);
+    let ri: u64 = 0;
+    while ri < reps.len() {
+        let p: Vec3 = reps[ri];
+        if Aabb.overlaps(bounds, Aabb { min: p, max: p }, 0.0) && point_inside_tris(other, p) {
+            return true;
+        }
+        ri += 1;
+    }
+    return false;
+}
+
+pub fn has_contained_component_reps(reps: Vec<Vec3>, other: Vec<FastTri>, bounds: Aabb) -> bool {
+    let ri: u64 = 0;
+    while ri < reps.len() {
+        let p: Vec3 = reps[ri];
+        if Aabb.overlaps(bounds, Aabb { min: p, max: p }, 0.0) && point_inside_tris(other, p) {
+            return true;
+        }
+        ri += 1;
+    }
+    return false;
+}
+
+// ---- spatial.rs :705-813: mesh clearance ----
+// D11: sculta's dynamic-prune callback traversal is replaced by fixed-best_init candidate
+// collection + exact per-candidate prune; distances identical, tie order may differ.
+
+pub fn clearance(a: PolyMesh, b: PolyMesh) -> ClearanceReport {
+    let zero: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    let bba: Aabb = PolyMesh.aabb(a);
+    let bbb: Aabb = PolyMesh.aabb(b);
+    let gap: [f64; 3] = [
+        (bba.min.x - bbb.max.x).max(bbb.min.x - bba.max.x),
+        (bba.min.y - bbb.max.y).max(bbb.min.y - bba.max.y),
+        (bba.min.z - bbb.max.z).max(bbb.min.z - bba.max.z),
+    ];
+    let tris_a: Vec<FastTri> = mesh_tris(a);
+    let tris_b: Vec<FastTri> = mesh_tris(b);
+    let bvh_b: Option<Bvh4> = .None;
+    let d2: f64 = std.f64.INFINITY;
+    let pa: Vec3 = zero;
+    let pb: Vec3 = zero;
+    if tris_a.len() > 24 && tris_b.len() > 24 {
+        // Exact O(N) seed upper bound from the single closest triangle of each side.
+        let best_ia: u64 = 0;
+        let best_la: f64 = std.f64.INFINITY;
+        let ti: u64 = 0;
+        while ti < tris_a.len() {
+            let d: f64 = aabb_dist_sq(tris_a[ti].aabb, bbb);
+            if d < best_la {
+                best_la = d;
+                best_ia = ti;
+            }
+            ti += 1;
+        }
+        let best_ib: u64 = 0;
+        let best_lb: f64 = std.f64.INFINITY;
+        let ti: u64 = 0;
+        while ti < tris_b.len() {
+            let d: f64 = aabb_dist_sq(tris_b[ti].aabb, bba);
+            if d < best_lb {
+                best_lb = d;
+                best_ib = ti;
+            }
+            ti += 1;
+        }
+        let ta0: FastTri = tris_a[best_ia];
+        let tb0: FastTri = tris_b[best_ib];
+        let seed_d2: f64 = tri_tri_closest_bounded(ta0.v, ta0.aabb, tb0.v, tb0.aabb, std.f64.INFINITY).0;
+        if seed_d2 > 0.0 && seed_d2.is_finite() {
+            let cand_b: Vec<FastTri> = Vec.new();
+            let ti: u64 = 0;
+            while ti < tris_b.len() {
+                if aabb_dist_sq(tris_b[ti].aabb, bba) <= seed_d2 {
+                    cand_b.push(tris_b[ti].clone());
+                }
+                ti += 1;
+            }
+            if cand_b.len() > 0 && cand_b.len() * 2 < tris_b.len() {
+                let cand_a: Vec<FastTri> = Vec.new();
+                let ti: u64 = 0;
+                while ti < tris_a.len() {
+                    if aabb_dist_sq(tris_a[ti].aabb, bbb) <= seed_d2 {
+                        cand_a.push(tris_a[ti].clone());
+                    }
+                    ti += 1;
+                }
+                let cand_bvh_o: Option<Bvh4> = if cand_b.len() > 24 && cand_a.len() > 8 {
+                    .Some(spatial_bvh_build(cand_b))
+                } else {
+                    .None
+                };
+                let r: (f64, Vec3, Vec3) = closest_surfaces_with_bvh(cand_a, cand_b, cand_bvh_o, bbb);
+                d2 = r.0; pa = r.1; pb = r.2;
+            } else {
+                bvh_b = .Some(spatial_bvh_build(tris_b));
+                let r: (f64, Vec3, Vec3) = closest_surfaces_with_bvh(tris_a, tris_b, bvh_b, bbb);
+                d2 = r.0; pa = r.1; pb = r.2;
+            }
+        } else {
+            bvh_b = .Some(spatial_bvh_build(tris_b));
+            let r: (f64, Vec3, Vec3) = closest_surfaces_with_bvh(tris_a, tris_b, bvh_b, bbb);
+            d2 = r.0; pa = r.1; pb = r.2;
+        }
+    } else {
+        if tris_b.len() > 24 && tris_a.len() > 8 {
+            bvh_b = .Some(spatial_bvh_build(tris_b));
+        }
+        let r: (f64, Vec3, Vec3) = closest_surfaces_with_bvh(tris_a, tris_b, bvh_b, bbb);
+        d2 = r.0; pa = r.1; pb = r.2;
+    }
+    let scale: f64 = PolyMesh.aabb(a).size().len().max(PolyMesh.aabb(b).size().len()).max(1e-12);
+    let contact_eps: f64 = 1e-12 * scale;
+    let contact_eps2: f64 = contact_eps * contact_eps;
+    let ov_x: f64 = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
+    let ov_y: f64 = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
+    let ov_z: f64 = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
+    let flush_eps: f64 = 1e-4 * scale;
+    let aabb_strictly_overlaps: bool = ov_x > flush_eps && ov_y > flush_eps && ov_z > flush_eps;
+    let touching: bool = d2 < contact_eps2;
+    let contained: bool = !touching
+        && d2.is_finite()
+        && aabb_strictly_overlaps
+        && (has_contained_component(a, tris_b, bbb) || has_contained_component(b, tris_a, bba));
+
+    let (intersecting, flush_contact): (bool, bool) = if contained {
+        (true, false)
+    } else if !touching {
+        (false, false)
+    } else if !aabb_strictly_overlaps {
+        // AABBs overlap by <= 1e-4*scale along at least one axis: flush mating contact.
+        (false, true)
+    } else {
+        let bvh_b_ref: Bvh4 = if bvh_b is .Some(bv) { bv } else { spatial_bvh_build(tris_b) };
+        let bvh_a: Bvh4 = spatial_bvh_build(tris_a);
+        if spatial_has_deep_penetration(tris_a, tris_b, bvh_a, bvh_b_ref, bba, bbb, scale) {
+            (true, false)
+        } else {
+            (false, true)
+        }
+    };
+
+    return ClearanceReport {
+        min_distance: if intersecting || flush_contact { 0.0 } else { d2.sqrt() },
+        intersecting,
+        flush_contact,
+        closest_a: Vec3.to_array(pa),
+        closest_b: Vec3.to_array(pb),
+        aabb_gap: gap,
+    };
+}
+
+// ---- spatial.rs :815-917: analytic cylinder records ----
+
+pub struct AnalyticCylRecord {
+    pub origin: Vec3,
+    pub axis: Vec3,
+    pub radius: f64,
+    pub is_bore: bool,
+    pub t_min: f64,
+    pub t_max: f64,
+    pub faces: Vec<u64>,
+    pub inner_poly_r: f64,
+}
+
+pub fn canonical_cyl_axis(a: Vec3) -> Vec3 {
+    let u: Vec3 = Vec3.normalized(a);
+    if u.len_sq() < 0.5 {
+        return V3_Z;
+    }
+    let ax: f64 = u.x.abs();
+    let ay: f64 = u.y.abs();
+    let az: f64 = u.z.abs();
+    let sign: f64 = if az >= ay && az >= ax {
+        if u.z < 0.0 { -1.0 } else { 1.0 }
+    } else if ay >= ax {
+        if u.y < 0.0 { -1.0 } else { 1.0 }
+    } else if u.x < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    return Vec3.scale(u, sign);
+}
+
+pub fn extract_analytic_cylinders(m: PolyMesh) -> Vec<AnalyticCylRecord> {
+    if m.surfaces.len() == 0 || m.faces.len() == 0 {
+        return Vec.new();
+    }
+    let bb: Aabb = PolyMesh.aabb(m);
+    let diag: f64 = bb.size().len().max(1e-9);
+    let merge_tol: f64 = (1e-4 * diag).max(1e-7);
+    let face_valid: Vec<bool> = Vec.filled(m.faces.len(), false);
+    let fi: u64 = 0;
+    while fi < m.faces.len() {
+        if m.faces[fi].verts.len() >= 3 {
+            face_valid[fi] = true;
+        }
+        fi += 1;
+    }
+    let groups: Vec<CylinderGroup> = group_cylinder_faces(m, face_valid, merge_tol);
+    let out: Vec<AnalyticCylRecord> = Vec.new();
+    let gi: u64 = 0;
+    while gi < groups.len() {
+        let g: CylinderGroup = groups[gi];
+        let cyl_o: Option<(Vec3, Vec3, f64)> = match g.surf {
+            AnalyticSurface.Cylinder { origin, axis, radius, .. } => .Some((origin, axis, radius)),
+            _ => .None,
+        };
+        if cyl_o is .Some(cyl) {
+            let origin: Vec3 = cyl.0;
+            let raw_axis: Vec3 = cyl.1;
+            let radius: f64 = cyl.2;
+            if !radius.is_finite() || radius <= 1e-9 {
+                gi += 1;
+                continue;
+            }
+            let axis: Vec3 = canonical_cyl_axis(raw_axis);
+            let span_o: Option<(f64, f64)> = feat_cylinder_axial_span(m, g.faces, origin, axis, radius, diag);
+            if span_o is .Some(sp) {
+                let t_min: f64 = sp.0;
+                let t_max: f64 = sp.1;
+                let span: f64 = t_max - t_min;
+                if !span.is_finite() || span <= 1e-9 {
+                    gi += 1;
+                    continue;
+                }
+                // Minimum radial distance from axis to any edge midpoint of g.faces (prism apothem).
+                let inner_poly_r: f64 = radius;
+                let fi_i: u64 = 0;
+                while fi_i < g.faces.len() {
+                    let fi: u64 = g.faces[fi_i];
+                    let fv: Vec<u64> = m.faces[fi].verts;
+                    let i: u64 = 0;
+                    while i < fv.len() {
+                        let p0: Vec3 = m.verts[fv[i]];
+                        let p1: Vec3 = m.verts[fv[(i + 1) % fv.len()]];
+                        if (Vec3.dot(p1, axis) - Vec3.dot(p0, axis)).abs() <= 1e-4 * diag {
+                            let mid: Vec3 = Vec3.scale(Vec3.add(p0, p1), 0.5);
+                            let d: Vec3 = Vec3.sub(mid, origin);
+                            let mr: f64 = Vec3.len(Vec3.sub(d, Vec3.scale(axis, Vec3.dot(d, axis))));
+                            if mr > 1e-9 && mr < inner_poly_r {
+                                inner_poly_r = mr;
+                            }
+                        }
+                        i += 1;
+                    }
+                    fi_i += 1;
+                }
+                out.push(AnalyticCylRecord {
+                    origin,
+                    axis,
+                    radius,
+                    is_bore: !g.same_sense,
+                    t_min,
+                    t_max,
+                    faces: g.faces.clone(),
+                    inner_poly_r,
+                });
+            }
+        }
+        gi += 1;
+    }
+    return out;
+}
+
+// ---- spatial.rs :919-1186: analytic coaxial clearance ----
+// D13: the two captured closures (is_shielded, consider) become module fns; `consider`
+// returns its own best and the caller combines by signed_gap (strict < keeps the first
+// direction on ties, matching sculta's sequential replace).
+
+pub fn spatial_is_shielded(cyls: Vec<AnalyticCylRecord>, skip_idx: u64, axis: Vec3, ref_origin: Vec3, t0: f64, t1: f64, r_lo: f64, r_hi: f64) -> bool {
+    let eps: f64 = 1e-6 * r_hi.max(1.0);
+    let idx: u64 = 0;
+    while idx < cyls.len() {
+        if idx != skip_idx {
+            let c: AnalyticCylRecord = cyls[idx];
+            if Vec3.dot(c.axis, axis).abs() >= 1.0 - 1e-5 {
+                let overlap: f64 = c.t_max.min(t1) - c.t_min.max(t0);
+                if overlap > 1e-9 {
+                    let d: Vec3 = Vec3.sub(c.origin, ref_origin);
+                    let off: f64 = Vec3.len(Vec3.sub(d, Vec3.scale(axis, Vec3.dot(d, axis))));
+                    if off < r_hi && c.radius > r_lo + eps && c.radius < r_hi - eps {
+                        return true;
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+    return false;
+}
+
+pub struct MatchCandidate {
+    pub bore_radius: f64,
+    pub shaft_radius: f64,
+    pub radius_diff: f64,
+    pub axis_offset: f64,
+    pub signed_gap: f64,
+    pub closest_a: Vec3,
+    pub closest_b: Vec3,
+    pub bore_on_a: bool,
+    pub bore_idx: u64,
+    pub shaft_idx: u64,
+}
+
+pub fn spatial_consider(bore_list: Vec<AnalyticCylRecord>, shaft_list: Vec<AnalyticCylRecord>, bore_on_a: bool) -> Option<MatchCandidate> {
+    let best: Option<MatchCandidate> = .None;
+    let bi: u64 = 0;
+    while bi < bore_list.len() {
+        let bore: AnalyticCylRecord = bore_list[bi];
+        if bore.is_bore {
+            bi += 1;
+            continue;
+        }
+        let si: u64 = 0;
+        while si < shaft_list.len() {
+            let shaft: AnalyticCylRecord = shaft_list[si];
+            if shaft.is_bore {
+                si += 1;
+                continue;
+            }
+            if Vec3.dot(bore.axis, shaft.axis).abs() < 1.0 - 1e-5 {
+                si += 1;
+                continue;
+            }
+            let u: Vec3 = bore.axis;
+            let sign: f64 = if Vec3.dot(bore.axis, shaft.axis) >= 0.0 { 1.0 } else { -1.0 };
+            let (st0, st1): (f64, f64) = if sign > 0.0 { (shaft.t_min, shaft.t_max) } else { (0.0 - shaft.t_max, 0.0 - shaft.t_min) };
+            let t0: f64 = bore.t_min.max(st0);
+            let t1: f64 = bore.t_max.min(st1);
+            if t1 - t0 <= 1e-9 {
+                si += 1;
+                continue;
+            }
+            let delta: Vec3 = Vec3.sub(shaft.origin, bore.origin);
+            let perp: Vec3 = Vec3.sub(delta, Vec3.scale(u, Vec3.dot(delta, u)));
+            let axis_offset: f64 = Vec3.len(perp);
+            if axis_offset >= bore.radius {
+                si += 1;
+                continue;
+            }
+            let r_lo: f64 = bore.radius.min(shaft.radius);
+            let r_hi: f64 = bore.radius.max(shaft.radius);
+            if spatial_is_shielded(bore_list, bi, u, bore.origin, t0, t1, r_lo, r_hi)
+                || spatial_is_shielded(shaft_list, si, u, bore.origin, t0, t1, r_lo, r_hi)
+            {
+                si += 1;
+                continue;
+            }
+            let radius_diff: f64 = (bore.radius - shaft.radius).abs();
+            let signed_gap: f64 = bore.radius - shaft.radius - axis_offset;
+            let t_mid: f64 = 0.5 * (t0 + t1);
+            let c_bore: Vec3 = Vec3.add(bore.origin, Vec3.scale(u, t_mid - Vec3.dot(bore.origin, u)));
+            let c_shaft: Vec3 = Vec3.add(shaft.origin, Vec3.scale(u, t_mid - Vec3.dot(shaft.origin, u)));
+            let radial_dir: Vec3 = if axis_offset > 1e-12 {
+                Vec3.normalized(Vec3.sub(c_shaft, c_bore))
+            } else {
+                ortho_ref_dir(u, .None)
+            };
+            let p_bore: Vec3 = Vec3.add(c_bore, Vec3.scale(radial_dir, bore.radius));
+            let p_shaft: Vec3 = Vec3.add(c_shaft, Vec3.scale(radial_dir, shaft.radius));
+            let (closest_a, closest_b): (Vec3, Vec3) = if bore_on_a { (p_bore, p_shaft) } else { (p_shaft, p_bore) };
+            let cand: MatchCandidate = MatchCandidate {
+                bore_radius: bore.radius,
+                shaft_radius: shaft.radius,
+                radius_diff,
+                axis_offset,
+                signed_gap,
+                closest_a,
+                closest_b,
+                bore_on_a,
+                bore_idx: bi,
+                shaft_idx: si,
+            };
+            let replace: bool = match best {
+                .None => true,
+                .Some(prev) => cand.signed_gap < prev.signed_gap,
+            };
+            if replace {
+                best = .Some(cand);
+            }
+            si += 1;
+        }
+        bi += 1;
+    }
+    return best;
+}
+
+pub fn clearance_analytic(a: PolyMesh, b: PolyMesh) -> AnalyticClearanceReport {
+    let bba: Aabb = PolyMesh.aabb(a);
+    let bbb: Aabb = PolyMesh.aabb(b);
+    let aabb_gap: [f64; 3] = [
+        (bba.min.x - bbb.max.x).max(bbb.min.x - bba.max.x),
+        (bba.min.y - bbb.max.y).max(bbb.min.y - bba.max.y),
+        (bba.min.z - bbb.max.z).max(bbb.min.z - bba.max.z),
+    ];
+    let cyls_a: Vec<AnalyticCylRecord> = extract_analytic_cylinders(a);
+    let cyls_b: Vec<AnalyticCylRecord> = extract_analytic_cylinders(b);
+    let best_a: Option<MatchCandidate> = spatial_consider(cyls_a, cyls_b, true);
+    let best_b: Option<MatchCandidate> = spatial_consider(cyls_b, cyls_a, false);
+    let best_o: Option<MatchCandidate> = match best_a {
+        .Some(ma) => match best_b {
+            .Some(mb) => if mb.signed_gap < ma.signed_gap { .Some(mb) } else { .Some(ma) },
+            .None => .Some(ma),
+        },
+        .None => best_b,
+    };
+    if best_o is .Some(m) {
+        let scale: f64 = m.bore_radius.max(m.shaft_radius).max(1e-12);
+        let contact_eps: f64 = 1e-12 * scale;
+        let (intersecting, flush_contact, min_distance): (bool, bool, f64) = if m.signed_gap < -contact_eps {
+            (true, false, 0.0)
+        } else if m.signed_gap <= contact_eps {
+            (false, true, 0.0)
+        } else {
+            (false, false, m.signed_gap)
+        };
+        let closest_a: [f64; 3] = Vec3.to_array(m.closest_a);
+        let closest_b: [f64; 3] = Vec3.to_array(m.closest_b);
+        // #875/#813: verify whole-part clearance when the radial fit is not intersecting.
+        if !intersecting {
+            let bore_mesh: PolyMesh = if m.bore_on_a { a } else { b };
+            let shaft_mesh: PolyMesh = if m.bore_on_a { b } else { a };
+            let bore_rec: AnalyticCylRecord = if m.bore_on_a { cyls_a[m.bore_idx] } else { cyls_b[m.bore_idx] };
+            let shaft_rec: AnalyticCylRecord = if m.bore_on_a { cyls_b[m.shaft_idx] } else { cyls_a[m.shaft_idx] };
+            let chord_clearance: f64 = bore_rec.inner_poly_r - m.axis_offset;
+            let safe_r: f64 = (chord_clearance - 2.0 * m.signed_gap.max(0.0)).min(chord_clearance * 0.99);
+            let need_shrink: bool = m.shaft_radius > safe_r && chord_clearance > 1e-6 * scale;
+            let shrunk_shaft: Option<PolyMesh> = .None;
+            if need_shrink {
+                let target_r: f64 = safe_r.max(0.5 * chord_clearance).max(1e-6 * scale);
+                let factor: f64 = (target_r / m.shaft_radius).clamp(0.01, 0.999);
+                let sm: PolyMesh = shaft_mesh.clone();
+                let u: Vec3 = shaft_rec.axis;
+                let orig: Vec3 = shaft_rec.origin;
+                let r_tol: f64 = m.shaft_radius + 1e-4 * scale;
+                let vi: u64 = 0;
+                while vi < sm.verts.len() {
+                    let p: Vec3 = sm.verts[vi];
+                    let d: Vec3 = Vec3.sub(p, orig);
+                    let axial: Vec3 = Vec3.scale(u, Vec3.dot(d, u));
+                    let radial: Vec3 = Vec3.sub(d, axial);
+                    let rl: f64 = Vec3.len(radial);
+                    if rl > 1e-12 && rl <= r_tol {
+                        sm.verts[vi] = Vec3.add(orig, Vec3.add(axial, Vec3.scale(radial, factor)));
+                    }
+                    vi += 1;
+                }
+                shrunk_shaft = .Some(sm);
+            }
+            let shaft_check: PolyMesh = match shrunk_shaft {
+                .Some(sm) => sm,
+                .None => shaft_mesh,
+            };
+            let whole: ClearanceReport = if m.bore_on_a { clearance(bore_mesh, shaft_check) } else { clearance(shaft_check, bore_mesh) };
+            if whole.intersecting {
+                closest_a = whole.closest_a;
+                closest_b = whole.closest_b;
+                min_distance = 0.0;
+            } else if whole.flush_contact {
+                closest_a = whole.closest_a;
+                closest_b = whole.closest_b;
+                min_distance = 0.0;
+            } else if whole.min_distance < min_distance {
+                // Exclude distance solely between the matched bore and shaft cylindrical walls.
+                let ncd_o: Option<(f64, Vec3, Vec3)> = spatial_non_coaxial_min_dist(bore_mesh, bore_rec.faces, shaft_check, shaft_rec.faces);
+                if ncd_o is .Some((d, pb, ps)) {
+                    if d < min_distance {
+                        min_distance = d;
+                        if m.bore_on_a {
+                            closest_a = Vec3.to_array(pb);
+                            closest_b = Vec3.to_array(ps);
+                        } else {
+                            closest_a = Vec3.to_array(ps);
+                            closest_b = Vec3.to_array(pb);
+                        }
+                    }
+                }
+            }
+        }
+        return AnalyticClearanceReport {
+            source: ClearanceSource.Analytic,
+            min_distance,
+            intersecting,
+            flush_contact,
+            radius_diff: .Some(m.radius_diff),
+            axis_offset: .Some(m.axis_offset),
+            bore_radius: .Some(m.bore_radius),
+            shaft_radius: .Some(m.shaft_radius),
+            closest_a,
+            closest_b,
+            aabb_gap,
+        };
+    }
+    let mesh_rep: ClearanceReport = clearance(a, b);
+    return AnalyticClearanceReport {
+        source: ClearanceSource.Mesh,
+        min_distance: mesh_rep.min_distance,
+        intersecting: mesh_rep.intersecting,
+        flush_contact: mesh_rep.flush_contact,
+        radius_diff: .None,
+        axis_offset: .None,
+        bore_radius: .None,
+        shaft_radius: .None,
+        closest_a: mesh_rep.closest_a,
+        closest_b: mesh_rep.closest_b,
+        aabb_gap,
+    };
+}
+
+// ---- spatial.rs :1188-1249: non-coaxial minimum distance ----
+
+priv fn spatial_collect_tagged(m: PolyMesh, mask: Vec<bool>) -> Vec<(FastTri, bool)> {
+    let out: Vec<(FastTri, bool)> = Vec.with_capacity(m.faces.len() * 2);
+    let fi: u64 = 0;
+    while fi < m.faces.len() {
+        let tagged: bool = mask[fi];
+        let tris: Vec<[u64; 3]> = PolyMesh.triangulate_face(m, fi);
+        let ti: u64 = 0;
+        while ti < tris.len() {
+            let v0: Vec3 = m.verts[tris[ti][0]];
+            let v1: Vec3 = m.verts[tris[ti][1]];
+            let v2: Vec3 = m.verts[tris[ti][2]];
+            out.push((FastTri { v: [v0, v1, v2], aabb: spatial_tri_aabb(v0, v1, v2) }, tagged));
+            ti += 1;
+        }
+        fi += 1;
+    }
+    return out;
+}
+
+pub fn spatial_non_coaxial_min_dist(bore_mesh: PolyMesh, bore_faces: Vec<u64>, shaft_mesh: PolyMesh, shaft_faces: Vec<u64>) -> Option<(f64, Vec3, Vec3)> {
+    let zero: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    let is_bore_f: Vec<bool> = Vec.filled(bore_mesh.faces.len(), false);
+    let bi: u64 = 0;
+    while bi < bore_faces.len() {
+        let fi: u64 = bore_faces[bi];
+        if fi < bore_mesh.faces.len() {
+            is_bore_f[fi] = true;
+        }
+        bi += 1;
+    }
+    let is_shaft_f: Vec<bool> = Vec.filled(shaft_mesh.faces.len(), false);
+    let bi: u64 = 0;
+    while bi < shaft_faces.len() {
+        let fi: u64 = shaft_faces[bi];
+        if fi < shaft_mesh.faces.len() {
+            is_shaft_f[fi] = true;
+        }
+        bi += 1;
+    }
+    let ta: Vec<(FastTri, bool)> = spatial_collect_tagged(bore_mesh, is_bore_f);
+    let tb: Vec<(FastTri, bool)> = spatial_collect_tagged(shaft_mesh, is_shaft_f);
+    let best_d2: f64 = std.f64.INFINITY;
+    let best_pa: Vec3 = zero;
+    let best_pb: Vec3 = zero;
+    let fa_i: u64 = 0;
+    while fa_i < ta.len() {
+        let a_cyl: bool = ta[fa_i].1;
+        let fa: FastTri = ta[fa_i].0;
+        let fb_i: u64 = 0;
+        while fb_i < tb.len() {
+            let b_cyl: bool = tb[fb_i].1;
+            let fb: FastTri = tb[fb_i].0;
+            if a_cyl && b_cyl {
+                fb_i += 1;
+                continue;
+            }
+            if aabb_dist_sq(fa.aabb, fb.aabb) >= best_d2 {
+                fb_i += 1;
+                continue;
+            }
+            let cand: (f64, Vec3, Vec3) = tri_tri_closest_bounded(fa.v, fa.aabb, fb.v, fb.aabb, best_d2);
+            if cand.0 < best_d2 {
+                best_d2 = cand.0;
+                best_pa = cand.1;
+                best_pb = cand.2;
+            }
+            fb_i += 1;
+        }
+        fa_i += 1;
+    }
+    if best_d2.is_finite() {
+        return .Some((best_d2.sqrt(), best_pa, best_pb));
+    }
+    return .None;
+}
+
+// ---- spatial.rs :1249-1313: contact kinds + strict piercing witness ----
+
+@derive(Copy, Eq) pub enum ContactKind {
+    Intersecting,
+    FlushContact,
+    NearGap,
+    Disjoint,
+}
+
+pub fn ContactKind.as_str(k: ContactKind) -> str {
+    match k {
+        .Intersecting => "INTERSECTING",
+        .FlushContact => "CONTACT",
+        .NearGap => "NEAR_GAP",
+        .Disjoint => "DISJOINT",
+    }
+}
+
+pub struct PartContact {
+    pub a: str,
+    pub b: str,
+    pub kind: ContactKind,
+    pub min_distance: f64,
+}
+
+pub fn strict_piercing_witness(edges: [Vec3; 3], face: [Vec3; 3], eps: f64, nudge: f64) -> Option<Vec3> {
+    let normal: Vec3 = Vec3.cross(Vec3.sub(face[1], face[0]), Vec3.sub(face[2], face[0]));
+    let nlen: f64 = Vec3.len(normal);
+    if nlen < 1e-14 {
+        return .None;
+    }
+    let n_hat: Vec3 = Vec3.scale(normal, 1.0 / nlen);
+    let heights: [f64; 3] = [0.0, 0.0, 0.0];
+    let i: u64 = 0;
+    while i < 3 {
+        heights[i] = Vec3.dot(Vec3.sub(edges[i], face[0]), n_hat);
+        i += 1;
+    }
+    let i: u64 = 0;
+    while i < 3 {
+        let j: u64 = (i + 1) % 3;
+        let a: f64 = heights[i];
+        let b: f64 = heights[j];
+        if a.min(b) > -eps || a.max(b) < eps {
+            i += 1;
+            continue;
+        }
+        let p: Vec3 = Vec3.lerp(edges[i], edges[j], a / (a - b));
+        let strictly_inside: bool = true;
+        let k: u64 = 0;
+        while k < 3 {
+            let e: Vec3 = Vec3.sub(face[(k + 1) % 3], face[k]);
+            let elen: f64 = Vec3.len(e);
+            if !(elen > 1e-14 && Vec3.dot(Vec3.cross(e, Vec3.sub(p, face[k])), n_hat) > eps * elen) {
+                strictly_inside = false;
+            }
+            k += 1;
+        }
+        if strictly_inside {
+            // Step from p into the inward (-n_hat) half-space of face.
+            let inward_end: Vec3 = if a < 0.0 { edges[i] } else { edges[j] };
+            let dir: Vec3 = Vec3.sub(inward_end, p);
+            let dlen: f64 = Vec3.len(dir);
+            if dlen > 1e-12 {
+                let step: f64 = nudge.min(0.5 * dlen);
+                return .Some(Vec3.add(p, Vec3.scale(dir, step / dlen)));
+            }
+        }
+        i += 1;
+    }
+    return .None;
+}
+
+// ---- spatial.rs :1314-1372: deep penetration test ----
+
+priv fn spatial_is_strictly_inside(p: Vec3, dst: Vec<FastTri>, dst_bvh: Bvh4, dst_bb: Aabb, min_clear_sq: f64) -> bool {
+    // O(log N) BVH surface clearance before O(N) winding-number integration.
+    if !Aabb.overlaps(dst_bb, Aabb { min: p, max: p }, 0.0)
+        || spatial_point_within_dist_sq(dst_bvh, dst, p, min_clear_sq)
+    {
+        return false;
+    }
+    return point_inside_tris(dst, p);
+}
+
+pub fn spatial_has_deep_penetration(tris_a: Vec<FastTri>, tris_b: Vec<FastTri>, bvh_a: Bvh4, bvh_b: Bvh4, bba: Aabb, bbb: Aabb, scale: f64) -> bool {
+    let eps: f64 = (1e-4 * scale).max(1e-9);
+    let nudge: f64 = (2e-4 * scale).max(1e-7);
+    let min_clear_sq: f64 = (eps * 0.25) * (eps * 0.25);
+    // 1. BVH-accelerated overlap: only triangle pairs whose AABBs actually touch.
+    let ta_i: u64 = 0;
+    while ta_i < tris_a.len() {
+        let ta: FastTri = tris_a[ta_i];
+        if aabb_dist_sq(ta.aabb, bbb) > 0.0 {
+            ta_i += 1;
+            continue;
+        }
+        let cands: Vec<u32> = spatial_query_overlap(bvh_b, ta.aabb);
+        let bi: u64 = 0;
+        while bi < cands.len() {
+            let tb: FastTri = tris_b[cands[bi].to_u64()];
+            if aabb_dist_sq(ta.aabb, tb.aabb) > 0.0 {
+                bi += 1;
+                continue;
+            }
+            let q_o: Option<Vec3> = strict_piercing_witness(ta.v, tb.v, eps, nudge);
+            if q_o is .Some(q) && spatial_is_strictly_inside(q, tris_b, bvh_b, bbb, min_clear_sq) {
+                return true;
+            }
+            let q2_o: Option<Vec3> = strict_piercing_witness(tb.v, ta.v, eps, nudge);
+            if q2_o is .Some(q) && spatial_is_strictly_inside(q, tris_a, bvh_a, bba, min_clear_sq) {
+                return true;
+            }
+            bi += 1;
+        }
+        ta_i += 1;
+    }
+    // 2. Inward-nudged face centroids of A strictly inside B (catches full containment).
+    return spatial_check_centroids(tris_a, tris_b, bvh_b, bbb, nudge, min_clear_sq)
+        || spatial_check_centroids(tris_b, tris_a, bvh_a, bba, nudge, min_clear_sq);
+}
+
+priv fn spatial_check_centroids(src: Vec<FastTri>, dst: Vec<FastTri>, dst_bvh: Bvh4, dst_bb: Aabb, nudge: f64, min_clear_sq: f64) -> bool {
+    let si: u64 = 0;
+    while si < src.len() {
+        let t: FastTri = src[si];
+        if aabb_dist_sq(t.aabb, dst_bb) > 0.0 {
+            si += 1;
+            continue;
+        }
+        let c: Vec3 = Vec3.scale(Vec3.add(Vec3.add(t.v[0], t.v[1]), t.v[2]), 1.0 / 3.0);
+        let n: Vec3 = Vec3.cross(Vec3.sub(t.v[1], t.v[0]), Vec3.sub(t.v[2], t.v[0]));
+        let nl: f64 = Vec3.len(n);
+        if nl < 1e-14 {
+            si += 1;
+            continue;
+        }
+        let p_in: Vec3 = Vec3.sub(c, Vec3.scale(n, nudge / nl));
+        if spatial_is_strictly_inside(p_in, dst, dst_bvh, dst_bb, min_clear_sq) {
+            return true;
+        }
+        si += 1;
+    }
+    return false;
+}
+
+// ---- spatial.rs :1374-1403: contact acceleration cache ----
+// D12: sculta's OnceLock lazy fields become eager build-time computation (blood has no
+// OnceLock); pure perf deviation, no behaviour change.
+
+pub struct ContactAccel {
+    pub aabb: Aabb,
+    pub tris: Vec<FastTri>,
+    pub bvh: Bvh4,
+    pub component_reps: Vec<Vec3>,
+}
+
+pub fn ContactAccel.build(m: PolyMesh, aabb: Aabb) -> ContactAccel {
+    let tris: Vec<FastTri> = mesh_tris(m);
+    let bvh: Bvh4 = spatial_bvh_build(tris);
+    let component_reps: Vec<Vec3> = compute_component_reps(m);
+    return ContactAccel { aabb, tris, bvh, component_reps };
+}
+
+// ---- spatial.rs :1405-1462: accelerated closest distance squared ----
+// D11: traverse_closest_pair entries are best-first pruned by the INITIAL max_d2 only;
+// the caller re-prunes with the dynamic best and stops early below stop_eps2.
+
+pub fn closest_dist_sq_accel(acc_a: ContactAccel, bba: Aabb, acc_b: ContactAccel, bbb: Aabb, stop_eps2: f64, max_d2: f64) -> f64 {
+    let tris_a: Vec<FastTri> = acc_a.tris;
+    let tris_b: Vec<FastTri> = acc_b.tris;
+    if tris_a.len() == 0 || tris_b.len() == 0 {
+        return std.f64.INFINITY;
+    }
+    if tris_a.len() > 24 && tris_b.len() > 24 {
+        let best_d2: f64 = max_d2;
+        let entries: Vec<(u32, u32, u32, u32, f64)> = Bvh4.traverse_closest_pair(acc_a.bvh, acc_b.bvh, best_d2);
+        let ei: u64 = 0;
+        while ei < entries.len() {
+            let e: (u32, u32, u32, u32, f64) = entries[ei];
+            if e.4 >= best_d2 {
+                ei += 1;
+                continue;
+            }
+            let ia: u64 = e.0.to_u64();
+            let ca: u64 = e.1.to_u64();
+            let ib: u64 = e.2.to_u64();
+            let cb: u64 = e.3.to_u64();
+            let ai: u64 = 0;
+            while ai < ca {
+                let ta: FastTri = tris_a[(ia + ai)];
+                let bi: u64 = 0;
+                while bi < cb {
+                    let tb: FastTri = tris_b[(ib + bi)];
+                    let lower: f64 = aabb_dist_sq(ta.aabb, tb.aabb);
+                    if lower >= best_d2 {
+                        bi += 1;
+                        continue;
+                    }
+                    if lower == 0.0
+                        && (piercing_point(ta.v, tb.v) is .Some(_) || piercing_point(tb.v, ta.v) is .Some(_))
+                    {
+                        best_d2 = 0.0;
+                        return best_d2;
+                    }
+                    let cand: (f64, Vec3, Vec3) = tri_tri_closest_bounded(ta.v, ta.aabb, tb.v, tb.aabb, best_d2);
+                    if cand.0 < best_d2 {
+                        best_d2 = cand.0;
+                        if best_d2 < stop_eps2 {
+                            return best_d2;
+                        }
+                    }
+                    bi += 1;
+                }
+                ai += 1;
+            }
+            ei += 1;
+        }
+        return best_d2;
+    }
+    let bvh_b: Option<Bvh4> = if tris_b.len() > 24 && tris_a.len() > 8 {
+        .Some(acc_b.bvh.clone())
+    } else {
+        .None
+    };
+    return closest_surfaces_with_bvh(tris_a, tris_b, bvh_b, bbb).0;
+}
+
+// ---- spatial.rs :1464-1472: near-gap window ----
+
+pub fn near_gap_window(grazing_ratio: f64, abs_tolerance: Option<f64>, pair_diag: f64) -> f64 {
+    return match abs_tolerance {
+        .Some(t) => t.max(1e-12),
+        .None => grazing_ratio * pair_diag,
+    };
+}

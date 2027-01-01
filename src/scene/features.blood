@@ -809,7 +809,7 @@ pub fn group_cylinder_faces(mesh: PolyMesh, face_valid: Vec<bool>, merge_tol: f6
 
 /// features.rs :597-629 — (min, max) of vertex·axis from world origin; .None for
 /// < 6 distinct vertices or off-cylinder vertices (deformed-after-attach guard).
-priv fn feat_cylinder_axial_span(
+pub fn feat_cylinder_axial_span(
     mesh: PolyMesh,
     faces: Vec<u64>,
     origin: Vec3,

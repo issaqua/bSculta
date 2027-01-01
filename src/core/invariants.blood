@@ -60,7 +60,7 @@ pub struct BlueprintMeshData {
 // ============================================================================
 
 /// Union-Find root with path compression (sculta `dsu_find`, u64 indices).
-priv fn dsu_find(mut parent: Vec<u64>, x0: u64) -> u64 {
+pub fn dsu_find(mut parent: Vec<u64>, x0: u64) -> u64 {
     let x: u64 = x0;
     while parent[x] != x {
         let gp: u64 = parent[parent[x]];
@@ -70,7 +70,7 @@ priv fn dsu_find(mut parent: Vec<u64>, x0: u64) -> u64 {
     return x;
 }
 
-priv fn dsu_union(mut parent: Vec<u64>, a: u64, b: u64) {
+pub fn dsu_union(mut parent: Vec<u64>, a: u64, b: u64) {
     let ra: u64 = dsu_find(mut parent, a);
     let rb: u64 = dsu_find(mut parent, b);
     if ra != rb {
