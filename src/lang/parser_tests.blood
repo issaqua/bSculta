@@ -1089,3 +1089,42 @@ test "parser: E4b-2i map_surface + unwrap arms real dispatch" {
         assert false
     }
 }
+
+// ---- slice E4b-2j (vcolor|bake_color arm, pipeline.rs:8479-8632: fn= path
+//      verbatim; bare path keeps rust's full kw parse+validation order, only
+//      the op_vcolor call stubs loud — ops.rs:5118 absent blood-side) ----
+test "parser: E4b-2j vcolor arms real dispatch" {
+    let vsuf: str = " (usage: vcolor(color=(r,g,b), low=, high=, ramp=[(pos,(r,g,b)),...], axis=z, sun=(x,y,z), shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false))";
+    // fn=: non-callable exact text (resolve_callable).
+    assert e2_err("box(6, 6, 6) | vcolor(fn=42)") == "line 1: | vcolor(): fn= expects a lambda like `(p, n) -> ...` or a `def` function name${vsuf}"
+    // fn=: lambda returning a non-color -> as_rgba (val.blood:336) text.
+    assert e2_err("box(6, 6, 6) | vcolor(fn=(p, n) -> 42)") == "line 1: | vcolor(): expected RGB (r, g, b) or RGBA (r, g, b, a) tuple${vsuf}"
+    // fn=: success — every face gets one color per corner vertex.
+    let vc_v = e2_eval("box(6, 6, 6) | vcolor(fn=(p, n) -> (0.5, 0.5, 0.5))")?
+    if vc_v is .Mesh(vm) {
+        assert vm.faces.len() == 6
+        let vi: u64 = 0
+        while vi < vm.faces.len() {
+            assert vm.faces[vi].colors.len() == vm.faces[vi].verts.len()
+            vi = vi + 1
+        }
+    } else {
+        assert false
+    }
+    // bare: loud stub at the op_vcolor call site.
+    assert e2_err("box(6, 6, 6) | vcolor(color=(0.8, 0.2, 0.2))") == "line 1: | vcolor(): TODO(WP-06) sculta_core::ops::op_vcolor not ported (no vcolor bake blood-side; slice E4b-2j)${vsuf}"
+    // bake_color alias hits the same arm + stub text.
+    assert e2_err("box(6, 6, 6) | bake_color(color=(1, 0, 0))") == "line 1: | bake_color(): TODO(WP-06) sculta_core::ops::op_vcolor not ported (no vcolor bake blood-side; slice E4b-2j)${vsuf}"
+    // gradient exclusivity exact text (rust :8564-8568).
+    assert e2_err("box(6, 6, 6) | vcolor(low=(1, 0, 0))") == "line 1: | vcolor(): gradient requires both low= and high= colors${vsuf}"
+    // ramp vs gradient exclusivity exact text (rust :8571-8573).
+    assert e2_err("box(6, 6, 6) | vcolor(low=(1, 0, 0), high=(0, 0, 1), ramp=[(0, (1, 1, 1))])") == "line 1: | vcolor(): use ramp= or low=/high=, not both${vsuf}"
+    // ramp non-list exact text (rust :8574-8579).
+    assert e2_err("box(6, 6, 6) | vcolor(ramp=42)") == "line 1: | vcolor(): ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]${vsuf}"
+    // ramp item non-pair exact text (rust :8581-8586).
+    assert e2_err("box(6, 6, 6) | vcolor(ramp=[0])") == "line 1: | vcolor(): ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]${vsuf}"
+    // ramp pair length != 2 exact text (rust :8587-8592).
+    assert e2_err("box(6, 6, 6) | vcolor(ramp=[(0)])") == "line 1: | vcolor(): ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]${vsuf}"
+    // axis range exact text (rust :8601-8607) — original case preserved in text.
+    assert e2_err("box(6, 6, 6) | vcolor(axis=\"Q\")") == "line 1: | vcolor(): axis must be x, y, or z (got 'Q')${vsuf}"
+}

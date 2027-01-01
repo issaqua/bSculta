@@ -7079,8 +7079,196 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
                 return work;
             }
             fail LangErr { msg: "${ctx}: TODO(WP-06) sculta_core::uv::unwrap_lscm not ported (no uv module blood-side; slice E4b-2i)" };
+        } else if op_name == "vcolor" || op_name == "bake_color" {
+            // pipeline.rs:8479-8632. fn= path (:8480-8549) verbatim — same
+            // dependency set as the unwrap fn= path (D29 idioms apply: work
+            // clone for the read-borrow param, LambdaDef owned-field rebuild
+            // per corner, face_normal per-face clone perf-only). The bare path
+            // keeps rust's FULL kw parse+validation order (:8550-8631) so every
+            // validation text and scene warning surfaces exactly as rust; only
+            // the final op_vcolor call (ops.rs:5118, absent blood-side) stubs
+            // loud — rust's own op_vcolor errors are unreachable in the stub.
+            let fn_o: Option<Val> = KwArgs.get(kw, "fn");
+            if fn_o is .Some(fn_val) {
+                let work: PolyMesh = mesh.clone();
+                let lam: LambdaDef = Parser.resolve_callable(p, fn_val, ctx)?;
+                let sel_o: Option<Val> = KwArgs.get_any(kw, ["faces", "tag"]);
+                let sel: FaceSelector = FaceSelector.Top;
+                if sel_o is .Some(sv) {
+                    let ss: str = Val.as_str(sv, ctx)?;
+                    let sr: (Option<FaceSelector>, Option<str>) = try { (.Some(FaceSelector.parse_simple(ss)?), .None) } catch { SelErr { msg: em } => (.None, .Some(em)) };
+                    if sr.1 is .Some(em2) {
+                        fail LangErr { msg: "${ctx}: ${em2}" };
+                    }
+                    sel = sr.0.unwrap_or(FaceSelector.Top);
+                }
+                let multiply: bool = false;
+                let mb_o: Option<Val> = KwArgs.get(kw, "multiply");
+                if mb_o is .Some(mbv) {
+                    multiply = Val.as_bool(mbv, ctx)?;
+                }
+                let cn: (Vec<Vec3>, Vec<u64>) = PolyMesh.compute_corner_normals_flat(work.clone());
+                let mask_o: Option<Vec<bool>> = .None;
+                if sel_o is .Some(_) {
+                    let idxs: Vec<u64> = FaceSelector.select(sel, work.clone());
+                    let mut_mk: Vec<bool> = Vec.filled(work.faces.len(), false);
+                    for fi2 in idxs.clone() {
+                        if fi2 < mut_mk.len() {
+                            mut_mk[fi2] = true;
+                        }
+                    }
+                    mask_o = .Some(mut_mk);
+                }
+                let eval_count: u64 = 0;
+                let nf: u64 = work.faces.len();
+                let fi: u64 = 0;
+                while fi < nf {
+                    let skip: bool = false;
+                    if mask_o is .Some(mk2) {
+                        if !mk2[fi] {
+                            skip = true;
+                        }
+                    }
+                    if !skip {
+                        let n_verts: u64 = work.faces[fi].verts.len();
+                        let face_n: Vec3 = PolyMesh.face_normal(work.clone(), fi);
+                        let existing: Vec<[f32; 4]> = work.faces[fi].colors.clone();
+                        let cols: Vec<[f32; 4]> = Vec.new();
+                        let ci: u64 = 0;
+                        while ci < n_verts {
+                            eval_count = eval_count + 1;
+                            if eval_count > MAX_LAMBDA_EVALS {
+                                fail LangErr { msg: "${ctx}: fn= corner evaluation count exceeds limit (${MAX_LAMBDA_EVALS})" };
+                            }
+                            let vi: u64 = work.faces[fi].verts[ci];
+                            let pt: Vec3 = work.verts[vi];
+                            let oi: u64 = cn.1[fi] + ci;
+                            let nrm: Vec3 = if oi < cn.0.len() { cn.0[oi] } else { face_n };
+                            let p_val: Val = Val.List([Val.Num(pt.x), Val.Num(pt.y), Val.Num(pt.z)]);
+                            let n_val: Val = Val.List([Val.Num(nrm.x), Val.Num(nrm.y), Val.Num(nrm.z)]);
+                            let lam_i: LambdaDef = LambdaDef { params: lam.params.clone(), toks: lam.toks.clone(), body_start: lam.body_start, body_end: lam.body_end };
+                            let res: Val = Parser.eval_lambda(mut p, lam_i, [p_val, n_val], line)?;
+                            let c3: [f32; 4] = Val.as_rgba(res, ctx)?;
+                            let cl: [f32; 4] = [
+                                if c3[0] < 0.0f32 { 0.0f32 } else if c3[0] > 1.0f32 { 1.0f32 } else { c3[0] },
+                                if c3[1] < 0.0f32 { 0.0f32 } else if c3[1] > 1.0f32 { 1.0f32 } else { c3[1] },
+                                if c3[2] < 0.0f32 { 0.0f32 } else if c3[2] > 1.0f32 { 1.0f32 } else { c3[2] },
+                                if c3[3] < 0.0f32 { 0.0f32 } else if c3[3] > 1.0f32 { 1.0f32 } else { c3[3] },
+                            ];
+                            let fin: [f32; 4] = if multiply {
+                                if ci < existing.len() {
+                                    let prev: [f32; 4] = existing[ci];
+                                    [cl[0] * prev[0], cl[1] * prev[1], cl[2] * prev[2], cl[3] * prev[3]]
+                                } else {
+                                    cl
+                                }
+                            } else {
+                                cl
+                            };
+                            cols.push(fin);
+                            ci = ci + 1;
+                        }
+                        work.faces[fi].colors = cols;
+                    }
+                    fi = fi + 1;
+                }
+                return work;
+            }
+            // bare path: rust kw order preserved exactly (color kw|pos[0] ->
+            // low -> high -> gradient exclusivity -> ramp shape -> axis range ->
+            // sun -> shadow -> ambient -> steps -> ao -> faces selector ->
+            // multiply), warnings pushed to the scene as rust pushes them.
+            let cv_o: Option<Val> = KwArgs.get(kw, "color");
+            let cv_o2: Option<Val> = pl_pos_get(pos, 0);
+            let cv_val: Option<Val> = if cv_o is .Some(_) { cv_o.clone() } else { cv_o2 };
+            if cv_val is .Some(cv) {
+                let c3: [f32; 4] = Val.as_rgba(cv, ctx)?;
+                warn_if_rgba_outside_unit(mut p.scene, ctx, "color", c3);
+            }
+            let low_o: Option<Val> = KwArgs.get(kw, "low");
+            let low_seen: bool = false;
+            if low_o is .Some(lv) {
+                let c3: [f32; 4] = Val.as_rgba(lv, ctx)?;
+                warn_if_rgba_outside_unit(mut p.scene, ctx, "low", c3);
+                low_seen = true;
+            }
+            let high_o: Option<Val> = KwArgs.get(kw, "high");
+            let high_seen: bool = false;
+            if high_o is .Some(hv) {
+                let c3: [f32; 4] = Val.as_rgba(hv, ctx)?;
+                warn_if_rgba_outside_unit(mut p.scene, ctx, "high", c3);
+                high_seen = true;
+            }
+            if low_seen != high_seen {
+                fail LangErr { msg: "${ctx}: gradient requires both low= and high= colors" };
+            }
+            let ramp_o: Option<Val> = KwArgs.get(kw, "ramp");
+            if ramp_o is .Some(rv) {
+                if low_seen || high_seen {
+                    fail LangErr { msg: "${ctx}: use ramp= or low=/high=, not both" };
+                }
+                if rv is .List(items) {
+                    for item in items.clone() {
+                        if item is .List(pair) {
+                            if pair.len() != 2 {
+                                fail LangErr { msg: "${ctx}: ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]" };
+                            }
+                            let _sp: f64 = Val.as_num(pair[0], ctx)?;
+                            let col3: [f32; 4] = Val.as_rgba(pair[1], ctx)?;
+                            warn_if_rgba_outside_unit(mut p.scene, ctx, "ramp", col3);
+                        } else {
+                            fail LangErr { msg: "${ctx}: ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]" };
+                        }
+                    }
+                } else {
+                    fail LangErr { msg: "${ctx}: ramp= takes a list of (position, color) pairs, such as [(0, (0.3, 0.5, 0.2)), (8, (0.95, 0.95, 0.95))]" };
+                }
+            }
+            let ax_o: Option<Val> = KwArgs.get(kw, "axis");
+            if ax_o is .Some(axv) {
+                let s: str = Val.as_str(axv, ctx)?;
+                let sl: str = std.text.ascii_lower_str(s);
+                if sl != "x" && sl != "y" && sl != "z" {
+                    fail LangErr { msg: "${ctx}: axis must be x, y, or z (got '${s}')" };
+                }
+            }
+            let sun_o: Option<Val> = KwArgs.get(kw, "sun");
+            if sun_o is .Some(suv) {
+                let _sv3: Vec3 = Val.as_vec3(suv, ctx)?;
+            }
+            let sh_o: Option<Val> = KwArgs.get(kw, "shadow");
+            if sh_o is .Some(shv) {
+                let c3: [f32; 4] = Val.as_rgba(shv, ctx)?;
+                warn_if_rgba_outside_unit(mut p.scene, ctx, "shadow", c3);
+            }
+            let am_o: Option<Val> = KwArgs.get(kw, "ambient");
+            if am_o is .Some(amv) {
+                let _an: f64 = Val.as_num(amv, ctx)?;
+            }
+            let st_o: Option<Val> = KwArgs.get(kw, "steps");
+            if st_o is .Some(stv) {
+                let _sn: f64 = Val.as_num(stv, ctx)?;
+                let _sc: u64 = whole_count(_sn, ctx)?;
+            }
+            let ao_o: Option<Val> = KwArgs.get(kw, "ao");
+            if ao_o is .Some(aov) {
+                let _ao: f64 = Val.as_num(aov, ctx)?;
+            }
+            let fcs_o: Option<Val> = KwArgs.get(kw, "faces");
+            if fcs_o is .Some(fv) {
+                let sel_s: str = Val.as_str(fv, ctx)?;
+                let sr: (Option<FaceSelector>, Option<str>) = try { (.Some(FaceSelector.parse_simple(sel_s)?), .None) } catch { SelErr { msg: em3 } => (.None, .Some(em3)) };
+                if sr.1 is .Some(em4) {
+                    fail LangErr { msg: "${ctx}: ${em4}" };
+                }
+            }
+            let mb2_o: Option<Val> = KwArgs.get(kw, "multiply");
+            if mb2_o is .Some(mb2v) {
+                let _mb: bool = Val.as_bool(mb2v, ctx)?;
+            }
+            fail LangErr { msg: "${ctx}: TODO(WP-06) sculta_core::ops::op_vcolor not ported (no vcolor bake blood-side; slice E4b-2j)" };
         }
-    // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c/d/f/h) — the text is
+    // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c/d/f/h/i) — the text is
     // the pinned stub text, so unported-op pins keep passing unchanged.
     fail LangErr { msg: "apply_pipe_op_inner('${op_name}'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2)" };
     return mesh;
