@@ -3732,56 +3732,448 @@ fn scene_unknown_scene_format(_ext: str, _known: Vec<str>) -> SceneError fails {
     fail SceneError.OpFailed { msg: "unknown_scene_format: TODO(WP-05) export::unsupported_export_extension not ported" };
 }
 
-pub fn Scene.load_asset_mesh(_s: Scene, _path_or_key: str) -> PolyMesh fails { SceneError } {
-    fail SceneError.OpFailed { msg: "load_asset_mesh: TODO(WP-05) import not ported" };
+// ============================================================================
+// Asset-loader entry points (scene.rs:665-1024) — WP-05 slice A2. Rust returns
+// Result<_, String>; blood maps reader failures to SceneError.OpFailed and the
+// parser arms wrap "{ctx}: {SceneError.message(e)}" exactly like rust
+// map_scene_err (pipeline.rs:2349-2356) + LangError::from_scene (lib.rs:31-39).
+// IoError is opaque in blood (convert.blood:742 precedent) — surfaced as the
+// fixed text "io error" (deviation A1 class). Scene has no Cow: glb_source and
+// asset reads return owned clones (deviation A2). resolve_import_path uses
+// cfg_canonical_path (config.blood fs_roots parity) + a local component-wise
+// starts_with mirroring rust Path::starts_with (deviation A10: "/" root edge).
+// read_sandboxed_asset_bytes / load_include_text check size AFTER reading
+// (rust take(max+1)/metadata-first order unobservable in output texts —
+// deviation A9). include UTF-8 error drops rust's {e} suffix (A8).
+// ============================================================================
+
+priv fn scene_join_child(base: str, child: str) -> str {
+    if base.len() == 0 {
+        return child.clone();
+    }
+    if base.ends_with("/") {
+        return "${base}${child}";
+    }
+    return "${base}/${child}";
 }
 
-pub fn Scene.load_asset_mesh_with_opts(_s: Scene, _path_or_key: str, _yup: Option<bool>) -> PolyMesh fails { SceneError } {
-    fail SceneError.OpFailed { msg: "load_asset_mesh_with_opts: TODO(WP-05) import not ported" };
+/// rust Path::parent().filter(|p| !p.as_os_str().is_empty()) (scene.rs:767,784).
+priv fn scene_parent_nonempty(p: str) -> Option<str> {
+    let pr: Result<str, std.NotFound> = try std.path.parent(p);
+    return match pr {
+        Result.Ok(par) => if par.len() == 0 { .None } else { .Some(par) },
+        Result.Err(_) => .None,
+    };
 }
 
-pub fn Scene.load_asset_mesh_with_warnings(_s: Scene, _path_or_key: str, _yup: Option<bool>, _warnings: SceneGlbImportWarningsPlaceholder) -> PolyMesh fails { SceneError } {
-    fail SceneError.OpFailed { msg: "load_asset_mesh_with_warnings: TODO(WP-05) import not ported" };
+/// rust Path::is_relative on Linux: no leading separator (deviation A10 note).
+priv fn scene_is_relative(p: str) -> bool {
+    return !(p.len() > 0 && p.byte(0) == 47);
 }
 
-pub fn Scene.load_glb_parts(_s: Scene, _path_or_key: str, _yup: Option<bool>) -> Vec<(str, PolyMesh)> fails { SceneError } {
-    fail SceneError.OpFailed { msg: "load_glb_parts: TODO(WP-05) import not ported" };
+/// rust Path::starts_with component-wise prefix (scene.rs:869,881) on the two
+/// canonically-normalized strings.
+priv fn scene_starts_with_components(file: str, root: str) -> bool {
+    let fc: Vec<str> = std.text.split(file, "/");
+    let rc: Vec<str> = std.text.split(root, "/");
+    if fc.len() < rc.len() {
+        return false;
+    }
+    let i: u64 = 0;
+    while i < rc.len() {
+        if fc[i] != rc[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
 }
 
-pub fn Scene.load_glb_parts_with_warnings(_s: Scene, _path_or_key: str, _yup: Option<bool>, _warnings: SceneGlbImportWarningsPlaceholder) -> Vec<(str, PolyMesh)> fails { SceneError } {
-    fail SceneError.OpFailed { msg: "load_glb_parts_with_warnings: TODO(WP-05) import not ported" };
+/// rust `path.rsplit_once('/').map(|(parent, _)| parent)` (scene.rs:1015).
+priv fn scene_parent_segment(p: str) -> Option<str> {
+    let n: u64 = p.len();
+    let idx: u64 = n;
+    let found: bool = false;
+    let k: u64 = n;
+    while k > 0 && !found {
+        if p.byte(k - 1) == 47 {
+            idx = k - 1;
+            found = true;
+        }
+        k -= 1;
+    }
+    if !found {
+        return .None;
+    }
+    return .Some(p[..idx].clone());
 }
 
-pub fn Scene.load_glb_parts_with_groups(_s: Scene, _path_or_key: str, _yup: Option<bool>) -> Vec<(str, str, PolyMesh)> fails { SceneError } {
-    fail SceneError.OpFailed { msg: "load_glb_parts_with_groups: TODO(WP-05) import not ported" };
+/// rust format!("...{}", list.join(", ")) for the root display list.
+priv fn scene_join_commas(items: Vec<str>) -> str {
+    let acc: str = "";
+    let first: bool = true;
+    let i: u64 = 0;
+    while i < items.len() {
+        if first {
+            acc = items[i].clone();
+        } else {
+            acc = "${acc}, ${items[i]}";
+        }
+        i += 1;
+    }
+    return acc;
 }
 
-fn Scene.glb_source(_s: Scene, _path: str) -> Vec<u8> fails { SceneError } {
-    fail SceneError.OpFailed { msg: "glb_source: TODO(WP-05) import::read_glb_file not ported" };
+pub fn Scene.load_asset_mesh(mut _s: Scene, path_or_key: str) -> PolyMesh needs { std.sys.Fs, std.sys.FsSys } fails { SceneError } {
+    return Scene.load_asset_mesh_with_opts(mut _s, path_or_key, .None)?;
 }
 
-fn Scene.read_scene_parts(_s: Scene, _path_or_key: str, _yup: Option<bool>, _frames: Option<Map<str, SceneTrs>>, _warnings: SceneGlbImportWarningsPlaceholder) -> Vec<(str, str, PolyMesh)> fails { SceneError } {
-    fail SceneError.OpFailed { msg: "read_scene_parts: TODO(WP-05) import::read_glb_geometry not ported" };
+pub fn Scene.load_asset_mesh_with_opts(mut _s: Scene, path_or_key: str, yup: Option<bool>) -> PolyMesh needs { std.sys.Fs, std.sys.FsSys } fails { SceneError } {
+    let w: GlbWarnings = glb_warnings_new();
+    return Scene.load_asset_mesh_with_warnings(mut _s, path_or_key, yup, mut w)?;
 }
 
-pub fn Scene.import_glb_scene(_s: Scene, _path: str, _yup: Option<bool>, _keep_frames: bool) -> Vec<str> fails { SceneError } {
-    fail SceneError.OpFailed { msg: "import_glb_scene: TODO(WP-05) import not ported" };
+/// scene.rs:676-736 verbatim flow: ext detection (no-ext → assets-key fallback),
+/// glb/gltf declared Meter, 3mf declared XML unit, generic dispatch, then the
+/// declared-unit scale into the active scene unit (|scale-1| > 1e-12).
+pub fn Scene.load_asset_mesh_with_warnings(mut _s: Scene, path_or_key: str, yup: Option<bool>, mut warnings: GlbWarnings) -> PolyMesh needs { std.sys.Fs, std.sys.FsSys } fails { SceneError } {
+    let ext_o: Option<str> = imp_path_ext_rust(path_or_key);
+    let is_glb: bool = match ext_o {
+        .Some(e) => std.text.ascii_lower_str(e) == "glb",
+        .None => std.Map.contains(_s.assets, path_or_key),
+    };
+    let ext_lc: str = ext_o ?? "";
+    let is_gltf: bool = std.text.ascii_lower_str(ext_lc) == "gltf";
+    let is_3mf: bool = std.text.ascii_lower_str(ext_lc) == "3mf";
+    let declared_unit: Option<Unit> = .None;
+    let mesh: PolyMesh = if is_glb {
+        declared_unit = .Some(.Meter);
+        let src: Vec<u8> = Scene.glb_source(mut _s, path_or_key)?;
+        let nf: Option<Map<str, SceneTrs>> = .None;
+        try { read_glb_with_warnings(src, imp_default_limits(), yup, mut nf, mut warnings)? } catch { bsculpta.MeshErr { msg } => fail SceneError.OpFailed { msg }, std.sys.IoError => fail SceneError.OpFailed { msg: "io error" } }
+    } else if is_gltf {
+        declared_unit = .Some(.Meter);
+        let a_r: Option<Vec<u8>> = std.Map.lookup(_s.assets, path_or_key);
+        if a_r is .Some(ab) {
+            try { read_gltf_with_warnings(ab, .None, imp_default_limits(), yup, mut warnings)? } catch { bsculpta.MeshErr { msg } => fail SceneError.OpFailed { msg }, std.sys.IoError => fail SceneError.OpFailed { msg: "io error" } }
+        } else {
+            let resolved: str = Scene.resolve_import_path(mut _s, path_or_key)?;
+            let br: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(resolved.clone());
+            let bytes: Vec<u8> = match br {
+                Result.Ok(b) => b,
+                Result.Err(_) => fail SceneError.OpFailed { msg: "read ${resolved}: io error" },
+            };
+            let base_o: Option<str> = try { .Some(std.path.parent(resolved)?) } catch { _ => .None };
+            try { read_gltf_with_warnings(bytes, base_o, imp_default_limits(), yup, mut warnings)? } catch { bsculpta.MeshErr { msg } => fail SceneError.OpFailed { msg }, std.sys.IoError => fail SceneError.OpFailed { msg: "io error" } }
+        }
+    } else if is_3mf {
+        let ab3: Option<Vec<u8>> = std.Map.lookup(_s.assets, path_or_key);
+        let bytes: Vec<u8> = if ab3 is .Some(b) {
+            b.clone()
+        } else {
+            let resolved: str = Scene.resolve_import_path(mut _s, path_or_key)?;
+            let br: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(resolved.clone());
+            match br {
+                Result.Ok(b) => b,
+                Result.Err(_) => fail SceneError.OpFailed { msg: "read ${resolved}: io error" },
+            }
+        };
+        let pr: (Unit, Vec<(str, PolyMesh)>) = try { read_3mf_parts(bytes)? } catch { bsculpta.MeshErr { msg } => fail SceneError.OpFailed { msg } };
+        declared_unit = .Some(pr.0);
+        let parts_v: Vec<(str, PolyMesh)> = pr.1;
+        if parts_v.len() == 0 {
+            fail SceneError.OpFailed { msg: "3MF archive contained no valid triangle meshes" };
+        }
+        let merged: PolyMesh = parts_v[0].1.clone();
+        let pi: u64 = 1;
+        while pi < parts_v.len() {
+            merged = bsculpta.PolyMesh.append_mesh(mut merged, parts_v[pi].1.clone());
+            pi += 1;
+        }
+        merged
+    } else if std.Map.contains(_s.assets, path_or_key) {
+        let ab: Vec<u8> = std.Map.lookup(_s.assets, path_or_key) ?? Vec.new();
+        try { imp_import_mesh_bytes_with_opts(ab, ext_o ?? "glb", yup)? } catch { bsculpta.MeshErr { msg } => fail SceneError.OpFailed { msg }, std.sys.IoError => fail SceneError.OpFailed { msg: "io error" } }
+    } else {
+        let resolved: str = Scene.resolve_import_path(mut _s, path_or_key)?;
+        try { imp_import_mesh_with_opts(resolved, yup)? } catch { bsculpta.MeshErr { msg } => fail SceneError.OpFailed { msg }, std.sys.IoError => fail SceneError.OpFailed { msg: "io error" } }
+    };
+    // scene.rs:729-734 declared-unit scale (Meter/3mf-XML → scene unit).
+    if declared_unit is .Some(su) {
+        let scale: f64 = su.meters_per_unit() / _s.unit.meters_per_unit();
+        let d: f64 = scale - 1.0;
+        if d > 1e-12 || d < -1e-12 {
+            let mm: PolyMesh = mesh;
+            mesh = bsculpta.PolyMesh.scale(mut mm, Vec3 { x: scale, y: scale, z: scale });
+        }
+    }
+    return mesh;
 }
 
-pub fn Scene.import_glb_scene_with_warnings(_s: Scene, _path: str, _yup: Option<bool>, _keep_frames: bool, _warnings: SceneGlbImportWarningsPlaceholder) -> Vec<str> fails { SceneError } {
-    fail SceneError.OpFailed { msg: "import_glb_scene_with_warnings: TODO(WP-05) import not ported" };
+/// scene.rs:899-905 + :908-919: parts with default / caller warnings.
+pub fn Scene.load_glb_parts(mut _s: Scene, path_or_key: str, yup: Option<bool>) -> Vec<(str, PolyMesh)> needs { std.sys.Fs, std.sys.FsSys } fails { SceneError } {
+    let w: GlbWarnings = glb_warnings_new();
+    return Scene.load_glb_parts_with_warnings(mut _s, path_or_key, yup, mut w)?;
 }
 
-pub fn Scene.load_include_text(_s: Scene, _path_or_key: str, _base_dir: Option<str>) -> (str, str, Option<str>) fails { SceneError } {
-    fail SceneError.OpFailed { msg: "load_include_text: TODO(WP-05) import/fs not ported" };
+pub fn Scene.load_glb_parts_with_warnings(mut _s: Scene, path_or_key: str, yup: Option<bool>, mut warnings: GlbWarnings) -> Vec<(str, PolyMesh)> needs { std.sys.Fs, std.sys.FsSys } fails { SceneError } {
+    let (parts, _fb): (Vec<(str, str, PolyMesh)>, Option<Map<str, SceneTrs>>) = Scene.read_scene_parts(mut _s, path_or_key, yup, .None, mut warnings)?;
+    let out: Vec<(str, PolyMesh)> = Vec.new();
+    let i: u64 = 0;
+    while i < parts.len() {
+        let t: (str, str, PolyMesh) = parts[i].clone();
+        out.push((t.0.clone(), t.2.clone()));
+        i += 1;
+    }
+    return out;
 }
 
-pub fn Scene.read_sandboxed_asset_bytes(_s: Scene, _path_or_key: str) -> Vec<u8> fails { SceneError } {
-    fail SceneError.OpFailed { msg: "read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported" };
+/// scene.rs:923-929: parts with group paths, default warnings.
+pub fn Scene.load_glb_parts_with_groups(mut _s: Scene, path_or_key: str, yup: Option<bool>) -> Vec<(str, str, PolyMesh)> needs { std.sys.Fs, std.sys.FsSys } fails { SceneError } {
+    let w: GlbWarnings = glb_warnings_new();
+    let (parts, _fb): (Vec<(str, str, PolyMesh)>, Option<Map<str, SceneTrs>>) = Scene.read_scene_parts(mut _s, path_or_key, yup, .None, mut w)?;
+    return parts;
 }
 
-fn Scene.resolve_import_path(_s: Scene, _path_or_key: str) -> str fails { SceneError } {
-    fail SceneError.OpFailed { msg: "resolve_import_path: TODO(WP-05) import/fs sandbox not ported" };
+/// scene.rs:931-936 glb_source: assets bytes, else sandboxed disk read.
+fn Scene.glb_source(mut _s: Scene, path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.FsSys } fails { SceneError } {
+    let a_r: Option<Vec<u8>> = std.Map.lookup(_s.assets, path);
+    if a_r is .Some(ab) {
+        return ab.clone();
+    }
+    let resolved: str = Scene.resolve_import_path(mut _s, path)?;
+    let br: Result<Vec<u8>, std.sys.IoError> = try read_glb_file(resolved);
+    return match br {
+        Result.Ok(b) => b,
+        Result.Err(_) => fail SceneError.OpFailed { msg: "read ${resolved}: io error" },
+    };
+}
+
+/// scene.rs:938-954: geometry read (static mode) + per-part scale into scene
+/// units. rust &mut GroupFrames → blood returns the (possibly populated) map
+/// back (deviation A3).
+fn Scene.read_scene_parts(mut _s: Scene, path_or_key: str, yup: Option<bool>, frames: Option<Map<str, SceneTrs>>, mut warnings: GlbWarnings) -> (Vec<(str, str, PolyMesh)>, Option<Map<str, SceneTrs>>) needs { std.sys.Fs, std.sys.FsSys } fails { SceneError } {
+    let bytes: Vec<u8> = Scene.glb_source(mut _s, path_or_key)?;
+    let fopt: Option<Map<str, SceneTrs>> = frames.clone();
+    let parts: Vec<(str, str, PolyMesh)> = try { read_glb_geometry_with_frames(bytes, imp_default_limits(), yup, true, mut fopt, mut warnings)? } catch { bsculpta.MeshErr { msg } => fail SceneError.OpFailed { msg }, std.sys.IoError => fail SceneError.OpFailed { msg: "io error" } };
+    let mpu: f64 = _s.unit.meters_per_unit();
+    let scale: f64 = 1.0 / mpu;
+    if scale != 1.0 {
+        let pi: u64 = 0;
+        while pi < parts.len() {
+            let t: (str, str, PolyMesh) = parts[pi].clone();
+            let mm: PolyMesh = t.2.clone();
+            let scaled: PolyMesh = bsculpta.PolyMesh.scale(mut mm, Vec3 { x: scale, y: scale, z: scale });
+            parts[pi] = (t.0, t.1, scaled);
+            pi += 1;
+        }
+    }
+    return (parts, fopt);
+}
+
+/// scene.rs:958-970 import_glb_scene: default warnings delegate.
+pub fn Scene.import_glb_scene(mut _s: Scene, path: str, yup: Option<bool>, keep_frames: bool) -> Vec<str> needs { std.sys.Fs, std.sys.FsSys } fails { SceneError } {
+    let w: GlbWarnings = glb_warnings_new();
+    return Scene.import_glb_scene_with_warnings(mut _s, path, yup, keep_frames, mut w)?;
+}
+
+/// scene.rs:973-1024 verbatim: frames read (keep_frames) → translation rescale
+/// to scene units + conflicting-frame check (BTreeMap sorted order) →
+/// transaction begin → per-part set_part + conditional set_part_group with
+/// abort-on-error → imported-frame ancestor cleanup when !keep_frames →
+/// frames extend. No commit_transaction (rust doesn't commit here either —
+/// set_part owns its undo frames).
+pub fn Scene.import_glb_scene_with_warnings(mut _s: Scene, path: str, yup: Option<bool>, keep_frames: bool, mut warnings: GlbWarnings) -> Vec<str> needs { std.sys.Fs, std.sys.FsSys } fails { SceneError } {
+    let frames0: Map<str, SceneTrs> = Map.new();
+    let frames_opt: Option<Map<str, SceneTrs>> = if keep_frames { .Some(frames0) } else { .None };
+    let (parts, frames_back): (Vec<(str, str, PolyMesh)>, Option<Map<str, SceneTrs>>) = Scene.read_scene_parts(mut _s, path, yup, frames_opt, mut warnings)?;
+    let mpu: f64 = _s.unit.meters_per_unit();
+    let fb: Map<str, SceneTrs> = frames_back ?? Map.new();
+    let fkeys: Vec<str> = scene_sorted_trs_keys(fb.clone());
+    let ki: u64 = 0;
+    while ki < fkeys.len() {
+        let fpath: str = fkeys[ki];
+        let frame: SceneTrs = std.Map.lookup(fb, fpath.clone()) ?? SceneTrs.identity();
+        let ti: u64 = 0;
+        while ti < 3 {
+            frame.translation[ti] = frame.translation[ti] / mpu;
+            ti += 1;
+        }
+        std.Map.insert(mut fb, fpath.clone(), frame);
+        let old_o: Option<SceneTrs> = std.Map.lookup(_s.meta.group_frames, fpath.clone());
+        if old_o is .Some(old) && old != frame {
+            fail SceneError.OpFailed { msg: "conflicting group frame '${fpath}'" };
+        }
+        ki += 1;
+    }
+    let tx: SceneTransaction = Scene.begin_transaction(_s);
+    let names: Vec<str> = Vec.new();
+    let pi: u64 = 0;
+    while pi < parts.len() {
+        let (part, group, mesh): (str, str, PolyMesh) = parts[pi].clone();
+        let placed_r: (Option<bool>, Option<SceneError>) = try {
+            Scene.set_part(mut _s, part.clone(), mesh)?;
+            if group.len() > 0 || Scene.part_group(_s, part.clone()) is .Some(_) {
+                Scene.set_part_group(mut _s, part.clone(), group)?;
+            }
+            (.Some(true), .None)
+        } catch { e => (.None, .Some(e)) };
+        if placed_r.1 is .Some(se) {
+            Scene.abort_transaction(mut _s, tx);
+            match se {
+                SceneError.UnknownPart { name, existing } => fail SceneError.UnknownPart { name: name.clone(), existing: existing.clone() },
+                SceneError.UnknownCheckpoint { name, avail } => fail SceneError.UnknownCheckpoint { name: name.clone(), avail: avail.clone() },
+                SceneError.NoCheckpoints => fail SceneError.NoCheckpoints,
+                SceneError.NothingToUndo => fail SceneError.NothingToUndo,
+                SceneError.EmptyScene => fail SceneError.EmptyScene,
+                SceneError.OpFailed { msg } => fail SceneError.OpFailed { msg: msg.clone() },
+                SceneError.InvariantViolation { part, reason } => fail SceneError.InvariantViolation { part: part.clone(), reason: reason.clone() },
+            }
+        }
+        // scene.rs:1009-1017: a baked reload owns its incoming paths — forget
+        // only imported frames + their pivot overrides, walking ancestors.
+        if !keep_frames && _s.meta.group_frames.len() > 0 {
+            let ancestor_o: Option<str> = .Some(group.clone());
+            while ancestor_o is .Some(apath) {
+                if std.Map.contains(_s.meta.group_frames, apath.clone()) {
+                    std.Map.remove(mut _s.meta.group_frames, apath.clone());
+                    std.Map.remove(mut _s.meta.group_pivots, apath.clone());
+                }
+                ancestor_o = scene_parent_segment(apath);
+            }
+        }
+        names.push(part);
+        pi += 1;
+    }
+    if fb.len() > 0 {
+        let ek: u64 = 0;
+        while ek < fkeys.len() {
+            let v: SceneTrs = std.Map.lookup(fb, fkeys[ek].clone()) ?? SceneTrs.identity();
+            std.Map.insert(mut _s.meta.group_frames, fkeys[ek].clone(), v);
+            ek += 1;
+        }
+    }
+    return names;
+}
+
+/// scene.rs:751-815 load_include_text: assets direct key → base/script-joined
+/// asset key → sandboxed disk read; (text, canonical_key, next_base_dir).
+pub fn Scene.load_include_text(mut _s: Scene, path_or_key: str, base_dir: Option<str>) -> (str, str, Option<str>) needs { std.sys.Fs, std.sys.FsSys } fails { SceneError } {
+    let max_include: u64 = 2097152; // scene.rs:756 MAX_INCLUDE_BYTES = 2 MiB
+    let a_r: Option<Vec<u8>> = std.Map.lookup(_s.assets, path_or_key);
+    if a_r is .Some(ab) {
+        if ab.len() > max_include {
+            fail SceneError.OpFailed { msg: "include '${path_or_key}' exceeds maximum size (${max_include} bytes)" };
+        }
+        let text: str = try { std.text.from_utf8(ab)? } catch { _ => fail SceneError.OpFailed { msg: "include '${path_or_key}' is not valid UTF-8" } };
+        let next_dir: Option<str> = scene_parent_nonempty(path_or_key);
+        return (text, "asset:${path_or_key}", next_dir);
+    }
+    let dir_o: Option<str> = if base_dir is .Some(d) { .Some(d.clone()) } else { _s.meta.script_dir.clone() };
+    if dir_o is .Some(dir) {
+        let joined_key: str = scene_join_child(dir, path_or_key);
+        let j_r: Option<Vec<u8>> = std.Map.lookup(_s.assets, joined_key.clone());
+        if j_r is .Some(ab2) {
+            if ab2.len() > max_include {
+                fail SceneError.OpFailed { msg: "include '${path_or_key}' exceeds maximum size (${max_include} bytes)" };
+            }
+            let text: str = try { std.text.from_utf8(ab2)? } catch { _ => fail SceneError.OpFailed { msg: "include '${path_or_key}' is not valid UTF-8" } };
+            let next_dir: Option<str> = scene_parent_nonempty(joined_key);
+            return (text, "asset:${joined_key}", next_dir);
+        }
+    }
+    let cand: str = if scene_is_relative(path_or_key) {
+        if dir_o is .Some(dir2) { scene_join_child(dir2, path_or_key) } else { path_or_key.clone() }
+    } else {
+        path_or_key.clone()
+    };
+    let resolved: str = Scene.resolve_import_path(mut _s, cand)?;
+    let br: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(resolved.clone());
+    let bytes: Vec<u8> = match br {
+        Result.Ok(b) => b,
+        Result.Err(_) => fail SceneError.OpFailed { msg: "cannot read include '${path_or_key}': io error" },
+    };
+    if bytes.len() > max_include {
+        fail SceneError.OpFailed { msg: "include '${path_or_key}' exceeds maximum size (${max_include} bytes)" };
+    }
+    let text: str = try { std.text.from_utf8(bytes)? } catch { _ => fail SceneError.OpFailed { msg: "include '${path_or_key}' is not valid UTF-8" } };
+    let canon: str = try { cfg_canonical_path(resolved.clone())? } catch { _ => resolved.clone() };
+    let next_dir: Option<str> = try { .Some(std.path.parent(canon)?) } catch { _ => .None };
+    return (text, canon, next_dir);
+}
+
+/// scene.rs:819-842 read_sandboxed_asset_bytes: assets (max-import cap) else
+/// sandboxed disk read with the same cap.
+pub fn Scene.read_sandboxed_asset_bytes(mut _s: Scene, path_or_key: str) -> Vec<u8> needs { std.sys.Fs, std.sys.FsSys } fails { SceneError } {
+    let lim: imp_limits = imp_default_limits();
+    let max_bytes: u64 = lim.max_bytes;
+    let a_r: Option<Vec<u8>> = std.Map.lookup(_s.assets, path_or_key);
+    if a_r is .Some(ab) {
+        if ab.len() > max_bytes {
+            fail SceneError.OpFailed { msg: "asset '${path_or_key}' exceeds max size (${max_bytes} bytes)" };
+        }
+        return ab.clone();
+    }
+    let resolved: str = Scene.resolve_import_path(mut _s, path_or_key)?;
+    let br: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(resolved.clone());
+    let bytes: Vec<u8> = match br {
+        Result.Ok(b) => b,
+        Result.Err(_) => fail SceneError.OpFailed { msg: "cannot read '${resolved}': io error" },
+    };
+    if bytes.len() > max_bytes {
+        fail SceneError.OpFailed { msg: "file '${resolved}' exceeds max size (${max_bytes} bytes)" };
+    }
+    return bytes;
+}
+
+/// scene.rs:844-896 resolve_import_path: sandbox gate (step_import_hint text
+/// first), unrestricted passthrough when no roots, canonicalize + component-wise
+/// root containment, exact rust error texts.
+fn Scene.resolve_import_path(mut _s: Scene, path_or_key: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { SceneError } {
+    if !_s.allow_fs_import {
+        let ext_o: Option<str> = imp_path_ext_rust(path_or_key);
+        if ext_o is .Some(e) {
+            if step_import_hint(e) is .Some(hint) {
+                fail SceneError.OpFailed { msg: "filesystem import disabled in sandboxed mode. ${hint}, then attach the GLB as an asset or load it with native sculta" };
+            }
+        }
+        fail SceneError.OpFailed { msg: "filesystem import disabled in sandboxed mode; upload '${path_or_key}' in request assets" };
+    }
+    let extra_roots: Vec<str> = _s.meta.fs_import_roots.clone();
+    if _s.fs_import_root is .None && extra_roots.len() == 0 {
+        return path_or_key.clone();
+    }
+    let canon_file: str = try { cfg_canonical_path(path_or_key)? } catch { _ => fail SceneError.OpFailed { msg: "cannot resolve import path '${path_or_key}': io error" } };
+    if _s.fs_import_root is .Some(root) {
+        let canon_root: str = try { cfg_canonical_path(root)? } catch { _ => fail SceneError.OpFailed { msg: "invalid filesystem import root '${root}': io error" } };
+        if scene_starts_with_components(canon_file, canon_root) {
+            return canon_file;
+        }
+        if extra_roots.len() == 0 {
+            fail SceneError.OpFailed { msg: "filesystem import path '${path_or_key}' escapes allowed directory '${root}'" };
+        }
+    }
+    let ei: u64 = 0;
+    while ei < extra_roots.len() {
+        let cr_o: Option<str> = try { .Some(cfg_canonical_path(extra_roots[ei])?) } catch { _ => .None };
+        if cr_o is .Some(cr) {
+            if scene_starts_with_components(canon_file, cr) {
+                return canon_file;
+            }
+        }
+        ei += 1;
+    }
+    let list: Vec<str> = Vec.new();
+    if _s.fs_import_root is .Some(r0) {
+        list.push(r0.clone());
+    }
+    let li: u64 = 0;
+    while li < extra_roots.len() {
+        list.push(extra_roots[li].clone());
+        li += 1;
+    }
+    let joined: str = scene_join_commas(list);
+    fail SceneError.OpFailed { msg: "filesystem import path '${path_or_key}' is outside the allowed --root folder(s): ${joined}" };
 }
 
 // --- features / spatial (WP-07) ---

@@ -15,6 +15,7 @@ test "parser: LangErr.from_scene arms + invariant sniff (lib.rs:31-48,202)" {
 }
 
 test "parser: expect error text + advance parity (pipeline.rs:2231-2243)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks: Vec<(bsculpta.Tok, u64)> = [(bsculpta.Tok.Eq, 7), (bsculpta.Tok.Eof, 7)]
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let e: str = try { bsculpta.Parser.expect(mut p, bsculpta.Tok.Ident("x"))?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
@@ -25,9 +26,11 @@ test "parser: expect error text + advance parity (pipeline.rs:2231-2243)" {
     let t = bsculpta.Parser.bump(mut p2)
     assert t == bsculpta.Tok.Eof
     assert p2.pos == 1 // saturating at the last token
+    }
 }
 
 test "parser: new seeds vars from scene scalars (pipeline.rs:9311-9349)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let s = bsculpta.Scene.new()
     bsculpta.Scene.set_scalar(mut s, "w", 3.5)
     let p = bsculpta.Parser.new([(bsculpta.Tok.Eof, 1)], s)
@@ -37,9 +40,11 @@ test "parser: new seeds vars from scene scalars (pipeline.rs:9311-9349)" {
     assert p.join_bytes_left == bsculpta.MAX_JOIN_BYTES
     assert p.pos == 0 && p.stmts == 0 && p.depth == 0
     assert p.current_dir is .None
+    }
 }
 
 test "parser: enter depth-limit message parity (pipeline.rs:2194-2207)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let p = bsculpta.Parser.new([(bsculpta.Tok.Eof, 4)], bsculpta.Scene.new())
     p.depth = bsculpta.MAX_PARSE_DEPTH
     let e: str = try { bsculpta.Parser.enter(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
@@ -49,11 +54,13 @@ test "parser: enter depth-limit message parity (pipeline.rs:2194-2207)" {
     // enter depth is MAX+1 and leave brings it back to MAX.
     bsculpta.Parser.leave(mut p)
     assert p.depth == bsculpta.MAX_PARSE_DEPTH
+    }
 }
 
 // ---- slice B: statement layer (expression parser landed in slice C) ----
 
 test "parser: def stmt error texts (pipeline.rs:2555-2697)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let cases: Vec<(str, str)> = [
         ("def 5", "line 1: expected macro name after 'def', got number '5'"),
         ("def box(a) = a", "line 1: cannot redefine built-in 'box'"),
@@ -71,9 +78,11 @@ test "parser: def stmt error texts (pipeline.rs:2555-2697)" {
         let e: str = try { bsculpta.Parser.parse_stmt(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
         assert e == c.1
     }
+    }
 }
 
 test "parser: def stmt happy path registers macro (pipeline.rs:2555-2697)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("def box3(a=1) = box(a, a, a)")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     bsculpta.Parser.parse_stmt(mut p)?
@@ -89,9 +98,11 @@ test "parser: def stmt happy path registers macro (pipeline.rs:2555-2697)" {
     bsculpta.Parser.parse_def_stmt(mut p)?
     assert p.macros.len() == 1
     assert p.macros[0].1.params[0].default_range is .Some(r2) && r2.0 == 5 && r2.1 == 6
+    }
 }
 
 test "parser: reserved/for/if statement guards (pipeline.rs:2358-2390)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("pi = 1")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let e: str = try { bsculpta.Parser.parse_stmt(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
@@ -104,9 +115,11 @@ test "parser: reserved/for/if statement guards (pipeline.rs:2358-2390)" {
     let p3 = bsculpta.Parser.new(toks3, bsculpta.Scene.new())
     let e3: str = try { bsculpta.Parser.parse_stmt(mut p3)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
     assert e3 == bsculpta.pipe_statement_if_error(1)
+    }
 }
 
 test "parser: arg_expr leaf fast path + expression fallthrough (pipeline.rs:2697-2726)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let p = bsculpta.Parser.new([(bsculpta.Tok.Num(2.0), 1), (bsculpta.Tok.Comma, 1), (bsculpta.Tok.Eof, 1)], bsculpta.Scene.new())
     let v = bsculpta.Parser.parse_arg_expr(mut p)?
     let n: f64 = bsculpta.Val.as_num(v, "t")?
@@ -129,9 +142,11 @@ test "parser: arg_expr leaf fast path + expression fallthrough (pipeline.rs:2697
     let n4: f64 = bsculpta.Val.as_num(v4, "t")?
     assert n4 == 7.0
     assert p4.pos == 1
+    }
 }
 
 test "parser: assert stmt evaluates comparisons (pipeline.rs:2726-2762)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("assert 1 == 1")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     bsculpta.Parser.parse_stmt(mut p)? // slice C: the expression parser no longer stubs
@@ -140,59 +155,73 @@ test "parser: assert stmt evaluates comparisons (pipeline.rs:2726-2762)" {
     let e: str = try { bsculpta.Parser.parse_stmt(mut p2)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
     assert e.contains("invariant violation on 'assert'")
     assert p2.invariant_err is .Some(_)
+    }
 }
 
 // ---- slice C: expression parser (pipeline.rs :2762-3551, :4001-4194) ----
 
 test "parser: arithmetic folds numbers (pipeline.rs:3162-3241)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("2 + 3 * 4")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let v = bsculpta.Parser.parse_pipe(mut p)?
     let n: f64 = bsculpta.Val.as_num(v, "t")?
     assert n == 14.0
+    }
 }
 
 test "parser: string join #445 + byte budget (pipeline.rs:3183-3196)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("\"ab\" + \"cd\"")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let v = bsculpta.Parser.parse_pipe(mut p)?
     let s: str = bsculpta.Val.as_str(v, "t")?
     assert s == "abcd"
     assert p.join_bytes_left == bsculpta.MAX_JOIN_BYTES - 4
+    }
 }
 
 test "parser: unknown identifier edit-distance hint (pipeline.rs:3517-3541)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("abc")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     std.Map.insert(mut p.vars, "abd", bsculpta.Val.Num(1.0))
     let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
     assert e == "line 1: unknown identifier 'abc' (did you mean 'abd'?)"
+    }
 }
 
 test "parser: duplicate keyword argument (pipeline.rs:4141-4194)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("f(x=1, x=2)")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
     assert e == "line 1: duplicate keyword argument 'x'"
+    }
 }
 
 test "parser: list index out of range (pipeline.rs:3282-3365)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("[1, 2, 3][5]")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
     assert e == "line 1: index 5 out of range for list of length 3"
+    }
 }
 
 test "parser: op name after pipe must be identifier (pipeline.rs:2985-2991)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("1 | 5")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
     assert e == "line 1: expected op name after '|', got number '5'"
+    }
 }
 
 // ---- slice D: eval-side core (pipeline.rs :3576-4108) ----
 
 test "parser: macro call evaluates body (pipeline.rs:3897-3997)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("def sq(a) = a * a")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     bsculpta.Parser.parse_stmt(mut p)?
@@ -202,9 +231,11 @@ test "parser: macro call evaluates body (pipeline.rs:3897-3997)" {
     let v = bsculpta.Parser.parse_pipe(mut p)?
     let n: f64 = bsculpta.Val.as_num(v, "t")?
     assert n == 9.0
+    }
 }
 
 test "parser: macro missing required argument (pipeline.rs:3964-3968)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("def sq(a) = a * a")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     bsculpta.Parser.parse_stmt(mut p)?
@@ -212,9 +243,11 @@ test "parser: macro missing required argument (pipeline.rs:3964-3968)" {
     p.pos = 0
     let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
     assert e == "line 1: sq(): missing required argument 'a'"
+    }
 }
 
 test "parser: macro recursion depth limit (pipeline.rs:3905-3910)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("def f(a) = f(a)")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     bsculpta.Parser.parse_stmt(mut p)?
@@ -222,9 +255,11 @@ test "parser: macro recursion depth limit (pipeline.rs:3905-3910)" {
     p.pos = 0
     let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
     assert e == "line 1: f(): macro call depth exceeds limit (16). Check for recursion or flatten nested def calls"
+    }
 }
 
 test "parser: list comprehension over list (pipeline.rs:3615-3841)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("[x * 2 for x in [1, 2, 3]]")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let v = bsculpta.Parser.parse_pipe(mut p)?
@@ -239,9 +274,11 @@ test "parser: list comprehension over list (pipeline.rs:3615-3841)" {
     assert n_items == 3
     assert n0 == 2.0
     assert n2 == 6.0
+    }
 }
 
 test "parser: list comprehension range + filter (pipeline.rs:3764-3827)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("[x for x in range(1, 10) if x > 5]")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let v = bsculpta.Parser.parse_pipe(mut p)?
@@ -253,24 +290,30 @@ test "parser: list comprehension range + filter (pipeline.rs:3764-3827)" {
     }
     assert n_items == 4
     assert n0 == 6.0
+    }
 }
 
 test "parser: comprehension missing iterable (pipeline.rs:3694-3699)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("[x for x in]")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
     assert e == "line 1: list comprehension: missing iterable expression after 'in'"
+    }
 }
 
 test "parser: resolve_callable texts (pipeline.rs:4053-4074)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let p = bsculpta.Parser.new([(bsculpta.Tok.Eof, 1)], bsculpta.Scene.new())
     let e: str = try { let _l = bsculpta.Parser.resolve_callable(p, bsculpta.Val.Num(1.0), "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
     assert e == "ctx: fn= expects a lambda like `(p, n) -> ...` or a `def` function name"
     let e2: str = try { let _l = bsculpta.Parser.resolve_callable(p, bsculpta.Val.Str("zz"), "ctx")?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
     assert e2 == "ctx: fn=\"zz\" is not a defined macro (pass a lambda like fn=(p, n) -> ... or define `def zz(p, n) = ...`)"
+    }
 }
 
 test "parser: eval_lambda binds args + body (pipeline.rs:4076-4108)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("(a) -> a + 1")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let v = bsculpta.Parser.parse_pipe(mut p)?
@@ -286,9 +329,11 @@ test "parser: eval_lambda binds args + body (pipeline.rs:4076-4108)" {
         out_n = bsculpta.Val.as_num(r, "t")?
     }
     assert out_n == 3.0
+    }
 }
 
 test "parser: E1 scalar arms sqrt/trig/abs/family (pipeline.rs:4324-4432)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let cases: Vec<(str, f64)> = [
         ("sqrt(16)", 4.0),
         ("sin(0)", 0.0),
@@ -321,9 +366,11 @@ test "parser: E1 scalar arms sqrt/trig/abs/family (pipeline.rs:4324-4432)" {
         }
         assert n == c.1
     }
+    }
 }
 
 test "parser: E1 arm error texts (pipeline.rs:4373-4564)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let cases: Vec<(str, str)> = [
         ("min(3)", "line 1: min(): takes at least 2 positional arguments, got 1"),
         ("clamp(5, 3, 0)", "line 1: clamp(): lo (3) must not be greater than hi (0)"),
@@ -339,9 +386,11 @@ test "parser: E1 arm error texts (pipeline.rs:4373-4564)" {
         let e: str = try { bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
         assert e == c.1
     }
+    }
 }
 
 test "parser: E1 list arms linspace/rev/concat/len/sum (pipeline.rs:4434-4564)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("linspace(0, 10, 3)")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let v = bsculpta.Parser.parse_pipe(mut p)?
@@ -388,9 +437,11 @@ test "parser: E1 list arms linspace/rev/concat/len/sum (pipeline.rs:4434-4564)" 
     let n5: f64 = -1.0
     if v5 is .Num(x) { n5 = x }
     assert n5 == 6.0
+    }
 }
 
 test "parser: E1 box/cyl fast paths (pipeline.rs:4224-4293)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let toks = bsculpta.tokenize("box(2, 3, 4)")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let v = bsculpta.Parser.parse_pipe(mut p)?
@@ -403,22 +454,24 @@ test "parser: E1 box/cyl fast paths (pipeline.rs:4224-4293)" {
     let p3 = bsculpta.Parser.new(toks3, bsculpta.Scene.new())
     let v3 = bsculpta.Parser.parse_pipe(mut p3)?
     assert v3 is .Mesh(m3) && m3.verts.len() == 16
+    }
 }
 
 // ---- slice E2 (scene arms, pipeline.rs :4604-5337) ----
 
-priv fn e2_eval(src: str) -> bsculpta.Val fails { bsculpta.LangErr } {
+priv fn e2_eval(src: str) -> bsculpta.Val needs { std.sys.Fs, std.sys.FsSys } fails { bsculpta.LangErr } {
     let toks = bsculpta.tokenize(src)?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     return bsculpta.Parser.parse_pipe(mut p)?
 }
 
-priv fn e2_err(src: str) -> str {
+priv fn e2_err(src: str) -> str needs { std.sys.Fs, std.sys.FsSys } {
     let e: str = try { e2_eval(src)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
     return e
 }
 
 test "parser: E2 range arm (pipeline.rs:4713-4720)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let v = e2_eval("range(5)")?
     if v is .List(items) {
         assert items.len() == 5
@@ -434,56 +487,74 @@ test "parser: E2 range arm (pipeline.rs:4713-4720)" {
         assert false
     }
     assert e2_err("range(1, 2, 0)") == "line 1: range(): range() step must not be 0"
+    }
 }
 
 test "parser: E2 checkpoint/rollback texts (pipeline.rs:4747-4775)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     assert e2_eval("checkpoint(\"a\")")? is .Bool(true)
     let e = e2_err("rollback(\"zz\")")
     assert e.contains("unknown checkpoint 'zz'")
     assert e2_err("rollback()") == "line 1: rollback(): missing tag"
+    }
 }
 
 test "parser: E2 undo NothingToUndo text (pipeline.rs:4928-4942)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     assert e2_err("undo()") == "line 1: undo(): nothing to undo. Undo reverts a whole earlier eval. Within this script, use checkpoint(\"x\") before editing and rollback(\"x\") to restore it."
+    }
 }
 
 test "parser: E2 chord_tol validation (pipeline.rs:4916-4927)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     assert e2_eval("chord_tol(0.1)")? is .Bool(true)
     assert e2_err("chord_tol(-1)") == "line 1: chord_tol(): chord_tol requires a positive finite tolerance (got -1)"
     assert e2_err("chord_tol()") == "line 1: chord_tol(): missing chord error budget"
+    }
 }
 
 test "parser: E2 camera/light/units arms (pipeline.rs:4776-4915)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     assert e2_eval("camera((0, 0, 5), (0, 0, 0))")? is .Bool(true)
     assert e2_err("camera((0, 0, 5), (0, 0, 0), fov=200)") == "line 1: camera(): fov must be in (1, 179) degrees (got 200)"
     assert e2_eval("light(\"point\", (1, 2, 3))")? is .Bool(true)
     assert e2_err("light(\"bogus\")") == "line 1: light(): unknown light kind 'bogus' (expected directional, point, or spot)"
     assert e2_eval("units(\"cm\")")? is .Bool(true)
     assert e2_err("units(\"parsec\")") == "line 1: units(): unknown unit 'parsec' (valid: m, cm, mm, um, in, ft)"
+    }
 }
 
 test "parser: E2 pivot scene-wide (pipeline.rs:4956-4980)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     assert e2_eval("pivot(\"center\")")? is .Bool(true)
     assert e2_err("pivot()") == "line 1: pivot(): missing pivot mode (\"origin\", \"center\", \"base\")"
     assert e2_err("pivot((1, 2, 3))") == "line 1: pivot(): a point pivot applies to one part: `part | pivot((x, y, z))`"
+    }
 }
 
 test "parser: E2 group unknown part (pipeline.rs:4981-5018)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     assert e2_err("group(\"g\", \"nope\")") == "line 1: group(): unknown part 'nope' (existing parts: none) (usage: group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"]))"
     assert e2_err("group()") == "line 1: group(): missing group path (e.g. group(\"pavilion/drum\", [\"a\", \"b\"])) (usage: group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"]))"
+    }
 }
 
 test "parser: E2 inst stub + del text (pipeline.rs:5019-5138, 4943-4955)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     assert e2_err("inst(box(1, 1, 1), (0, 0, 0))") == "line 1: inst(): operation failed: add_instances: TODO(WP-02-sibling) invariants::MeshInvariants::compute not ported (usage: inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=))"
     assert e2_err("del(\"nope\")") == "line 1: del(): unknown part 'nope' (existing parts: none)"
+    }
 }
 
 test "parser: E2 between/slope (pipeline.rs:5139-5164)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     assert e2_eval("between(\"top\", \"sides\")")? is .Str("between:top,sides")
     assert e2_err("slope()") == "line 1: slope(): missing min_deg (e.g. slope(55, 90))"
+    }
 }
 
 test "parser: E2 loud stubs for unported deps (WP-05/06/07 arms)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // WP-07 section arm landed (pipeline.rs:4668-4719 full port): scalar form returns area.
     assert e2_err("section()") == "line 1: section(): missing part"
     let sv1: bsculpta.Val = e2_eval("section(box(1, 1, 1), 0.0)")?;
@@ -498,23 +569,25 @@ test "parser: E2 loud stubs for unported deps (WP-05/06/07 arms)" {
     let vol1: bsculpta.Val = e2_eval("volume(box(1, 1, 1))")?;
     if vol1 is .Num(vn1) { assert vn1 == 1.0 } else { assert false }
     assert e2_err("rect2d(2, 1)") == "line 1: rect2d(): TODO(WP-06) eval_sketch2d_prim_call not ported (pipeline.rs :4661) (usage: rect2d(w, h, at=(0,0), r=0, segs=8))"
-    assert e2_err("include(\"x.sculta\")") == "line 1: include(): operation failed: load_include_text: TODO(WP-05) import/fs not ported"
-    assert e2_err("load_csv(\"x.csv\")") == "line 1: load_csv(): operation failed: read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported"
+    assert e2_err("include(\"x.sculta\")") == "line 1: include(): operation failed: cannot read include 'x.sculta': io error"
+    assert e2_err("load_csv(\"x.csv\")") == "line 1: load_csv(): operation failed: cannot read 'x.csv': io error"
     // WP-06 tail ports (load_scene var-removal + include nested-exec) are gated
     // behind these scene stubs — pins assert the arm wiring reaches the gate
     // with Rust's exact wrap (pipeline.rs:6207-6236 / :5165-5196).
-    assert e2_err("load_scene(\"x.glb\")") == "line 1: load_scene(): operation failed: import_glb_scene_with_warnings: TODO(WP-05) import not ported (usage: load_scene(\"path.glb\", yup=, frames=))"
-    assert e2_err("load_solid(\"x.glb\")") == "line 1: load_solid(): operation failed: load_glb_parts_with_warnings: TODO(WP-05) import not ported (usage: load_solid(\"path.glb\", yup=))"
+    assert e2_err("load_scene(\"x.glb\")") == "line 1: load_scene(): operation failed: read x.glb: io error (usage: load_scene(\"path.glb\", yup=, frames=))"
+    assert e2_err("load_solid(\"x.glb\")") == "line 1: load_solid(): operation failed: read x.glb: io error (usage: load_solid(\"path.glb\", yup=))"
     assert e2_err("decal_anchor()") == "line 1: decal_anchor(): TODO(WP-06) decal anchor parse (pipeline.rs :8853) not ported (usage: decal_anchor(name, size=(w,h[,d]), at=(x,y,z), normal=(0,0,1), up=(0,1,0), mode=))"
     assert e2_err("cut()") == "line 1: cut(): requires target mesh as first argument (or use `mesh | cut(...)`)";
     // E4b-1 superseded the mesh_or_union stub: cut(mesh) now reaches the boolean arm and
     // fails with Rust's exact `missing operand mesh` text (pipeline.rs:7060-7062).
     assert e2_err("cut(box(1, 1, 1))") == "line 1: | cut(): missing operand mesh"
+    }
 }
 
 // ---- slice E4b-1: op-call family real dispatch (pipeline.rs:5310-5337, :6852-7532) ----
 
 test "parser: E4b-1 op-call family real dispatch (pipeline.rs:5310-5337)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // boolean op-call: cut(box, sphere) -> mesh with cavity
     let v = e2_eval("cut(box(6, 6, 6), sphere(2))")?
     if v is .Mesh(m) {
@@ -546,9 +619,11 @@ test "parser: E4b-1 op-call family real dispatch (pipeline.rs:5310-5337)" {
     } else {
         fail bsculpta.LangErr { msg: "union list op-call did not produce a mesh" }
     }
+    }
 }
 
 test "parser: E4b-1 translate fast path shifts mesh (pipeline.rs:7226-7237)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let v1 = e2_eval("box(4, 4, 4)")?
     let v2 = e2_eval("box(4, 4, 4) | move(1, 2, 3)")?
     let m1: bsculpta.PolyMesh = if v1 is .Mesh(mm) { mm } else { fail bsculpta.LangErr { msg: "box not mesh" } }
@@ -558,18 +633,22 @@ test "parser: E4b-1 translate fast path shifts mesh (pipeline.rs:7226-7237)" {
     assert b2.min.x - b1.min.x == 1.0
     assert b2.min.y - b1.min.y == 2.0
     assert b2.min.z - b1.min.z == 3.0
+    }
 }
 
 test "parser: E4b-1 mat fast path assigns clamped material (pipeline.rs:7283-7532)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let v = e2_eval("box(4, 4, 4) | mat(\"red\", color=[2, 0, 0])")?
     let m: bsculpta.PolyMesh = if v is .Mesh(mm) { mm } else { fail bsculpta.LangErr { msg: "mat not mesh" } }
     assert m.materials.len() == 1
     assert m.materials[0].name == "red"
     assert m.materials[0].color[0] == 1.0 // clamped from 2 (pre-clamp warn fires on scene)
     assert m.faces[0].mat_id == 0
+    }
 }
 
 test "parser: E4b-2a bevel arm real dispatch + stub coverage (pipeline.rs:7599-7640, :7533 fallback)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // bevel(0.5) — pos[0] is Num, Val.as_str fails with rust's exact text
     // (pipeline.rs:498 "${ctx}: expected string" == val.blood:276); bevel has NO
     // entry in rust's op_usage_hint table (lib.rs:227-266), so attach leaves the
@@ -585,9 +664,11 @@ test "parser: E4b-2a bevel arm real dispatch + stub coverage (pipeline.rs:7599-7
     // missing width text (selector parsed, no width kwarg or positional)
     assert e2_err("box(6, 6, 6) | bevel(vertical)") == "line 1: | bevel(): missing width"
     // intent arm went real in E4b-2e — its pins live in the E4b-2e test below.
+    }
 }
 
 test "parser: E4b-2b subsurf arm real dispatch (pipeline.rs:7678-7745)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // real subsurf: box subdivided once -> more faces than the raw box
     let v = e2_eval("box(6, 6, 6) | subsurf(1)")?
     if v is .Mesh(m) {
@@ -607,10 +688,12 @@ test "parser: E4b-2b subsurf arm real dispatch (pipeline.rs:7678-7745)" {
     } else {
         fail bsculpta.LangErr { msg: "subsurf crease=true did not produce a mesh" }
     }
+    }
 }
 
 
 test "parser: E4b-2c mesh-level arms real dispatch (pipeline.rs:7765-8147)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // rot real: 90 deg about z -> mesh with faces
     let v = e2_eval("box(6, 6, 6) | rot(0, 0, 90)")?
     if v is .Mesh(m) {
@@ -678,9 +761,11 @@ test "parser: E4b-2c mesh-level arms real dispatch (pipeline.rs:7765-8147)" {
         fail bsculpta.LangErr { msg: "pivot op-call did not produce a mesh" }
     }
     assert e2_err("box(6, 6, 6) | pivot()") == "line 1: | pivot(): missing pivot (\"origin\", \"center\", \"base\" or (x, y, z))"
+    }
 }
 
 test "parser: E4b-1 at= batch limit exact text (pipeline.rs:7099-7112)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let src: str = "box(1, 1, 1) | cut(sphere(0.5), at=["
     let pi: u64 = 0
     while pi < 513 {
@@ -692,11 +777,13 @@ test "parser: E4b-1 at= batch limit exact text (pipeline.rs:7099-7112)" {
     }
     src = "${src}])"
     assert e2_err(src) == "line 1: | cut(): at=[...] count 513 exceeds limit (512). Split into batches of 512 or fewer placements, one call each"
+    }
 }
 
 // ---- slice E3a: primitive arms (pipeline.rs :5338-5481, :6110-6136) ----
 
 test "parser: E3a primitive arms produce meshes (pipeline.rs:5338-5481)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let out: str = ""
     let v = e2_eval("sphere(2)")?
     if v is .Mesh(m) {
@@ -735,9 +822,11 @@ test "parser: E3a primitive arms produce meshes (pipeline.rs:5338-5481)" {
     // cyl=64, cone(1,0,2)=33/33, icosphere(1,2)=162/320, torus(2,0.5)=512/512,
     // ellipsoid=512 faces, capsule=544 faces, box at=(0,0,5) -> z 4.5..5.5
     assert out == "482/512\n64\n33/33\n162/320\n512/512\n512\n544\n4.5..5.5\n"
+    }
 }
 
 test "parser: E3a primitive arm error texts (pipeline.rs:5340-5477)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     assert e2_err("sphere(0)") == "line 1: sphere(): sphere requires positive radius (r=0)"
     assert e2_err("box(1, -2, 3)") == "line 1: box(): box requires finite dimensions > 1e-9 (sx=1, sy=-2, sz=3)"
     assert e2_err("cone(1, 1, 0)") == "line 1: cone(): cone requires positive height and at least one positive radius (r0=1, r1=1, h=0)"
@@ -751,11 +840,13 @@ test "parser: E3a primitive arm error texts (pipeline.rs:5340-5477)" {
     assert std.text.contains(e2_err("bend()"), "inspect(topic=\"deform\")")
     assert std.text.contains(e2_err("cube()"), "did you mean 'box'?")
     assert std.text.contains(e2_err("zzz()"), "; accepted: ")
+    }
 }
 
 // ---- slice E3b: revolve/arc_tube/tube/pipe/loft arms (pipeline.rs :5481-5650) ----
 
 test "parser: E3b loft-family arms produce meshes (pipeline.rs:5481-5650)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let out: str = ""
     let v = e2_eval("revolve([(1, 0), (2, 1)])")?
     if v is .Mesh(m) {
@@ -784,20 +875,24 @@ test "parser: E3b loft-family arms produce meshes (pipeline.rs:5481-5650)" {
     // (2x4 verts; 4 side + 2 caps); arc_tube segs=8 tube-segs 12 -> 108/98
     // ((8+1)x12 verts + 2 cap ngons)
     assert out == "66/96\n16/10\n128/128\n8/6\n108/98\n"
+    }
 }
 
 test "parser: E3b loft-family arm error texts (pipeline.rs:5481-5650)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     assert e2_err("revolve()") == "line 1: revolve(): missing profile list"
     assert e2_err("tube()") == "line 1: tube(): missing points"
     assert e2_err("loft()") == "line 1: loft(): missing sections [(z, [(x,y),...]), ...]"
     assert e2_err("loft([1, 2])") == "line 1: loft(): each loft section must be (z, [(x,y), ...])"
     assert e2_err("tube([(0, 0, 0), (0, 0, 2)], cap=\"bogus\")") == "line 1: tube(): unknown cap style 'bogus' (expected \"flat\", \"round\", or \"round_tip\")"
     assert e2_err("tube([(0, 0, 0), (0, 0, 2)], scale_end=2, scales=[1, 2])") == "line 1: tube(): pass either 'scales' or 'scale_end'/'taper', not both"
+    }
 }
 
 // ---- slice E3c1: sheet/facets/thread/sweep arms (pipeline.rs :5650-5905) ----
 
 test "parser: E3c1 sheet/facets/thread/sweep arms produce meshes (pipeline.rs:5650-5905)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let out: str = ""
     let m1: str = try { let v = e2_eval("sheet([[(0, 0, 0), (1, 0, 0)], [(0, 1, 0), (1, 1, 0)]])") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
     out = "${out}${m1}\n"
@@ -813,19 +908,23 @@ test "parser: E3c1 sheet/facets/thread/sweep arms produce meshes (pipeline.rs:56
     // segs=28 default -> 476/450 (17 rings x 28 = turns*8+1; 448 side quads
     // + 2 caps); sweep open 3-pt profile x 2-pt path -> 6/5
     assert out == "8/6\n8/6\n476/450\n6/5\n"
+    }
 }
 
 test "parser: E3c1 sheet/facets/thread/sweep arm error texts (pipeline.rs:5650-5905)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     assert e2_err("sheet()") == "line 1: sheet(): missing 3D point grid [[(x,y,z),...], ...]"
     assert e2_err("facets()") == "line 1: facets(): missing 3D corner points [(x,y,z), ...]"
     assert e2_err("sweep()") == "line 1: sweep(): missing 2D profile (usage: sweep(profile2d, path3d, scale_end=1.0, scales=, cap=\"flat\"|\"round\"|\"round_tip\", twist=0.0, closed=false, up=))"
     assert e2_err("sheet([[(0, 0, 0), (1, 0, 0)], [(0, 1, 0), (1, 1, 0)]], open=true, t=0.1)") == "line 1: sheet(): open=true produces a single-sided zero-thickness sheet (pass t=0 or omit t)"
     assert e2_err("thread(major=1, length=0)") == "line 1: thread(): thread length (0) and pitch (0.1275) must be positive"
+    }
 }
 
 // ---- slice E3c2: text3d/gear/bevel_gear/worm arms (pipeline.rs :5906-5997) ----
 
 test "parser: E3c2 text3d/gear/bevel_gear/worm arms produce meshes (pipeline.rs:5906-5997)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let out: str = ""
     let m1: str = try { let v = e2_eval("text3d(\"AB\")") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
     out = "${out}${m1}\n"
@@ -841,18 +940,22 @@ test "parser: E3c2 text3d/gear/bevel_gear/worm arms produce meshes (pipeline.rs:
     // (cone=45 default_fw=2.121...); worm(1) -> 1248/1226 (rp defaults to
     // 5*module, starts=1, length=20)
     assert out == "184/138\n288/146\n288/146\n1248/1226\n"
+    }
 }
 
 test "parser: E3c2 text3d/gear/bevel_gear/worm arm error texts (pipeline.rs:5906-5997)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     assert e2_err("text3d()") == "line 1: text3d(): missing text string"
     assert e2_err("gear()") == "line 1: gear(): missing argument 'teeth' (pos 0)"
     assert e2_err("bevel_gear()") == "line 1: bevel_gear(): missing argument 'teeth' (pos 0)"
     assert e2_err("gear(3)") == "line 1: gear(): gear: teeth must be in 4..=200 (got 3)"
+    }
 }
 
 // ---- slice E3c3: heightfield/conform/merge/hull/nurbs_surface/load arms (pipeline.rs :5998-6261) ----
 
 test "parser: E3c3 heightfield/conform/merge/hull/nurbs_surface arms produce meshes (pipeline.rs:5998-6261)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let out: str = ""
     let m1: str = try { let v = e2_eval("heightfield([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]])") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
     out = "${out}${m1}\n"
@@ -868,19 +971,23 @@ test "parser: E3c3 heightfield/conform/merge/hull/nurbs_surface arms produce mes
     // merge(box,box) -> 16/12; hull 4 pts -> tetrahedron 4/4; nurbs 3x2 ctrl -> 12/10;
     // conform profile at z=0 with default dir (0,0,-1) misses the box surface (source-faithful pass-through).
     assert out == "24/34\n16/12\n4/4\n12/10\nERR:line 1: conform(): conform: profile point (1.000, 0.000) missed target surface along projection ray\n"
+    }
 }
 
 test "parser: E3c3 heightfield/conform/merge/nurbs_surface arm error texts (pipeline.rs:5998-6261)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     assert e2_err("heightfield()") == "line 1: heightfield(): missing elevation grid or .asc file path"
     assert e2_err("heightfield(5)") == "line 1: heightfield(): expected file path string or 2D list of elevation numbers"
     assert e2_err("conform()") == "line 1: conform(): missing 2D profile"
     assert e2_err("merge()") == "line 1: merge(): merge() requires at least one mesh"
     assert e2_err("nurbs_surface()") == "line 1: nurbs_surface(): missing control point grid"
+    }
 }
 
 // ---- slice E3d: extrude2d dispatch (pipeline.rs :9091-9212) ----
 
 test "parser: E3d extrude2d arm produces meshes (pipeline.rs:9091-9212)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let out: str = ""
     let m1: str = try { let v = e2_eval("extrude2d([(0, 0), (2, 0), (2, 2), (0, 2)])") ?; if v is .Mesh(mm) { "${mm.verts.len()}/${mm.faces.len()}" } else { "NOTMESH" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
     out = "${out}${m1}\n"
@@ -891,16 +998,20 @@ test "parser: E3d extrude2d arm produces meshes (pipeline.rs:9091-9212)" {
     // pinned 2027-01-01: square profile z0=0 d1=1 -> box 8/6; square+tri hole -> 14/21;
     // plane="yz" triangle -> 6/5 (extruded along X, orient_extrude_2d_plane).
     assert out == "8/6\n14/21\n6/5\n"
+    }
 }
 
 test "parser: E3d extrude2d arm error texts (pipeline.rs:9091-9212)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     assert e2_err("extrude2d()") == "line 1: extrude2d(): missing points"
     assert e2_err("extrude2d([(0, 0), (3, 0), (0, 3)], holes=5)") == "line 1: extrude2d(): holes must be list of 2D polygons"
     assert e2_err("extrude2d([(0, 0), (1, 0), (0, 1)], x0=0)") == "line 1: extrude2d(): x0/x1 require plane=\"yz\" and y0/y1 require plane=\"xz\" (use z0/z1 or d0/d1 for default XY plane)"
+    }
 }
 // ---- slice E4a: sketch2d pipe ops (pipeline.rs :6666-6851) ----
 
 test "parser: E4a sketch2d pipe ops (pipeline.rs:6690-6785)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let out: str = ""
     let m1: str = try { let v = e2_eval("[(0, 0), (2, 0), (2, 2), (0, 2)] | fillet2d(0.3)") ?; if v is .List(items) { let n: u64 = items.len(); let k: str = if items.len() > 0 { if items[0] is .List(il) { "L" } else { "F" } } else { "?" }; "LOOP${k}:${n}" } else { "OTHER" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
     out = "${out}${m1}\n"
@@ -916,10 +1027,11 @@ test "parser: E4a sketch2d pipe ops (pipeline.rs:6690-6785)" {
     // pinned 2027-01-01: fillet2d(0.3) segs=4 -> 20-pt loop; chamfer2d -> 8 (sketch2d.rs:308 n*2);
     // offset2d miter square -> 4; cut2d -> 2 loops (outer+hole); error texts sketch2d.rs:42 + pipeline.rs:6748.
     assert out == "LOOPL:20\nLOOPL:8\nLOOPL:4\nLOOPL:2\nline 1: | union2d(): missing second 2D profile\nline 1: | offset2d(): offset2d: unknown join 'bogus' (expected \"miter\" or \"round\")\n"
+    }
 }
 
 // ---- slice E4b-2d (solidify + color arms, pipeline.rs :7971-8020 / :8184-8198) ----
-priv fn pipe_warnings(src: str) -> str fails { bsculpta.LangErr } {
+priv fn pipe_warnings(src: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { bsculpta.LangErr } {
     let toks = bsculpta.tokenize(src)?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let _v: bsculpta.Val = bsculpta.Parser.parse_pipe(mut p)?
@@ -930,7 +1042,7 @@ priv fn pipe_warnings(src: str) -> str fails { bsculpta.LangErr } {
     return out
 }
 
-priv fn pipe_mat_name(src: str) -> str fails { bsculpta.LangErr } {
+priv fn pipe_mat_name(src: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { bsculpta.LangErr } {
     let toks = bsculpta.tokenize(src)?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let v: bsculpta.Val = bsculpta.Parser.parse_pipe(mut p)?
@@ -943,6 +1055,7 @@ priv fn pipe_mat_name(src: str) -> str fails { bsculpta.LangErr } {
 }
 
 test "parser: E4b-2d solidify+color arms real dispatch (pipeline.rs:7971-8020, 8184-8198)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // warning persistence via mut p.scene (rust &mut self.scene parity)
     assert pipe_warnings("box(6, 6, 6) | smooth(300)")?.contains("clamped")
     assert pipe_warnings("box(6, 6, 6) | color(2.0, 0.5, 0.5)")?.contains("color")
@@ -954,10 +1067,11 @@ test "parser: E4b-2d solidify+color arms real dispatch (pipeline.rs:7971-8020, 8
     assert pipe_mat_name("box(6, 6, 6) | color(0.5, 0.25, 0.125)")? == "rgb_0.50_0.25_0.12"
     assert pipe_mat_name("box(6, 6, 6) | color(0.5, 0.5, 0.5, 0.5)")? == "rgba_0.50_0.50_0.50_0.50"
     assert pipe_mat_name("box(6, 6, 6) | color(0.5, 0.5, 0.5, alpha=0.9)")? == "rgba_0.50_0.50_0.50_0.90"
+    }
 }
 
 // ---- slice E4b-2e (intent + repair arms, pipeline.rs :8148-8183 / :8662-8684) ----
-priv fn pipe_notes(src: str) -> str fails { bsculpta.LangErr } {
+priv fn pipe_notes(src: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { bsculpta.LangErr } {
     let toks = bsculpta.tokenize(src)?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
     let _v: bsculpta.Val = bsculpta.Parser.parse_pipe(mut p)?
@@ -969,6 +1083,7 @@ priv fn pipe_notes(src: str) -> str fails { bsculpta.LangErr } {
 }
 
 test "parser: E4b-2e intent+repair arms real dispatch (pipeline.rs:8148-8183, 8662-8684)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // repair: infallible tuple + summary note with target default "mesh"
     assert e2_err("box(6, 6, 6) | repair()") == ""
     assert pipe_notes("box(6, 6, 6) | repair()")?.contains("repair(mesh): WT=")
@@ -984,10 +1099,12 @@ test "parser: E4b-2e intent+repair arms real dispatch (pipeline.rs:8148-8183, 86
     assert e2_err("box(6, 6, 6) | intent([\"seated\", \"reveal\"])") == ""
     assert e2_err("box(6, 6, 6) | intent(kind=\"sheet\")") == ""
     assert e2_err("box(6, 6, 6) | intent(tag=\"display\")") == ""
+    }
 }
 
 // ---- slice E4b-2f (tangents + smooth_* family + remesh arms, pipeline.rs :8429-8473 / :8633-8661 / :8685-8690) ----
 test "parser: E4b-2f tangents+smooth_*+remesh arms real dispatch" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // tangents: default mikk + uv/auto success; exact guard/axis/mode texts
     // with the lib.rs:235 usage suffix; parse_dir_vec axis-name path (E4b-2f
     // helper port of pipeline.rs:8835-8852); trim+ascii-lower normalization.
@@ -1011,10 +1128,12 @@ test "parser: E4b-2f tangents+smooth_*+remesh arms real dispatch" {
     assert e2_err("box(6, 6, 6) | remesh()") == ""
     assert e2_err("box(6, 6, 6) | remesh(0.5)") == ""
     assert e2_err("box(6, 6, 6) | remesh(\"zz\")").contains("expected number")
+    }
 }
 
 // ---- slice E4b-2g (bisect + grid_on + group arms, pipeline.rs :8693-8795) ----
 test "parser: E4b-2g bisect+grid_on+group arms real dispatch" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // bisect: defaults (Vec3::Z, offset 0.0, clear_inner false) success;
     // kw form; as_vec3 exact text; as_num exact text; lib.rs:257 suffix.
     assert e2_err("box(6, 6, 6) | bisect()") == ""
@@ -1032,10 +1151,12 @@ test "parser: E4b-2g bisect+grid_on+group arms real dispatch" {
     // pending_group (consumed identically to rust pipeline.rs:2439).
     assert e2_err("box(6, 6, 6) | group()") == "line 1: | group(): missing group path (e.g. | group(\"pavilion/drum\")) (usage: group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"]))"
     assert e2_err("box(6, 6, 6) | group(\"pavilion/drum\")") == ""
+    }
 }
 
 // ---- slice E4b-2h (deform arm, pipeline.rs :8199-8355) ----
 test "parser: E4b-2h deform arm real dispatch" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let suf: str = " (usage: deform(\"bend\"|\"twist\"|\"taper\"|\"shear\", axis=x|y|z, angle=45, factor=0.5, dir=x|y|z, subdivs=0) | deform(\"curve\", path=[(x,y,z),...], axis=x|y|z) | deform(\"lattice\", corners=[8 pts]) | deform(\"noise\", amount=0.2, scale=1.0, octaves=4, seed=0))";
     // missing mode exact text + lib.rs:229 suffix.
     assert e2_err("box(6, 6, 6) | deform()") == "line 1: | deform(): missing deform mode (bend|twist|taper|shear|curve|lattice)${suf}"
@@ -1063,12 +1184,14 @@ test "parser: E4b-2h deform arm real dispatch" {
     assert e2_err("box(6, 6, 6) | deform(\"noise\", 0.5)") == ""
     assert e2_err("box(6, 6, 6) | deform(\"curve\", [(0, 0, 0), (1, 1, 1)], \"z\")") == ""
     assert e2_err("box(6, 6, 6) | deform(\"lattice\", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)])") == ""
+    }
 }
 
 // ---- slice E4b-2i (map_surface arm pipeline.rs:8356 + eval_map_surface_pipe_op
 //      :9025-9092; unwrap|uv fn= path :8357-8427; bare path was a loud stub
 //      here — ported in E4b-2m once uv.rs slice 3 landed) ----
 test "parser: E4b-2i map_surface + unwrap arms real dispatch" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let msuf: str = " (usage: map_surface(target, mode=\"project\"|\"wrap\"|\"radial\", dir=\"top\"|(x,y,z), axis=z, offset=0.0, anchor=\"base\"|\"center\"|\"top\", angle=0, span=0, subdivs=0))";
     let usuf: str = " (usage: unwrap(angle=45, margin=0.01))";
     // map_surface: missing target exact text.
@@ -1104,12 +1227,14 @@ test "parser: E4b-2i map_surface + unwrap arms real dispatch" {
     } else {
         assert false
     }
+    }
 }
 
 // ---- slice E4b-2m (box_uv arm pipeline.rs:7556-7588 verbatim — uv_box_uv_
 //      project_ex uv.blood:5112 landed with uv.rs slice 3; unwrap bare path
 //      pipeline.rs:8417-8433 verbatim, D29 resolved) ----
 test "parser: E4b-2m box_uv + unwrap bare arms real dispatch" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // box_uv success: every face gets one UV per corner vertex.
     let bu_v = e2_eval("box(6, 6, 6) | box_uv(scale=2)")?
     if bu_v is .Mesh(bm) {
@@ -1135,6 +1260,7 @@ test "parser: E4b-2m box_uv + unwrap bare arms real dispatch" {
     assert e2_err("box(6, 6, 6) | box_uv(rect=42)") == "line 1: | box_uv(): rect must be a 4-tuple (u0, v0, u1, v1)"
     // unwrap bare positional args (angle=30, margin=0.02 via pos[0]/pos[1]).
     assert e2_err("box(6, 6, 6) | unwrap(30, 0.02)") == ""
+    }
 }
 
 // ---- slice E4b-2j (vcolor|bake_color arm, pipeline.rs:8479-8632: fn= path
@@ -1142,6 +1268,7 @@ test "parser: E4b-2m box_uv + unwrap bare arms real dispatch" {
 //      op_vcolor call wired at the WP-04 follow-up slice, ops.rs:5118 ->
 //      ops.blood; parser D30 resolved) ----
 test "parser: E4b-2j vcolor arms real dispatch" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let vsuf: str = " (usage: vcolor(color=(r,g,b), low=, high=, ramp=[(pos,(r,g,b)),...], axis=z, sun=(x,y,z), shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false))";
     // fn=: non-callable exact text (resolve_callable).
     assert e2_err("box(6, 6, 6) | vcolor(fn=42)") == "line 1: | vcolor(): fn= expects a lambda like `(p, n) -> ...` or a `def` function name${vsuf}"
@@ -1196,12 +1323,14 @@ test "parser: E4b-2j vcolor arms real dispatch" {
     assert e2_err("box(6, 6, 6) | vcolor(ambient=1.5)") == "line 1: | vcolor(): vcolor: ambient must be in [0, 1] (got 1.5)${vsuf}"
     // steps == 1 exact text (ops.rs:5141-5143).
     assert e2_err("box(6, 6, 6) | vcolor(steps=1)") == "line 1: | vcolor(): vcolor: steps must be 0 (smooth) or >= 2 (toon bands)${vsuf}"
+    }
 }
 
 // ---- slice E4b-2k (imprint arm, pipeline.rs:8709-8740 + parse_imprint_curves
 //      :8909-8985 + parse_single_imprint_polyline :9187-9245 verbatim; core deps
 //      ops.blood:3425/3688/4279 pre-ported; no lib.rs usage suffix for imprint) ----
 test "parser: E4b-2k imprint arms real dispatch" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // missing curves source (rust :8712-8717).
     assert e2_err("box(6, 6, 6) | imprint()") == "line 1: | imprint(): missing curve points [(x,y[,z]), ...] or text(...) mesh to imprint"
     // empty curve list (rust :8919-8921).
@@ -1235,22 +1364,24 @@ test "parser: E4b-2k imprint arms real dispatch" {
     } else {
         assert false
     }
+    }
 }
 
 test "parser: E4b-2l mat pipe arm (pipeline.rs:7855-7968) texture gate + routing" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // texture kw routes has_tex -> apply_pipe_op_inner mat arm; the load gate
     // mirrors load_csv (:3699-3706, pin :492): the read_sandboxed_asset_bytes
     // stub fires with the rust-identical "${ctx}: ${e}" wrap.
-    assert e2_err("box(6, 6, 6) | mat(texture=\"t.png\")") == "line 1: | mat(): operation failed: read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported"
+    assert e2_err("box(6, 6, 6) | mat(texture=\"t.png\")") == "line 1: | mat(): operation failed: cannot read 't.png': io error"
     // map alias reaches the same gate (rust :7929 get_any order).
-    assert e2_err("box(6, 6, 6) | mat(map=\"m.png\")") == "line 1: | mat(): operation failed: read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported"
+    assert e2_err("box(6, 6, 6) | mat(map=\"m.png\")") == "line 1: | mat(): operation failed: cannot read 'm.png': io error"
     // emissive_texture only: base_color_tex gate (:7929) does not fire, the
     // emissive gate (:7937) does — identical stub text.
-    assert e2_err("box(6, 6, 6) | mat(emissive_texture=\"e.png\")") == "line 1: | mat(): operation failed: read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported"
+    assert e2_err("box(6, 6, 6) | mat(emissive_texture=\"e.png\")") == "line 1: | mat(): operation failed: cannot read 'e.png': io error"
     // name positional + texture: name parses first (:7866-7873, never fails on
     // a Str), then the texture gate fires before name-only registration
     // (:7944 runs after :7929 in rust).
-    assert e2_err("box(6, 6, 6) | mat(\"steel\", texture=\"t.png\")") == "line 1: | mat(): operation failed: read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported"
+    assert e2_err("box(6, 6, 6) | mat(\"steel\", texture=\"t.png\")") == "line 1: | mat(): operation failed: cannot read 't.png': io error"
     // no-texture form still routes to apply_mat_op_fast (E4b-2d) — success,
     // mesh preserved (routing pin, not arm parity).
     let mt_v = e2_eval("box(6, 6, 6) | mat(color=(1.0, 0.0, 0.0))")?
@@ -1259,9 +1390,11 @@ test "parser: E4b-2l mat pipe arm (pipeline.rs:7855-7968) texture gate + routing
     } else {
         assert false
     }
+    }
 }
 
 test "parser: E5 spatial query arms (pipeline.rs:6357-6569 full port)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // volume/size arms via finite_result.
     let v1: bsculpta.Val = e2_eval("size_x(box(2, 2, 2))")?;
     if v1 is .Num(n1) { assert n1 == 2.0 } else { assert false }
@@ -1285,15 +1418,19 @@ test "parser: E5 spatial query arms (pipeline.rs:6357-6569 full port)" {
     if la is .Num(ln) { assert ln == 4.0 } else { assert false }
     let lp: bsculpta.Val = e2_eval("section_loops(box(2, 2, 2), 0.0)")?;
     if lp is .Num(lpn) { assert lpn == 1.0 } else { assert false }
+    }
 }
 
 test "parser: E5 clearance arm real dispatch (pipeline.rs:4604-4656)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     let c1: bsculpta.Val = e2_eval("clearance(box(2, 2, 2), box(2, 2, 2))")?;
     if c1 is .Num(cn) { assert cn == -1e-6 } else { assert false }
     assert e2_err("clearance()") == "line 1: clearance(): missing part a"
+    }
 }
 
 test "parser: E5 align + on/place_on arms (pipeline.rs:7825-7856)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // align error texts: bad axis char / bad mode / missing axis.
     assert e2_err("box(1, 1, 1) | align(\"q\")") == "line 1: | align(): invalid align axis 'q' (use x, y, z)"
     assert e2_err("box(1, 1, 1) | align(\"x\", \"bogus\")") == "line 1: | align(): invalid align mode 'bogus' (use min, center, max)"
@@ -1317,10 +1454,12 @@ test "parser: E5 align + on/place_on arms (pipeline.rs:7825-7856)" {
         assert false
     }
     assert e2_err("box(1, 1, 1) | on()") == "line 1: | on(): missing base part"
+    }
 }
 
 // ---- slice WP-04 (decimate|lod arms, pipeline.rs :8094-8118) ----
 test "parser: WP-04 decimate|lod arms exact texts + clamp warning" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
     // ratio validation exact text with the lib.rs:238 usage suffix
     assert e2_err("box(6, 6, 6) | decimate(ratio=0)") == "line 1: | decimate(): decimate: ratio must be greater than 0 and at most 1 (got 0); use faces= for an absolute triangle target (usage: decimate(ratio=0.5, faces=))"
     assert e2_err("box(6, 6, 6) | lod(ratio=2.0)") == "line 1: | lod(): decimate: ratio must be greater than 0 and at most 1 (got 2); use faces= for an absolute triangle target (usage: decimate(ratio=0.5, faces=))"
@@ -1334,4 +1473,5 @@ test "parser: WP-04 decimate|lod arms exact texts + clamp warning" {
     assert e2_err("box(6, 6, 6) | decimate(target_faces=3)") == ""
     // non-numeric exact text
     assert e2_err("box(6, 6, 6) | decimate(ratio=\"zz\")").contains("expected number")
+    }
 }
