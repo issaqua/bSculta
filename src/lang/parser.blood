@@ -201,17 +201,20 @@
 //       on the UNCLAMPED value then clamp, tag_filter kw faces|tag, material name
 //       via fmt2_f32 (D26), Material.default() field-overwrite for rust's
 //       ..Default::default(), assign_material MeshErr swallowed (D27 — rust's
-//       assign_material returns () and never surfaces errors)). STAY LOUD
-//       (deferred, deps missing or out of slice): box_uv (:7556, uv::
+//       assign_material returns () and never surfaces errors)), intent (:8148,
+//       pos List/scalar expansion + kw kind|tag|intent chain, add_intent
+//       mesh.blood:4060 exact unknown-intent text), repair (:8662, infallible
+//       repair_mesh tuple + summary note via p.current_target or "mesh"). STAY
+//       LOUD (deferred, deps missing or out of slice): box_uv (:7556, uv::
 //       box_uv_project_ex verified ABSENT blood-side), move|translate inner arm
 //       (:7744 — the certified fast path :5250 covers the pipe route), align
 //       (:7825 + on|place_on :7844 — sculta_core::spatial align_mesh/place_on_mesh
-//       not ported), mat inner arm (:7855 — certified fast path covers), intent
-//       (:8148, scene-level labels), decimate|lod (:8094 —
+//       not ported), mat inner arm (:7855 — certified fast path covers),
+//       decal_anchor|anchor (:8474 — parse_decal_anchor_val unported, D21),
+//       decimate|lod (:8094 —
 //       WP-07 deferral per port-plan WP-04), deform (:8199-8355), map_surface
-//       (:8356), unwrap|uv (:8357), tangents (:8429), decal_anchor|anchor
-//       (:8474), vcolor|bake_color (:8479), smooth_* family (:8633, sdf_blend),
-//       repair (:8662), remesh/bisect/imprint/grid_on/group (:8662-8805).
+//       (:8356), unwrap|uv (:8357), tangents (:8429), vcolor|bake_color (:8479), smooth_* family (:8633, sdf_blend),
+//       remesh/bisect/imprint/grid_on/group (:8662-8805).
 //       Loud-fallback text is the pinned stub text, so unported-op pins keep
 //       passing unchanged slice by slice.
 
@@ -6357,6 +6360,78 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
         mat.roughness = 0.5f32;
         let m3: PolyMesh = try { PolyMesh.assign_material(mesh.clone(), mat, tag_filter)? } catch { MeshErr { .. } => mesh.clone() };
         return m3;
+    }
+    if op_name == "intent" {
+        // pipeline.rs:8148-8183 — pos items (List -> each item as_str, else
+        // as_str) + kw kind|tag|intent same expansion; empty -> exact
+        // "missing intent" text; each label via PolyMesh.add_intent (unknown-
+        // intent exact text mesh.blood:4060) with ctx wrap.
+        let labels: Vec<str> = Vec.new();
+        for v in pos.clone() {
+            if v is .List(items) {
+                for item in items.clone() {
+                    labels.push(Val.as_str(item, ctx)?);
+                }
+            } else {
+                labels.push(Val.as_str(v, ctx)?);
+            }
+        }
+        let kv_o: Option<Val> = KwArgs.get(kw, "kind");
+        let kv_o2: Option<Val> = if kv_o is .Some(_) { kv_o.clone() } else { KwArgs.get(kw, "tag") };
+        let kv_o3: Option<Val> = if kv_o2 is .Some(_) { kv_o2.clone() } else { KwArgs.get(kw, "intent") };
+        if kv_o3 is .Some(kv) {
+            if kv is .List(items2) {
+                for item in items2.clone() {
+                    labels.push(Val.as_str(item, ctx)?);
+                }
+            } else {
+                labels.push(Val.as_str(kv, ctx)?);
+            }
+        }
+        if labels.len() == 0u64 {
+            fail LangErr { msg: "${ctx}: missing intent (\"seated\", \"reveal\", \"display\", or \"sheet\")" };
+        }
+        let m_cur: PolyMesh = mesh.clone();
+        for label in labels {
+            let ai_r: (PolyMesh, Option<str>) = PolyMesh.add_intent(m_cur, label);
+            if ai_r.1 is .Some(em) {
+                fail LangErr { msg: "${ctx}: ${em}" };
+            }
+            m_cur = ai_r.0;
+        }
+        return m_cur;
+    }
+    if op_name == "repair" {
+        // pipeline.rs:8662-8684 — weld_tol (kw weld_tol|tol, then pos[0])
+        // default 0.0; fill_holes (kw, then pos[1]) default true; fix_winding
+        // (kw, then pos[2]) default true; repair_mesh infallible tuple;
+        // summary note pushed with current_target or "mesh".
+        let wt_o: Option<Val> = KwArgs.get_any(kw, ["weld_tol", "tol"].to_vec());
+        let wt_o2: Option<Val> = pl_pos_get(pos, 0);
+        let wt_val: Option<Val> = if wt_o is .Some(_) { wt_o.clone() } else { wt_o2 };
+        let weld_tol: f64 = 0.0;
+        if wt_val is .Some(wv) {
+            weld_tol = Val.as_num(wv, ctx)?;
+        }
+        let fh_o: Option<Val> = KwArgs.get(kw, "fill_holes");
+        let fh_o2: Option<Val> = pl_pos_get(pos, 1);
+        let fh_val: Option<Val> = if fh_o is .Some(_) { fh_o.clone() } else { fh_o2 };
+        let fill_holes: bool = true;
+        if fh_val is .Some(fv) {
+            fill_holes = Val.as_bool(fv, ctx)?;
+        }
+        let fw_o: Option<Val> = KwArgs.get(kw, "fix_winding");
+        let fw_o2: Option<Val> = pl_pos_get(pos, 2);
+        let fw_val: Option<Val> = if fw_o is .Some(_) { fw_o.clone() } else { fw_o2 };
+        let fix_winding: bool = true;
+        if fw_val is .Some(fv) {
+            fix_winding = Val.as_bool(fv, ctx)?;
+        }
+        let opts: RepairOptions = RepairOptions { weld_tol: weld_tol, fill_holes: fill_holes, fix_winding: fix_winding };
+        let rep_r: (PolyMesh, RepairReport) = repair_mesh(mesh.clone(), opts);
+        let target: str = if p.current_target is .Some(t) { t.clone() } else { "mesh" };
+        Scene.push_note(mut p.scene, RepairReport.summary(rep_r.1, target));
+        return rep_r.0;
     }
     // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c/d) — the text is
     // the pinned stub text, so unported-op pins keep passing unchanged.

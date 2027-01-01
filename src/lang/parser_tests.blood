@@ -569,9 +569,7 @@ test "parser: E4b-2a bevel arm real dispatch + stub coverage (pipeline.rs:7599-7
     }
     // missing width text (selector parsed, no width kwarg or positional)
     assert e2_err("box(6, 6, 6) | bevel(vertical)") == "line 1: | bevel(): missing width"
-    // unported arms stay loud with the pinned stub text; intent IS in the rust
-    // hint table, so the wrapper appends its verbatim suffix (lib.rs:258).
-    assert e2_err("box(6, 6, 6) | intent(\"seated\")") == "apply_pipe_op_inner('intent'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2) (usage: intent(\"seated\"|\"reveal\"|\"display\"|\"sheet\"))"
+    // intent arm went real in E4b-2e — its pins live in the E4b-2e test below.
 }
 
 test "parser: E4b-2b subsurf arm real dispatch (pipeline.rs:7678-7745)" {
@@ -941,4 +939,34 @@ test "parser: E4b-2d solidify+color arms real dispatch (pipeline.rs:7971-8020, 8
     assert pipe_mat_name("box(6, 6, 6) | color(0.5, 0.25, 0.125)")? == "rgb_0.50_0.25_0.12"
     assert pipe_mat_name("box(6, 6, 6) | color(0.5, 0.5, 0.5, 0.5)")? == "rgba_0.50_0.50_0.50_0.50"
     assert pipe_mat_name("box(6, 6, 6) | color(0.5, 0.5, 0.5, alpha=0.9)")? == "rgba_0.50_0.50_0.50_0.90"
+}
+
+// ---- slice E4b-2e (intent + repair arms, pipeline.rs :8148-8183 / :8662-8684) ----
+priv fn pipe_notes(src: str) -> str fails { bsculpta.LangErr } {
+    let toks = bsculpta.tokenize(src)?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let _v: bsculpta.Val = bsculpta.Parser.parse_pipe(mut p)?
+    let out: str = ""
+    for n in p.scene.query_notes {
+        out = "${out}${n}\n"
+    }
+    return out
+}
+
+test "parser: E4b-2e intent+repair arms real dispatch (pipeline.rs:8148-8183, 8662-8684)" {
+    // repair: infallible tuple + summary note with target default "mesh"
+    assert e2_err("box(6, 6, 6) | repair()") == ""
+    assert pipe_notes("box(6, 6, 6) | repair()")?.contains("repair(mesh): WT=")
+    // repair kwarg paths (weld_tol + fill_holes kw, fix_winding positional default)
+    assert e2_err("box(6, 6, 6) | repair(weld_tol=1e-7, fill_holes=false)") == ""
+    // repair non-numeric weld_tol surfaces the exact as_num text
+    assert e2_err("box(6, 6, 6) | repair(\"zz\")").contains("expected number")
+    // intent: success / missing / unknown exact texts (lib.rs:258 suffix appended by wrapper)
+    assert e2_err("box(6, 6, 6) | intent(\"seated\")") == ""
+    assert e2_err("box(6, 6, 6) | intent()") == "line 1: | intent(): missing intent (\"seated\", \"reveal\", \"display\", or \"sheet\") (usage: intent(\"seated\"|\"reveal\"|\"display\"|\"sheet\"))"
+    assert e2_err("box(6, 6, 6) | intent(\"bogus\")") == "line 1: | intent(): intent: unknown intent 'bogus' (accepted: seated, reveal, display, sheet) (usage: intent(\"seated\"|\"reveal\"|\"display\"|\"sheet\"))"
+    // intent list expansion + kw kind|tag expansion
+    assert e2_err("box(6, 6, 6) | intent([\"seated\", \"reveal\"])") == ""
+    assert e2_err("box(6, 6, 6) | intent(kind=\"sheet\")") == ""
+    assert e2_err("box(6, 6, 6) | intent(tag=\"display\")") == ""
 }
