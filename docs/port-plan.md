@@ -220,10 +220,18 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   also excludes tests/parity/expected + tests/harness + tests/tools (the root
   `blood check`/`blood test` gate consumes none of them; package.blood's
   unloaded glob needs fixtures/scripts present) — payload back under the 1 MB
-  ConfigMap cap (sync now uses gzip -9 in bin/cluster.sh to keep headroom). The plan's
+  ConfigMap cap (sync now uses gzip -9 in bin/cluster.sh to keep headroom). Repair
+  slice landed — `src/lang/repair.blood` (repair.rs :14-762 full port: Synonym
+  table + constants, annotate/find_fix/error_line/strip_accepted_list/line_hint,
+  rewrite with 10 rule fns, text helpers; deviations D1 usize→u64/i32→i64, D2
+  captured `impl FnMut` try_eval → explicit `(str) -> Result<(), str>` callback
+  param — blood stored closures cannot capture) + `src/lang/repair_tests.blood`
+  (5 parity tests: rewrite rules, helpers, annotate fix+note / for-block hint /
+  unchanged-on-failed-verify). Commit 23490df; container gate: check ok, native
+  464/464. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
   foundation). Remaining: pipeline.rs expression parser/eval_call/apply_pipe_op
-  families (:2762-9459), compact.rs (609), repair.rs (894), lib.rs spec (663).
+  families (:2762-9459), compact.rs (609), lib.rs spec (663).
 - **Acceptance criteria**:
   1. Spec parity: `spec` output (pipe, compact, 8 topics, usage hints) byte-identical to
      sculta golden; `--gbnf` byte-identical to asset. BH-LANG-11.
