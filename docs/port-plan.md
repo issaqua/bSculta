@@ -484,7 +484,19 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   fires with rust-identical ctx wrap, body TODO unreachable until the loader
   lands (ImageData/ImageFormat + Texture schema unification pending). 5 pins
   (exact stub texts + fast-path routing pin). Commit 38a0a95; container gate:
-  check ok, native 521/521. Remaining:
+  check ok, native 521/521. Compact slice landed — `src/lang/compact.blood`
+  (compact.rs :1-609 full port: eval_compact/eval_compact_inner command
+  dispatch new/add/sub/int/bev/shl/ext/ins/subdiv/mov/rot/scl/z0/mir/del/
+  ckpt/rb/undo/units + prim shorthand, cp_parse_prim primitive builders
+  box/cyl/cone/sph/ico/tor/rev/arc/tube/ext2 with @ placements + ax/rot/z0
+  opts, cp_parse_f/pair/triple helpers; exact LangErr texts parity; D1-D6
+  deviations in header — no eval_script/Dialect so eval_compact calls the
+  inner directly; scene ops arms call recorded loud stubs TODO(WP-03)/
+  TODO(WP-04) with the exact rust "line N: ${SceneError.message(e)}" wrap) +
+  `src/lang/compact_tests.blood` (12 parity pins: exact aabb after new/z0/
+  mov, unknown-command/units/box-dims/undo exact texts, comment stripping
+  line numbering, del SceneError wrap, boolean_parts loud stub wrap).
+  Commit 5a6de25; container gate: check ok, native 533/533. Remaining:
   apply_pipe_op_inner arms not yet ported — box_uv (:7556, uv::
   box_uv_project_ex confirmed ABSENT blood-side), move|translate inner arm (:7744 —
   certified fast path already live at parser :5250), align (:7825) +
@@ -504,7 +516,7 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   D20 family at the mat arm (:7929-7941, E4b-2l): read stub fires upstream,
   body + ImageData/ImageFormat + Texture schema unification owned by the
   asset-loader slice,
-  compact.rs (609), lib.rs spec (663), load_scene var-removal tail
+  lib.rs spec (663), load_scene var-removal tail
   (:4663), include nested-exec (:3487).
 - **Acceptance criteria**:
   1. Spec parity: `spec` output (pipe, compact, 8 topics, usage hints) byte-identical to
