@@ -2153,6 +2153,37 @@ priv fn fmt2_f32(v: f32) -> str {
     return "${sign}${int_part}.${pad}${frac2}";
 }
 
+/// pipeline.rs:8835-8852 — direction vector or axis/face name. Rust returns
+/// Result<Vec3, String>; blood fails { LangErr } with the exact text (it
+/// already carries ctx). as_vec3 failure is swallowed per rust's if-let-Ok.
+priv fn parse_dir_vec(v: Val, ctx: str) -> Vec3 fails { LangErr } {
+    let vec_o: Option<Vec3> = try { .Some(Val.as_vec3(v.clone(), ctx)?) } catch { LangErr { .. } => .None };
+    if vec_o is .Some(vec) {
+        return vec;
+    }
+    let s: str = Val.as_str(v, ctx)?;
+    let sl: str = std.text.ascii_lower_str(std.text.trim(s.clone()));
+    if sl == "x" || sl == "+x" || sl == "right" {
+        return .{ x: 1.0, y: 0.0, z: 0.0 };
+    }
+    if sl == "-x" || sl == "left" {
+        return .{ x: -1.0, y: 0.0, z: 0.0 };
+    }
+    if sl == "y" || sl == "+y" || sl == "back" {
+        return .{ x: 0.0, y: 1.0, z: 0.0 };
+    }
+    if sl == "-y" || sl == "front" {
+        return .{ x: 0.0, y: -1.0, z: 0.0 };
+    }
+    if sl == "z" || sl == "+z" || sl == "top" {
+        return .{ x: 0.0, y: 0.0, z: 1.0 };
+    }
+    if sl == "-z" || sl == "bottom" {
+        return .{ x: 0.0, y: 0.0, z: -1.0 };
+    }
+    fail LangErr { msg: "${ctx}: expected direction vector (x,y,z) or axis/face name (x, y, z, top, bottom, front, back, left, right), got '${s}'" };
+}
+
 // pipeline.rs:8806 — parse_opt_scales (owned Val variant; same error text)
 priv fn ec_parse_opt_scales(v_o: Option<Val>, ctx: str) -> Option<Vec<f64>> fails { LangErr } {
     let out: Option<Vec<f64>> = .None
@@ -6432,6 +6463,117 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
         let target: str = if p.current_target is .Some(t) { t.clone() } else { "mesh" };
         Scene.push_note(mut p.scene, RepairReport.summary(rep_r.1, target));
         return rep_r.0;
+    }
+    if op_name == "tangents" {
+        // pipeline.rs:8429-8473 — mode kw/pos[0] as_str def "mikk", trimmed +
+        // ascii-lowercased; mikk|uv|auto rejects origin/at/axis kw or extra pos
+        // with the exact text; radial|spun|aniso_radial infers the axis
+        // (infer_radial_axis), origin kw origin|at/pos[1] def inferred, axis
+        // kw/pos[2] via parse_dir_vec def inferred, zero-length axis exact text,
+        // normalized Radial mode; other -> exact unknown-mode text (quotes the
+        // trimmed-lowercased value, matching rust's match arm binding).
+        let m_o: Option<Val> = KwArgs.get(kw, "mode");
+        let m_o2: Option<Val> = pl_pos_get(pos, 0);
+        let m_val: Option<Val> = if m_o is .Some(_) { m_o.clone() } else { m_o2 };
+        let mode_s: str = "mikk";
+        if m_val is .Some(mv) {
+            mode_s = Val.as_str(mv, ctx)?;
+        }
+        let mode_l: str = std.text.ascii_lower_str(std.text.trim(mode_s.clone()));
+        if mode_l == "mikk" || mode_l == "uv" || mode_l == "auto" {
+            if KwArgs.contains_key(kw, "origin") || KwArgs.contains_key(kw, "at") || KwArgs.contains_key(kw, "axis") || pos.len() > 1u64 {
+                fail LangErr { msg: "${ctx}: origin=/axis= apply only to tangents(\"radial\", origin=, axis=)" };
+            }
+            let m2: PolyMesh = PolyMesh.set_tangent_mode(mesh.clone(), .Some(TangentMode.Mikk));
+            return m2;
+        }
+        if mode_l == "radial" || mode_l == "spun" || mode_l == "aniso_radial" {
+            let infer_r: (Vec3, Vec3) = PolyMesh.infer_radial_axis(mesh.clone());
+            let origin: Vec3 = infer_r.0;
+            let def_axis: Vec3 = infer_r.1;
+            let or_o: Option<Val> = KwArgs.get_any(kw, ["origin", "at"].to_vec());
+            let or_o2: Option<Val> = pl_pos_get(pos, 1);
+            let or_val: Option<Val> = if or_o is .Some(_) { or_o.clone() } else { or_o2 };
+            let origin2: Vec3 = origin;
+            if or_val is .Some(ov) {
+                origin2 = Val.as_vec3(ov, ctx)?;
+            }
+            let ax_o: Option<Val> = KwArgs.get(kw, "axis");
+            let ax_o2: Option<Val> = pl_pos_get(pos, 2);
+            let ax_val: Option<Val> = if ax_o is .Some(_) { ax_o.clone() } else { ax_o2 };
+            let axis: Vec3 = def_axis;
+            if ax_val is .Some(av) {
+                axis = parse_dir_vec(av, ctx)?;
+            }
+            if Vec3.len_sq(axis) <= 1e-18 {
+                fail LangErr { msg: "${ctx}: axis vector must be non-zero" };
+            }
+            let m3: PolyMesh = PolyMesh.set_tangent_mode(mesh.clone(), .Some(TangentMode.Radial { origin: origin2, axis: Vec3.normalized(axis) }));
+            return m3;
+        }
+        fail LangErr { msg: "${ctx}: unknown tangent mode '${mode_l}' (expected \"mikk\" or \"radial\")" };
+    }
+    if op_name == "smooth_add" || op_name == "sadd" || op_name == "smooth_cut" || op_name == "scut" || op_name == "smooth_intersect" || op_name == "sintersect" {
+        // pipeline.rs:8633-8661 — other operand pos[0] or kw other|b (List ->
+        // mesh_or_union; rust's Arc::unwrap_or_clone is a no-op, blood hands
+        // back the owned mesh per D1); kw at -> translate; r kw r|radius|k or
+        // pos[1] required exact text; voxel_size kw voxel_size|size or pos[2]
+        // def 0.0; op by name; smooth_boolean single-catch ctx wrap.
+        let ot_o: Option<Val> = pl_pos_get(pos, 0);
+        let ot_o2: Option<Val> = KwArgs.get_any(kw, ["other", "b"].to_vec());
+        let ot_val: Option<Val> = if ot_o is .Some(_) { ot_o.clone() } else { ot_o2 };
+        if ot_val is .None {
+            fail LangErr { msg: "${ctx}: missing operand mesh" };
+        }
+        let ot_v: Val = ot_val.unwrap_or(.Bool(false));
+        let other: PolyMesh = if ot_v is .List(_) {
+            Parser.mesh_or_union(mut p, ot_v.clone(), ctx)?
+        } else {
+            Val.as_mesh(ot_v, ctx)?
+        };
+        let at_o: Option<Val> = KwArgs.get(kw, "at");
+        let other2: PolyMesh = if at_o is .Some(av) {
+            let pt: Vec3 = Val.as_vec3(av, ctx)?;
+            PolyMesh.translate(mut other, pt)
+        } else {
+            other
+        };
+        let r_o: Option<Val> = KwArgs.get_any(kw, ["r", "radius", "k"].to_vec());
+        let r_o2: Option<Val> = pl_pos_get(pos, 1);
+        let r_val: Option<Val> = if r_o is .Some(_) { r_o.clone() } else { r_o2 };
+        if r_val is .None {
+            fail LangErr { msg: "${ctx}: missing smooth blend radius r" };
+        }
+        let r: f64 = Val.as_num(r_val.unwrap_or(.Bool(false)), ctx)?;
+        let vs_o: Option<Val> = KwArgs.get_any(kw, ["voxel_size", "size"].to_vec());
+        let vs_o2: Option<Val> = pl_pos_get(pos, 2);
+        let vs_val: Option<Val> = if vs_o is .Some(_) { vs_o.clone() } else { vs_o2 };
+        let voxel_size: f64 = 0.0;
+        if vs_val is .Some(vv) {
+            voxel_size = Val.as_num(vv, ctx)?;
+        }
+        let sop: SmoothBoolOp = if op_name == "smooth_add" || op_name == "sadd" { SmoothBoolOp.Union } else if op_name == "smooth_cut" || op_name == "scut" { SmoothBoolOp.Difference } else { SmoothBoolOp.Intersection };
+        let sb_r: (Option<PolyMesh>, Option<str>) = try { (.Some(smooth_boolean(mesh.clone(), other2, sop, r, voxel_size, op_id)?), .None) } catch { MeshErr { msg: em } => (.None, .Some(em)) };
+        if sb_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        return sb_r.0.unwrap_or(PolyMesh.new());
+    }
+    if op_name == "remesh" {
+        // pipeline.rs:8685-8690 — voxel_size kw voxel_size|size or pos[0] def
+        // 0.0; remesh_voxel single-catch ctx wrap.
+        let vs_o: Option<Val> = KwArgs.get_any(kw, ["voxel_size", "size"].to_vec());
+        let vs_o2: Option<Val> = pl_pos_get(pos, 0);
+        let vs_val: Option<Val> = if vs_o is .Some(_) { vs_o.clone() } else { vs_o2 };
+        let voxel_size: f64 = 0.0;
+        if vs_val is .Some(vv) {
+            voxel_size = Val.as_num(vv, ctx)?;
+        }
+        let rm_r: (Option<PolyMesh>, Option<str>) = try { (.Some(remesh_voxel(mesh.clone(), voxel_size, op_id)?), .None) } catch { MeshErr { msg: em } => (.None, .Some(em)) };
+        if rm_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        return rm_r.0.unwrap_or(PolyMesh.new());
     }
     // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c/d) — the text is
     // the pinned stub text, so unported-op pins keep passing unchanged.

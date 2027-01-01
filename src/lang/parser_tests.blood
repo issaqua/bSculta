@@ -970,3 +970,30 @@ test "parser: E4b-2e intent+repair arms real dispatch (pipeline.rs:8148-8183, 86
     assert e2_err("box(6, 6, 6) | intent(kind=\"sheet\")") == ""
     assert e2_err("box(6, 6, 6) | intent(tag=\"display\")") == ""
 }
+
+// ---- slice E4b-2f (tangents + smooth_* family + remesh arms, pipeline.rs :8429-8473 / :8633-8661 / :8685-8690) ----
+test "parser: E4b-2f tangents+smooth_*+remesh arms real dispatch" {
+    // tangents: default mikk + uv/auto success; exact guard/axis/mode texts
+    // with the lib.rs:235 usage suffix; parse_dir_vec axis-name path (E4b-2f
+    // helper port of pipeline.rs:8835-8852); trim+ascii-lower normalization.
+    assert e2_err("box(6, 6, 6) | tangents()") == ""
+    assert e2_err("box(6, 6, 6) | tangents(\"uv\")") == ""
+    assert e2_err("box(6, 6, 6) | tangents(\"auto\")") == ""
+    assert e2_err("box(6, 6, 6) | tangents(\"  Radial  \", axis=\"top\")") == ""
+    assert e2_err("box(6, 6, 6) | tangents(\"mikk\", origin=(0, 0, 0))") == "line 1: | tangents(): origin=/axis= apply only to tangents(\"radial\", origin=, axis=) (usage: tangents(mode=\"mikk\"|\"radial\", origin=(x,y,z), axis=z))"
+    assert e2_err("box(6, 6, 6) | tangents(\"radial\", axis=(0, 0, 0))") == "line 1: | tangents(): axis vector must be non-zero (usage: tangents(mode=\"mikk\"|\"radial\", origin=(x,y,z), axis=z))"
+    assert e2_err("box(6, 6, 6) | tangents(\"radial\", axis=\"zz\")") == "line 1: | tangents(): expected direction vector (x,y,z) or axis/face name (x, y, z, top, bottom, front, back, left, right), got 'zz' (usage: tangents(mode=\"mikk\"|\"radial\", origin=(x,y,z), axis=z))"
+    assert e2_err("box(6, 6, 6) | tangents(\"bogus\")") == "line 1: | tangents(): unknown tangent mode 'bogus' (expected \"mikk\" or \"radial\") (usage: tangents(mode=\"mikk\"|\"radial\", origin=(x,y,z), axis=z))"
+    // smooth_* family: missing-operand / missing-r exact texts with the
+    // lib.rs:241 suffix; Union/Difference/Intersection success paths;
+    // at= kw translate + voxel_size positional.
+    assert e2_err("box(6, 6, 6) | smooth_add()") == "line 1: | smooth_add(): missing operand mesh (usage: smooth_add(other, r, voxel_size=0.0, at=))"
+    assert e2_err("box(6, 6, 6) | smooth_add(box(2, 2, 2))") == "line 1: | smooth_add(): missing smooth blend radius r (usage: smooth_add(other, r, voxel_size=0.0, at=))"
+    assert e2_err("box(6, 6, 6) | smooth_add(box(2, 2, 2), 0.5)") == ""
+    assert e2_err("box(6, 6, 6) | smooth_cut(box(2, 2, 2), 0.5, 0.25)") == ""
+    assert e2_err("box(6, 6, 6) | smooth_intersect(box(2, 2, 2), 0.5, at=(1, 0, 0))") == ""
+    // remesh: default voxel_size + explicit + non-numeric exact text.
+    assert e2_err("box(6, 6, 6) | remesh()") == ""
+    assert e2_err("box(6, 6, 6) | remesh(0.5)") == ""
+    assert e2_err("box(6, 6, 6) | remesh(\"zz\")").contains("expected number")
+}
