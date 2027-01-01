@@ -183,6 +183,12 @@
 //       never surface an error; blood's port fails { MeshErr }, so the arm
 //       swallows it (returns the unassigned mesh) — observable behaviour matches
 //       rust exactly (rust continues to Ok(mesh) regardless).
+//   D28b (slice E4b-2h) curve subdivs: rust `n.round() as usize` reimplemented as
+//       `(n + 0.5).floor().to_u64()` — rust round is half-away-from-zero, exact
+//       for positive n (subdivs >= 1 is validated first).
+//   D28c (slice E4b-2h) shear slope: rust `angle_deg.to_radians().tan()` uses the
+//       blood identity angle * (std.f64.PI / 180) then .tan() (math.blood:25-27);
+//       sub-ulp tan divergence is geometry-only, parity-harness class, not pinned.
 //   E4b-2 arm ledger (pipeline.rs:7533-8805). LANDED real: head guards
 //       (:7542-7551), hull (:7553), merge (:7555), offset (:7589), bevel (:7599,
 //       #859 positional shift + current_target warning loc), shell (:7641,
@@ -217,7 +223,11 @@
 //       defaults; bare-form core-validation text proven verbatim vs ops.rs:
 //       6290), group (:8784, path required exact text + lib.rs:264 suffix,
 //       pivot kw, pending_group set for the :6972 consumer; return mesh.clone()
-//       per blood moved_read_param rule). STAY
+//       per blood moved_read_param rule), deform (:8199-8355, E4b-2h: slots
+//       table :8208-8219 hoisted before the branch match so bend/twist/taper
+//       share the too-many/kw-collision texts — pin caught the pre-hoist
+//       divergence; curve/lattice/shear/noise branches + fallback verbatim,
+//       D28b/D28c documented above). STAY
 //       LOUD (deferred, deps missing or out of slice): box_uv (:7556, uv::
 //       box_uv_project_ex verified ABSENT blood-side), move|translate inner arm
 //       (:7744 — the certified fast path :5250 covers the pipe route), align
@@ -225,7 +235,7 @@
 //       not ported), mat inner arm (:7855 — certified fast path covers),
 //       decal_anchor|anchor (:8474 — parse_decal_anchor_val unported, D21),
 //       decimate|lod (:8094 —
-//       WP-07 deferral per port-plan WP-04), deform (:8199-8355), map_surface
+//       WP-07 deferral per port-plan WP-04), map_surface
 //       (:8356), unwrap|uv (:8357), vcolor|bake_color (:8479),
 //       imprint (:8708-8740 — parse_imprint_curves/parse_single_imprint_polyline
 //       unported; core deps ported ops.blood:3425/3688/4279).

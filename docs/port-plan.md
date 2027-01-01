@@ -420,13 +420,23 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   required exact text + lib.rs:264 suffix, pivot kw, pending_group set for the
   :2439 consumer); grid_on bare-form failure proven verbatim vs ops.rs:6290
   ('specify at least one spacing'); usage suffixes verified vs lib.rs:257/264;
-  11 pins exact. Commit 08af823; container gate: check ok, native 516/516. Remaining:
+  11 pins exact. Commit 08af823; container gate: check ok, native 516/516. Parser
+  slice E4b-2h landed — deform (:8199-8355 verbatim): mode kw/pos[0] required
+  exact text; slots table (:8208-8219) hoisted BEFORE the branch match so
+  bend/twist/taper get the same too-many-positional + kw-collision texts (first
+  pin run caught the pre-hoist divergence); curve path+axis+subdivs>=1 (round via
+  (n+0.5).floor(), D28b), lattice exactly-8 pipeline-level check, shear
+  axis_letter+shear_dir (D25 idiom), factor/angle exclusivity + angle range
+  exact (slope via angle*(PI/180).tan(), D28c sub-ulp geometry-only), noise
+  amount-required + scale 1.0/octaves 4.0/seed rand_arg, fallback axis/angle 45/
+  factor 0.5/subdivs/deform_simple raw-mode; 15 pins exact after hoist fix.
+  Commit 7095d10; container gate: check ok, native 517/517. Remaining:
   apply_pipe_op_inner arms not yet ported — box_uv (:7556, uv::
   box_uv_project_ex confirmed ABSENT blood-side), move|translate inner arm (:7744 —
   certified fast path already live at parser :5250), align (:7825) +
   on|place_on (:7844) — sculta_core::spatial align_mesh/place_on_mesh not
   ported, decimate|lod (:8094 —
-  WP-07 deferral per WP-04 ruling), deform (:8199-8355), map_surface
+  WP-07 deferral per WP-04 ruling), map_surface
   (:8356), unwrap|uv (:8357), decal_anchor|anchor
   (:8474 — parse_decal_anchor_val unported, D21), vcolor|bake_color (:8479),
   bisect/imprint/grid_on/group (:8662-8805; remesh landed E4b-2f, bisect+grid_on+group
