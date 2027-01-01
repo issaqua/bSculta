@@ -104,6 +104,14 @@
 //       for builtins; the hint wrapper unifies with eval_call_inner in slice E.
 //       Macro-call errors bypass the hint until then — op_usage_hint is a
 //       builtin-name table, and `def` rejects redefining built-in names.
+//   D17 (slice E1) Rust eval_call_inner's get_num_any/get_num closures
+//       (:4304-4320) -> module fns ec_get_num_any/ec_get_num (blood closures
+//       cannot capture kw/pos/ctx); f64 Display in error texts goes through
+//       ec_f64_disp (Rust `{}` = shortest round-trip, pl_f64_disp parity).
+//       The macro re-check at :4216-4219 inside eval_call_inner is omitted:
+//       eval_call already dispatched macros, so it is an unobservable no-op.
+//       SelErr/MeshErr arms map to LangErr via tuple-returning try/catch
+//       ("${ctx}: ${msg}"), mirroring Rust's map_err(|e| "{ctx}: {e}").
 
 namespace bsculpta
 
@@ -1985,7 +1993,7 @@ pub fn Parser.parse_call_args_impl(mut p: Parser, collect_names: bool) -> (Vec<V
 // pipeline.rs:4196-4222 — call evaluation. eval_call_inner checks macros FIRST
 // (:4218) before the builtin fast paths; the builtin dispatch + eval_call_inner
 // land in slice E together with the attach_topic_usage_hint wrapper (D16).
-pub fn Parser.eval_call(mut p: Parser, name: str, pos: Vec<Val>, move kw: KwArgs, arg_names: ArgNames, line: u64) -> Val fails { LangErr } {
+pub fn Parser.eval_call(mut p: Parser, name: str, move pos: Vec<Val>, move kw: KwArgs, arg_names: ArgNames, line: u64) -> Val fails { LangErr } {
     let mi: u64 = 0;
     while mi < p.macros.len() {
         if p.macros[mi].0 == name {
@@ -2002,7 +2010,472 @@ pub fn Parser.eval_call(mut p: Parser, name: str, pos: Vec<Val>, move kw: KwArgs
         }
         mi = mi + 1;
     }
-    fail LangErr { msg: "eval_call: TODO(WP-06) call evaluation (pipeline.rs :4208+ eval_call_inner) not ported" };
+    return Parser.eval_call_inner(mut p, name, pos, kw, arg_names, line)?;
+}
+
+// D17: Rust get_num_any/get_num closures (:4304-4320) -> module fns.
+priv fn ec_f64_disp(v: f64) -> str {
+    let out: str = ""
+    std.text.push_f64_shortest_compact(mut out, v)
+    return out
+}
+
+priv fn ec_get_num_any(pos: Vec<Val>, kw: KwArgs, ctx: str, idx: u64, keys: Vec<str>, def: Option<f64>) -> f64 fails { LangErr } {
+    let ki: u64 = 0;
+    while ki < keys.len() {
+        let got: Option<Val> = KwArgs.get(kw, keys[ki]);
+        if got is .Some(gv) {
+            return Val.as_num(gv, ctx)?;
+        }
+        ki = ki + 1;
+    }
+    if idx < pos.len() {
+        return Val.as_num(pos[idx], ctx)?;
+    }
+    if def is .Some(d) {
+        return d;
+    }
+    fail LangErr { msg: "${ctx}: missing argument '${keys[0]}' (pos ${idx})" };
+}
+
+priv fn ec_get_num(pos: Vec<Val>, kw: KwArgs, ctx: str, idx: u64, key: str, def: Option<f64>) -> f64 fails { LangErr } {
+    let ks: Vec<str> = [key.clone()].to_vec();
+    return ec_get_num_any(pos, kw, ctx, idx, ks, def)?;
+}
+
+// pipeline.rs:4208-4603 (slice E1) — eval_call_inner: box/cyl/prism fast paths
+// (:4210-4293), kwarg/positional preamble (:4294-4303), scalar/list/curve arms
+// (:4324-4603). E2 (scene arms :4604-5337) and E3 (primitive arms :5338-6357)
+// stay loud at the tail.
+pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move kw: KwArgs, arg_names: ArgNames, line: u64) -> Val fails { LangErr } {
+    let defer_stamp: bool = p.bool_read_depth == 0 && (Parser.peek(p) is .Pipe);
+    if KwArgs.is_empty(kw) && name == "box" && pos.len() == 3 {
+        if pos[0] is .Num(sa) {
+            if pos[1] is .Num(sb) {
+                if pos[2] is .Num(sc) {
+                    if sa.is_finite() && sb.is_finite() && sc.is_finite() && sa > 1e-9 && sb > 1e-9 && sc > 1e-9 {
+                        Parser.recycle_pos_buf(mut p, pos);
+                        Parser.recycle_kw_buf(mut p, kw);
+                        let op_id: u32 = Scene.next_op(mut p.scene).to_u32();
+                        if defer_stamp {
+                            p.last_fresh_certs = .Some((true, true, false));
+                            return Val.Mesh(make_box_raw(sa, sb, sc, op_id));
+                        }
+                        p.last_fresh_certs = .Some((true, true, true));
+                        return Val.Mesh(make_box(sa, sb, sc, op_id));
+                    }
+                }
+            }
+        }
+    } else if (name == "cyl" || name == "cylinder" || name == "prism") && KwArgs.len(kw) <= 1 && Scene.chord_tol(p.scene).is_none() {
+        let cyl_r: Option<(f64, f64, u64)> = .None;
+        if KwArgs.is_empty(kw) {
+            if pos.len() == 2 {
+                if pos[0] is .Num(r0) {
+                    if pos[1] is .Num(h0) {
+                        cyl_r = .Some((r0, h0, 32));
+                    }
+                }
+            }
+            if cyl_r is .None && pos.len() == 3 {
+                if pos[0] is .Num(r1) {
+                    if pos[1] is .Num(h1) {
+                        if pos[2] is .Num(s0) {
+                            if s0.is_finite() && s0 >= 3.0 && s0 <= 128.0 && (s0 - s0.round()).abs() <= 1e-9 {
+                                cyl_r = .Some((r1, h1, s0.round().to_u64()));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let k0: Option<Val> = KwArgs.get_any(kw, ["segs", "segments", "sides", "n"].to_vec());
+            if k0 is .Some(kv0) {
+                if kv0 is .Num(s1) {
+                    if s1.is_finite() && s1 >= 3.0 && s1 <= 128.0 && (s1 - s1.round()).abs() <= 1e-9 {
+                        if pos.len() == 2 {
+                            if pos[0] is .Num(r2) {
+                                if pos[1] is .Num(h2) {
+                                    cyl_r = .Some((r2, h2, s1.round().to_u64()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cyl_r is .Some(cr) {
+            let crv: f64 = cr.0;
+            let chv: f64 = cr.1;
+            let cseg: u64 = cr.2;
+            if crv.is_finite() && chv.is_finite() && crv > 1e-9 && chv > 1e-9 {
+                Parser.recycle_pos_buf(mut p, pos);
+                Parser.recycle_kw_buf(mut p, kw);
+                let op_id: u32 = Scene.next_op(mut p.scene).to_u32();
+                if defer_stamp {
+                    p.last_fresh_certs = .Some((true, true, false));
+                    return Val.Mesh(make_cylinder_raw(crv, chv, cseg, op_id));
+                }
+                p.last_fresh_certs = .Some((true, true, true));
+                return Val.Mesh(make_cylinder(crv, chv, cseg, op_id));
+            }
+        }
+    }
+    let ctx: str = "line ${line}: ${name}()";
+    let allowed_o: Option<Vec<str>> = allowed_call_kwargs(name);
+    if allowed_o is .Some(al) {
+        check_allowed_kwargs(kw, al, ctx)?;
+    }
+    check_positional_count(pos.len(), max_call_positional(name), allowed_o, ctx)?;
+    if name == "sqrt" {
+        return Val.Num(check_finite(ec_get_num(pos, kw, ctx, 0, "x", .None)?.sqrt(), "sqrt")?);
+    } else if name == "sin" {
+        return Val.Num(check_finite(ec_get_num(pos, kw, ctx, 0, "x", .None)?.sin(), "sin")?);
+    } else if name == "cos" {
+        return Val.Num(check_finite(ec_get_num(pos, kw, ctx, 0, "x", .None)?.cos(), "cos")?);
+    } else if name == "tan" {
+        return Val.Num(check_finite(ec_get_num(pos, kw, ctx, 0, "x", .None)?.tan(), "tan")?);
+    } else if name == "asin" {
+        return Val.Num(check_finite(ec_get_num(pos, kw, ctx, 0, "x", .None)?.asin(), "asin")?);
+    } else if name == "acos" {
+        return Val.Num(check_finite(ec_get_num(pos, kw, ctx, 0, "x", .None)?.acos(), "acos")?);
+    } else if name == "atan" {
+        return Val.Num(check_finite(ec_get_num(pos, kw, ctx, 0, "x", .None)?.atan(), "atan")?);
+    } else if name == "atan2" {
+        let y: f64 = ec_get_num(pos, kw, ctx, 0, "y", .None)?;
+        let x: f64 = ec_get_num(pos, kw, ctx, 1, "x", .None)?;
+        return Val.Num(check_finite(y.atan2(x), "atan2")?);
+    } else if name == "abs" {
+        return Val.Num(ec_get_num(pos, kw, ctx, 0, "x", .None)?.abs());
+    } else if name == "deg" {
+        let x: f64 = ec_get_num(pos, kw, ctx, 0, "x", .None)?;
+        return Val.Num(check_finite(x * (180.0 / std.f64.PI), "deg")?);
+    } else if name == "rad" {
+        let x: f64 = ec_get_num(pos, kw, ctx, 0, "x", .None)?;
+        return Val.Num(x * (std.f64.PI / 180.0));
+    } else if name == "floor" || name == "ceil" || name == "round" {
+        let x: f64 = ec_get_num(pos, kw, ctx, 0, "x", .None)?;
+        let r: f64 = x.floor();
+        if name == "ceil" {
+            r = x.ceil();
+        } else if name == "round" {
+            r = x.round();
+        }
+        return finite_result(r, ctx)?;
+    } else if name == "min" || name == "max" {
+        if pos.len() < 2 {
+            fail LangErr { msg: "${ctx}: takes at least 2 positional arguments, got ${pos.len()}" };
+        }
+        let acc: f64 = std.f64.INFINITY;
+        if name == "max" {
+            acc = 0.0 - std.f64.INFINITY;
+        }
+        for v in pos {
+            let x: f64 = Val.as_num(v, ctx)?;
+            if name == "min" {
+                acc = acc.min(x);
+            } else {
+                acc = acc.max(x);
+            }
+        }
+        return finite_result(acc, ctx)?;
+    } else if name == "clamp" {
+        let x: f64 = ec_get_num(pos, kw, ctx, 0, "x", .None)?;
+        let lo: f64 = ec_get_num(pos, kw, ctx, 1, "lo", .None)?;
+        let hi: f64 = ec_get_num(pos, kw, ctx, 2, "hi", .None)?;
+        if lo > hi {
+            fail LangErr { msg: "${ctx}: lo (${ec_f64_disp(lo)}) must not be greater than hi (${ec_f64_disp(hi)})" };
+        }
+        return finite_result(x.max(lo).min(hi), ctx)?;
+    } else if name == "lerp" {
+        let a: f64 = ec_get_num(pos, kw, ctx, 0, "a", .None)?;
+        let b: f64 = ec_get_num(pos, kw, ctx, 1, "b", .None)?;
+        let t: f64 = ec_get_num(pos, kw, ctx, 2, "t", .None)?;
+        return finite_result(a + (b - a) * t, ctx)?;
+    } else if name == "smoothstep" {
+        let e0: f64 = ec_get_num_any(pos, kw, ctx, 0, ["edge0", "e0"].to_vec(), .None)?;
+        let e1: f64 = ec_get_num_any(pos, kw, ctx, 1, ["edge1", "e1"].to_vec(), .None)?;
+        let x: f64 = ec_get_num(pos, kw, ctx, 2, "x", .None)?;
+        if (e1 - e0).abs() <= 1e-15 {
+            fail LangErr { msg: "${ctx}: edge0 and edge1 must differ" };
+        }
+        let t: f64 = ((x - e0) / (e1 - e0)).max(0.0).min(1.0);
+        return finite_result(t * t * (3.0 - 2.0 * t), ctx)?;
+    } else if name == "sign" {
+        let x: f64 = ec_get_num(pos, kw, ctx, 0, "x", .None)?;
+        let s: f64 = 0.0;
+        if x > 0.0 {
+            s = 1.0;
+        } else if x < 0.0 {
+            s = 0.0 - 1.0;
+        }
+        return Val.Num(s);
+    } else if name == "exp" {
+        let x: f64 = ec_get_num(pos, kw, ctx, 0, "x", .None)?;
+        return finite_result(x.exp(), ctx)?;
+    } else if name == "log" {
+        let x: f64 = ec_get_num(pos, kw, ctx, 0, "x", .None)?;
+        return finite_result(x.ln(), ctx)?;
+    } else if name == "hypot" {
+        let a: f64 = ec_get_num_any(pos, kw, ctx, 0, ["a", "x"].to_vec(), .None)?;
+        let b: f64 = ec_get_num_any(pos, kw, ctx, 1, ["b", "y"].to_vec(), .None)?;
+        return finite_result(a.hypot(b), ctx)?;
+    } else if name == "linspace" {
+        let start: f64 = ec_get_num_any(pos, kw, ctx, 0, ["start", "a"].to_vec(), .None)?;
+        let stop: f64 = ec_get_num_any(pos, kw, ctx, 1, ["stop", "b"].to_vec(), .None)?;
+        let n: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 2, ["n", "count"].to_vec(), .None)?, ctx)?;
+        if n == 0 || n > MAX_BATCH_POINTS {
+            fail LangErr { msg: "${ctx}: count must be in 1..=${MAX_BATCH_POINTS} (got ${n})" };
+        }
+        let items: Vec<Val> = Vec.new();
+        if n == 1 {
+            items.push(Val.Num(check_finite(start, ctx)?));
+        } else {
+            let i: u64 = 0;
+            while i < n {
+                let t: f64 = i.to_f64() / (n - 1).to_f64();
+                items.push(Val.Num(check_finite(start + (stop - start) * t, ctx)?));
+                i = i + 1;
+            }
+        }
+        return Val.List(items);
+    } else if name == "rev" {
+        let v_o: Option<Val> = KwArgs.get_any(kw, ["xs", "list"].to_vec());
+        let v: Val = .Num(0.0);
+        let have: bool = false;
+        if v_o is .Some(vv) {
+            v = vv;
+            have = true;
+        } else if pos.len() > 0 {
+            v = pos[0].clone();
+            have = true;
+        }
+        if !have {
+            fail LangErr { msg: "${ctx}: missing list argument" };
+        }
+        if v is .List(items) {
+            let out: Vec<Val> = items.clone();
+            out.reverse();
+            return Val.List(out);
+        }
+        if v is .Str(s) {
+            let chars: Vec<std.text.Char> = Vec.new();
+            let at: u64 = 0;
+            while at < s.len() {
+                let d: std.text.Decoded = std.text.decode_char(s, at);
+                chars.push(d.c);
+                at = at + d.len;
+            }
+            let b: std.text.Builder = std.text.Builder.with_capacity(chars.len());
+            let ci: u64 = chars.len();
+            while ci > 0 {
+                ci = ci - 1;
+                std.text.Builder.push_char(mut b, chars[ci].clone());
+            }
+            return Val.Str(std.text.Builder.to_str(b));
+        }
+        fail LangErr { msg: "${ctx}: expected a list or string" };
+    } else if name == "concat" {
+        let out: Vec<Val> = Vec.new();
+        for arg in pos {
+            if arg is .List(items) {
+                if out.len() + items.len() > MAX_BATCH_POINTS {
+                    fail LangErr { msg: "${ctx}: concatenated list exceeds limit (${MAX_BATCH_POINTS})" };
+                }
+                for it in items {
+                    out.push(it.clone());
+                }
+            } else {
+                fail LangErr { msg: "${ctx}: concat() expects list arguments" };
+            }
+        }
+        return Val.List(out);
+    } else if name == "pow" {
+        let base: f64 = ec_get_num(pos, kw, ctx, 0, "base", .None)?;
+        let e: f64 = ec_get_num(pos, kw, ctx, 1, "exp", .None)?;
+        return finite_result(std.f64.pow(base, e), ctx)?;
+    } else if name == "rand" {
+        let i: f64 = rand_arg(ec_get_num(pos, kw, ctx, 0, "i", .None)?, "i", ctx)?;
+        let seed: f64 = rand_arg(ec_get_num(pos, kw, ctx, 1, "seed", .Some(0.0))?, "seed", ctx)?;
+        return Val.Num(seeded_rand(i, seed));
+    } else if name == "noise" {
+        let x: f64 = ec_get_num(pos, kw, ctx, 0, "x", .None)?;
+        let y: f64 = ec_get_num(pos, kw, ctx, 1, "y", .Some(0.0))?;
+        let z: f64 = ec_get_num(pos, kw, ctx, 2, "z", .Some(0.0))?;
+        let seed: f64 = rand_arg(ec_get_num(pos, kw, ctx, 3, "seed", .Some(0.0))?, "seed", ctx)?;
+        return finite_result(noise3(x, y, z, seed.to_u64()), ctx)?;
+    } else if name == "scatter" {
+        let t_o: Option<Val> = KwArgs.get(kw, "part");
+        if t_o is .None {
+            t_o = KwArgs.get(kw, "mesh");
+        }
+        if t_o is .None {
+            t_o = KwArgs.get(kw, "p");
+        }
+        if t_o is .None && pos.len() > 0 {
+            t_o = .Some(pos[0].clone());
+        }
+        if t_o is .None {
+            fail LangErr { msg: "${ctx}: missing part/mesh argument" };
+        }
+        let tv: Val = .Num(0.0);
+        if t_o is .Some(tvv) {
+            tv = tvv;
+        }
+        let tm: PolyMesh = Val.as_mesh(tv, ctx)?;
+        let c_o: Option<Val> = KwArgs.get(kw, "count");
+        if c_o is .None {
+            c_o = KwArgs.get(kw, "n");
+        }
+        if c_o is .None && pos.len() > 1 {
+            c_o = .Some(pos[1].clone());
+        }
+        if c_o is .None {
+            fail LangErr { msg: "${ctx}: missing point count" };
+        }
+        let cv: Val = .Num(0.0);
+        if c_o is .Some(cv0) {
+            cv = cv0;
+        }
+        let count: u64 = whole_count(Val.as_num(cv, ctx)?, ctx)?;
+        if count > MAX_BATCH_POINTS {
+            fail LangErr { msg: "${ctx}: scatter count ${count} exceeds limit (${MAX_BATCH_POINTS})" };
+        }
+        let seed: f64 = rand_arg(ec_get_num(pos, kw, ctx, 2, "seed", .Some(0.0))?, "seed", ctx)?;
+        let f_o: Option<Val> = KwArgs.get(kw, "faces");
+        if f_o is .None {
+            f_o = KwArgs.get(kw, "tag");
+        }
+        if f_o is .None && pos.len() > 3 {
+            f_o = .Some(pos[3].clone());
+        }
+        let sel: Option<FaceSelector> = .None;
+        if f_o is .Some(fv) {
+            let fs: str = Val.as_str(fv, ctx)?;
+            let fs_r: ((Option<FaceSelector>, Option<str>), Option<str>) = try {
+                let fsv: FaceSelector = FaceSelector.parse_simple(fs)?;
+                ((.Some(fsv), .None), .None)
+            } catch { e => ((.None, .None), .Some(e.msg)) };
+            if fs_r.1 is .Some(sm) {
+                fail LangErr { msg: "${ctx}: ${sm}" };
+            }
+            sel = fs_r.0.0;
+        }
+        let sp_r: ((Option<Vec<Vec3>>, Option<str>), Option<str>) = try {
+            let pts0: Vec<Vec3> = scatter_points(tm, count, seed.to_u64(), sel)?;
+            ((.Some(pts0), .None), .None)
+        } catch { e => ((.None, .None), .Some(e.msg)) };
+        if sp_r.1 is .Some(sm) {
+            fail LangErr { msg: "${ctx}: ${sm}" };
+        }
+        let pts: Vec<Vec3> = sp_r.0.0.unwrap_or(Vec.new());
+        let out: Vec<Val> = Vec.new();
+        for p3 in pts {
+            let row: Vec<Val> = Vec.new();
+            row.push(Val.Num(p3.x));
+            row.push(Val.Num(p3.y));
+            row.push(Val.Num(p3.z));
+            out.push(Val.List(row));
+        }
+        return Val.List(out);
+    } else if name == "len" {
+        let lv: Val = only_list_arg(pos, kw, ctx)?;
+        let ic: Option<u64> = Val.item_count(lv);
+        if ic is .Some(c) {
+            return Val.Num(c.to_f64());
+        }
+        fail LangErr { msg: "${ctx}: expected list or string" };
+    } else if name == "sum" {
+        let lv: Val = only_list_arg(pos, kw, ctx)?;
+        let total: f64 = 0.0;
+        if lv is .Num3(arr) {
+            for n in arr {
+                total = total + n;
+            }
+        } else if lv is .List(items) {
+            for item in items {
+                total = total + Val.as_num(item, ctx)?;
+            }
+        } else {
+            fail LangErr { msg: "${ctx}: expected list of numbers" };
+        }
+        return finite_result(total, ctx)?;
+    } else if name == "bezier" || name == "nurbs" || name == "bspline" || name == "spline" || name == "curve" {
+        let cv_o: Option<Val> = KwArgs.get_any(kw, ["points", "pts"].to_vec());
+        if cv_o is .None && pos.len() > 0 {
+            cv_o = .Some(pos[0].clone());
+        }
+        if cv_o is .None {
+            fail LangErr { msg: "${ctx}: missing control points" };
+        }
+        let cvv: Val = .Num(0.0);
+        if cv_o is .Some(x0) {
+            cvv = x0;
+        }
+        let cp: (Vec<Vec3>, bool) = parse_curve_points(cvv, ctx)?;
+        let ctrl: Vec<Vec3> = cp.0;
+        let is_2d: bool = cp.1;
+        let smp: Vec<Vec3> = Vec.new();
+        if name == "bezier" {
+            let segs: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 1, ["segs", "segments"].to_vec(), .Some(24.0))?, ctx)?;
+            warn_if_clamped(mut p.scene, "bezier", "segs", segs, 4, 128);
+            let bz_r: ((Option<Vec<Vec3>>, Option<str>), Option<str>) = try {
+                let b0: Vec<Vec3> = eval_bezier_3d(ctrl, segs)?;
+                ((.Some(b0), .None), .None)
+            } catch { e => ((.None, .None), .Some(e.msg)) };
+            if bz_r.1 is .Some(bm) {
+                fail LangErr { msg: "${ctx}: ${bm}" };
+            }
+            smp = bz_r.0.0.unwrap_or(Vec.new());
+        } else if name == "nurbs" || name == "bspline" {
+            let degree: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 1, ["degree", "deg"].to_vec(), .Some(3.0))?, ctx)?;
+            let segs: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 2, ["segs", "segments"].to_vec(), .Some(32.0))?, ctx)?;
+            warn_if_clamped(mut p.scene, "nurbs", "segs", segs, 4, 128);
+            let w_o: Option<Val> = KwArgs.get(kw, "weights");
+            let weights: Option<Vec<f64>> = .None;
+            if w_o is .Some(wv) {
+                if wv is .Num3(three) {
+                    weights = .Some(three.to_vec());
+                } else if wv is .List(witems) {
+                    let wvals: Vec<f64> = Vec.new();
+                    for w in witems {
+                        wvals.push(Val.as_num(w, ctx)?);
+                    }
+                    weights = .Some(wvals);
+                } else {
+                    fail LangErr { msg: "${ctx}: weights must be list of numbers" };
+                }
+            }
+            let nb_r: ((Option<Vec<Vec3>>, Option<str>), Option<str>) = try {
+                let n0: Vec<Vec3> = eval_nurbs_3d(ctrl, weights, degree, segs)?;
+                ((.Some(n0), .None), .None)
+            } catch { e => ((.None, .None), .Some(e.msg)) };
+            if nb_r.1 is .Some(nm) {
+                fail LangErr { msg: "${ctx}: ${nm}" };
+            }
+            smp = nb_r.0.0.unwrap_or(Vec.new());
+        } else {
+            let segs: u64 = whole_count(ec_get_num_any(pos, kw, ctx, 1, ["segs", "segments", "n"].to_vec(), .Some(12.0))?, ctx)?;
+            let cl_o: Option<Val> = KwArgs.get(kw, "closed");
+            if cl_o is .None && pos.len() > 2 {
+                cl_o = .Some(pos[2].clone());
+            }
+            let cl: bool = false;
+            if cl_o is .Some(clv) {
+                cl = Val.as_bool(clv, ctx)?;
+            }
+            let cr_r: ((Option<Vec<Vec3>>, Option<str>), Option<str>) = try {
+                let c0: Vec<Vec3> = eval_catmull_rom_3d(ctrl, segs, cl)?;
+                ((.Some(c0), .None), .None)
+            } catch { e => ((.None, .None), .Some(e.msg)) };
+            if cr_r.1 is .Some(cm) {
+                fail LangErr { msg: "${ctx}: ${cm}" };
+            }
+            smp = cr_r.0.0.unwrap_or(Vec.new());
+        }
+        return curve_points_to_val(smp, is_2d);
+    }
+    fail LangErr { msg: "eval_call_inner: TODO(WP-06) builtin dispatch (pipeline.rs :4604-6357 scene/primitive arms) not ported" };
 }
 
 // pipeline.rs:6690 — loud stub (D14): replaced by the sketch-op slice.
