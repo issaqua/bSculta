@@ -314,10 +314,16 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   distance with (distance, name) min tie-break and cutoff
   distance <= (name.len()/3).max(2); hint paths pinned by substring tests
   incl. the camera()-is-a-real-command lamp() correction). Commit f1526ba;
-  container gate: check ok, native 502/502. The plan's
+  container gate: check ok, native 502/502. Parser slice E3d landed —
+  extrude2d dispatch (pipeline.rs :9091-9212: eval_extrude2d_call +
+  parse_extrude2d_plane_and_bounds; points=/pts= or pos[0] via
+  Val.as_region_2d, holes= kwarg, plane= via sketch_plane_parse with
+  ctx-prefixed MeshErr wrap, per-plane d0/d1 key aliases with positional
+  fallback, plane-guard texts verbatim, single-loop/holes/multi-loop
+  dispatch + orient_extrude_2d_plane). Commit 4bd4921; container gate:
+  check ok, native 504/504. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
-  foundation). Remaining: pipeline.rs extrude2d dispatch
-  (eval_extrude2d_call :9091) +
+  foundation). Remaining:
   apply_pipe_op*/apply_sketch_pipe_op/mesh_or_union family (:6690-9459 op dispatch),
   compact.rs (609), lib.rs spec (663).
 - **Acceptance criteria**:
