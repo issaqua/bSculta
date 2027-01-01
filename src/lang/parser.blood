@@ -6708,6 +6708,199 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
         p.pending_group = .Some((path, pivot));
         return mesh.clone();
     }
+    if op_name == "deform" {
+        // pipeline.rs:8199-8355 verbatim — mode kw/pos[0] as_str required exact
+        // text; mode.to_lowercase() drives the slots table (check_positional_
+        // slots argcheck.blood:836) and the branch match (curve/lattice/shear/
+        // noise/fallback). axis via axis_letter (blood returns the char code ->
+        // x/y/z string, D25 idiom :6250); shear dir via shear_dir (argcheck.blood:
+        // 192, None -> default dir sign +1); slope angle.to_radians().tan() ==
+        // angle * (std.f64.PI / 180) then .tan() (math.blood:25-27 documents the
+        // identity; sub-ulp tan divergence is geometry-only, parity-harness
+        // class); curve subdivs round via (n + 0.5).floor() (D28b: rust round ==
+        // half-away-from-zero, exact for positive n); lattice 8-corner check is
+        // pipeline-level in rust (deform_lattice validates only emptiness), so
+        // the arm enforces it with the exact text; seed rand_arg (argcheck.blood:
+        // 280) then to_u64; {n} Display via ec_f64_disp (shortest parity).
+        let md_o: Option<Val> = KwArgs.get(kw, "mode");
+        let md_o2: Option<Val> = pl_pos_get(pos, 0);
+        let md_val: Option<Val> = if md_o is .Some(_) { md_o.clone() } else { md_o2 };
+        if md_val is .None {
+            fail LangErr { msg: "${ctx}: missing deform mode (bend|twist|taper|shear|curve|lattice)" };
+        }
+        let mode: str = Val.as_str(md_val.unwrap_or(.Bool(false)), ctx)?;
+        let mode_l: str = std.text.ascii_lower_str(mode.clone());
+        // pipeline.rs:8208-8219 — the slots table covers EVERY known mode
+        // (bend/twist/taper included) and runs BEFORE the branch match, so the
+        // fallback arm gets the same too-many-positional / kw-collision text;
+        // unknown modes map to None and deform_simple reports them itself.
+        let slots_o: Option<Vec<str>> = if mode_l == "curve" { .Some(["mode", "path", "axis"].to_vec()) } else if mode_l == "lattice" { .Some(["mode", "corners"].to_vec()) } else if mode_l == "bend" || mode_l == "twist" { .Some(["mode", "axis", "angle"].to_vec()) } else if mode_l == "taper" { .Some(["mode", "axis", "factor"].to_vec()) } else if mode_l == "noise" { .Some(["mode", "amount", "scale", "octaves", "seed"].to_vec()) } else if mode_l == "shear" { .Some(["mode", "axis", "factor", "dir"].to_vec()) } else { .None };
+        if slots_o is .Some(sl) {
+            check_positional_slots(pos.len(), sl, kw, ctx)?;
+        }
+        if mode_l == "curve" {
+            let pa_o: Option<Val> = KwArgs.get(kw, "path");
+            let pa_o2: Option<Val> = pl_pos_get(pos, 1);
+            let pa_val: Option<Val> = if pa_o is .Some(_) { pa_o.clone() } else { pa_o2 };
+            if pa_val is .None {
+                fail LangErr { msg: "${ctx}: deform('curve') missing path=[(x,y,z),...]" };
+            }
+            let path: Vec<Vec3> = Val.as_vec3_list(pa_val.unwrap_or(.Bool(false)), ctx)?;
+            let ax_o: Option<Val> = KwArgs.get(kw, "axis");
+            let ax_o2: Option<Val> = pl_pos_get(pos, 2);
+            let ax_val: Option<Val> = if ax_o is .Some(_) { ax_o.clone() } else { ax_o2 };
+            let ax_code: u32 = axis_letter(ax_val, ctx)?;
+            let ax: str = if ax_code == 120u32 { "x" } else if ax_code == 121u32 { "y" } else { "z" };
+            let sd_o: Option<Val> = KwArgs.get(kw, "subdivs");
+            let subdivs: u64 = 1u64;
+            if sd_o is .Some(sv) {
+                let n: f64 = Val.as_num(sv, ctx)?;
+                if !n.is_finite() || n < 1.0 {
+                    fail LangErr { msg: "${ctx}: deform('curve') requires subdivs >= 1 (got ${ec_f64_disp(n)})" };
+                }
+                subdivs = (n + 0.5).floor().to_u64();
+            }
+            let dc_r: (Option<PolyMesh>, Option<str>) = try { (.Some(deform_curve_subdivs(mesh.clone(), path, ax, subdivs, op_id)?), .None) } catch { MeshErr { msg: em } => (.None, .Some(em)) };
+            if dc_r.1 is .Some(em) {
+                fail LangErr { msg: "${ctx}: ${em}" };
+            }
+            return dc_r.0.unwrap_or(PolyMesh.new());
+        } else if mode_l == "lattice" {
+            let co_o: Option<Val> = KwArgs.get(kw, "corners");
+            let co_o2: Option<Val> = pl_pos_get(pos, 1);
+            let co_val: Option<Val> = if co_o is .Some(_) { co_o.clone() } else { co_o2 };
+            if co_val is .None {
+                fail LangErr { msg: "${ctx}: deform('lattice') missing 8 corner points" };
+            }
+            let pts: Vec<Vec3> = Val.as_vec3_list(co_val.unwrap_or(.Bool(false)), ctx)?;
+            if pts.len() != 8u64 {
+                fail LangErr { msg: "${ctx}: deform('lattice') requires exactly 8 corner points, got ${pts.len()}" };
+            }
+            let dl_r: (Option<PolyMesh>, Option<str>) = try { (.Some(deform_lattice(mesh.clone(), pts, op_id)?), .None) } catch { MeshErr { msg: em } => (.None, .Some(em)) };
+            if dl_r.1 is .Some(em) {
+                fail LangErr { msg: "${ctx}: ${em}" };
+            }
+            return dl_r.0.unwrap_or(PolyMesh.new());
+        } else if mode_l == "shear" {
+            let ax_o: Option<Val> = KwArgs.get(kw, "axis");
+            let ax_o2: Option<Val> = pl_pos_get(pos, 1);
+            let ax_val: Option<Val> = if ax_o is .Some(_) { ax_o.clone() } else { ax_o2 };
+            let ax_code: u32 = axis_letter(ax_val, ctx)?;
+            let ax: str = if ax_code == 120u32 { "x" } else if ax_code == 121u32 { "y" } else { "z" };
+            let dir_o: Option<Val> = KwArgs.get(kw, "dir");
+            let dir_o2: Option<Val> = pl_pos_get(pos, 3);
+            let dir_val: Option<Val> = if dir_o is .Some(_) { dir_o.clone() } else { dir_o2 };
+            let sd_r: (u32, f64) = shear_dir(dir_val, ax_code, ctx)?;
+            let dir_char: str = if sd_r.0 == 120u32 { "x" } else if sd_r.0 == 121u32 { "y" } else { "z" };
+            let has_angle: bool = KwArgs.contains_key(kw, "angle");
+            let has_factor: bool = KwArgs.contains_key(kw, "factor") || pos.len() >= 3u64;
+            if has_angle && has_factor {
+                fail LangErr { msg: "${ctx}: deform('shear'): specify either 'factor' or 'angle', not both" };
+            }
+            let slope: f64 = 0.5;
+            let an_o: Option<Val> = KwArgs.get(kw, "angle");
+            if an_o is .Some(av) {
+                let angle_deg: f64 = Val.as_num(av, ctx)?;
+                if !angle_deg.is_finite() || angle_deg.abs() >= 89.0 {
+                    fail LangErr { msg: "${ctx}: deform('shear'): angle must be strictly between -89 and 89 degrees (got ${ec_f64_disp(angle_deg)})" };
+                }
+                slope = (angle_deg * (std.f64.PI / 180.0)).tan();
+            } else {
+                let fc_o: Option<Val> = KwArgs.get(kw, "factor");
+                let fc_o2: Option<Val> = pl_pos_get(pos, 2);
+                let fc_val: Option<Val> = if fc_o is .Some(_) { fc_o.clone() } else { fc_o2 };
+                if fc_val is .Some(fv) {
+                    slope = Val.as_num(fv, ctx)?;
+                }
+            }
+            slope = slope * sd_r.1;
+            let sb_o: Option<Val> = KwArgs.get(kw, "subdivs");
+            let sb_f: f64 = 0.0;
+            if sb_o is .Some(sv2) {
+                sb_f = Val.as_num(sv2, ctx)?;
+            }
+            let subdivs: u64 = whole_count(sb_f, ctx)?;
+            let ds_r: (Option<PolyMesh>, Option<str>) = try { (.Some(deform_shear(mesh.clone(), ax, dir_char, slope, subdivs, op_id)?), .None) } catch { MeshErr { msg: em } => (.None, .Some(em)) };
+            if ds_r.1 is .Some(em) {
+                fail LangErr { msg: "${ctx}: ${em}" };
+            }
+            return ds_r.0.unwrap_or(PolyMesh.new());
+        } else if mode_l == "noise" {
+            let am_o: Option<Val> = KwArgs.get(kw, "amount");
+            let am_o2: Option<Val> = KwArgs.get(kw, "amp");
+            let am_o3: Option<Val> = pl_pos_get(pos, 1);
+            let am_val: Option<Val> = if am_o is .Some(_) { am_o.clone() } else if am_o2 is .Some(_) { am_o2.clone() } else { am_o3 };
+            if am_val is .None {
+                fail LangErr { msg: "${ctx}: deform('noise') missing amount=" };
+            }
+            let amount: f64 = Val.as_num(am_val.unwrap_or(.Bool(false)), ctx)?;
+            let sc_o: Option<Val> = KwArgs.get(kw, "scale");
+            let sc_o2: Option<Val> = pl_pos_get(pos, 2);
+            let sc_val: Option<Val> = if sc_o is .Some(_) { sc_o.clone() } else { sc_o2 };
+            let scale: f64 = 1.0;
+            if sc_val is .Some(sv3) {
+                scale = Val.as_num(sv3, ctx)?;
+            }
+            let oc_o: Option<Val> = KwArgs.get(kw, "octaves");
+            let oc_o2: Option<Val> = pl_pos_get(pos, 3);
+            let oc_val: Option<Val> = if oc_o is .Some(_) { oc_o.clone() } else { oc_o2 };
+            let oc_f: f64 = 4.0;
+            if oc_val is .Some(ov5) {
+                oc_f = Val.as_num(ov5, ctx)?;
+            }
+            let octaves: u64 = whole_count(oc_f, ctx)?;
+            let sd_o3: Option<Val> = KwArgs.get(kw, "seed");
+            let sd_o4: Option<Val> = pl_pos_get(pos, 4);
+            let sd_val2: Option<Val> = if sd_o3 is .Some(_) { sd_o3.clone() } else { sd_o4 };
+            let seed_f: f64 = 0.0;
+            if sd_val2 is .Some(sv4) {
+                seed_f = Val.as_num(sv4, ctx)?;
+            }
+            let seed: f64 = rand_arg(seed_f, "seed", ctx)?;
+            let dn_r: (Option<PolyMesh>, Option<str>) = try { (.Some(deform_noise(mesh.clone(), amount, scale, octaves, seed.to_u64(), op_id)?), .None) } catch { MeshErr { msg: em } => (.None, .Some(em)) };
+            if dn_r.1 is .Some(em) {
+                fail LangErr { msg: "${ctx}: ${em}" };
+            }
+            return dn_r.0.unwrap_or(PolyMesh.new());
+        } else {
+            // fallback (bend/twist/taper/unknown) — pipeline.rs:8331-8353: the
+            // slots table above already ran for bend/twist/taper; unknown modes
+            // map to None and deform_simple receives the RAW mode string and
+            // reports unknown modes itself (deform.blood:1719 exact text).
+            // rust quirk preserved verbatim: angle and factor BOTH read
+            // pos[2] (kw angle wins for angle, kw factor or pos[2] for factor).
+            let ax_o: Option<Val> = KwArgs.get(kw, "axis");
+            let ax_o2: Option<Val> = pl_pos_get(pos, 1);
+            let ax_val: Option<Val> = if ax_o is .Some(_) { ax_o.clone() } else { ax_o2 };
+            let ax_code: u32 = axis_letter(ax_val, ctx)?;
+            let ax: str = if ax_code == 120u32 { "x" } else if ax_code == 121u32 { "y" } else { "z" };
+            let an_o: Option<Val> = KwArgs.get(kw, "angle");
+            let an_o2: Option<Val> = pl_pos_get(pos, 2);
+            let an_val: Option<Val> = if an_o is .Some(_) { an_o.clone() } else { an_o2 };
+            let angle: f64 = 45.0;
+            if an_val is .Some(av2) {
+                angle = Val.as_num(av2, ctx)?;
+            }
+            let fc_o: Option<Val> = KwArgs.get(kw, "factor");
+            let fc_o2: Option<Val> = pl_pos_get(pos, 2);
+            let fc_val: Option<Val> = if fc_o is .Some(_) { fc_o.clone() } else { fc_o2 };
+            let factor: f64 = 0.5;
+            if fc_val is .Some(fv2) {
+                factor = Val.as_num(fv2, ctx)?;
+            }
+            let sd_o: Option<Val> = KwArgs.get(kw, "subdivs");
+            let sd_f: f64 = 0.0;
+            if sd_o is .Some(sv5) {
+                sd_f = Val.as_num(sv5, ctx)?;
+            }
+            let subdivs: u64 = whole_count(sd_f, ctx)?;
+            let ds_r: (Option<PolyMesh>, Option<str>) = try { (.Some(deform_simple(mesh.clone(), mode, ax, angle, factor, subdivs, op_id)?), .None) } catch { MeshErr { msg: em } => (.None, .Some(em)) };
+            if ds_r.1 is .Some(em) {
+                fail LangErr { msg: "${ctx}: ${em}" };
+            }
+            return ds_r.0.unwrap_or(PolyMesh.new());
+        }
+    }
     // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c/d/f) — the text is
     // the pinned stub text, so unported-op pins keep passing unchanged.
     fail LangErr { msg: "apply_pipe_op_inner('${op_name}'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2)" };

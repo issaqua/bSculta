@@ -1018,3 +1018,34 @@ test "parser: E4b-2g bisect+grid_on+group arms real dispatch" {
     assert e2_err("box(6, 6, 6) | group()") == "line 1: | group(): missing group path (e.g. | group(\"pavilion/drum\")) (usage: group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"]))"
     assert e2_err("box(6, 6, 6) | group(\"pavilion/drum\")") == ""
 }
+
+// ---- slice E4b-2h (deform arm, pipeline.rs :8199-8355) ----
+test "parser: E4b-2h deform arm real dispatch" {
+    let suf: str = " (usage: deform(\"bend\"|\"twist\"|\"taper\"|\"shear\", axis=x|y|z, angle=45, factor=0.5, dir=x|y|z, subdivs=0) | deform(\"curve\", path=[(x,y,z),...], axis=x|y|z) | deform(\"lattice\", corners=[8 pts]) | deform(\"noise\", amount=0.2, scale=1.0, octaves=4, seed=0))";
+    // missing mode exact text + lib.rs:229 suffix.
+    assert e2_err("box(6, 6, 6) | deform()") == "line 1: | deform(): missing deform mode (bend|twist|taper|shear|curve|lattice)${suf}"
+    // unknown mode falls through to deform_simple's own exact text (deform.blood:1719).
+    assert e2_err("box(6, 6, 6) | deform(\"bogus\", \"z\", 30)") == "line 1: | deform(): deform: unknown mode 'bogus' (expected bend|twist|taper|shear|curve|lattice)${suf}"
+    // slots check: too many positionals (argcheck.blood:836 verbatim vs pipeline.rs:1149).
+    assert e2_err("box(6, 6, 6) | deform(\"bend\", \"z\", 30, 1, 2)") == "line 1: | deform(): takes at most 3 positional argument(s) (mode, axis, angle), got 5${suf}"
+    // slots check: positional + keyword collision.
+    assert e2_err("box(6, 6, 6) | deform(\"shear\", \"x\", angle=30, axis=\"y\")") == "line 1: | deform(): parameter 'axis' passed both positionally and by keyword (positional order: mode, axis, factor, dir)${suf}"
+    // shear: factor+angle exclusivity exact text.
+    assert e2_err("box(6, 6, 6) | deform(\"shear\", \"x\", factor=0.3, angle=30)") == "line 1: | deform(): deform('shear'): specify either 'factor' or 'angle', not both${suf}"
+    // shear: angle range exact text, ec_f64_disp shortest parity ("90").
+    assert e2_err("box(6, 6, 6) | deform(\"shear\", \"x\", angle=90)") == "line 1: | deform(): deform('shear'): angle must be strictly between -89 and 89 degrees (got 90)${suf}"
+    // noise: missing amount exact text.
+    assert e2_err("box(6, 6, 6) | deform(\"noise\")") == "line 1: | deform(): deform('noise') missing amount=${suf}"
+    // curve: subdivs >= 1 exact text, ec_f64_disp ("0").
+    assert e2_err("box(6, 6, 6) | deform(\"curve\", [(0, 0, 0), (1, 1, 1)], \"z\", subdivs=0)") == "line 1: | deform(): deform('curve') requires subdivs >= 1 (got 0)${suf}"
+    // lattice: 8-corner pipeline-level check exact text.
+    assert e2_err("box(6, 6, 6) | deform(\"lattice\", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1)])") == "line 1: | deform(): deform('lattice') requires exactly 8 corner points, got 7${suf}"
+    // success paths through every branch (core fns are verbatim ports — identical
+    // geometry to rust; any core error would surface as exact text, parity-safe).
+    assert e2_err("box(6, 6, 6) | deform(\"bend\", \"z\", 30)") == ""
+    assert e2_err("box(6, 6, 6) | deform(\"taper\", \"y\", 0.5)") == ""
+    assert e2_err("box(6, 6, 6) | deform(\"shear\", \"x\", 0.3)") == ""
+    assert e2_err("box(6, 6, 6) | deform(\"noise\", 0.5)") == ""
+    assert e2_err("box(6, 6, 6) | deform(\"curve\", [(0, 0, 0), (1, 1, 1)], \"z\")") == ""
+    assert e2_err("box(6, 6, 6) | deform(\"lattice\", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)])") == ""
+}
