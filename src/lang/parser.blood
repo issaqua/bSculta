@@ -2873,8 +2873,33 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         // pipeline.rs:4661 — eval_sketch2d_prim_call unported (WP-06 sketch slice).
         fail LangErr { msg: "${ctx}: TODO(WP-06) eval_sketch2d_prim_call not ported (pipeline.rs :4661)" };
     } else if name == "fillet2d" || name == "chamfer2d" || name == "offset2d" || name == "union2d" || name == "cut2d" || name == "intersect2d" {
-        // pipeline.rs:4665 — eval_sketch2d_op_call unported (WP-06 sketch slice).
-        fail LangErr { msg: "${ctx}: TODO(WP-06) eval_sketch2d_op_call not ported (pipeline.rs :4665)" };
+        // pipeline.rs:4665 eval_sketch2d_op_call (:6666-6689) — slice E4a.
+        let first_o: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else { KwArgs.get_any(kw, ["points", "pts", "profile", "a"].to_vec()) };
+        if first_o is .None {
+            fail LangErr { msg: "${ctx}: missing 2D profile" };
+        }
+        let first: Val = first_o.unwrap_or(Val.Num(0.0));
+        let rest: Vec<Val> = Vec.new();
+        let ri: u64 = 1;
+        while ri < pos.len() {
+            rest.push(pos[ri].clone());
+            ri = ri + 1;
+        }
+        let drop_keys: Vec<str> = ["points", "pts", "profile", "a"].to_vec();
+        let kept: Vec<(str, Val)> = Vec.new();
+        for pr in kw.pairs {
+            let drop: bool = false;
+            for s in drop_keys {
+                if pr.0 == s {
+                    drop = true;
+                }
+            }
+            if !drop {
+                kept.push(pr.clone());
+            }
+        }
+        let kw2: KwArgs = KwArgs { pairs: kept };
+        return Parser.apply_sketch_pipe_op(mut p, first, name, rest, kw2, line)?;
     } else if name == "section" {
         // pipeline.rs:4668-4712 — spatial::section_z unported (WP-07).
         let pv: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else if KwArgs.contains_key(kw, "part") { KwArgs.get(kw, "part") } else { KwArgs.get(kw, "p") };
@@ -4743,14 +4768,263 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
     fail LangErr { msg: "${ctx}: unknown function '${name}'${ec_unknown_name_hint(name, known)}" };
 }
 
-// pipeline.rs:6690 — loud stub (D14): replaced by the sketch-op slice.
+// pipeline.rs:6690-6833 apply_sketch_pipe_op — slice E4a (fillet2d/chamfer2d/offset2d/union2d/cut2d/intersect2d/extrude2d).
 pub fn Parser.apply_sketch_pipe_op(mut p: Parser, cur: Val, op_name: str, pos_args: Vec<Val>, kw_args: KwArgs, line: u64) -> Val fails { LangErr } {
-    fail LangErr { msg: "apply_sketch_pipe_op: TODO(WP-06) sketch pipe op (pipeline.rs :6690+) not ported" };
+    let pos: Vec<Val> = pos_args;
+    let kw: KwArgs = kw_args;
+    let ctx: str = "line ${line}: | ${op_name}()";
+    if allowed_pipe_kwargs(op_name) is .Some(al) {
+        check_allowed_kwargs(kw, al, ctx)?;
+    }
+    check_positional_count(pos.len(), max_pipe_positional(op_name), allowed_pipe_kwargs(op_name), ctx)?;
+    if op_name == "fillet2d" {
+        let fc_o: Option<Val> = ec_eval_fillet2d_per_corner(cur.clone(), pos.clone(), kw.clone(), ctx)?;
+        if fc_o is .Some(v) {
+            return v;
+        }
+    }
+    let region_a: Vec<Vec<(f64, f64)>> = Val.as_region_2d(cur, ctx)?;
+    if op_name == "fillet2d" {
+        let r_o: Option<Val> = KwArgs.get_any(kw, ["r", "radius"].to_vec());
+        let r_v: Val = if r_o is .Some(rv) { rv } else { if pos.len() > 0 { pos[0].clone() } else { fail LangErr { msg: "${ctx}: missing fillet radius r" }; Val.Num(0.0) } };
+        let r: f64 = Val.as_num(r_v, ctx)?;
+        let segs_o: Option<Val> = KwArgs.get_any(kw, ["segs", "segments"].to_vec());
+        let segs_v: Val = if segs_o is .Some(sv) { sv } else { if pos.len() > 1 { pos[1].clone() } else { Val.Num(6.0) } };
+        let segs: u64 = whole_count(Val.as_num(segs_v, ctx)?, ctx)?;
+        let out: Vec<Vec<(f64, f64)>> = Vec.new();
+        for lp in region_a {
+            let f_r: Result<Vec<(f64, f64)>, MeshErr> = try { fillet_2d(lp, r, segs)? };
+            match f_r {
+                Result.Ok(pts) => out.push(pts),
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        }
+        return region_2d_to_val(out);
+    }
+    if op_name == "chamfer2d" {
+        let d_o: Option<Val> = KwArgs.get_any(kw, ["d", "dist", "distance"].to_vec());
+        let d_v: Val = if d_o is .Some(dv) { dv } else { if pos.len() > 0 { pos[0].clone() } else { fail LangErr { msg: "${ctx}: missing chamfer distance d" }; Val.Num(0.0) } };
+        let d: f64 = Val.as_num(d_v, ctx)?;
+        let out: Vec<Vec<(f64, f64)>> = Vec.new();
+        for lp in region_a {
+            let c_r: Result<Vec<(f64, f64)>, MeshErr> = try { chamfer_2d(lp, d)? };
+            match c_r {
+                Result.Ok(pts) => out.push(pts),
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        }
+        return region_2d_to_val(out);
+    }
+    if op_name == "offset2d" {
+        let d_o: Option<Val> = KwArgs.get_any(kw, ["d", "delta", "dist"].to_vec());
+        let d_v: Val = if d_o is .Some(dv) { dv } else { if pos.len() > 0 { pos[0].clone() } else { fail LangErr { msg: "${ctx}: missing offset distance d" }; Val.Num(0.0) } };
+        let d: f64 = Val.as_num(d_v, ctx)?;
+        let join_v: Val = if KwArgs.contains_key(kw, "join") { KwArgs.get(kw, "join").unwrap_or(Val.Str("miter")) } else { if pos.len() > 1 { pos[1].clone() } else { Val.Str("miter") } };
+        let join_str: str = Val.as_str(join_v, ctx)?;
+        let js_r: Result<JoinStyle2d, MeshErr> = try { join_style_parse(join_str)? };
+        let join: JoinStyle2d = match js_r {
+            Result.Ok(j) => j,
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        };
+        let segs_v: Val = if KwArgs.contains_key(kw, "segs") { KwArgs.get(kw, "segs").unwrap_or(Val.Num(6.0)) } else { if pos.len() > 2 { pos[2].clone() } else { Val.Num(6.0) } };
+        let segs: u64 = whole_count(Val.as_num(segs_v, ctx)?, ctx)?;
+        let out: Vec<Vec<(f64, f64)>> = Vec.new();
+        for lp in region_a {
+            let o_r: Result<Vec<Vec<(f64, f64)>>, MeshErr> = try { offset_2d(lp, d, join, segs)? };
+            match o_r {
+                Result.Ok(loops) => {
+                    for l in loops {
+                        out.push(l.clone());
+                    }
+                },
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        }
+        return region_2d_to_val(out);
+    }
+    if op_name == "union2d" || op_name == "cut2d" || op_name == "intersect2d" {
+        let other_o: Option<Val> = if pos.len() > 0 { .Some(pos[0].clone()) } else { KwArgs.get_any(kw, ["other", "b"].to_vec()) };
+        if other_o is .None {
+            fail LangErr { msg: "${ctx}: missing second 2D profile" };
+        }
+        let region_b: Vec<Vec<(f64, f64)>> = Val.as_region_2d(other_o.unwrap_or(Val.Num(0.0)), ctx)?;
+        let op: BoolOp2d = if op_name == "union2d" { BoolOp2d.Union } else { if op_name == "cut2d" { BoolOp2d.Difference } else { BoolOp2d.Intersection } };
+        let b_r: Result<Vec<Vec<(f64, f64)>>, MeshErr> = try { boolean_2d(region_a, region_b, op)? };
+        let result: Vec<Vec<(f64, f64)>> = match b_r {
+            Result.Ok(r) => r,
+            Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+        };
+        return region_2d_to_val(result);
+    }
+    if op_name == "extrude2d" {
+        let (plane, d0, d1): (SketchPlane, f64, f64) = ec_parse_extrude2d_plane_and_bounds(pos, 0, kw, ctx)?;
+        let loops: Vec<Vec<(f64, f64)>> = region_a;
+        let explicit_holes: Vec<Vec<(f64, f64)>> = Vec.new();
+        let holes_o: Option<Val> = KwArgs.get(kw, "holes");
+        if holes_o is .Some(hv) {
+            if hv is .List(items) {
+                for h in items {
+                    explicit_holes.push(Val.as_vec2_list(h, ctx)?);
+                }
+            } else {
+                fail LangErr { msg: "${ctx}: holes must be list of 2D polygons" };
+            }
+        }
+        let op_id: u32 = Scene.next_op(mut p.scene).to_u32();
+        let mesh: PolyMesh = if loops.len() == 1 && explicit_holes.len() == 0 {
+            let ex_r: Result<PolyMesh, MeshErr> = try { make_extrude_2d(loops[0], d0, d1, op_id)? };
+            match ex_r {
+                Result.Ok(mm) => mm,
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        } else if loops.len() == 1 {
+            let eh_r: Result<PolyMesh, MeshErr> = try { make_extrude_2d_with_holes(loops[0], explicit_holes, d0, d1, op_id)? };
+            match eh_r {
+                Result.Ok(mm) => mm,
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        } else {
+            for h in explicit_holes {
+                loops.push(h.clone());
+            }
+            let er_r: Result<PolyMesh, MeshErr> = try { extrude_region_2d(loops, d0, d1, op_id)? };
+            match er_r {
+                Result.Ok(mm) => mm,
+                Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+            }
+        };
+        let mesh: PolyMesh = orient_extrude_2d_plane(mesh, plane);
+        let rot_o: Option<Val> = KwArgs.get_any(kw, ["rotate", "rot"].to_vec());
+        if rot_o is .Some(rv) {
+            let rvv: Vec3 = Val.as_vec3(rv, ctx)?;
+            mesh = PolyMesh.rotate_deg(mut mesh, rvv.x, rvv.y, rvv.z);
+        }
+        let at_o: Option<Val> = KwArgs.get_any(kw, ["at", "center"].to_vec());
+        if at_o is .Some(av) {
+            let atv: Vec3 = Val.as_vec3(av, ctx)?;
+            mesh = PolyMesh.translate(mut mesh, atv);
+        }
+        return Val.Mesh(mesh);
+    }
+    fail LangErr { msg: "${ctx}: unknown 2D op '${op_name}'" };
 }
 
-// pipeline.rs:6834 — loud stub (D14): replaced by the mesh-union slice.
+// pipeline.rs:8964-9024 eval_fillet2d_per_corner — slice E4a. Returns None when
+// the call does not use the per-corner-radius form.
+priv fn ec_eval_fillet2d_per_corner(input: Val, pos: Vec<Val>, kw: KwArgs, ctx: str) -> Option<Val> fails { LangErr } {
+    let closed_o: Option<bool> = .None;
+    let cv: Option<Val> = if KwArgs.contains_key(kw, "closed") { KwArgs.get(kw, "closed") } else { if pos.len() > 2 { .Some(pos[2].clone()) } else { .None } };
+    if cv is .Some(v) {
+        let ab_r: (Option<bool>, Option<LangErr>) = try { (.Some(Val.as_bool(v, ctx)?), .None) } catch { e => (.None, .Some(e)) };
+        if ab_r.1 is .Some(le) {
+            fail le;
+        }
+        closed_o = ab_r.0;
+    }
+    let has_pc: bool = false;
+    if input is .List(items) {
+        for it in items {
+            if it is .Num3(_t) {
+                has_pc = true;
+            }
+            if it is .List(pp) {
+                if pp.len() == 3 {
+                    let all_n: bool = true;
+                    for v in pp {
+                        let is_n: bool = false;
+                        if v is .Num(nn) {
+                            is_n = true;
+                        }
+                        if !is_n {
+                            all_n = false;
+                        }
+                    }
+                    if all_n {
+                        has_pc = true;
+                    }
+                }
+            }
+        }
+    }
+    let closed_now: bool = if closed_o is .Some(c) { c } else { true };
+    if !has_pc && !closed_now {
+        return .None;
+    }
+    let default_r: f64 = 0.0;
+    let dr_o: Option<Val> = if KwArgs.get_any(kw, ["r", "radius"].to_vec()) is .Some(rv) { KwArgs.get_any(kw, ["r", "radius"].to_vec()) } else { if pos.len() > 0 { .Some(pos[0].clone()) } else { .None } };
+    if dr_o is .Some(rv) {
+        // Rust `.and_then(|v| v.as_num(ctx).ok())` swallows the conversion error -> 0.0.
+        let an_r: (Option<f64>, Option<LangErr>) = try { (.Some(Val.as_num(rv, ctx)?), .None) } catch { e => (.None, .Some(e)) };
+        if an_r.1 is .None && an_r.0 is .Some(n) {
+            default_r = n;
+        }
+    }
+    let segs_v: Val = if KwArgs.contains_key(kw, "segs") { KwArgs.get(kw, "segs").unwrap_or(Val.Num(4.0)) } else { if pos.len() > 1 { pos[1].clone() } else { Val.Num(4.0) } };
+    let segs: u64 = whole_count(Val.as_num(segs_v, ctx)?, ctx)?;
+    let closed: bool = if closed_o is .Some(c) { c } else { true };
+    let pts: Vec<(f64, f64, f64)> = Vec.new();
+    if input is .List(items) {
+        for it in items {
+            if it is .Num3(t) {
+                pts.push((t[0], t[1], t[2]));
+            } else {
+                if it is .List(pp) {
+                    if pp.len() == 2 {
+                        let x: f64 = Val.as_num(pp[0].clone(), ctx)?;
+                        let y: f64 = Val.as_num(pp[1].clone(), ctx)?;
+                        pts.push((x, y, default_r));
+                    } else {
+                        if pp.len() == 3 {
+                            let x: f64 = Val.as_num(pp[0].clone(), ctx)?;
+                            let y: f64 = Val.as_num(pp[1].clone(), ctx)?;
+                            let r: f64 = Val.as_num(pp[2].clone(), ctx)?;
+                            pts.push((x, y, r));
+                        } else {
+                            fail LangErr { msg: "${ctx}: expected (x, y) or (x, y, r) points" };
+                        }
+                    }
+                } else {
+                    fail LangErr { msg: "${ctx}: expected (x, y) or (x, y, r) points" };
+                }
+            }
+        }
+    } else {
+        fail LangErr { msg: "${ctx}: expected list of (x, y) or (x, y, r) points" };
+    }
+    let f_r: Result<Vec<(f64, f64)>, MeshErr> = try { fillet_2d_per_corner(pts, segs, closed)? };
+    let out: Vec<(f64, f64)> = match f_r {
+        Result.Ok(o) => o,
+        Result.Err(e) => fail LangErr { msg: "${ctx}: ${e.msg}" },
+    };
+    return .Some(region_2d_to_val([out]));
+}
+
+// pipeline.rs:6834-6851 mesh_or_union — slice E4a (owned PolyMesh; Rust Arc shared).
 pub fn Parser.mesh_or_union(mut p: Parser, v: Val, ctx: str) -> PolyMesh fails { LangErr } {
-    fail LangErr { msg: "mesh_or_union: TODO(WP-06) (pipeline.rs :6834+) not ported" };
+    if v is .List(items) {
+        let meshes: Vec<PolyMesh> = mesh_list(items.clone(), ctx)?;
+        let first: PolyMesh = meshes[0].clone();
+        let rest: Vec<PolyMesh> = Vec.new();
+        let mi: u64 = 1;
+        while mi < meshes.len() {
+            rest.push(meshes[mi].clone());
+            mi = mi + 1;
+        }
+        if rest.len() == 0 {
+            return first;
+        }
+        let op_id: u32 = Scene.next_op(mut p.scene).to_u32();
+        let bb_r: (Option<PolyMesh>, Option<str>) = try { (.Some(boolean_batch(first, rest, BoolOp.Union, .None, op_id)?), .None) } catch { bsculpta.BoolErr { msg: m } => (.None, .Some(m)) };
+        if bb_r.1 is .Some(m) {
+            fail LangErr { msg: "${ctx}: ${m}" };
+        }
+        return bb_r.0.unwrap_or(PolyMesh.new());
+    }
+    if v is .Mesh(m) {
+        return m.clone();
+    }
+    // val.blood as_mesh fallthrough text, inlined (v arrives as view at :751).
+    fail LangErr { msg: "${ctx}: expected mesh" };
 }
 
 // pipeline.rs:5046-5060 — parse_scale_item closure -> module fn (D17 closure

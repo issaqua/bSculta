@@ -699,3 +699,22 @@ test "parser: E3d extrude2d arm error texts (pipeline.rs:9091-9212)" {
     assert e2_err("extrude2d([(0, 0), (3, 0), (0, 3)], holes=5)") == "line 1: extrude2d(): holes must be list of 2D polygons"
     assert e2_err("extrude2d([(0, 0), (1, 0), (0, 1)], x0=0)") == "line 1: extrude2d(): x0/x1 require plane=\"yz\" and y0/y1 require plane=\"xz\" (use z0/z1 or d0/d1 for default XY plane)"
 }
+// ---- slice E4a: sketch2d pipe ops (pipeline.rs :6666-6851) ----
+
+test "parser: E4a sketch2d pipe ops (pipeline.rs:6690-6785)" {
+    let out: str = ""
+    let m1: str = try { let v = e2_eval("[(0, 0), (2, 0), (2, 2), (0, 2)] | fillet2d(0.3)") ?; if v is .List(items) { let n: u64 = items.len(); let k: str = if items.len() > 0 { if items[0] is .List(il) { "L" } else { "F" } } else { "?" }; "LOOP${k}:${n}" } else { "OTHER" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m1}\n"
+    let m2: str = try { let v = e2_eval("[(0, 0), (2, 0), (2, 2), (0, 2)] | chamfer2d(0.3)") ?; if v is .List(items) { let n: u64 = items.len(); let k: str = if items.len() > 0 { if items[0] is .List(il) { "L" } else { "F" } } else { "?" }; "LOOP${k}:${n}" } else { "OTHER" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m2}\n"
+    let m3: str = try { let v = e2_eval("[(0, 0), (2, 0), (2, 2), (0, 2)] | offset2d(0.2)") ?; if v is .List(items) { let n: u64 = items.len(); let k: str = if items.len() > 0 { if items[0] is .List(il) { "L" } else { "F" } } else { "?" }; "LOOP${k}:${n}" } else { "OTHER" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m3}\n"
+    let m4: str = try { let v = e2_eval("[(0, 0), (2, 0), (2, 2), (0, 2)] | cut2d([(0.5, 0.5), (1.5, 0.5), (1.0, 1.5)])") ?; if v is .List(items) { let n: u64 = items.len(); let k: str = if items.len() > 0 { if items[0] is .List(il) { "L" } else { "F" } } else { "?" }; "LOOP${k}:${n}" } else { "OTHER" } } catch { bsculpta.LangErr { msg: mm } => "ERR:${mm}" }
+    out = "${out}${m4}\n"
+    let e1: str = e2_err("[(0, 0), (2, 0), (2, 2), (0, 2)] | union2d()")
+    let e2: str = e2_err("[(0, 0), (2, 0), (2, 2), (0, 2)] | offset2d(0.2, \"bogus\")")
+    out = "${out}${e1}\n${e2}\n"
+    // pinned 2027-01-01: fillet2d(0.3) segs=4 -> 20-pt loop; chamfer2d -> 8 (sketch2d.rs:308 n*2);
+    // offset2d miter square -> 4; cut2d -> 2 loops (outer+hole); error texts sketch2d.rs:42 + pipeline.rs:6748.
+    assert out == "LOOPL:20\nLOOPL:8\nLOOPL:4\nLOOPL:2\nline 1: | union2d(): missing second 2D profile\nline 1: | offset2d(): offset2d: unknown join 'bogus' (expected \"miter\" or \"round\")\n"
+}
