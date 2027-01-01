@@ -2355,6 +2355,168 @@ priv fn ec_contains_ci(hay: str, needle: str) -> bool {
     return false
 }
 
+    // ---- Slice B asset loader helpers (pipeline.rs :5220-5247 load_csv body,
+    // :5249-5294 load_json body + json_to_val :9245-9276, load_texture_asset
+    // :9278-9306). Error-wrap shape "{ctx}: {e}" is the raw String form (no
+    // SceneError Display prefix) unlike the map_scene_err arms, which keep it. ----
+
+    /// rust trim_matches('"'): strip leading/trailing '"' chars; byte loop keeps
+    /// UTF-8 interior bytes verbatim.
+    priv fn pl_trim_dquotes(s: str) -> str {
+        let lo: u64 = 0;
+        let hi: u64 = std.text.len(s);
+        let quote: u8 = 34;
+        while lo < hi && std.text.byte(s, lo) == quote { lo = lo + 1; }
+        while hi > lo && std.text.byte(s, hi - 1) == quote { hi = hi - 1; }
+        return pl_slice_bytes(s, lo, hi);
+    }
+
+    /// Byte range copy [lo, hi) — blood has no str slice; UTF-8 bytes preserved.
+    priv fn pl_slice_bytes(s: str, lo: u64, hi: u64) -> str {
+        let out: str = "";
+        let i: u64 = lo;
+        while i < hi {
+            std.text.push_byte(mut out, std.text.byte(s, i));
+            i = i + 1;
+        }
+        return out;
+    }
+
+    /// rust Path::file_name().and_then(to_str).unwrap_or(path_or_key): leaf after
+    /// the last '/' byte; no slash or trailing slash -> whole string.
+    priv fn pl_path_leaf(s: str) -> str {
+        let len: u64 = std.text.len(s);
+        let slash: u8 = 47;
+        let cut: u64 = len;
+        let i: u64 = 0;
+        while i < len {
+            if std.text.byte(s, i) == slash {
+                cut = i + 1;
+            }
+            i = i + 1;
+        }
+        if cut >= len {
+            return s.clone();
+        }
+        return pl_slice_bytes(s, cut, len);
+    }
+
+    priv fn pl_bytes_start_with(bytes: Vec<u8>, pat: Vec<u8>) -> bool {
+        if pat.len() > bytes.len() {
+            return false;
+        }
+        let i: u64 = 0;
+        while i < pat.len() {
+            if bytes[i] != pat[i] {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    /// First char of s as a 1-char str (rust sep_str.chars().next()); "" if empty.
+    priv fn pl_first_char_str(s: str) -> str {
+        if std.text.len(s) == 0 {
+            return "";
+        }
+        let ch: u32 = std.text.scalar_at(s, 0);
+        return std.text.from_scalar(ch);
+    }
+
+    /// Raw asset message for arms rust wraps as "{ctx}: {e}" (String errors):
+    /// SceneError OpFailed carries the exact rust text; other variants keep the
+    /// Display form (unreachable from read_sandboxed_asset_bytes — belt-and-braces).
+    priv fn pl_asset_raw_msg(se: SceneError) -> str {
+        if se is .OpFailed { msg } {
+            return msg.clone();
+        }
+        return SceneError.message(se);
+    }
+
+    /// json_to_val (pipeline.rs :9245-9276). Deviation B1: blood as_f64 has no
+    /// range-error surface; ?? fallback covers it. Deviation B2: rust iterates
+    /// serde_json Map (BTreeMap sorted by default); blood keeps document order —
+    /// key/value content identical, order may differ.
+    priv fn pl_json_to_val(v: std.json.Value, ctx: str) -> Val fails { LangErr } {
+        if v is .Null {
+            return Val.Num(0.0);
+        }
+        if v is .Bool { value } {
+            return Val.Bool(value);
+        }
+        if v is .Number { value } {
+            let f: f64 = v.as_f64() ?? fail LangErr { msg: "${ctx}: JSON number out of f64 range" };
+            if !f.is_finite() {
+                fail LangErr { msg: "${ctx}: non-finite JSON number" };
+            }
+            return Val.Num(f);
+        }
+        if v is .Str { value } {
+            return Val.Str(value.clone());
+        }
+        if v is .List { items } {
+            let out: Vec<Val> = Vec.new();
+            let i: u64 = 0;
+            while i < items.len() {
+                out.push(pl_json_to_val(items[i].clone(), ctx)?);
+                i = i + 1;
+            }
+            return Val.List(out);
+        }
+        if v is .Object { keys, values } {
+            let out: Vec<Val> = Vec.new();
+            let i: u64 = 0;
+            while i < keys.len() {
+                let pair: Vec<Val> = Vec.new();
+                pair.push(Val.Str(keys[i].clone()));
+                pair.push(pl_json_to_val(values[i].clone(), ctx)?);
+                out.push(Val.List(pair));
+                i = i + 1;
+            }
+            return Val.List(out);
+        }
+        return Val.Num(0.0);
+    }
+
+    /// Owned copy of a List variant's items — avoids a view-escape when cur is
+    /// reassigned during key-path traversal (pipeline.rs :5270-5285).
+    priv fn pl_json_items_owned(v: std.json.Value) -> Vec<std.json.Value> {
+        if v is .List { items } {
+            let out: Vec<std.json.Value> = Vec.new();
+            let i: u64 = 0;
+            while i < items.len() {
+                out.push(items[i].clone());
+                i = i + 1;
+            }
+            return out;
+        }
+        return Vec.new();
+    }
+
+    /// load_texture_asset (pipeline.rs :9278-9306): PNG/JPEG magic sniff -> Texture.
+    /// Fails LangErr with the final "${ctx}: ..." text (rust map_err shape).
+    priv fn pl_load_texture_asset(mut scene: Scene, path_or_key: str, ctx: str) -> Texture needs { std.sys.Fs, std.sys.FsSys } fails { LangErr } {
+        let ar_r: (Option<Vec<u8>>, Option<SceneError>) = try {
+            (.Some(Scene.read_sandboxed_asset_bytes(mut scene, path_or_key)?), .None)
+        } catch { e => (.None, .Some(e)) };
+        if ar_r.1 is .Some(se) {
+            fail LangErr { msg: "${ctx}: ${pl_asset_raw_msg(se)}" };
+        }
+        let bytes: Vec<u8> = ar_r.0.unwrap_or(Vec.new());
+        let png_magic: Vec<u8> = [137u8, 80, 78, 71, 13, 10, 26, 10].to_vec();
+        let jpg_magic: Vec<u8> = [255u8, 216, 255].to_vec();
+        let mime: str = if pl_bytes_start_with(bytes, png_magic) {
+            "image/png"
+        } else if pl_bytes_start_with(bytes, jpg_magic) {
+            "image/jpeg"
+        } else {
+            fail LangErr { msg: "${ctx}: texture '${path_or_key}' must be a PNG or JPEG image (glTF 2.0 core formats)" };
+        };
+        let name: str = pl_path_leaf(path_or_key);
+        return Texture { name: name, mime: mime, data: bytes, sampler: [0u16, 0, 0, 0] };
+    }
+
 priv fn ec_get_num_any(pos: Vec<Val>, kw: KwArgs, ctx: str, idx: u64, keys: Vec<str>, def: Option<f64>) -> f64 fails { LangErr } {
     let ki: u64 = 0;
     while ki < keys.len() {
@@ -4061,14 +4223,45 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         if spv is .Some(spv2) {
             sep_str = Val.as_str(spv2, ctx)?;
         }
-        let ar_r: (Option<bool>, Option<SceneError>) = try {
-            Scene.read_sandboxed_asset_bytes(mut p.scene, path)?;
-            (.Some(true), .None)
+        // pipeline.rs:5220-5247 body — raw "{ctx}: {e}" wrap (String error, no
+        // SceneError prefix); rows: trim, skip blank/#, skip_header first line,
+        // split(sep char), cells trim + trim_matches('"') + finite f64 -> Num.
+        let ar_r: (Option<Vec<u8>>, Option<SceneError>) = try {
+            (.Some(Scene.read_sandboxed_asset_bytes(mut p.scene, path)?), .None)
         } catch { e => (.None, .Some(e)) };
         if ar_r.1 is .Some(se) {
-            fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+            fail LangErr { msg: "${ctx}: ${pl_asset_raw_msg(se)}" };
         }
-        fail LangErr { msg: "${ctx}: TODO(WP-05) load_csv asset body (pipeline.rs :5220) not ported" };
+        let bytes: Vec<u8> = ar_r.0.unwrap_or(Vec.new());
+        let text: str = try { std.text.from_utf8(bytes)? } catch { _ => fail LangErr { msg: "${ctx}: '${path}' is not valid UTF-8" } };
+        let sep_char: str = pl_first_char_str(sep_str);
+        if std.text.len(sep_char) == 0 {
+            sep_char = ",";
+        }
+        let rows: Vec<Val> = Vec.new();
+        let skipped: bool = false;
+        for raw_line in std.text.split(text, "\n") {
+            let line_s: str = std.text.trim(raw_line);
+            if std.text.len(line_s) == 0 || std.text.starts_with(line_s, "#") {
+                continue
+            }
+            if skip_header && !skipped {
+                skipped = true;
+                continue
+            }
+            let cells: Vec<Val> = Vec.new();
+            for cell in std.text.split(line_s, sep_char) {
+                let c: str = pl_trim_dquotes(std.text.trim(cell));
+                let pf_o: Option<f64> = try { .Some(std.num.parse_f64(c)?) } catch { _ => .None };
+                if pf_o is .Some(n) && n.is_finite() {
+                    cells.push(Val.Num(n));
+                } else {
+                    cells.push(Val.Str(c.clone()));
+                }
+            }
+            rows.push(Val.List(cells));
+        }
+        return Val.List(rows);
     } else if name == "load_json" {
         // pipeline.rs:5249-5294 — arg extraction ported; body gated behind the
         // asset loader (D20); json_to_val is :9245 (E4 region).
@@ -4089,14 +4282,45 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         if kvv is .Some(kpv) {
             key_path = .Some(Val.as_str(kpv, ctx)?);
         }
-        let ar_r: (Option<bool>, Option<SceneError>) = try {
-            Scene.read_sandboxed_asset_bytes(mut p.scene, path)?;
-            (.Some(true), .None)
+        // pipeline.rs:5262-5294 body — raw "{ctx}: {e}" wrap; key-path traversal
+        // with rust-exact texts; json_to_val via pl_json_to_val (helpers above).
+        let ar_r: (Option<Vec<u8>>, Option<SceneError>) = try {
+            (.Some(Scene.read_sandboxed_asset_bytes(mut p.scene, path)?), .None)
         } catch { e => (.None, .Some(e)) };
         if ar_r.1 is .Some(se) {
-            fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+            fail LangErr { msg: "${ctx}: ${pl_asset_raw_msg(se)}" };
         }
-        fail LangErr { msg: "${ctx}: TODO(WP-05) load_json asset body (pipeline.rs :9245) not ported" };
+        let bytes: Vec<u8> = ar_r.0.unwrap_or(Vec.new());
+        // Deviation B1: rust embeds serde_json's {e}; blood std.json only reports
+        // a fixed Bad shape (glb.blood:1591 precedent) — fixed suffix text.
+        let root: std.json.Value = try { std.json.Value.parse_bytes(bytes)? } catch { std.json.Bad { .. } => fail LangErr { msg: "${ctx}: invalid JSON in '${path}': malformed JSON document" } };
+        let cur: std.json.Value = root;
+        if key_path is .Some(kp) {
+            for seg in std.text.split(kp, ".") {
+                if std.text.len(seg) == 0 {
+                    continue
+                }
+                if cur is .Object {
+                    // rust obj.get(seg).ok_or(...) — blood get raises NotFound.
+                    let got: std.json.Value = try { cur.get(seg)? } catch { std.NotFound { .. } => fail LangErr { msg: "${ctx}: key '${seg}' not found in JSON path '${kp}'" } };
+                    cur = got;
+                } else if cur is .List {
+                    let items: Vec<std.json.Value> = pl_json_items_owned(cur);
+                    let ix_o: Option<u64> = try { .Some(std.num.parse_u64(seg)?) } catch { _ => .None };
+                    if ix_o is .None {
+                        fail LangErr { msg: "${ctx}: expected array index for '${seg}' in '${kp}'" };
+                    }
+                    let ix: u64 = ix_o.unwrap_or(0u64);
+                    if ix >= items.len() {
+                        fail LangErr { msg: "${ctx}: index ${ix} out of bounds in '${kp}'" };
+                    }
+                    cur = items[ix].clone();
+                } else {
+                    fail LangErr { msg: "${ctx}: cannot traverse '${seg}' into non-container JSON value" };
+                }
+            }
+        }
+        return pl_json_to_val(cur, ctx)?;
     } else if (name == "decal_anchor" || name == "anchor") && !(pos.len() > 0 && pos[0] is .Mesh(_)) {
         // pipeline.rs:5295-5309 — parse_decal_anchor_val (:8853) unported (D21).
         fail LangErr { msg: "${ctx}: TODO(WP-06) decal anchor parse (pipeline.rs :8853) not ported" };
@@ -4862,7 +5086,8 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
                 (.Some(Scene.read_sandboxed_asset_bytes(mut p.scene, fp)?), .None)
             } catch { e => (.None, .Some(e)) };
             if fb_r.1 is .Some(se) {
-                fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+                // rust pipeline.rs:5920-5923 raw "{ctx}: {e}" String wrap (no prefix).
+                fail LangErr { msg: "${ctx}: ${pl_asset_raw_msg(se)}" };
             }
             let t3_r: Result<PolyMesh, MeshErr> = try { make_text_3d_ttf(txt, fb_r.0.unwrap_or(Vec.new()), th, td, op_id)? };
             match t3_r {
@@ -4989,7 +5214,8 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
                 (.Some(Scene.read_sandboxed_asset_bytes(mut p.scene, path)?), .None)
             } catch { e => (.None, .Some(e)) };
             if rb_r.1 is .Some(se) {
-                fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
+                // rust pipeline.rs:6011-6014 raw "{ctx}: {e}" String wrap (no prefix).
+                fail LangErr { msg: "${ctx}: ${pl_asset_raw_msg(se)}" };
             }
             let bytes: Vec<u8> = rb_r.0.unwrap_or(Vec.new());
             let text: str = try { std.text.from_utf8(bytes)? } catch { _ => fail LangErr { msg: "${ctx}: '${path}' is not valid UTF-8" } };
@@ -8087,21 +8313,18 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
             if tf_o is .Some(tfv) {
                 tag_filter = .Some(Val.as_str(tfv, ctx)?);
             }
+            // pipeline.rs:7929-7935 base_color_texture gate — load_texture_asset
+            // ported verbatim (slice B); D20 resolved: Material carries
+            // base_color_tex/emissive_tex (mesh.blood:111-117, :168-169).
+            let base_color_tex: Option<Texture> = .None;
             if KwArgs.get_any(kw, ["texture", "map", "base_color_texture"].to_vec()) is .Some(tf1) {
                 let tpath: str = Val.as_str(tf1, ctx)?;
-                let ar_r: (Option<bool>, Option<SceneError>) = try { Scene.read_sandboxed_asset_bytes(mut p.scene, tpath)?; (.Some(true), .None) } catch { e => (.None, .Some(e)) };
-                if ar_r.1 is .Some(se) {
-                    fail LangErr { msg: "${ctx}: ${SceneError.message(se)}" };
-                }
-                fail LangErr { msg: "${ctx}: TODO(WP-05) load_texture_asset body (pipeline.rs :7931-7935) not ported — ImageData/ImageFormat + Texture schema unification pending (D20 asset loader)" };
+                base_color_tex = .Some(pl_load_texture_asset(mut p.scene, tpath, ctx)?);
             }
+            let emissive_tex: Option<Texture> = .None;
             if KwArgs.get_any(kw, ["emissive_texture", "emissive_map"].to_vec()) is .Some(tf2) {
                 let epath: str = Val.as_str(tf2, ctx)?;
-                let ar_r2: (Option<bool>, Option<SceneError>) = try { Scene.read_sandboxed_asset_bytes(mut p.scene, epath)?; (.Some(true), .None) } catch { e => (.None, .Some(e)) };
-                if ar_r2.1 is .Some(se2) {
-                    fail LangErr { msg: "${ctx}: ${SceneError.message(se2)}" };
-                }
-                fail LangErr { msg: "${ctx}: TODO(WP-05) load_texture_asset body (pipeline.rs :7939-7941) not ported — ImageData/ImageFormat + Texture schema unification pending (D20 asset loader)" };
+                emissive_tex = .Some(pl_load_texture_asset(mut p.scene, epath, ctx)?);
             }
             // :7943-7960 Material construction (rust clamps again at construction after
             // the earlier per-channel clamps — idempotent, kept verbatim via fast-path form).
@@ -8115,6 +8338,8 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
             mat.transmission = pl_clamp32(transmission, 0.0, 1.0);
             mat.ior = pl_clamp32(ior, 1.0, 3.0);
             mat.double_sided = double_sided;
+            mat.base_color_tex = base_color_tex;
+            mat.emissive_tex = emissive_tex;
             // :7944-7966 name-only registration (insert-if-absent == entry().or_insert_with()).
             let pos0_only: bool = pos.len() == 1;
             let kw_only: bool = pos.len() == 0 && KwArgs.contains_key(kw, "name");

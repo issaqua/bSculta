@@ -570,7 +570,8 @@ test "parser: E2 loud stubs for unported deps (WP-05/06/07 arms)" {
     if vol1 is .Num(vn1) { assert vn1 == 1.0 } else { assert false }
     assert e2_err("rect2d(2, 1)") == "line 1: rect2d(): TODO(WP-06) eval_sketch2d_prim_call not ported (pipeline.rs :4661) (usage: rect2d(w, h, at=(0,0), r=0, segs=8))"
     assert e2_err("include(\"x.sculta\")") == "line 1: include(): operation failed: cannot read include 'x.sculta': io error"
-    assert e2_err("load_csv(\"x.csv\")") == "line 1: load_csv(): operation failed: cannot read 'x.csv': io error"
+    assert e2_err("load_csv(\"x.csv\")") == "line 1: load_csv(): cannot read 'x.csv': io error"
+    assert e2_err("load_json(\"x.json\")") == "line 1: load_json(): cannot read 'x.json': io error"
     // WP-06 tail ports (load_scene var-removal + include nested-exec) are gated
     // behind these scene stubs — pins assert the arm wiring reaches the gate
     // with Rust's exact wrap (pipeline.rs:6207-6236 / :5165-5196).
@@ -1369,19 +1370,20 @@ test "parser: E4b-2k imprint arms real dispatch" {
 
 test "parser: E4b-2l mat pipe arm (pipeline.rs:7855-7968) texture gate + routing" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
-    // texture kw routes has_tex -> apply_pipe_op_inner mat arm; the load gate
-    // mirrors load_csv (:3699-3706, pin :492): the read_sandboxed_asset_bytes
-    // stub fires with the rust-identical "${ctx}: ${e}" wrap.
-    assert e2_err("box(6, 6, 6) | mat(texture=\"t.png\")") == "line 1: | mat(): operation failed: cannot read 't.png': io error"
+    // Slice B: the texture kw routes has_tex -> apply_pipe_op_inner mat arm; the
+    // load gate now runs the REAL reader (load_texture_asset, pipeline.rs
+    // :9278-9306); rust wraps raw "${ctx}: {e}" (String error, no SceneError
+    // prefix) — texts mirror the map_scene_err shape minus the prefix.
+    assert e2_err("box(6, 6, 6) | mat(texture=\"t.png\")") == "line 1: | mat(): cannot read 't.png': io error"
     // map alias reaches the same gate (rust :7929 get_any order).
-    assert e2_err("box(6, 6, 6) | mat(map=\"m.png\")") == "line 1: | mat(): operation failed: cannot read 'm.png': io error"
+    assert e2_err("box(6, 6, 6) | mat(map=\"m.png\")") == "line 1: | mat(): cannot read 'm.png': io error"
     // emissive_texture only: base_color_tex gate (:7929) does not fire, the
-    // emissive gate (:7937) does — identical stub text.
-    assert e2_err("box(6, 6, 6) | mat(emissive_texture=\"e.png\")") == "line 1: | mat(): operation failed: cannot read 'e.png': io error"
+    // emissive gate (:7937) does — identical raw wrap text.
+    assert e2_err("box(6, 6, 6) | mat(emissive_texture=\"e.png\")") == "line 1: | mat(): cannot read 'e.png': io error"
     // name positional + texture: name parses first (:7866-7873, never fails on
     // a Str), then the texture gate fires before name-only registration
     // (:7944 runs after :7929 in rust).
-    assert e2_err("box(6, 6, 6) | mat(\"steel\", texture=\"t.png\")") == "line 1: | mat(): operation failed: cannot read 't.png': io error"
+    assert e2_err("box(6, 6, 6) | mat(\"steel\", texture=\"t.png\")") == "line 1: | mat(): cannot read 't.png': io error"
     // no-texture form still routes to apply_mat_op_fast (E4b-2d) — success,
     // mesh preserved (routing pin, not arm parity).
     let mt_v = e2_eval("box(6, 6, 6) | mat(color=(1.0, 0.0, 0.0))")?
