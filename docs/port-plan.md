@@ -252,10 +252,19 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   scalar/list/curve arms sqrt..sum + bezier/nurbs/bspline/spline/curve; D17
   closures→module fns + ec_f64_disp Display parity + SelErr/MeshErr→LangErr
   tuple try/catch) + 5 slice-E1 tests. Commit 1313aee; container gate: check ok,
-  native 483/483. The plan's
+  native 483/483. Parser slice E2 landed — eval_call_inner scene arms
+  (pipeline.rs :4604-5337: range, checkpoint/rollback/undo, camera, light/sun,
+  units, pivot scene-wide, group, inst/instance, del, chord_tol/smooth/flat,
+  export-settings, include with MAX_INCLUDE_DEPTH gate, load_csv/load_json arg
+  extraction, between/slope selectors, clearance, op-call family; helpers
+  ec_parse_scale_item :5046-5060 + ec_trim_leading_us :5094; deviations D18
+  SceneTrs identity placeholder (add_instances stub fails first), D19 include
+  nested execution loud (run_stmts moves the Parser), D20 load_csv/load_json
+  behind read_sandboxed_asset_bytes stub, D21 spatial/sketch2d dispatch loud
+  with exact downstream stub texts) + 9 slice-E2 parity tests. Commit 2a0d0aa;
+  container gate: check ok, native 492/492, refused=0. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
-  foundation). Remaining: pipeline.rs eval_call_inner E2 scene arms (:4604-5337) +
-  E3 primitive arms (:5338-6357) +
+  foundation). Remaining: pipeline.rs eval_call_inner E3 primitive arms (:5338-6357) +
   apply_pipe_op*/apply_sketch_pipe_op/mesh_or_union family (:6690-9459 op dispatch),
   compact.rs (609), lib.rs spec (663).
 - **Acceptance criteria**:
