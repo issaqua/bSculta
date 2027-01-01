@@ -1,0 +1,455 @@
+namespace bsculpta
+
+//! step_scene.blood — ISO 10303-21 AP214 single-mesh STEP writer (WP-12 sheet
+//! support slice; also the integration point convert.blood's loud scene writer
+//! arms can ride once the facet pass lands).
+//!
+//! Ports sculta-core export.rs:
+//!   :5364-5369 write_step_bytes_with_unit (empty check + scene delegation)
+//!   :4813-4820 write_scene_step_bytes_with_unit (grouping shim)
+//!   :4824-4897 grouped writer preamble (#1-#13 + length unit + {:.6E} block)
+//!   :5054-5086 single-part tail (ADVANCED_BREP_SHAPE_REPRESENTATION/SDR/PRPC)
+//!   :5355-5357 presentation styles call + ENDSEC tail
+//!   :4108-4130 step_length_unit (six units, SI + conversion-based layouts)
+//!   :4132-4141 step_escape_str ('\\'' + control -> '_')
+//!   :3211-3230 push_usize_str (decimal)
+//!   :4668-4806 emit_step_presentation_styles (style cache + uniform/per-face
+//!            STYLED_ITEM + MDGPR aggregate)
+//!   :4251-4287 append_step_solids surfaces fast path + micro-edge cleaning
+//!            (:4254-4280) via weld_and_clean + is_valid_solid guard.
+//!
+//! Deviations (file-local series SD):
+//!   SD1: facet pass (export.rs:4330-4663), multi-shell lifting paths
+//!        (:4288-4320) and grouped/NAUO assembly (:5087-5349) are NOT ported;
+//!        the surfaces fast path failing loud-stubs with TODO(WP-05-step-facets)
+//!        and the grouped shape with TODO(WP-05-step-scene). Sheet fold output
+//!        tags every face with analytic surfaces (cylinders + planes), so the
+//!        fast path carries it — the rust sheet test's content assertions
+//!        (MANIFOLD_SOLID_BREP / CYLINDRICAL_SURFACE) hold via the same route.
+//!   SD2: parallel join4 scheduling (:4976-5042) sequentialized per the G-03
+//!        lint-layer precedent (values identical, perf-only).
+//!   SD3: rust {:.6E} reproduced by sb_push_f64_sci6 — boolean.blood
+//!        push_f64_sci_rust9 layout (mantissa normalised [1,10), ties-even 6
+//!        decimals, carry guard 9.9999999995, uppercase E, unpadded signed
+//!        exponent); rust {:E} zero layout 0.000000E0 guarded explicitly.
+//!   SD4: i32 quantised colour keys -> u64 (domain clamped [0,1], so the
+//!        rust round-half-away and floor(x+0.5) coincide; blood .round() used
+//!        directly per ops.blood:3022 idiom).
+//!   SD5: push_usize_str -> std.text.push_u64 (same plain decimal layout).
+//!   SD6: step_escape_str maps at BYTE level ('\\'' / C0 / DEL -> '_'); rust
+//!        maps at CHAR level, so UTF-8 chars in U+0080-U+009F would diverge
+//!        (byte-level keeps the sequence intact). No current caller emits
+//!        such names; ASCII domain is exact.
+
+// ---------------------------------------------------------------------------
+// scalar formatters
+// ---------------------------------------------------------------------------
+
+pub fn sb_push_usize_str(n: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, n)
+    return out
+}
+
+// rust export.rs:4132-4141. ASCII-safe and free of '\'' / C0 / DEL -> borrow;
+// else '\'' + control -> '_', everything else passes through byte-for-byte.
+pub fn sb_step_escape_str(s: str) -> str {
+    let n: u64 = s.len()
+    let needs: bool = false
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 39 || b < 32 || b == 127 || b >= 128 {
+            needs = true
+            break
+        }
+        i = i + 1
+    }
+    if !needs {
+        return s.clone()
+    }
+    let out: str = ""
+    let j: u64 = 0
+    while j < n {
+        let b: u8 = s.byte(j)
+        if b == 39 || b < 32 || b == 127 {
+            std.text.push_byte(mut out, 95) // '_'
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+        j = j + 1
+    }
+    return out
+}
+
+// rust {:.6E} (export.rs:4893). See SD3.
+pub fn sb_push_f64_sci6(x: f64) -> str {
+    let out: str = ""
+    if x == 0.0 {
+        out.push("0.000000E0")
+        return out
+    }
+    let neg: bool = x < 0.0
+    let mant: f64 = x.abs()
+    let m: f64 = mant
+    let e: i64 = 0
+    while m >= 10.0 {
+        m = m / 10.0
+        e = e + 1
+    }
+    while m < 1.0 {
+        m = m * 10.0
+        e = e - 1
+    }
+    if m >= 9.9999999995 {
+        m = m / 10.0
+        e = e + 1
+    }
+    if neg {
+        out.push("-")
+    }
+    std.text.push_f64_ties_even(mut out, m, 6)
+    out.push("E")
+    if e < 0 {
+        out.push("-")
+        std.text.push_u64(mut out, (0 - e).to_u64())
+    } else {
+        std.text.push_u64(mut out, e.to_u64())
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// unit block + preamble
+// ---------------------------------------------------------------------------
+
+// rust export.rs:4108-4130.
+pub fn sb_step_length_unit(u: Unit) -> str {
+    let out: str = ""
+    if u is .Meter {
+        out.push("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));\n")
+    } else if u is .Centimeter {
+        out.push("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.));\n")
+    } else if u is .Millimeter {
+        out.push("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n")
+    } else if u is .Micrometer {
+        out.push("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MICRO.,.METRE.));\n")
+    } else if u is .Inch {
+        out.push("#9=(CONVERSION_BASED_UNIT('INCH',#14)LENGTH_UNIT()NAMED_UNIT(#15));\n")
+        out.push("#14=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#16);\n")
+        out.push("#15=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n")
+        out.push("#16=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n")
+    } else {
+        // Foot
+        out.push("#9=(CONVERSION_BASED_UNIT('FOOT',#14)LENGTH_UNIT()NAMED_UNIT(#15));\n")
+        out.push("#14=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(304.8),#16);\n")
+        out.push("#15=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n")
+        out.push("#16=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n")
+    }
+    return out
+}
+
+// rust export.rs:4858-4897 preamble, rep_name injected three times.
+pub fn sb_step_preamble(rep: str, unit: Unit) -> str {
+    let out: str = ""
+    out.push("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Sculta Pure-Rust Manifold Solid B-Rep'),'2;1');\nFILE_NAME('")
+    out.push(rep.clone())
+    out.push(".step','2026-12-03T00:00:00',('sculta'),('sculta-core 0.4'),'sculta-core','sculta','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n#1=APPLICATION_CONTEXT('automotive design');\n#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);\n#3=PRODUCT_CONTEXT('',#1,'mechanical');\n#4=PRODUCT('")
+    out.push(rep.clone())
+    out.push("','")
+    out.push(rep.clone())
+    out.push("','',(#3));\n#5=PRODUCT_DEFINITION_FORMATION('','',#4);\n#6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n#7=PRODUCT_DEFINITION('design','',#5,#6);\n#8=PRODUCT_DEFINITION_SHAPE('','',#7);\n")
+    out.push(sb_step_length_unit(unit))
+    out.push("#10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n#11=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n#12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(")
+    let val: f64 = 1e-6 / Unit.meters_per_unit(unit)
+    out.push(sb_push_f64_sci6(val))
+    out.push("),#9,'distance_accuracy_value','');\n#13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context'));\n")
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// presentation styles (rust export.rs:4668-4806)
+// ---------------------------------------------------------------------------
+
+// get_psa closure -> module fn with explicit cache threading (no capturing
+// closures in blood; StepScratch precedent step_brep.blood:150).
+pub fn sb_get_psa(
+    esc: str,
+    rgb: [f32; 3],
+    w: StepWriterCtx,
+    cache: Vec<(str, u64, u64, u64, u64)>,
+) -> (u64, StepWriterCtx, Vec<(str, u64, u64, u64, u64)>) {
+    let r: f64 = rgb[0].to_f64().clamp(0.0, 1.0)
+    let g: f64 = rgb[1].to_f64().clamp(0.0, 1.0)
+    let b: f64 = rgb[2].to_f64().clamp(0.0, 1.0)
+    let rq: u64 = (r * 10000.0).round().to_u64()
+    let gq: u64 = (g * 10000.0).round().to_u64()
+    let bq: u64 = (b * 10000.0).round().to_u64()
+    let ci: u64 = 0
+    while ci < cache.len() {
+        let cname: str = cache[ci].0
+        if cache[ci].1 == rq && cache[ci].2 == gq && cache[ci].3 == bq && cname == esc {
+            return (cache[ci].4, w.clone(), cache.clone())
+        }
+        ci = ci + 1
+    }
+    let wo: StepWriterCtx = w.clone()
+    let col_id: u64 = wo.next_id
+    wo.next_id = wo.next_id + 1
+    let fasc_id: u64 = wo.next_id
+    wo.next_id = wo.next_id + 1
+    let fas_id: u64 = wo.next_id
+    wo.next_id = wo.next_id + 1
+    let ssfa_id: u64 = wo.next_id
+    wo.next_id = wo.next_id + 1
+    let sss_id: u64 = wo.next_id
+    wo.next_id = wo.next_id + 1
+    let ssu_id: u64 = wo.next_id
+    wo.next_id = wo.next_id + 1
+    let psa_id: u64 = wo.next_id
+    wo.next_id = wo.next_id + 1
+    wo.out.push("#")
+    wo.out.push(sb_push_usize_str(col_id))
+    wo.out.push("=COLOUR_RGB('")
+    wo.out.push(esc.clone())
+    wo.out.push("',")
+    std.text.push_f64_ties_even(mut wo.out, r, 6)
+    wo.out.push(",")
+    std.text.push_f64_ties_even(mut wo.out, g, 6)
+    wo.out.push(",")
+    std.text.push_f64_ties_even(mut wo.out, b, 6)
+    wo.out.push(");\n#")
+    wo.out.push(sb_push_usize_str(fasc_id))
+    wo.out.push("=FILL_AREA_STYLE_COLOUR('',#")
+    wo.out.push(sb_push_usize_str(col_id))
+    wo.out.push(");\n#")
+    wo.out.push(sb_push_usize_str(fas_id))
+    wo.out.push("=FILL_AREA_STYLE('',(#")
+    wo.out.push(sb_push_usize_str(fasc_id))
+    wo.out.push("));\n#")
+    wo.out.push(sb_push_usize_str(ssfa_id))
+    wo.out.push("=SURFACE_STYLE_FILL_AREA(#")
+    wo.out.push(sb_push_usize_str(fas_id))
+    wo.out.push(");\n#")
+    wo.out.push(sb_push_usize_str(sss_id))
+    wo.out.push("=SURFACE_SIDE_STYLE('',(#")
+    wo.out.push(sb_push_usize_str(ssfa_id))
+    wo.out.push("));\n#")
+    wo.out.push(sb_push_usize_str(ssu_id))
+    wo.out.push("=SURFACE_STYLE_USAGE(.BOTH.,#")
+    wo.out.push(sb_push_usize_str(sss_id))
+    wo.out.push(");\n#")
+    wo.out.push(sb_push_usize_str(psa_id))
+    wo.out.push("=PRESENTATION_STYLE_ASSIGNMENT((#")
+    wo.out.push(sb_push_usize_str(ssu_id))
+    wo.out.push("));\n")
+    let cache2: Vec<(str, u64, u64, u64, u64)> = cache.clone()
+    cache2.push((esc.clone(), rq, gq, bq, psa_id))
+    return (psa_id, wo, cache2)
+}
+
+pub fn sb_emit_step_presentation_styles(
+    solids: Vec<(StepSolidInfo, PolyMesh)>,
+    w_in: StepWriterCtx,
+) -> StepWriterCtx {
+    let w: StepWriterCtx = w_in.clone()
+    let cache: Vec<(str, u64, u64, u64, u64)> = Vec.new()
+    let styled_items: Vec<u64> = Vec.new()
+    let si: u64 = 0
+    while si < solids.len() {
+        let info: StepSolidInfo = solids[si].0
+        let mesh: PolyMesh = solids[si].1
+        if mesh.materials.len() == 0 || info.face_mats.len() == 0 {
+            si = si + 1
+            continue
+        }
+        let first_mid: u64 = info.face_mats[0].1
+        let uniform: bool = true
+        let fj: u64 = 0
+        while fj < info.face_mats.len() {
+            if info.face_mats[fj].1 != first_mid {
+                uniform = false
+                break
+            }
+            fj = fj + 1
+        }
+        if uniform {
+            let mid_idx: u64 = sb_u64_min(first_mid, mesh.materials.len() - 1)
+            let esc: str = sb_step_escape_str(mesh.materials[mid_idx].name.clone())
+            let rgb: [f32; 3] = [
+                mesh.materials[mid_idx].color[0],
+                mesh.materials[mid_idx].color[1],
+                mesh.materials[mid_idx].color[2],
+            ]
+            let (psa_id, w2, cache2): (u64, StepWriterCtx, Vec<(str, u64, u64, u64, u64)>) =
+                sb_get_psa(esc, rgb, w, cache)
+            w = w2
+            cache = cache2
+            let si_id: u64 = w.next_id
+            w.next_id = w.next_id + 1
+            w.out.push("#")
+            w.out.push(sb_push_usize_str(si_id))
+            w.out.push("=STYLED_ITEM('")
+            w.out.push(esc.clone())
+            w.out.push("',(#")
+            w.out.push(sb_push_usize_str(psa_id))
+            w.out.push("),#")
+            w.out.push(sb_push_usize_str(info.msb_id))
+            w.out.push(");\n")
+            styled_items.push(si_id)
+        } else {
+            let fi2: u64 = 0
+            while fi2 < info.face_mats.len() {
+                let af_id: u64 = info.face_mats[fi2].0
+                let mid: u64 = info.face_mats[fi2].1
+                let mid_idx: u64 = sb_u64_min(mid, mesh.materials.len() - 1)
+                let esc: str = sb_step_escape_str(mesh.materials[mid_idx].name.clone())
+                let rgb: [f32; 3] = [
+                    mesh.materials[mid_idx].color[0],
+                    mesh.materials[mid_idx].color[1],
+                    mesh.materials[mid_idx].color[2],
+                ]
+                let (psa_id, w2, cache2): (u64, StepWriterCtx, Vec<(str, u64, u64, u64, u64)>) =
+                    sb_get_psa(esc, rgb, w, cache)
+                w = w2
+                cache = cache2
+                let si_id: u64 = w.next_id
+                w.next_id = w.next_id + 1
+                w.out.push("#")
+                w.out.push(sb_push_usize_str(si_id))
+                w.out.push("=STYLED_ITEM('")
+                w.out.push(esc.clone())
+                w.out.push("',(#")
+                w.out.push(sb_push_usize_str(psa_id))
+                w.out.push("),#")
+                w.out.push(sb_push_usize_str(af_id))
+                w.out.push(");\n")
+                styled_items.push(si_id)
+                fi2 = fi2 + 1
+            }
+        }
+        si = si + 1
+    }
+    if styled_items.len() > 0 {
+        let mdgpr_id: u64 = w.next_id
+        w.next_id = w.next_id + 1
+        w.out.push("#")
+        w.out.push(sb_push_usize_str(mdgpr_id))
+        w.out.push("=MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',(")
+        let gi: u64 = 0
+        while gi < styled_items.len() {
+            if gi > 0 {
+                w.out.push(",")
+            }
+            w.out.push("#")
+            w.out.push(sb_push_usize_str(styled_items[gi]))
+            gi = gi + 1
+        }
+        w.out.push("),#13);\n")
+    }
+    return w
+}
+
+// ---------------------------------------------------------------------------
+// micro-edge cleaning (rust export.rs:4254-4280)
+// ---------------------------------------------------------------------------
+
+pub fn sb_has_micro_feature(m: PolyMesh, min_edge_sq: f64) -> bool {
+    let fi: u64 = 0
+    while fi < m.faces.len() {
+        let n: u64 = m.faces[fi].verts.len()
+        let short_edge: bool = false
+        let i: u64 = 0
+        while i < n {
+            let a: u64 = m.faces[fi].verts[i]
+            let b: u64 = m.faces[fi].verts[(i + 1) % n]
+            if a != b {
+                let d: Vec3 = m.verts[b].sub(m.verts[a])
+                if Vec3.len_sq(d) < min_edge_sq {
+                    short_edge = true
+                    break
+                }
+            }
+            i = i + 1
+        }
+        if short_edge || PolyMesh.face_area(m, fi) < min_edge_sq {
+            return true
+        }
+        fi = fi + 1
+    }
+    return false
+}
+
+// rust export.rs:4668-4806 uses usize saturating min; blood u64 has no .min
+// (features.blood feat_u64_min is priv) — local helper with same semantics.
+pub fn sb_u64_min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// ---------------------------------------------------------------------------
+// writer
+// ---------------------------------------------------------------------------
+
+// rust export.rs:5364-5369 + :4813-4820 + single-part tail :5064-5086 +
+// styles/ENDSEC :5351-5358. Grouped/multi-part shape loud-stubs per SD1.
+pub fn sb_write_step_bytes_with_unit(mesh: PolyMesh, unit: Unit) -> (Option<Vec<u8>>, Option<str>) {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        return (.None, .Some("cannot export empty mesh to STEP".clone()))
+    }
+    // -- micro-edge cleaning (export.rs:4254-4280) --
+    let bb: Aabb = PolyMesh.aabb(mesh)
+    let char_len: f64 = Vec3.len(Aabb.size(bb)).max(1e-6)
+    let min_edge_tol: f64 = (char_len * 1e-7).clamp(1e-7, 1e-5)
+    let min_edge_sq: f64 = min_edge_tol * min_edge_tol
+    let work: PolyMesh = mesh.clone()
+    if sb_has_micro_feature(work, min_edge_sq) {
+        let (cleaned, _ok): (PolyMesh, bool) = PolyMesh.weld_and_clean(work.clone(), min_edge_tol)
+        let inv: MeshInvariants = MeshInvariants.compute(cleaned.clone())
+        if MeshInvariants.is_valid_solid(inv) && cleaned.faces.len() > 0 {
+            work = cleaned
+        }
+    }
+    // -- surfaces fast path (export.rs:4281-4287); fallthrough loud per SD1 --
+    if work.surfaces.len() > 0 {
+        let w: StepWriterCtx = StepWriterCtx { out: "", next_id: 20 }
+        let (info_o, w1): (Option<StepSolidInfo>, StepWriterCtx) =
+            sb_append_single_analytic_step_solid(work.clone(), "sculta_solid", w)
+        if info_o is .Some(info) {
+            // single-part tail (export.rs:5064-5086): rep_name "sculta_part"
+            // (is_assembly false for one non-grouped part, :4849-4857).
+            let rep_name: str = "sculta_part"
+            let out: str = sb_step_preamble(rep_name, unit)
+            out.push(w1.out.clone())
+            let rep_id: u64 = w1.next_id
+            let sdr_id: u64 = rep_id + 1
+            let prpc_id: u64 = rep_id + 2
+            let w2: StepWriterCtx = StepWriterCtx { out: "", next_id: rep_id + 3 }
+            w2.out.push("#")
+            w2.out.push(sb_push_usize_str(rep_id))
+            w2.out.push("=ADVANCED_BREP_SHAPE_REPRESENTATION('")
+            w2.out.push(rep_name.clone())
+            w2.out.push("',(#")
+            w2.out.push(sb_push_usize_str(info.msb_id))
+            w2.out.push("),#13);\n#")
+            w2.out.push(sb_push_usize_str(sdr_id))
+            w2.out.push("=SHAPE_DEFINITION_REPRESENTATION(#8,#")
+            w2.out.push(sb_push_usize_str(rep_id))
+            w2.out.push(");\n#")
+            w2.out.push(sb_push_usize_str(prpc_id))
+            w2.out.push("=PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#4));\n")
+            out.push(w2.out.clone())
+            // presentation styles (export.rs:5351-5355)
+            let solids: Vec<(StepSolidInfo, PolyMesh)> = [(info, work.clone())].to_vec()
+            let w3: StepWriterCtx = sb_emit_step_presentation_styles(solids, w2)
+            out.push(w3.out.clone())
+            out.push("ENDSEC;\nEND-ISO-10303-21;\n")
+            return (.Some(std.text.into_bytes(out).into_vec()), .None)
+        }
+    }
+    // -- loud stub (SD1): facet pass / grouped assembly unported --
+    return (.None, .Some(format_todo_facet()))
+}
+
+priv fn format_todo_facet() -> str {
+    return "TODO(WP-05-step-facets): STEP facet/multi-shell pass unported (export.rs:4330-4663); mesh lacks a working analytic-surface fast path".clone()
+}

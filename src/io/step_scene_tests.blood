@@ -1,0 +1,42 @@
+namespace bsculpta
+
+// ---- step_scene pins (WP-12 sheet support slice).
+// Mirrors sculta export.rs test intents: push_usize_str decimal layout
+// (:6219), step content assertions from sheet_tests.rs:88-92 route, plus
+// exact preamble/unit-block texts (export.rs:4858-4897, :4108-4130).
+
+test "step_scene sci6 + escape + length-unit exact layouts" {
+    assert sb_push_f64_sci6(1e-3) == "1.000000E-3"
+    assert sb_push_f64_sci6(0.0254) == "2.540000E-2"
+    assert sb_push_f64_sci6(304.8) == "3.048000E2"
+    assert sb_push_f64_sci6(0.0) == "0.000000E0"
+    // escape: ASCII-safe passthrough; '\'' -> '_'
+    assert sb_step_escape_str("u_bracket") == "u_bracket"
+    assert sb_step_escape_str("bolt#1's") == "bolt#1_s"
+    // length unit blocks
+    assert sb_step_length_unit(Unit.Meter) == "#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));\n"
+    assert sb_step_length_unit(Unit.Inch) == "#9=(CONVERSION_BASED_UNIT('INCH',#14)LENGTH_UNIT()NAMED_UNIT(#15));\n#14=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#16);\n#15=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n#16=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+}
+
+test "step_scene sphere millimeter export content + preamble texts" {
+    let sph: PolyMesh = make_sphere(0.8, 16, 12, 1)
+    let (bytes_o, err_o): (Option<Vec<u8>>, Option<str>) = sb_write_step_bytes_with_unit(sph.clone(), Unit.Millimeter)
+    assert err_o is .None
+    if bytes_o is .Some(bs) {
+        let txt: str = std.text.from_utf8(bs)?
+        assert txt.starts_with("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Sculta Pure-Rust Manifold Solid B-Rep'),'2;1');\nFILE_NAME('sculta_part.step'")
+        assert txt.contains("MANIFOLD_SOLID_BREP")
+        assert txt.contains("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n")
+        // 1e-6 / 0.001 = 1e-3 uncertainty block
+        assert txt.contains("LENGTH_MEASURE(1.000000E-3),#9,'distance_accuracy_value','')")
+        assert txt.ends_with("ENDSEC;\nEND-ISO-10303-21;\n")
+        assert txt.contains("=ADVANCED_BREP_SHAPE_REPRESENTATION('sculta_part',(#")
+        assert txt.contains("=PRODUCT_RELATED_PRODUCT_CATEGORY('part','',(#4));\n")
+    } else {
+        assert false
+    }
+    // empty mesh exact error text (export.rs:5365-5367)
+    let (b2, e2): (Option<Vec<u8>>, Option<str>) = sb_write_step_bytes_with_unit(PolyMesh.new(), Unit.Meter)
+    assert b2 is .None
+    assert e2 is .Some("cannot export empty mesh to STEP")
+}
