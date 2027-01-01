@@ -13,7 +13,18 @@
 //   with direct indexing (blood has no slice destructuring patterns).
 // - D4: `for [a, b, c] in tris` becomes index access over Vec<[u64; 3]>.
 // - D5: format! braces become std.text.push/push_f64_ties_even/push_u64 (ties-to-even
-//   == Rust {:.nf} per std/text/float.blood:370-375).
+//     == Rust {:.nf} per std/text/float.blood:370-375).
+// Tail-slice deviations (spatial.rs :1475-2156):
+// - D16: align_mesh mode matching uses std.text.ascii_lower_str (ASCII) vs rust's
+//     unicode to_lowercase(); non-ASCII mode strings outside parity scope (mirror-arm
+//     D25 class). Error texts carry the original char/mode via std.text.Char +
+//     Builder.push_char (round-4 review: char→str blocker disproven).
+// - D17: classify_contact_with_accel max_d2 bound: to_bits().saturating_add(2) →
+//     plain +2; the is_finite() guard makes the saturating case unreachable.
+// - D18: rust Result<Report, String> encoded as (Option<Report>, Option<str>);
+//     parser wraps the text with "${ctx}: " exactly as rust map_err does.
+// - D19: mesh_tris priv→pub so spatial_tests.blood can mirror the rust in-module
+//     tests (rust keeps it module-private; blood tests live in a separate file).
 // Stamp: developer@task/t_2af99c74/spatial
 namespace bsculpta
 
@@ -208,7 +219,7 @@ pub fn spatial_tri_aabb(va: Vec3, vb: Vec3, vc: Vec3) -> Aabb {
 }
 
 // spatial.rs:150-180 — triangle fast path (len == 3, D3) + triangulate fallback (D4).
-priv fn mesh_tris(m: PolyMesh) -> Vec<FastTri> {
+pub fn mesh_tris(m: PolyMesh) -> Vec<FastTri> {
     let out: Vec<FastTri> = Vec.with_capacity(m.faces.len() * 2);
     let nf: u64 = m.faces.len();
     let fi: u64 = 0;
@@ -1615,10 +1626,10 @@ pub fn closest_dist_sq_accel(acc_a: ContactAccel, bba: Aabb, acc_b: ContactAccel
             let cb: u64 = e.3.to_u64();
             let ai: u64 = 0;
             while ai < ca {
-                let ta: FastTri = tris_a[(ia + ai)];
+                let ta: FastTri = tris_a[acc_a.bvh.indices[(ia + ai)]];
                 let bi: u64 = 0;
                 while bi < cb {
-                    let tb: FastTri = tris_b[(ib + bi)];
+                    let tb: FastTri = tris_b[acc_b.bvh.indices[(ib + bi)]];
                     let lower: f64 = aabb_dist_sq(ta.aabb, tb.aabb);
                     if lower >= best_d2 {
                         bi += 1;
@@ -1660,6 +1671,139 @@ pub fn near_gap_window(grazing_ratio: f64, abs_tolerance: Option<f64>, pair_diag
         .Some(t) => t.max(1e-12),
         .None => grazing_ratio * pair_diag,
     };
+}
+
+// ---- spatial.rs :1475-1560: classify_contact_with_accel ----
+// D17: rust's bound_d2.to_bits().saturating_add(2) becomes plain +2 — the
+// is_finite() guard means the bit pattern is <= 0x7FEF…, far below u64 wrap.
+
+pub fn classify_contact_with_accel(
+    a: PolyMesh,
+    acc_a: ContactAccel,
+    b: PolyMesh,
+    acc_b: ContactAccel,
+    grazing_ratio: f64,
+    abs_tolerance: Option<f64>,
+    need_disjoint_dist: bool,
+) -> (ContactKind, f64) {
+    let bba: Aabb = acc_a.aabb;
+    let bbb: Aabb = acc_b.aabb;
+    if !Aabb.is_valid(bba) || !Aabb.is_valid(bbb) {
+        return (.Disjoint, std.f64.INFINITY);
+    }
+    let union_bb: Aabb = bba;
+    Aabb.include(mut union_bb, bbb.min);
+    Aabb.include(mut union_bb, bbb.max);
+    let scale: f64 = Vec3.len(Aabb.size(union_bb)).max(1e-9);
+    let grazing_max: f64 = near_gap_window(grazing_ratio, abs_tolerance, scale);
+
+    let bb_d2: f64 = aabb_dist_sq(bba, bbb);
+    if bb_d2 > grazing_max * grazing_max {
+        return (.Disjoint, bb_d2.sqrt());
+    }
+
+    let cscale: f64 = Vec3.len(Aabb.size(bba)).max(Vec3.len(Aabb.size(bbb))).max(1e-12);
+    let contact_eps: f64 = (1e-5 * cscale).min(1e-5);
+    let contact_eps2: f64 = contact_eps * contact_eps;
+    let max_d2: f64 = if need_disjoint_dist {
+        std.f64.INFINITY
+    } else {
+        let bound_d2: f64 = (grazing_max * grazing_max).max(contact_eps2);
+        if bound_d2.is_finite() {
+            std.f64.from_bits(bound_d2.to_bits() + 2u64)
+        } else {
+            std.f64.INFINITY
+        }
+    };
+    let d2: f64 = closest_dist_sq_accel(acc_a, bba, acc_b, bbb, contact_eps2, max_d2);
+    let intersecting: bool = d2 < contact_eps2
+        || (d2.is_finite()
+            && Aabb.overlaps(bba, bbb, 0.0)
+            && (has_contained_component_reps(acc_a.component_reps, acc_b.tris, bbb)
+                || has_contained_component_reps(acc_b.component_reps, acc_a.tris, bba)));
+
+    if !intersecting {
+        let min_dist: f64 = d2.sqrt();
+        if min_dist > 0.0 && min_dist < grazing_max {
+            return (.NearGap, min_dist);
+        }
+        return (.Disjoint, min_dist);
+    }
+
+    let ov_x: f64 = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
+    let ov_y: f64 = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
+    let ov_z: f64 = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
+    let flush_eps: f64 = 1e-4 * scale;
+    if ov_x <= flush_eps || ov_y <= flush_eps || ov_z <= flush_eps {
+        return (.FlushContact, 0.0);
+    }
+
+    if spatial_has_deep_penetration(acc_a.tris, acc_b.tris, acc_a.bvh, acc_b.bvh, bba, bbb, scale) {
+        return (.Intersecting, 0.0);
+    }
+    return (.FlushContact, 0.0);
+}
+
+// ---- spatial.rs :1563-1626: classify_contact (reference path) ----
+
+pub fn classify_contact(a: PolyMesh, b: PolyMesh, grazing_ratio: f64, abs_tolerance: Option<f64>) -> (ContactKind, f64) {
+    let bba: Aabb = PolyMesh.aabb(a);
+    let bbb: Aabb = PolyMesh.aabb(b);
+    if !Aabb.is_valid(bba) || !Aabb.is_valid(bbb) {
+        return (.Disjoint, std.f64.INFINITY);
+    }
+    let union_bb: Aabb = bba;
+    Aabb.include(mut union_bb, bbb.min);
+    Aabb.include(mut union_bb, bbb.max);
+    let scale: f64 = Vec3.len(Aabb.size(union_bb)).max(1e-9);
+    let grazing_max: f64 = near_gap_window(grazing_ratio, abs_tolerance, scale);
+
+    // Fast AABB lower bound reject.
+    let bb_d2: f64 = aabb_dist_sq(bba, bbb);
+    if bb_d2 > grazing_max * grazing_max {
+        return (.Disjoint, bb_d2.sqrt());
+    }
+
+    // Build triangles and BVH once and reuse across clearance + deep-penetration checks.
+    let tris_a: Vec<FastTri> = mesh_tris(a);
+    let tris_b: Vec<FastTri> = mesh_tris(b);
+    let bvh_b: Option<Bvh4> = if tris_b.len() > 24 && tris_a.len() > 8 {
+        .Some(spatial_bvh_build(tris_b))
+    } else {
+        .None
+    };
+    let d2: f64 = closest_surfaces_with_bvh(tris_a, tris_b, bvh_b, bbb).0;
+    let cscale: f64 = Vec3.len(Aabb.size(bba)).max(Vec3.len(Aabb.size(bbb))).max(1e-12);
+    let contact_eps: f64 = (1e-5 * cscale).min(1e-5);
+    let intersecting: bool = d2 < contact_eps * contact_eps
+        || (d2.is_finite()
+            && Aabb.overlaps(bba, bbb, 0.0)
+            && (has_contained_component(a, tris_b, bbb) || has_contained_component(b, tris_a, bba)));
+
+    if !intersecting {
+        let min_dist: f64 = d2.sqrt();
+        if min_dist > 0.0 && min_dist < grazing_max {
+            return (.NearGap, min_dist);
+        }
+        return (.Disjoint, min_dist);
+    }
+
+    // Disambiguate flush mating contact vs volumetric interpenetration:
+    // if AABBs overlap by <= 1e-4*scale along any axis, the parts only touch along a plane.
+    let ov_x: f64 = bba.max.x.min(bbb.max.x) - bba.min.x.max(bbb.min.x);
+    let ov_y: f64 = bba.max.y.min(bbb.max.y) - bba.min.y.max(bbb.min.y);
+    let ov_z: f64 = bba.max.z.min(bbb.max.z) - bba.min.z.max(bbb.min.z);
+    let flush_eps: f64 = 1e-4 * scale;
+    if ov_x <= flush_eps || ov_y <= flush_eps || ov_z <= flush_eps {
+        return (.FlushContact, 0.0);
+    }
+
+    let bvh_b_ref: Bvh4 = if bvh_b is .Some(bv) { bv.clone() } else { spatial_bvh_build(tris_b) };
+    let bvh_a: Bvh4 = spatial_bvh_build(tris_a);
+    if spatial_has_deep_penetration(tris_a, tris_b, bvh_a, bvh_b_ref, bba, bbb, scale) {
+        return (.Intersecting, 0.0);
+    }
+    return (.FlushContact, 0.0);
 }
 
 // ---- spatial.rs :1627-1840: section_z (Z-plane cross-section report) ----
@@ -1932,4 +2076,345 @@ pub fn spatial_section_z(mesh: PolyMesh, z: f64) -> SectionReport {
         bbox_max: [max_x, max_y],
         size: [max_x - min_x, max_y - min_y],
     };
+}
+
+// ---- spatial.rs :1842-1880: align_mesh + place_on_mesh ----
+// D16: rust matches mode with to_lowercase() (unicode); blood uses
+// std.text.ascii_lower_str — non-ASCII mode strings are outside parity scope
+// (same class as the mirror arm's D25). Error texts carry the ORIGINAL
+// axis char / mode string, built with std.text.Char + Builder.push_char
+// (blood std std/text/builder.blood:231 — round-4 review disproved the
+// char→str blocker).
+
+pub fn spatial_align_mesh(mesh: PolyMesh, axis_cp: u32, mode: str, target: f64) -> (PolyMesh, Option<str>) {
+    let bb: Aabb = PolyMesh.aabb(mesh);
+    if !Aabb.is_valid(bb) {
+        return (mesh.clone(), .None);
+    }
+    let lower_cp: u32 = if axis_cp >= 65u32 && axis_cp <= 90u32 { axis_cp + 32u32 } else { axis_cp };
+    let mn: f64 = 0.0;
+    let mx: f64 = 0.0;
+    let axis_ix: u64 = 3u64; // 0=x 1=y 2=z 3=invalid
+    if lower_cp == 120u32 {
+        axis_ix = 0u64;
+        mn = bb.min.x;
+        mx = bb.max.x;
+    } else if lower_cp == 121u32 {
+        axis_ix = 1u64;
+        mn = bb.min.y;
+        mx = bb.max.y;
+    } else if lower_cp == 122u32 {
+        axis_ix = 2u64;
+        mn = bb.min.z;
+        mx = bb.max.z;
+    }
+    if axis_ix == 3u64 {
+        let eb: std.text.Builder = std.text.Builder.new();
+        std.text.Builder.push_str(mut eb, "invalid align axis '");
+        std.text.Builder.push_char(mut eb, std.text.Char(axis_cp));
+        std.text.Builder.push_str(mut eb, "' (use x, y, z)");
+        return (mesh.clone(), .Some(std.text.Builder.finish(eb)));
+    }
+    let mode_l: str = std.text.ascii_lower_str(mode);
+    let cur: f64 = 0.0;
+    let mode_ok: bool = true;
+    if mode_l == "min" || mode_l == "bottom" || mode_l == "left" || mode_l == "front" || mode_l == "lo" {
+        cur = mn;
+    } else if mode_l == "max" || mode_l == "top" || mode_l == "right" || mode_l == "back" || mode_l == "hi" {
+        cur = mx;
+    } else if mode_l == "center" || mode_l == "mid" || mode_l == "middle" {
+        cur = 0.5 * (mn + mx);
+    } else {
+        mode_ok = false;
+    }
+    if !mode_ok {
+        return (mesh.clone(), .Some("invalid align mode '${mode}' (use min, center, max)"));
+    }
+    let delta: f64 = target - cur;
+    let out: PolyMesh = mesh.clone();
+    if axis_ix == 0u64 {
+        return (PolyMesh.translate(mut out, Vec3.new(delta, 0.0, 0.0)), .None);
+    } else if axis_ix == 1u64 {
+        return (PolyMesh.translate(mut out, Vec3.new(0.0, delta, 0.0)), .None);
+    }
+    return (PolyMesh.translate(mut out, Vec3.new(0.0, 0.0, delta)), .None);
+}
+
+/// Place `mesh` directly on top of `base` (`mesh.min.z = base.max.z + gap`).
+pub fn spatial_place_on_mesh(mesh: PolyMesh, base: PolyMesh, gap: f64) -> PolyMesh {
+    let bb_base: Aabb = PolyMesh.aabb(base);
+    let bb_m: Aabb = PolyMesh.aabb(mesh);
+    if Aabb.is_valid(bb_base) && Aabb.is_valid(bb_m) {
+        let out: PolyMesh = mesh.clone();
+        return PolyMesh.translate(mut out, Vec3.new(0.0, 0.0, (bb_base.max.z + gap) - bb_m.min.z));
+    }
+    return mesh.clone();
+}
+
+// ---- spatial.rs :1881-1929: sweep clearance report ----
+
+pub struct SweepClearanceReport {
+    pub min_clearance: f64,
+    pub colliding: bool,
+    pub worst_param: f64,
+    pub hit_point: [f64; 3],
+    pub samples_tested: u64,
+}
+
+pub fn SweepClearanceReport.summary(r: SweepClearanceReport, kind: str, moving: str, obstacle: str, unit: str) -> str {
+    let s: str = "";
+    std.text.push(mut s, kind);
+    std.text.push(mut s, "(");
+    std.text.push(mut s, moving);
+    std.text.push(mut s, ", ");
+    std.text.push(mut s, obstacle);
+    if r.colliding {
+        std.text.push(mut s, "): COLLIDING at ");
+        std.text.push_f64_ties_even(mut s, r.worst_param, 2);
+        std.text.push(mut s, unit);
+        std.text.push(mut s, " hit=[");
+        std.text.push_f64_ties_even(mut s, r.hit_point[0], 3);
+        std.text.push(mut s, ",");
+        std.text.push_f64_ties_even(mut s, r.hit_point[1], 3);
+        std.text.push(mut s, ",");
+        std.text.push_f64_ties_even(mut s, r.hit_point[2], 3);
+        std.text.push(mut s, "] (samples=");
+        std.text.push_u64(mut s, r.samples_tested);
+        std.text.push(mut s, ")");
+        return s;
+    }
+    std.text.push(mut s, "): CLEAR min_dist=");
+    std.text.push_f64_ties_even(mut s, r.min_clearance, 4);
+    std.text.push(mut s, " at ");
+    std.text.push_f64_ties_even(mut s, r.worst_param, 2);
+    std.text.push(mut s, unit);
+    std.text.push(mut s, " (samples=");
+    std.text.push_u64(mut s, r.samples_tested);
+    std.text.push(mut s, ")");
+    return s;
+}
+
+// ---- spatial.rs :1931-1939: rotate about an arbitrary axis ----
+// rust rad.sin_cos() == separate .sin()/.cos() (std libm identity).
+
+priv fn rotate_pt_about_axis(p: Vec3, origin: Vec3, axis_unit: Vec3, rad: f64) -> Vec3 {
+    let v: Vec3 = Vec3.sub(p, origin);
+    let s: f64 = rad.sin();
+    let c: f64 = rad.cos();
+    let k_dot_v: f64 = Vec3.dot(axis_unit, v);
+    let k_cross_v: Vec3 = Vec3.cross(axis_unit, v);
+    // Left-associative sum order matches rust's a + b + c + d exactly.
+    let t1: Vec3 = Vec3.add(origin, Vec3.scale(v, c));
+    let t2: Vec3 = Vec3.add(t1, Vec3.scale(k_cross_v, s));
+    return Vec3.add(t2, Vec3.scale(axis_unit, k_dot_v * (1.0 - c)));
+}
+
+// ---- spatial.rs :1941-1952: sample schedule (endpoints + tol extremes) ----
+
+priv fn build_sweep_samples(max_val: f64, steps: u64, tol: f64) -> Vec<f64> {
+    let n: u64 = if steps < 2u64 { 2u64 } else if steps > 256u64 { 256u64 } else { steps };
+    let vals: Vec<f64> = Vec.with_capacity(n + 3u64);
+    let i: u64 = 0u64;
+    while i <= n {
+        vals.push(max_val * i.to_f64() / n.to_f64());
+        i += 1;
+    }
+    if tol.is_finite() && tol > 0.0 {
+        let sign: f64 = if max_val >= 0.0 { 1.0 } else { -1.0 };
+        vals.push(-sign * tol);
+        vals.push(max_val + sign * tol);
+    }
+    return vals;
+}
+
+// ---- spatial.rs :1954-2000: swing_clearance ----
+// D18: rust Result<SweepClearanceReport, String> → (Option<report>, Option<err text>);
+// the parser wraps the error with "${ctx}: " exactly as rust's map_err does.
+
+pub fn spatial_swing_clearance(
+    moving: PolyMesh,
+    obstacle: PolyMesh,
+    origin: Vec3,
+    axis: Vec3,
+    deg: f64,
+    steps: u64,
+    tol_deg: f64,
+) -> (Option<SweepClearanceReport>, Option<str>) {
+    if !deg.is_finite() || !tol_deg.is_finite() || tol_deg < 0.0 {
+        return (.None, .Some("swing_clear: deg must be finite and tol >= 0"));
+    }
+    if Vec3.len_sq(axis) <= 1e-18 || !axis.x.is_finite() || !axis.y.is_finite() || !axis.z.is_finite() {
+        return (.None, .Some("swing_clear: axis must be a non-zero finite vector"));
+    }
+    let ax: Vec3 = Vec3.normalized(axis);
+    let samples: Vec<f64> = build_sweep_samples(deg, steps, tol_deg);
+
+    let best_clear: f64 = std.f64.INFINITY;
+    let colliding: bool = false;
+    let worst_param: f64 = 0.0;
+    let hit_point: [f64; 3] = [0.0, 0.0, 0.0];
+    let posed: PolyMesh = moving.clone();
+
+    let si: u64 = 0u64;
+    while si < samples.len() {
+        let ang: f64 = samples[si];
+        let rad: f64 = ang * (std.f64.PI / 180.0);
+        let vi: u64 = 0u64;
+        while vi < posed.verts.len() {
+            posed.verts[vi] = rotate_pt_about_axis(moving.verts[vi], origin, ax, rad);
+            vi += 1;
+        }
+        let rep: ClearanceReport = clearance(posed, obstacle);
+        if rep.intersecting {
+            return (
+                .Some(SweepClearanceReport {
+                    min_clearance: -1e-6,
+                    colliding: true,
+                    worst_param: ang,
+                    hit_point: rep.closest_a,
+                    samples_tested: samples.len(),
+                }),
+                .None,
+            );
+        }
+        let dist: f64 = if rep.flush_contact { 0.0 } else { rep.min_distance };
+        if dist < best_clear {
+            best_clear = dist;
+            worst_param = ang;
+            hit_point = rep.closest_a;
+            colliding = false;
+        }
+        si += 1;
+    }
+
+    let final_clear: f64 = if best_clear.is_finite() { best_clear } else { 0.0 };
+    return (
+        .Some(SweepClearanceReport {
+            min_clearance: final_clear,
+            colliding: colliding,
+            worst_param: worst_param,
+            hit_point: hit_point,
+            samples_tested: samples.len(),
+        }),
+        .None,
+    );
+}
+
+// ---- spatial.rs :2003-2058: slide_clearance ----
+// D18 tuple encoding as swing. Rust's final Ok hard-codes colliding: false even
+// after a non-colliding pass — preserved verbatim (parity quirk).
+
+pub fn spatial_slide_clearance(
+    moving: PolyMesh,
+    obstacle: PolyMesh,
+    dir: Vec3,
+    dist: f64,
+    steps: u64,
+    tol_dist: f64,
+) -> (Option<SweepClearanceReport>, Option<str>) {
+    if !dist.is_finite() || !tol_dist.is_finite() || tol_dist < 0.0 {
+        return (.None, .Some("slide_clear: dist must be finite and tol >= 0"));
+    }
+    if Vec3.len_sq(dir) <= 1e-18 || !dir.x.is_finite() || !dir.y.is_finite() || !dir.z.is_finite() {
+        return (.None, .Some("slide_clear: dir must be a non-zero finite vector"));
+    }
+    let d_unit: Vec3 = Vec3.normalized(dir);
+    let samples: Vec<f64> = build_sweep_samples(dist, steps, tol_dist);
+
+    let best_clear: f64 = std.f64.INFINITY;
+    let worst_param: f64 = 0.0;
+    let hit_point: [f64; 3] = [0.0, 0.0, 0.0];
+    let posed: PolyMesh = moving.clone();
+
+    let si: u64 = 0u64;
+    while si < samples.len() {
+        let t: f64 = samples[si];
+        let delta: Vec3 = Vec3.scale(d_unit, t);
+        let vi: u64 = 0u64;
+        while vi < posed.verts.len() {
+            posed.verts[vi] = Vec3.add(moving.verts[vi], delta);
+            vi += 1;
+        }
+        let rep: ClearanceReport = clearance(posed, obstacle);
+        if rep.intersecting {
+            return (
+                .Some(SweepClearanceReport {
+                    min_clearance: -1e-6,
+                    colliding: true,
+                    worst_param: t,
+                    hit_point: rep.closest_a,
+                    samples_tested: samples.len(),
+                }),
+                .None,
+            );
+        }
+        let d: f64 = if rep.flush_contact { 0.0 } else { rep.min_distance };
+        if d < best_clear {
+            best_clear = d;
+            worst_param = t;
+            hit_point = rep.closest_a;
+        }
+        si += 1;
+    }
+
+    let final_clear: f64 = if best_clear.is_finite() { best_clear } else { 0.0 };
+    return (
+        .Some(SweepClearanceReport {
+            min_clearance: final_clear,
+            colliding: false,
+            worst_param: worst_param,
+            hit_point: hit_point,
+            samples_tested: samples.len(),
+        }),
+        .None,
+    );
+}
+
+// ---- spatial.rs :2060-2087: is_assembly_connected ----
+// FlushContact + Intersecting pairs union the DSU; roots sorted + deduped.
+
+pub fn is_assembly_connected(parts: Vec<(str, PolyMesh)>, tol: Option<f64>) -> (bool, u64) {
+    let n: u64 = parts.len();
+    if n <= 1u64 {
+        return (true, n);
+    }
+    let parents: Vec<u64> = Vec.with_capacity(n);
+    let pi: u64 = 0u64;
+    while pi < n {
+        parents.push(pi);
+        pi += 1;
+    }
+    let i: u64 = 0u64;
+    while i < n {
+        let j: u64 = i + 1u64;
+        while j < n {
+            let cr: (ContactKind, f64) = classify_contact(parts[i].1, parts[j].1, 1e-3, tol);
+            let connected: bool = match cr.0 {
+                .FlushContact => true,
+                .Intersecting => true,
+                _ => false,
+            };
+            if connected {
+                dsu_union(mut parents, i, j);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    let roots: Vec<u64> = Vec.with_capacity(n);
+    let ri: u64 = 0u64;
+    while ri < n {
+        roots.push(dsu_find(mut parents, ri));
+        ri += 1;
+    }
+    roots.sort_by(|a: u64, b: u64| -> std.Ordering { std.Ord.cmp(a, b) });
+    let uniq: Vec<u64> = Vec.with_capacity(n);
+    let ui: u64 = 0u64;
+    while ui < roots.len() {
+        if uniq.len() == 0u64 || uniq[uniq.len() - 1u64] != roots[ui] {
+            uniq.push(roots[ui]);
+        }
+        ui += 1;
+    }
+    return (uniq.len() == 1u64, uniq.len());
 }

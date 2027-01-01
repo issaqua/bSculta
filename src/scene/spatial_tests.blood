@@ -1,0 +1,84 @@
+// developer@task/t_2af99c74 — spatial tail module tests (WP-07).
+// Mirrors sculta spatial.rs #[cfg(test)] mod p25_spatial_tests (:2127-2156)
+// verbatim in intent: dual-BVH accel vs reference across all contact kinds,
+// section_z topology on a holed plate + sphere, clearance seed prefilter vs
+// brute force + compact dual-BVH distance parity.
+// Stamp: developer@task/t_2af99c74/spatial-tests
+namespace bsculpta
+
+test "spatial: dual_bvh_contact_accel_matches_reference_across_all_contact_kinds" {
+    let a: PolyMesh = make_sphere(1.0, 20u64, 14u64, 1u32);
+    let acc_a: ContactAccel = ContactAccel.build(a, PolyMesh.aabb(a));
+    let cases: [(f64, ContactKind); 4] = [
+        (1.5, .Intersecting),
+        (2.0, .FlushContact),
+        (2.005, .NearGap),
+        (3.5, .Disjoint),
+    ];
+    let ci: u64 = 0u64;
+    while ci < 4u64 {
+        let dx: f64 = cases[ci].0;
+        let expect: ContactKind = cases[ci].1;
+        let b0: PolyMesh = make_sphere(1.0, 20u64, 14u64, 2u32);
+        let b: PolyMesh = PolyMesh.translate(mut b0, Vec3.new(dx, 0.0, 0.0));
+        let acc_b: ContactAccel = ContactAccel.build(b, PolyMesh.aabb(b));
+        let r_ref: (ContactKind, f64) = classify_contact(a, b, 0.01, .None);
+        let r_acc: (ContactKind, f64) = classify_contact_with_accel(a, acc_a, b, acc_b, 0.01, .None, true);
+        let r_fast: (ContactKind, f64) = classify_contact_with_accel(a, acc_a, b, acc_b, 0.01, .None, false);
+        assert r_ref.0 == expect
+        assert r_acc.0 == r_ref.0
+        assert r_fast.0 == r_ref.0
+        assert (r_acc.1 - r_ref.1).abs() <= 1e-12
+        if expect != .Disjoint {
+            assert r_fast.1.to_bits() == r_ref.1.to_bits()
+        }
+        ci += 1;
+    }
+}
+
+test "spatial: section_z_prefilter_and_sorted_loop_chaining_match_topology" {
+    let plate: PolyMesh = make_box(4.0, 2.0, 0.4, 1u32);
+    let hole: PolyMesh = make_cylinder(0.5, 1.0, 32u64, 2u32);
+    let flanged: PolyMesh = boolean_op(plate, hole, BoolOp.Difference, .None, 3u32)?;
+    let sec: SectionReport = spatial_section_z(flanged, 0.0);
+    assert sec.loops == 2u64
+    assert (sec.area - (8.0 - std.f64.PI * 0.25)).abs() < 0.05
+    let sec_far: SectionReport = spatial_section_z(flanged, 5.0);
+    assert sec_far.loops == 0u64
+    let sph: PolyMesh = make_sphere(1.0, 32u64, 20u64, 4u32);
+    let ssec: SectionReport = spatial_section_z(sph, 0.25);
+    assert ssec.loops == 1u64
+    assert ssec.area > 2.5
+}
+
+test "spatial: clearance_seed_prefilter_and_compact_dual_bvh_match_bruteforce" {
+    let a: PolyMesh = make_sphere(1.0, 24u64, 16u64, 1u32);
+    let dxs: [f64; 4] = [2.008, 2.5, 2.0, 1.4];
+    let di: u64 = 0u64;
+    while di < 4u64 {
+        let dx: f64 = dxs[di];
+        let b0: PolyMesh = make_sphere(1.0, 24u64, 16u64, 2u32);
+        let b: PolyMesh = PolyMesh.translate(mut b0, Vec3.new(dx, 0.0, 0.0));
+        let rep: ClearanceReport = clearance(a, b);
+        let tris_a: Vec<FastTri> = mesh_tris(a);
+        let tris_b: Vec<FastTri> = mesh_tris(b);
+        let bb: Aabb = PolyMesh.aabb(b);
+        let brute: (f64, Vec3, Vec3) = closest_surfaces_with_bvh(tris_a, tris_b, .None, bb);
+        if dx > 2.0 {
+            assert !rep.intersecting
+            assert !rep.flush_contact
+            assert (rep.min_distance - brute.0.sqrt()).abs() <= 1e-12
+        } else if (dx - 2.0).abs() < 1e-9 {
+            assert rep.flush_contact
+            assert !rep.intersecting
+        } else {
+            assert rep.intersecting
+        }
+        // Compact dual-BVH distance parity (rust test's traverse_closest_pair check).
+        let acc_a: ContactAccel = ContactAccel.build(a, PolyMesh.aabb(a));
+        let acc_b: ContactAccel = ContactAccel.build(b, PolyMesh.aabb(b));
+        let d2_dual: f64 = closest_dist_sq_accel(acc_a, PolyMesh.aabb(a), acc_b, bb, 0.0, std.f64.INFINITY);
+        assert (d2_dual - brute.0).abs() <= 1e-12
+        di += 1;
+    }
+}

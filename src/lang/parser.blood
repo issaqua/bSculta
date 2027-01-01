@@ -2370,6 +2370,33 @@ priv fn ec_get_num(pos: Vec<Val>, kw: KwArgs, ctx: str, idx: u64, key: str, def:
     return ec_get_num_any(pos, kw, ctx, idx, ks, def)?;
 }
 
+// pipeline.rs:6367-6392 — eval_spatial_query_call's local get_num/get_num_any
+// closures: bare "missing argument '{key}'" texts (the "(pos N)" suffix on
+// ec_get_num_any belongs to the :4315 call site only).
+
+priv fn sq_get_num_any(pos: Vec<Val>, kw: KwArgs, ctx: str, idx: u64, keys: Vec<str>, def: Option<f64>) -> f64 fails { LangErr } {
+    let ki: u64 = 0;
+    while ki < keys.len() {
+        let got: Option<Val> = KwArgs.get(kw, keys[ki]);
+        if got is .Some(gv) {
+            return Val.as_num(gv, ctx)?;
+        }
+        ki += 1;
+    }
+    if idx < pos.len() {
+        return Val.as_num(pos[idx], ctx)?;
+    }
+    if def is .Some(d) {
+        return d;
+    }
+    fail LangErr { msg: "${ctx}: missing argument '${keys[0]}'" };
+}
+
+priv fn sq_get_num(pos: Vec<Val>, kw: KwArgs, ctx: str, idx: u64, key: str, def: Option<f64>) -> f64 fails { LangErr } {
+    let ks: Vec<str> = [key.clone()].to_vec();
+    return sq_get_num_any(pos, kw, ctx, idx, ks, def)?;
+}
+
 // pipeline.rs:4208-4603 (slice E1) — eval_call_inner: box/cyl/prism fast paths
 // (:4210-4293), kwarg/positional preamble (:4294-4303), scalar/list/curve arms
 // (:4324-4603). E2 (scene arms :4604-5337) and E3 (primitive arms :5338-6357)
@@ -3062,10 +3089,221 @@ pub fn Parser.eval_call_inner(mut p: Parser, name: str, move pos: Vec<Val>, move
         if an_o is .Some(anv) {
             analytic = Val.as_bool(anv, ctx)?;
         }
-        fail LangErr { msg: "${ctx}: TODO(WP-07) spatial::clearance not ported (pipeline.rs :4604)" };
+        // pipeline.rs:4617-4630 — part names from ArgNames (identifier token of the
+        // arg), fallbacks "a"/"b" exactly as rust's and_then(as_deref).unwrap_or.
+        let a_name_o: Option<str> = if pos.len() > 0 {
+            if arg_names.pos.len() > 0 { arg_names.pos[0].clone() } else { .None }
+        } else if std.Map.lookup(arg_names.kw, "a") is .Some(pna) {
+            .Some(pna)
+        } else { .None };
+        let a_name: str = a_name_o ?? "a";
+        let b_name_o: Option<str> = if pos.len() > 1 {
+            if arg_names.pos.len() > 1 { arg_names.pos[1].clone() } else { .None }
+        } else if std.Map.lookup(arg_names.kw, "b") is .Some(pnb) {
+            .Some(pnb)
+        } else { .None };
+        let b_name: str = b_name_o ?? "b";
+        // pipeline.rs:4644-4656 — analytic vs mesh clearance + note push + value.
+        if analytic {
+            let arep: AnalyticClearanceReport = clearance_analytic(ma, mb);
+            Scene.push_note(mut p.scene, AnalyticClearanceReport.summary(arep, a_name, b_name));
+            return Val.Num(if arep.intersecting { -1e-6 } else { arep.min_distance });
+        }
+        let rep: ClearanceReport = clearance(ma, mb);
+        Scene.push_note(mut p.scene, ClearanceReport.summary(rep, a_name, b_name));
+        return Val.Num(if rep.intersecting { -1e-6 } else { rep.min_distance });
     } else if name == "swing_clear" || name == "slide_clear" || name == "grounded" || name == "connected" || name == "section_loops" || name == "section_area" || name == "volume" || name == "size_x" || name == "size_y" || name == "size_z" {
-        // pipeline.rs:4657 — eval_spatial_query_call unported (WP-07).
-        fail LangErr { msg: "${ctx}: TODO(WP-07) eval_spatial_query_call not ported (pipeline.rs :4657)" };
+        // pipeline.rs:4657-4660 → eval_spatial_query_call (:6357-6569) full port
+        // (WP-07 spatial tail). D18: swing/slide return (Option<report>, Option<err>);
+        // err wrapped with "${ctx}: " as rust map_err does. sq_get_num* carry the
+        // bare "missing argument" texts (pipeline.rs:6373/6387).
+        if name == "swing_clear" {
+            let mv: Option<Val> = pl_pos_get(pos, 0);
+            let m_name: str = "moving";
+            let moving: PolyMesh = PolyMesh.new();
+            let moving_set: bool = false;
+            if mv is .Some(mv1) {
+                moving = Val.as_mesh(mv1, ctx)?;
+                if arg_names.pos.len() > 0 && arg_names.pos[0] is .Some(pn0) {
+                    m_name = pn0;
+                }
+                moving_set = true;
+            } else if KwArgs.get_any(kw, ["moving", "part", "a"].to_vec()) is .Some(mv2) {
+                moving = Val.as_mesh(mv2, ctx)?;
+                moving_set = true;
+            }
+            if !moving_set {
+                fail LangErr { msg: "${ctx}: missing moving part" };
+            }
+            let obs_o: Option<Val> = pl_pos_get(pos, 1);
+            let o_name: str = "obstacle";
+            let obs: PolyMesh = PolyMesh.new();
+            let obs_set: bool = false;
+            if obs_o is .Some(obs1) {
+                obs = Val.as_mesh(obs1, ctx)?;
+                if arg_names.pos.len() > 1 && arg_names.pos[1] is .Some(pn1) {
+                    o_name = pn1;
+                }
+                obs_set = true;
+            } else if KwArgs.get_any(kw, ["obstacle", "other", "b"].to_vec()) is .Some(obs2) {
+                obs = Val.as_mesh(obs2, ctx)?;
+                obs_set = true;
+            }
+            if !obs_set {
+                fail LangErr { msg: "${ctx}: missing obstacle part" };
+            }
+            let ov_o: Option<Val> = KwArgs.get_any(kw, ["origin", "pivot", "at"].to_vec());
+            let ov_f: Option<Val> = if ov_o is .Some(_) { ov_o } else { pl_pos_get(pos, 2) };
+            let origin: Vec3 = if ov_f is .Some(ovv) { Val.as_vec3(ovv, ctx)? } else { Vec3.new(0.0, 0.0, 0.0) };
+            let ax_o: Option<Val> = if KwArgs.contains_key(kw, "axis") { KwArgs.get(kw, "axis") } else { pl_pos_get(pos, 3) };
+            let axis: Vec3 = if ax_o is .Some(axv) { parse_dir_vec(axv, ctx)? } else { Vec3.new(0.0, 0.0, 1.0) };
+            let deg: f64 = sq_get_num_any(pos, kw, ctx, 4u64, ["deg", "angle", "max_deg"].to_vec(), .Some(90.0))?;
+            let steps: u64 = whole_count(sq_get_num(pos, kw, ctx, 5u64, "steps", .Some(24.0))?, ctx)?;
+            let tol: f64 = sq_get_num(pos, kw, ctx, 6u64, "tol", .Some(0.0))?;
+            let sw: (Option<SweepClearanceReport>, Option<str>) =
+                spatial_swing_clearance(moving, obs, origin, axis, deg, steps, tol);
+            if sw.1 is .Some(em) {
+                fail LangErr { msg: "${ctx}: ${em}" };
+            }
+            if sw.0 is .Some(srep) {
+                Scene.push_note(mut p.scene, SweepClearanceReport.summary(srep, "swing_clear", m_name, o_name, "deg"));
+                return Val.Num(srep.min_clearance);
+            }
+            fail LangErr { msg: "${ctx}: unreachable — swing_clearance returned no report without error" };
+        } else if name == "slide_clear" {
+            let mv: Option<Val> = pl_pos_get(pos, 0);
+            let m_name: str = "moving";
+            let moving: PolyMesh = PolyMesh.new();
+            let moving_set: bool = false;
+            if mv is .Some(mv1) {
+                moving = Val.as_mesh(mv1, ctx)?;
+                if arg_names.pos.len() > 0 && arg_names.pos[0] is .Some(pn0) {
+                    m_name = pn0;
+                }
+                moving_set = true;
+            } else if KwArgs.get_any(kw, ["moving", "part", "a"].to_vec()) is .Some(mv2) {
+                moving = Val.as_mesh(mv2, ctx)?;
+                moving_set = true;
+            }
+            if !moving_set {
+                fail LangErr { msg: "${ctx}: missing moving part" };
+            }
+            let obs_o: Option<Val> = pl_pos_get(pos, 1);
+            let o_name: str = "obstacle";
+            let obs: PolyMesh = PolyMesh.new();
+            let obs_set: bool = false;
+            if obs_o is .Some(obs1) {
+                obs = Val.as_mesh(obs1, ctx)?;
+                if arg_names.pos.len() > 1 && arg_names.pos[1] is .Some(pn1) {
+                    o_name = pn1;
+                }
+                obs_set = true;
+            } else if KwArgs.get_any(kw, ["obstacle", "other", "b"].to_vec()) is .Some(obs2) {
+                obs = Val.as_mesh(obs2, ctx)?;
+                obs_set = true;
+            }
+            if !obs_set {
+                fail LangErr { msg: "${ctx}: missing obstacle part" };
+            }
+            let dv_o: Option<Val> = KwArgs.get_any(kw, ["dir", "axis"].to_vec());
+            let dv_f: Option<Val> = if dv_o is .Some(_) { dv_o } else { pl_pos_get(pos, 2) };
+            let dir: Vec3 = if dv_f is .Some(dvv) { parse_dir_vec(dvv, ctx)? } else { Vec3.new(1.0, 0.0, 0.0) };
+            let dist: f64 = sq_get_num_any(pos, kw, ctx, 3u64, ["dist", "distance"].to_vec(), .None)?;
+            let steps: u64 = whole_count(sq_get_num(pos, kw, ctx, 4u64, "steps", .Some(24.0))?, ctx)?;
+            let tol: f64 = sq_get_num(pos, kw, ctx, 5u64, "tol", .Some(0.0))?;
+            let sl: (Option<SweepClearanceReport>, Option<str>) =
+                spatial_slide_clearance(moving, obs, dir, dist, steps, tol);
+            if sl.1 is .Some(em) {
+                fail LangErr { msg: "${ctx}: ${em}" };
+            }
+            if sl.0 is .Some(srep) {
+                Scene.push_note(mut p.scene, SweepClearanceReport.summary(srep, "slide_clear", m_name, o_name, ""));
+                return Val.Num(srep.min_clearance);
+            }
+            fail LangErr { msg: "${ctx}: unreachable — slide_clearance returned no report without error" };
+        } else if name == "grounded" {
+            let pv: Option<Val> = pl_pos_get(pos, 0);
+            let pv2: Option<Val> = if pv is .Some(_) { pv } else { KwArgs.get_any(kw, ["part", "p"].to_vec()) };
+            if pv2 is .None {
+                fail LangErr { msg: "${ctx}: missing part" };
+            }
+            let m: PolyMesh = Val.as_mesh(pv2.unwrap_or(Val.Num(0.0)), ctx)?;
+            let z: f64 = sq_get_num(pos, kw, ctx, 1u64, "z", .Some(0.0))?;
+            let gt: f64 = sq_get_num(pos, kw, ctx, 2u64, "tol", .Some(1e-4))?;
+            let bb: Aabb = PolyMesh.aabb(m);
+            return Val.Bool(Aabb.is_valid(bb) && (bb.min.z - z).abs() <= gt);
+        } else if name == "connected" {
+            // pipeline.rs:6503-6528 — tol first (error ordering), then single-part
+            // components check, then scene-wide contact-graph connectivity.
+            let tol_o: Option<Val> = if KwArgs.contains_key(kw, "tol") { KwArgs.get(kw, "tol") } else { pl_pos_get(pos, 1) };
+            let ct: Option<f64> = if tol_o is .Some(tv) { .Some(Val.as_num(tv, ctx)?) } else { .None };
+            let pv: Option<Val> = pl_pos_get(pos, 0);
+            let pv2: Option<Val> = if pv is .Some(_) { pv } else { KwArgs.get_any(kw, ["part", "p"].to_vec()) };
+            if pv2 is .Some(pvv) {
+                let m: PolyMesh = Val.as_mesh(pvv, ctx)?;
+                let inv: MeshInvariants = MeshInvariants.compute(m);
+                return Val.Bool(inv.components == 1u64);
+            }
+            let names: Vec<str> = Scene.part_names(p.scene);
+            let parts: Vec<(str, PolyMesh)> = Vec.with_capacity(names.len());
+            let ni: u64 = 0u64;
+            while ni < names.len() {
+                if Scene.try_get_part(p.scene, names[ni].clone()) is .Some(pm) {
+                    parts.push((names[ni].clone(), pm));
+                }
+                ni += 1;
+            }
+            let ac: (bool, u64) = is_assembly_connected(parts, ct);
+            return Val.Bool(ac.0);
+        } else if name == "section_loops" || name == "section_area" {
+            // pipeline.rs:6517-6552 — value extraction only (no push_section).
+            let pv: Option<Val> = pl_pos_get(pos, 0);
+            let pv2: Option<Val> = if pv is .Some(_) { pv } else { KwArgs.get_any(kw, ["part", "p"].to_vec()) };
+            if pv2 is .None {
+                fail LangErr { msg: "${ctx}: missing part" };
+            }
+            let m: PolyMesh = Val.as_mesh(pv2.unwrap_or(Val.Num(0.0)), ctx)?;
+            let zv: Option<Val> = if KwArgs.contains_key(kw, "z") { KwArgs.get(kw, "z") } else { pl_pos_get(pos, 1) };
+            if zv is .Some(zv1) && zv1 is .List(zitems) {
+                if zitems.len() > MAX_COMP_ITERS {
+                    fail LangErr { msg: "${ctx}: height list length (${zitems.len()}) exceeds limit (${MAX_COMP_ITERS})" };
+                }
+                let vals: Vec<Val> = Vec.with_capacity(zitems.len());
+                let zi: u64 = 0u64;
+                while zi < zitems.len() {
+                    let z_i: f64 = Val.as_num(zitems[zi], ctx)?;
+                    let srep: SectionReport = spatial_section_z(m, z_i);
+                    let ex: f64 = if name == "section_loops" { srep.loops.to_f64() } else { srep.area };
+                    vals.push(Val.Num(ex));
+                    zi += 1;
+                }
+                return Val.List(vals);
+            }
+            let z: f64 = sq_get_num(pos, kw, ctx, 1u64, "z", .Some(0.0))?;
+            let srep: SectionReport = spatial_section_z(m, z);
+            let ex2: f64 = if name == "section_loops" { srep.loops.to_f64() } else { srep.area };
+            return Val.Num(ex2);
+        } else {
+            // pipeline.rs:6553-6568 — volume/size_x/size_y/size_z + finite_result.
+            let pv: Option<Val> = pl_pos_get(pos, 0);
+            let pv2: Option<Val> = if pv is .Some(_) { pv } else { KwArgs.get_any(kw, ["part", "p"].to_vec()) };
+            if pv2 is .None {
+                fail LangErr { msg: "${ctx}: missing part" };
+            }
+            let m: PolyMesh = Val.as_mesh(pv2.unwrap_or(Val.Num(0.0)), ctx)?;
+            let v: f64 = 0.0;
+            if name == "volume" {
+                let inv: MeshInvariants = MeshInvariants.compute(m);
+                v = inv.signed_volume.abs();
+            } else if name == "size_x" {
+                v = Aabb.size(PolyMesh.aabb(m)).x;
+            } else if name == "size_y" {
+                v = Aabb.size(PolyMesh.aabb(m)).y;
+            } else {
+                v = Aabb.size(PolyMesh.aabb(m)).z;
+            }
+            return finite_result(v, ctx)?;
+        }
     } else if name == "rect2d" || name == "rrect" || name == "circle2d" || name == "ellipse2d" || name == "ellipse" || name == "slot2d" || name == "regpoly2d" || name == "superellipse" || name == "lens" {
         // pipeline.rs:4661 — eval_sketch2d_prim_call unported (WP-06 sketch slice).
         fail LangErr { msg: "${ctx}: TODO(WP-06) eval_sketch2d_prim_call not ported (pipeline.rs :4661)" };
@@ -6443,6 +6681,55 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
             return PolyMesh.translate(mut m2, Vec3.new(0.0, 0.0, z - bb.min.z));
         }
         return m2;
+    }
+    if op_name == "align" {
+        // pipeline.rs:7825-7843 — axis (kw "axis", then pos[0]) as_str + first char
+        // (empty → "invalid axis '' (use x, y, z)"); mode (kw "mode", then pos[1])
+        // default "min"; val (kw val|to, then pos[2]) default 0.0; align_mesh error
+        // text wrapped "${ctx}: " as rust map_err does. spatial.blood D16 records
+        // the ascii-lowercase mode-matching deviation.
+        let ax_opt: Option<Val> = if KwArgs.contains_key(kw, "axis") { KwArgs.get(kw, "axis") } else { pl_pos_get(pos, 0) };
+        if ax_opt is .None {
+            fail LangErr { msg: "${ctx}: missing axis" };
+        }
+        let ax_s: str = Val.as_str(ax_opt.unwrap_or(Val.Num(0.0)), ctx)?;
+        if ax_s.len() == 0 {
+            fail LangErr { msg: "${ctx}: invalid axis '' (use x, y, z)" };
+        }
+        let axd: std.text.Decoded = std.text.decode_char(ax_s, 0u64);
+        let ax_cp: u32 = axd.c;
+        let mode_o: Option<Val> = if KwArgs.contains_key(kw, "mode") { KwArgs.get(kw, "mode") } else { pl_pos_get(pos, 1) };
+        let mode: str = "min";
+        if mode_o is .Some(mv) {
+            mode = Val.as_str(mv, ctx)?;
+        }
+        let val_o: Option<Val> = KwArgs.get_any(kw, ["val", "to"].to_vec());
+        let val_f: Option<Val> = if val_o is .Some(_) { val_o } else { pl_pos_get(pos, 2) };
+        let val: f64 = 0.0;
+        if val_f is .Some(vv) {
+            val = Val.as_num(vv, ctx)?;
+        }
+        let al_r: (PolyMesh, Option<str>) = spatial_align_mesh(mesh.clone(), ax_cp, mode, val);
+        if al_r.1 is .Some(em) {
+            fail LangErr { msg: "${ctx}: ${em}" };
+        }
+        return al_r.0;
+    }
+    if op_name == "on" || op_name == "place_on" {
+        // pipeline.rs:7844-7856 — base (pos[0], then kw "base") as_mesh; gap (kw
+        // "gap", then pos[1]) default 0.0; place_on_mesh pure translate.
+        let base_o: Option<Val> = pl_pos_get(pos, 0);
+        let base_f: Option<Val> = if base_o is .Some(_) { base_o } else { KwArgs.get(kw, "base") };
+        if base_f is .None {
+            fail LangErr { msg: "${ctx}: missing base part" };
+        }
+        let base: PolyMesh = Val.as_mesh(base_f.unwrap_or(Val.Num(0.0)), ctx)?;
+        let gap_o: Option<Val> = if KwArgs.contains_key(kw, "gap") { KwArgs.get(kw, "gap") } else { pl_pos_get(pos, 1) };
+        let gap: f64 = 0.0;
+        if gap_o is .Some(gv) {
+            gap = Val.as_num(gv, ctx)?;
+        }
+        return spatial_place_on_mesh(mesh.clone(), base, gap);
     }
     if op_name == "mirror" {
         // pipeline.rs:8021-8034 — axis (pos[0] first, then kw axis) as_str, first char;

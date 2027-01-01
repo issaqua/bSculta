@@ -494,7 +494,9 @@ test "parser: E2 loud stubs for unported deps (WP-05/06/07 arms)" {
     let fv2: bsculpta.Val = e2_eval("facts(box(2, 2, 2))")?;
     if fv2 is .Num(v2) { assert v2 == 6.0 } else { assert false }
     assert e2_err("features()") == "line 1: features(): missing part"
-    assert e2_err("volume(box(1, 1, 1))") == "line 1: volume(): TODO(WP-07) eval_spatial_query_call not ported (pipeline.rs :4657)"
+    // WP-07 spatial tail landed (eval_spatial_query_call :6357-6569 full port): volume is real now.
+    let vol1: bsculpta.Val = e2_eval("volume(box(1, 1, 1))")?;
+    if vol1 is .Num(vn1) { assert vn1 == 1.0 } else { assert false }
     assert e2_err("rect2d(2, 1)") == "line 1: rect2d(): TODO(WP-06) eval_sketch2d_prim_call not ported (pipeline.rs :4661) (usage: rect2d(w, h, at=(0,0), r=0, segs=8))"
     assert e2_err("include(\"x.sculta\")") == "line 1: include(): operation failed: load_include_text: TODO(WP-05) import/fs not ported"
     assert e2_err("load_csv(\"x.csv\")") == "line 1: load_csv(): operation failed: read_sandboxed_asset_bytes: TODO(WP-05) import/fs not ported"
@@ -1203,4 +1205,62 @@ test "parser: E4b-2l mat pipe arm (pipeline.rs:7855-7968) texture gate + routing
     } else {
         assert false
     }
+}
+
+test "parser: E5 spatial query arms (pipeline.rs:6357-6569 full port)" {
+    // volume/size arms via finite_result.
+    let v1: bsculpta.Val = e2_eval("size_x(box(2, 2, 2))")?;
+    if v1 is .Num(n1) { assert n1 == 2.0 } else { assert false }
+    let v2: bsculpta.Val = e2_eval("size_z(box(2, 2, 2))")?;
+    if v2 is .Num(n2) { assert n2 == 2.0 } else { assert false }
+    // grounded missing-part text — attach_topic_usage_hint (pipeline.rs:4205) appends
+    // the lib.rs:226-268 hint for grounded; eval_call wrapper (parser.blood:2185-2191) applies it.
+    assert e2_err("grounded()") == "line 1: grounded(): missing part (usage: grounded(part, z=0, tol=1e-4))"
+    // connected single-part path → components == 1.
+    assert e2_eval("connected(box(1, 1, 1))")? is .Bool(true)
+    // swing/slide on identical boxes collide at the first sample → -1e-6.
+    let sw: bsculpta.Val = e2_eval("swing_clear(box(1, 1, 1), box(1, 1, 1))")?;
+    if sw is .Num(sn) { assert sn == -1e-6 } else { assert false }
+    let sl: bsculpta.Val = e2_eval("slide_clear(box(1, 1, 1), box(1, 1, 1), dist=1.0)")?;
+    if sl is .Num(sln) { assert sln == -1e-6 } else { assert false }
+    // slide_clear missing required dist — bare text + usage suffix via the eval_call
+    // attach wrapper (pipeline.rs:4205, lib.rs:226-268 hint table).
+    assert e2_err("slide_clear(box(1, 1, 1), box(1, 1, 1))") == "line 1: slide_clear(): missing argument 'dist' (usage: slide_clear(moving, obstacle, dir=x, dist=1.0, steps=24, tol=0))"
+    // section_loops/section_area value extraction (no push_section on these arms).
+    let la: bsculpta.Val = e2_eval("section_area(box(2, 2, 2), 0.0)")?;
+    if la is .Num(ln) { assert ln == 4.0 } else { assert false }
+    let lp: bsculpta.Val = e2_eval("section_loops(box(2, 2, 2), 0.0)")?;
+    if lp is .Num(lpn) { assert lpn == 1.0 } else { assert false }
+}
+
+test "parser: E5 clearance arm real dispatch (pipeline.rs:4604-4656)" {
+    let c1: bsculpta.Val = e2_eval("clearance(box(2, 2, 2), box(2, 2, 2))")?;
+    if c1 is .Num(cn) { assert cn == -1e-6 } else { assert false }
+    assert e2_err("clearance()") == "line 1: clearance(): missing part a"
+}
+
+test "parser: E5 align + on/place_on arms (pipeline.rs:7825-7856)" {
+    // align error texts: bad axis char / bad mode / missing axis.
+    assert e2_err("box(1, 1, 1) | align(\"q\")") == "line 1: | align(): invalid align axis 'q' (use x, y, z)"
+    assert e2_err("box(1, 1, 1) | align(\"x\", \"bogus\")") == "line 1: | align(): invalid align mode 'bogus' (use min, center, max)"
+    assert e2_err("box(1, 1, 1) | align()") == "line 1: | align(): missing axis"
+    // align success: max-mode on z drives bb.max.z to the target.
+    let al: bsculpta.Val = e2_eval("box(2, 2, 2) | align(\"z\", \"max\", 5.0)")?;
+    if al is .Mesh(am) {
+        let abb: bsculpta.Aabb = bsculpta.PolyMesh.aabb(am);
+        assert abb.max.z == 5.0
+    } else {
+        assert false
+    }
+    // on/place_on: mesh.min.z == base.max.z + gap.
+    let base: bsculpta.Val = e2_eval("box(2, 2, 2)")?;
+    let on: bsculpta.Val = e2_eval("box(1, 1, 1) | on(box(2, 2, 2), gap=0.5)")?;
+    if base is .Mesh(bm) && on is .Mesh(om) {
+        let bb: bsculpta.Aabb = bsculpta.PolyMesh.aabb(bm);
+        let ob: bsculpta.Aabb = bsculpta.PolyMesh.aabb(om);
+        assert ob.min.z == bb.max.z + 0.5
+    } else {
+        assert false
+    }
+    assert e2_err("box(1, 1, 1) | on()") == "line 1: | on(): missing base part"
 }
