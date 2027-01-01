@@ -1049,3 +1049,43 @@ test "parser: E4b-2h deform arm real dispatch" {
     assert e2_err("box(6, 6, 6) | deform(\"curve\", [(0, 0, 0), (1, 1, 1)], \"z\")") == ""
     assert e2_err("box(6, 6, 6) | deform(\"lattice\", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)])") == ""
 }
+
+// ---- slice E4b-2i (map_surface arm pipeline.rs:8356 + eval_map_surface_pipe_op
+//      :9025-9092; unwrap|uv fn= path :8357-8427, bare path loud stub — uv
+//      module absent blood-side) ----
+test "parser: E4b-2i map_surface + unwrap arms real dispatch" {
+    let msuf: str = " (usage: map_surface(target, mode=\"project\"|\"wrap\"|\"radial\", dir=\"top\"|(x,y,z), axis=z, offset=0.0, anchor=\"base\"|\"center\"|\"top\", angle=0, span=0, subdivs=0))";
+    let usuf: str = " (usage: unwrap(angle=45, margin=0.01))";
+    // map_surface: missing target exact text.
+    assert e2_err("box(6, 6, 6) | map_surface()") == "line 1: | map_surface(): missing target surface mesh${msuf}"
+    // map_surface: non-mesh target exact text.
+    assert e2_err("box(6, 6, 6) | map_surface(42)") == "line 1: | map_surface(): target must be a mesh${msuf}"
+    // map_surface: unknown mode — dfrm_map_mode_parse (deform.blood:2313) text
+    // ctx-wrapped once by the arm (double 'map_surface:' prefix matches rust
+    // eval_map_surface_pipe_op :9035 map_err formatting).
+    assert e2_err("box(6, 6, 6) | map_surface(box(2, 2, 2), mode=\"bogus\")") == "line 1: | map_surface(): map_surface: unknown mode 'bogus' (expected \"project\", \"wrap\", or \"radial\")${msuf}"
+    // map_surface: unknown anchor — dfrm_map_anchor_parse (deform.blood:2327).
+    assert e2_err("box(6, 6, 6) | map_surface(box(2, 2, 2), mode=\"wrap\", anchor=\"bogus\")") == "line 1: | map_surface(): map_surface: unknown anchor 'bogus' (expected \"base\", \"center\", or \"top\")${msuf}"
+    // map_surface: success through project mode (core deform.blood:2622 verbatim).
+    assert e2_err("box(6, 6, 6) | map_surface(box(2, 2, 2), mode=\"project\")") == ""
+    // unwrap bare: loud stub (uv::unwrap_lscm absent blood-side, gap register).
+    assert e2_err("box(6, 6, 6) | unwrap()") == "line 1: | unwrap(): TODO(WP-06) sculta_core::uv::unwrap_lscm not ported (no uv module blood-side; slice E4b-2i)${usuf}"
+    // uv alias hits the same arm + stub text.
+    assert e2_err("box(6, 6, 6) | uv()") == "line 1: | uv(): TODO(WP-06) sculta_core::uv::unwrap_lscm not ported (no uv module blood-side; slice E4b-2i)${usuf}"
+    // unwrap fn=: non-callable exact text (resolve_callable parser.blood:1942).
+    assert e2_err("box(6, 6, 6) | unwrap(fn=42)") == "line 1: | unwrap(): fn= expects a lambda like `(p, n) -> ...` or a `def` function name${usuf}"
+    // unwrap fn=: lambda returning a non-2-tuple -> as_vec2 (val.blood:367) text.
+    assert e2_err("box(6, 6, 6) | unwrap(fn=(p, n) -> (0.5))") == "line 1: | unwrap(): expected 2-tuple (x, y)${usuf}"
+    // unwrap fn= success: every face gets one UV per corner vertex.
+    let uv_v = e2_eval("box(6, 6, 6) | unwrap(fn=(p, n) -> (0.5, 0.25))")?
+    if uv_v is .Mesh(um) {
+        assert um.faces.len() == 6
+        let ui: u64 = 0
+        while ui < um.faces.len() {
+            assert um.faces[ui].uvs.len() == um.faces[ui].verts.len()
+            ui = ui + 1
+        }
+    } else {
+        assert false
+    }
+}
