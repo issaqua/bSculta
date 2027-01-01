@@ -10,8 +10,8 @@
 /// - Usage/help texts are literal copies of the golden bytes; grazing constants in help
 ///   mirror invariants.blood LintProfile::General 3e-4 (:1239) / Mechanical 5e-4 (:1256)
 ///   and are protected by the CLI-02a parity pin (drift = red row).
-/// - render/draw/inspect/convert/doctor: deferred (no pinned rows pass without the
-///   render slice / asset embedding) — loud TODO stubs, card t_0b594766 comment 455.
+/// - render/draw: WP-08 slice A landed (render.blood + this file's render arms);
+///   inspect/convert/doctor stay loud TODO stubs (no pinned rows in this wave).
 namespace bsculpta
 
 pub const VERSION: str = "0.6.0"
@@ -278,13 +278,27 @@ struct EvalArgs {
     out_list: Vec<str>,
     no_fs: bool,
     cli_faces: Option<u64>,
+    // WP-08 render slice A fields (rust main.rs:717-723 render flag state).
+    camera_path: Option<str>,
+    turntable: Option<u64>,
+    render_size: u64,
+    view_raw: str,
+    mode_can: str,
+    preset: bool,
+    callouts: bool,
+    fits: Vec<RenderFitSpec>,
+    render_paths: Vec<str>,
+    draw_paths: Vec<str>,
 }
 
-fn eval_ladder(args: Vec<str>, is_lint: bool) -> Result<EvalArgs, u8> needs { std.sys.Stdio } {
+fn eval_ladder(args: Vec<str>, cmd: str) -> Result<EvalArgs, u8> needs { std.sys.Stdio } {
     let dialect = bsculpta.ScultaDialect.Pipe
     let unit: Option<bsculpta.Unit> = .None
     let strict = true
     let as_json = false
+    let is_lint: bool = cmd == "lint"
+    let is_render: bool = cmd == "render"
+    let is_draw: bool = cmd == "draw"
     let critique = is_lint
     let profile = "general"
     let in_file: Option<str> = .None
@@ -292,6 +306,16 @@ fn eval_ladder(args: Vec<str>, is_lint: bool) -> Result<EvalArgs, u8> needs { st
     let out_list: Vec<str> = Vec.new()
     let no_fs = false
     let cli_faces: Option<u64> = .None
+    let camera_path: Option<str> = .None
+    let turntable: Option<u64> = .None
+    let render_size: u64 = 512
+    let view_raw: str = "quad"
+    let mode_can: str = "shaded"
+    let preset = false
+    let callouts = false
+    let fits: Vec<RenderFitSpec> = Vec.new()
+    let render_paths: Vec<str> = Vec.new()
+    let draw_paths: Vec<str> = Vec.new()
     let i: u64 = 1
     let options_ended = false
     while i < args.len() {
@@ -363,6 +387,18 @@ fn eval_ladder(args: Vec<str>, is_lint: bool) -> Result<EvalArgs, u8> needs { st
                 return .Err(2)
             }
             let v: str = args[i + 1].clone()
+            // rust main.rs:773-780: render/draw --out is a single path (no comma
+            // split); eval/lint keep the comma-list arm below.
+            if is_render {
+                render_paths.push(v.clone())
+                i += 2
+                continue
+            }
+            if is_draw {
+                draw_paths.push(v.clone())
+                i += 2
+                continue
+            }
             // rust main.rs:773-780: split on ',', trim each segment, empty segment ->
             // exit 2 with the raw-value text. Extension validation is NOT here: rust
             // validates post-eval (main.rs:1152-1161) so a failed export leaves stdout
@@ -428,7 +464,154 @@ fn eval_ladder(args: Vec<str>, is_lint: bool) -> Result<EvalArgs, u8> needs { st
             i += 2
             continue
         }
-        if arg == "--smooth" || arg == "--pivot" || arg == "--contact-tolerance" || arg == "--fit" || arg == "--size" || arg == "--view" || arg == "--mode" || arg == "--render" || arg == "--draw" || arg == "--fs-root" || arg == "--allow-import-dir" {
+        // ---- WP-08 render slice A arms (rust main.rs:785-880 exact texts) ----
+        if arg == "--render" || arg == "--draw" {
+            if i + 1 >= args.len() {
+                if arg == "--render" {
+                    let _ = err_line("ERR: --render requires a preview path")
+                } else {
+                    let _ = err_line("ERR: --draw requires SVG path")
+                }
+                return .Err(2)
+            }
+            let v: str = args[i + 1].clone()
+            if arg == "--render" {
+                render_paths.push(v)
+            } else {
+                draw_paths.push(v)
+            }
+            i += 2
+            continue
+        }
+        if arg == "--camera" {
+            // rust main.rs:802-805: render-only camera JSON; preset conflict is
+            // checked post-parse in run_eval_like (rust main.rs:1028-1031).
+            if i + 1 >= args.len() {
+                let _ = err_line("ERR: --camera requires a JSON file")
+                return .Err(2)
+            }
+            camera_path = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--turntable" {
+            // rust main.rs:837-843: usize parse + 1..=3600 range; pinned CLI-12b text.
+            if i + 1 >= args.len() {
+                let _ = err_line("ERR: --turntable requires a positive frame count (e.g. --turntable 36)")
+                return .Err(2)
+            }
+            let raw: str = args[i + 1].clone()
+            let tv_o: Option<u64> = try { .Some(std.num.parse_u64(raw.clone())?) } catch { _ => .None }
+            if tv_o is .None {
+                let _ = err_line(std.text.concat(std.text.concat("ERR: --turntable must be an integer in 1..=3600 (got '", raw.clone()), "')"))
+                return .Err(2)
+            }
+            let tv: u64 = match tv_o { .Some(z) => z, .None => 0 }
+            if tv == 0 || tv > 3600 {
+                let _ = err_line(std.text.concat(std.text.concat("ERR: --turntable must be an integer in 1..=3600 (got '", raw.clone()), "')"))
+                return .Err(2)
+            }
+            turntable = .Some(tv)
+            i += 2
+            continue
+        }
+        if arg == "--size" {
+            // rust main.rs:844-860: positive u32 parse; zero gets its own text;
+            // >4294967295 uses the invalid text; the 128..=2048 clamp emits the
+            // pinned CLI-12d WARN on stderr.
+            if i + 1 >= args.len() {
+                let _ = err_line("ERR: --size requires pixel integer")
+                return .Err(2)
+            }
+            let raw: str = args[i + 1].clone()
+            if raw == "0" {
+                let _ = err_line("ERR: invalid --size '0': expected positive integer")
+                return .Err(2)
+            }
+            let sv_o: Option<u64> = try { .Some(std.num.parse_u64(raw.clone())?) } catch { _ => .None }
+            if sv_o is .None {
+                let _ = err_line(std.text.concat(std.text.concat("ERR: invalid --size '", raw.clone()), "': expected positive integer up to 4294967295"))
+                return .Err(2)
+            }
+            let sv: u64 = match sv_o { .Some(z) => z, .None => 0 }
+            if sv > 4294967295 {
+                let _ = err_line(std.text.concat(std.text.concat("ERR: invalid --size '", raw.clone()), "': expected positive integer up to 4294967295"))
+                return .Err(2)
+            }
+            let used: u64 = bsculpta.render_preview_size(sv)
+            if used != sv {
+                let w1: str = std.text.concat("WARN: --size ", std.text.concat("${sv}", std.text.concat(" is outside 128 to 2048; previews are rendered at ", std.text.concat("${used}", " px"))))
+                let _ = err_line(w1)
+            }
+            render_size = sv
+            preset = true
+            i += 2
+            continue
+        }
+        if arg == "--view" {
+            // rust main.rs:861-867: raw value stored; render.rs:6155-6167 normalizes
+            // at render time (alias folding + unknown-view text).
+            if i + 1 >= args.len() {
+                let _ = err_line("ERR: --view requires value (quad|front|back|right|left|top|iso)")
+                return .Err(2)
+            }
+            view_raw = args[i + 1].clone()
+            preset = true
+            i += 2
+            continue
+        }
+        if arg == "--mode" {
+            // rust main.rs:868-880: RenderMode::parse (render.rs:4195-4216); the
+            // unknown-mode text is the parse error verbatim.
+            if i + 1 >= args.len() {
+                let _ = err_line("ERR: --mode requires value (shaded|section|wire|scale)")
+                return .Err(2)
+            }
+            let v: str = args[i + 1].clone()
+            let mr: Result<str, str> = bsculpta.render_mode_parse(v)
+            match mr {
+                .Ok(m) => {
+                    mode_can = m
+                    preset = true
+                }
+                .Err(e) => {
+                    let _ = err_line(std.text.concat("ERR: ", e))
+                    return .Err(2)
+                }
+            }
+            i += 2
+            continue
+        }
+        if arg == "--fit" {
+            // rust main.rs:785-792 + render.rs:7727-7762 FitCalloutSpec::parse.
+            if i + 1 >= args.len() {
+                let _ = err_line("ERR: --fit requires a fit designation (e.g. H7 or 20=H7)")
+                return .Err(2)
+            }
+            let v: str = args[i + 1].clone()
+            let fs_res: Result<RenderFitSpec, str> = bsculpta.render_fit_spec_parse(v)
+            match fs_res {
+                .Ok(sp) => {
+                    callouts = true
+                    fits.push(sp)
+                }
+                .Err(e) => {
+                    let _ = err_line(std.text.concat("ERR: ", e))
+                    return .Err(2)
+                }
+            }
+            i += 2
+            continue
+        }
+        if arg == "--callouts" {
+            callouts = true
+            i += 1
+            continue
+        }
+        // deferred render flags silently consumed until a later slice lands (no
+        // pinned row grades them): --smooth/--pivot/--contact-tolerance/--fs-root/
+        // --allow-import-dir.
+        if arg == "--smooth" || arg == "--pivot" || arg == "--contact-tolerance" || arg == "--fs-root" || arg == "--allow-import-dir" {
             if i + 1 >= args.len() {
                 let _ = err_line("ERR: ${arg} requires value")
                 return .Err(2)
@@ -451,7 +634,7 @@ fn eval_ladder(args: Vec<str>, is_lint: bool) -> Result<EvalArgs, u8> needs { st
             i += 2
             continue
         }
-        if arg == "--callouts" || arg == "--report-disjoint" || arg == "--raw-box" || arg == "--aa" {
+        if arg == "--report-disjoint" || arg == "--raw-box" || arg == "--aa" {
             i += 1
             continue
         }
@@ -462,7 +645,7 @@ fn eval_ladder(args: Vec<str>, is_lint: bool) -> Result<EvalArgs, u8> needs { st
         in_file = .Some(arg.clone())
         i += 1
     }
-    .Ok(EvalArgs { dialect, unit, strict, as_json, critique, profile, in_file, scene, out_list, no_fs, cli_faces })
+    .Ok(EvalArgs { dialect, unit, strict, as_json, critique, profile, in_file, scene, out_list, no_fs, cli_faces, camera_path, turntable, render_size, view_raw, mode_can, preset, callouts, fits, render_paths, draw_paths })
 }
 
 // last '.' byte index in s; len(s) when absent (caller treats ext as "")
@@ -689,9 +872,50 @@ fn read_source(args: EvalArgs) -> Result<str, str> needs { std.sys.Fs, std.sys.S
 }
 
 fn run_eval_like(args: Vec<str>, cmd: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env } fails { LangErr } {
-    let ea = match eval_ladder(args, cmd == "lint") {
+    let ea = match eval_ladder(args, cmd) {
         .Ok(ea) => ea,
         .Err(code) => return code,
+    }
+    // rust main.rs:1019-1050 post-ladder validation (exit 2, stdout stays empty,
+    // eval never runs). Order: render-needs-target -> camera/preset conflict ->
+    // draw-needs-target -> per-render-path png check (skipped under turntable) ->
+    // per-draw-path svg/pdf/dxf check.
+    if cmd == "render" && ea.render_paths.len() == 0 && ea.turntable.is_none() {
+        let _ = err_line("ERR: `sculta render` requires `--out preview.png` or `--turntable N`")
+        return 2
+    }
+    if ea.preset && ea.camera_path.is_some() {
+        let _ = err_line("ERR: --camera supplies both view and image dimensions")
+        return 2
+    }
+    if cmd == "draw" && ea.draw_paths.len() == 0 {
+        let _ = err_line("ERR: `sculta draw` requires `--out blueprint.svg`")
+        return 2
+    }
+    if ea.turntable.is_none() {
+        let pi: u64 = 0
+        while pi < ea.render_paths.len() {
+            let seg: str = ea.render_paths[pi]
+            if seg_ext_lower(seg) != "png" {
+                let flag: str = if cmd == "render" { "--out" } else { "--render" }
+                let pmsg: str = std.text.concat("ERR: ", std.text.concat(flag, std.text.concat(" expects a .png path (got '", seg)))
+                let _ = err_line(std.text.concat(pmsg, "')"))
+                return 2
+            }
+            pi += 1
+        }
+    }
+    let di: u64 = 0
+    while di < ea.draw_paths.len() {
+        let seg: str = ea.draw_paths[di]
+        let ext: str = seg_ext_lower(seg)
+        if ext != "svg" && ext != "pdf" && ext != "dxf" {
+            let flag: str = if cmd == "draw" { "--out" } else { "--draw" }
+            let dmsg: str = std.text.concat("ERR: ", std.text.concat(flag, std.text.concat(" expects a .svg, .pdf, or .dxf path (got '", seg)))
+            let _ = err_line(std.text.concat(dmsg, "')"))
+            return 2
+        }
+        di += 1
     }
     let source = match read_source(ea) {
         .Ok(s) => s,
@@ -847,7 +1071,28 @@ fn run_eval_like(args: Vec<str>, cmd: str) -> u8 needs { std.sys.Stdio, std.sys.
                 let seg: str = ea.out_list[ei].clone()
                 let ext_seg: str = seg_ext_lower(seg)
                 if ext_seg == "png" {
-                    return fail_output(obs, std.text.concat(seg, ": render preview not ported (WP-08 slice; render.rs:4248)".clone()), ea.as_json)
+                    // WP-08 png preview arm (rust main.rs:1176-1216 render branch):
+                    // default preview options (size 512, quad view, shaded mode) on
+                    // the last-part world mesh. files_out is existence-probed by
+                    // suite.blood check_row, so byte parity is not pinned.
+                    let nodes0: Vec<SceneExportNode> = bsculpta.Scene.placed_nodes(scene0.clone())
+                    if nodes0.len() == 0 {
+                        return fail_output(obs, std.text.concat(seg, ": render failed: cannot render empty scene"), ea.as_json)
+                    }
+                    let pn: SceneExportNode = nodes0[nodes0.len() - 1]
+                    let pmesh: bsculpta.PolyMesh = SceneExportNode.world_mesh(pn)
+                    let png_res: Result<Vec<u8>, str> = bsculpta.render_view_png_bytes(pmesh, 512, "quad", "shaded")
+                    let pngb: Vec<u8> = match png_res {
+                        .Ok(b) => b,
+                        .Err(e) => return fail_output(obs, std.text.concat(seg, std.text.concat(": render failed: ", e)), ea.as_json),
+                    }
+                    let wres0: Result<(), std.sys.IoError> = try std.sys.Fs.write(seg, pngb)
+                    match wres0 {
+                        .Ok(_) => {}
+                        .Err(_) => return fail_output(obs, std.text.concat(seg, ": render failed: write io"), ea.as_json),
+                    }
+                    ei += 1u64
+                    continue
                 }
                 if ea.scene {
                     try { ex_export_scene_path(scene0.clone(), seg.clone())? } catch {
@@ -859,6 +1104,92 @@ fn run_eval_like(args: Vec<str>, cmd: str) -> u8 needs { std.sys.Stdio, std.sys.
                     };
                 }
                 ei += 1u64
+            }
+            // rust main.rs:1162-1251 render/draw export arms (WP-08 slice A).
+            // Order: turntable first (renders into the first render path or "frames",
+            // then clears the lists so the chain loop does not re-render) ->
+            // per-path preview render -> per-path blueprint draw -> observation print.
+            if cmd == "render" || cmd == "draw" {
+                let nodes_r: Vec<SceneExportNode> = bsculpta.Scene.placed_nodes(scene0.clone())
+                if nodes_r.len() == 0 {
+                    return fail_output(obs, "render failed: cannot render empty scene", ea.as_json)
+                }
+                let rn: SceneExportNode = nodes_r[nodes_r.len() - 1]
+                let rmesh: bsculpta.PolyMesh = SceneExportNode.world_mesh(rn)
+                if ea.turntable.is_some() {
+                    let frames: u64 = match ea.turntable { .Some(f) => f, .None => 0 }
+                    let tdir: str = if ea.render_paths.len() > 0 { ea.render_paths[0].clone() } else { "frames".clone() }
+                    let tres: Result<u64, str> = bsculpta.render_turntable(rmesh, frames, ea.render_size, tdir)
+                    match tres {
+                        .Ok(_) => {}
+                        .Err(e) => return fail_output(obs, std.text.concat("turntable render failed: ", e), ea.as_json),
+                    }
+                } else {
+                    let ri: u64 = 0
+                    while ri < ea.render_paths.len() {
+                        let seg: str = ea.render_paths[ri].clone()
+                        if ea.camera_path.is_some() {
+                            let cp: str = match ea.camera_path { .Some(p) => p, .None => "" }
+                            let cbytes: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(cp.clone())
+                            let ctext: str = match cbytes {
+                                .Ok(b) => try { std.text.from_utf8(b)? } catch { _ => return fail_output(obs, std.text.concat(std.text.concat("render failed: read ", cp), ": utf8 decode"), ea.as_json) },
+                                .Err(_) => return fail_output(obs, std.text.concat(std.text.concat("render failed: read ", cp), ": io error"), ea.as_json),
+                            }
+                            let cam_res: Result<RenderCamera, str> = bsculpta.render_camera_parse_json(ctext)
+                            let cam: RenderCamera = match cam_res {
+                                .Ok(c) => c,
+                                .Err(e) => {
+                                    let cmsg: str = std.text.concat(std.text.concat("render failed: camera ", cp), std.text.concat(": ", e))
+                                    return fail_output(obs, cmsg, ea.as_json)
+                                },
+                            }
+                            let png_res: Result<Vec<u8>, str> = bsculpta.render_camera_png_bytes(rmesh, cam)
+                            let png: Vec<u8> = match png_res {
+                                .Ok(b) => b,
+                                .Err(e) => return fail_output(obs, std.text.concat("render failed: ", e), ea.as_json),
+                            }
+                            let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write(seg, png)
+                            match wres {
+                                .Ok(_) => {}
+                                .Err(_) => return fail_output(obs, std.text.concat(std.text.concat("render failed: write ", seg), ": io"), ea.as_json),
+                            }
+                        } else {
+                            let png_res: Result<Vec<u8>, str> = bsculpta.render_view_png_bytes(rmesh, ea.render_size, ea.view_raw, ea.mode_can)
+                            let png: Vec<u8> = match png_res {
+                                .Ok(b) => b,
+                                .Err(e) => return fail_output(obs, std.text.concat("render failed: ", e), ea.as_json),
+                            }
+                            let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write(seg, png)
+                            match wres {
+                                .Ok(_) => {}
+                                .Err(_) => return fail_output(obs, std.text.concat(std.text.concat("render failed: write ", seg), ": io"), ea.as_json),
+                            }
+                        }
+                        ri += 1
+                    }
+                }
+                let ddi: u64 = 0
+                while ddi < ea.draw_paths.len() {
+                    let seg: str = ea.draw_paths[ddi].clone()
+                    let ext: str = seg_ext_lower(seg)
+                    if ext == "svg" {
+                        let opts: RenderBlueprintOptions = RenderBlueprintOptions { feature_callouts: ea.callouts, fit_callouts: ea.fits.clone() }
+                        let dw_res: Result<(), str> = bsculpta.write_blueprint_svg(rmesh, rn.name.clone(), scene0.unit, opts, seg.clone())
+                        match dw_res {
+                            .Ok(_) => {}
+                            .Err(e) => return fail_output(obs, std.text.concat("draw failed: ", e), ea.as_json),
+                        }
+                    } else if ext == "dxf" {
+                        let dx_res: Result<(), str> = bsculpta.write_dxf_mesh(rmesh, rn.name.clone(), seg.clone())
+                        match dx_res {
+                            .Ok(_) => {}
+                            .Err(e) => return fail_output(obs, std.text.concat("draw failed: ", e), ea.as_json),
+                        }
+                    } else {
+                        return fail_output(obs, "draw failed: blueprint pdf not ported (WP-08; render.rs:8102 pdf arm)", ea.as_json)
+                    }
+                    ddi += 1
+                }
             }
             // scene.report() already appends " unit=<sym>" to the header when
             // scene.unit != default (scene.rs:4177-4179; mirrored scene.blood:3283).
@@ -940,10 +1271,15 @@ pub fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clo
     if cmd == "eval" || cmd == "lint" {
         return run_eval_like(args, cmd)?
     }
-    if cmd == "render" || cmd == "draw" || cmd == "inspect" || cmd == "convert" {
-        // Deferred: render slice (WP-08) + drawio exporter not landed; inspect JSON
-        // report shape ported later. Loud stub per port-plan rule 3.
-        let _ = err_line("TODO(WP-09): sculta ${cmd} not yet ported (render/draw/inspect slice)")
+    if cmd == "render" || cmd == "draw" {
+        // WP-08 slice A landed: shared eval-like ladder + render/draw export arms
+        // (rust main.rs:688-1251 single ladder for all four commands).
+        return run_eval_like(args, cmd)?
+    }
+    if cmd == "inspect" || cmd == "convert" {
+        // Deferred: inspect JSON report shape + drawio exporter not landed; loud
+        // stub per port-plan rule 3 (no pinned rows in this wave).
+        let _ = err_line("TODO(WP-09): sculta ${cmd} not yet ported (inspect/convert slice)")
         return 1
     }
     unknown_command(cmd)

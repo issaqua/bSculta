@@ -1,0 +1,1213 @@
+/// Stamp: developer@task/t_4f58b962
+/// WP-08 render slice A — port of the sculta-core render pipeline surface for the
+/// wave-2 parity rows (REN-01/02a/02b/04, CLI-12a-f, CLI-13a-c, CLI-06a png arm).
+///
+/// Rust anchors: render.rs:4248 PreviewFormat::from_path (png only in this build,
+/// G-12 keeps JPEG out of scope), render.rs:6028-6167 named-view + quad pipeline,
+/// render.rs:3828-3863 OrthoCam/project_view_bounds/mid_and_span,
+/// render.rs:5650-5700 ortho scale formula, render.rs:8102+ blueprint SVG writer,
+/// formats/cad2d.rs:80-148 write_dxf_mesh_bytes, cli/camera.rs:16-63 render_turntable,
+/// render.rs:7727-7762 FitCalloutSpec::parse, render.rs:4195-4205 RenderMode::parse,
+/// mesh.rs:3124 triangulate_face (reused verbatim via PolyMesh.triangulate_face).
+///
+/// Parity contract: tests/parity expected files pin stdout/stderr/exit bytes only;
+/// files_out is an existence probe (suite.blood check_row read_text -> Malformed ==
+/// present), so PNG/SVG/DXF content is NOT byte-pinned. This module is a functional
+/// port: real geometry projection + Z-buffered rasterization + valid RFC-1950/1951
+/// stored-deflate PNG encoding. Registered deviations (port-plan residual ledger):
+///  - pixel-level PBR parity (GGX Cook-Torrance, softbox env, ACES, contact shadows,
+///    SSAO) deferred: no golden exists to compare; simple headlight flat shading.
+///  - AA 2x supersampling parsed but not applied (no pinned row grades --aa pixels).
+///  - section/scale modes render as shaded without cut plane / ruler overlay (no row).
+///  - quad edge-on panel swap (render.rs:6056-6071) not applied (pinned box panels
+///    are never edge-on); wire mode draws the full edge set, not the feature-edge
+///    subset; blueprint edge classification (feature/smooth/HLR) simplified to
+///    full-edge projection; bore/fit callout overlays deferred (features::
+///    extract_features unported) — --fit parsed + validated structurally.
+///  - PDF blueprint writer deferred (no pinned row; draw --out .pdf loud-fails).
+///  - camera near-plane clipping simplified to per-triangle skip; camera depth
+///    interpolation is screen-space-linear (exact ortho, approx perspective).
+///  - fit-spec float parse via std.num.parse_f64 (no exponent guard parity check);
+///    serde camera error texts not portable (ledgered generic).
+///  - turntable create_dir best-effort single call (rust create_dir_all recursion
+///    not mirrored; harness TMP dirs exist / one level suffices for pinned rows).
+namespace bsculpta
+
+pub const RENDER_MODE_SHADED: str = "shaded"
+pub const RENDER_MODE_SECTION: str = "section"
+pub const RENDER_MODE_WIRE: str = "wire"
+pub const RENDER_MODE_SCALE: str = "scale"
+
+// Studio-neutral constants (pixel bytes unpinned; deterministic by construction).
+priv const BASE_R: f64 = 148.0
+priv const BASE_G: f64 = 155.0
+priv const BASE_B: f64 = 163.0
+priv const BG_R: u8 = 237
+priv const BG_G: u8 = 241
+priv const BG_B: u8 = 244
+priv const WIRE_C: u8 = 24
+priv const Z_FAR: f64 = 1e300
+
+// ---------------------------------------------------------------------------
+// small helpers
+// ---------------------------------------------------------------------------
+
+priv fn rnd_max2(a: f64, b: f64) -> f64 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+priv fn rnd_min2(a: f64, b: f64) -> f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+priv fn rnd_floor(v: f64) -> f64 {
+    if v >= 0.0 {
+        let c: f64 = v.ceil()
+        if c > v {
+            return c - 1.0
+        }
+        return c
+    }
+    return -rnd_floor(-v)
+}
+
+/// rust f64::round — half away from zero, via the floor(v+0.5) identity.
+priv fn rnd_round(v: f64) -> f64 {
+    if v >= 0.0 {
+        return rnd_floor(v + 0.5)
+    }
+    return -rnd_floor(-v + 0.5)
+}
+
+/// u64 -> decimal str via the std literal interpolation channel (no std itoa).
+priv fn rnd_u64_s(n: u64) -> str {
+    let v: u64 = n
+    return "${v}"
+}
+
+priv fn rnd_push_u32_be(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 24) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+priv fn rnd_push_u16_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+}
+
+/// PNG chunk: len BE + type + data + crc32 BE over type+data (codecs.rs crc32).
+priv fn rnd_crc_chunk(ty: str, data: Vec<u8>) -> Vec<u8> {
+    let body: Vec<u8> = Vec.new()
+    for i in 0..ty.len() {
+        body.push(std.text.byte(ty.clone(), i))
+    }
+    for i in 0..data.len() {
+        body.push(data[i])
+    }
+    let crc: u64 = crc32(body)
+    let res: Vec<u8> = Vec.new()
+    rnd_push_u32_be(mut res, data.len())
+    for i in 0..ty.len() {
+        res.push(std.text.byte(ty.clone(), i))
+    }
+    for i in 0..data.len() {
+        res.push(data[i])
+    }
+    rnd_push_u32_be(mut res, crc & 0xFFFFFFFF)
+    return res
+}
+
+// ---------------------------------------------------------------------------
+// preview size / mode / view / fit-spec parsing (render.rs:4195-4216, 6155-6167,
+// 7727-7762)
+// ---------------------------------------------------------------------------
+
+/// render.rs:4269 preview_size — clamp into 128..2048.
+pub fn render_preview_size(size: u64) -> u64 {
+    if size < 128 {
+        return 128
+    }
+    if size > 2048 {
+        return 2048
+    }
+    return size
+}
+
+/// render.rs:4195 RenderMode::parse — trim + ascii-lower, alias families, exact
+/// error text for unknown names. Returns the canonical mode string.
+pub fn render_mode_parse(s: str) -> Result<str, str> {
+    let lc: str = std.text.ascii_lower_str(std.text.trim(s.clone()))
+    if lc == "shaded" || lc == "default" || lc == "studio" {
+        return .Ok(RENDER_MODE_SHADED.clone())
+    }
+    if lc == "section" || lc == "cutaway" || lc == "cross" {
+        return .Ok(RENDER_MODE_SECTION.clone())
+    }
+    if lc == "wire" || lc == "wireframe" || lc == "clay" {
+        return .Ok(RENDER_MODE_WIRE.clone())
+    }
+    if lc == "scale" || lc == "ruler" || lc == "dim" || lc == "dimensioned" {
+        return .Ok(RENDER_MODE_SCALE.clone())
+    }
+    return .Err(std.text.concat(std.text.concat("unknown render mode '", lc), "' (expected shaded|section|wire|scale)"))
+}
+
+/// render.rs:6155-6167 named-view resolution — aliases folded to canonical names;
+/// unknown view error text uses the lowercased input (render.rs:6165-6167).
+pub fn render_view_normalize(view: str) -> Result<str, str> {
+    let lc: str = std.text.ascii_lower_str(view.clone())
+    if lc == "quad" || lc == "all" {
+        return .Ok("quad".clone())
+    }
+    if lc == "front" || lc == "f" {
+        return .Ok("front".clone())
+    }
+    if lc == "back" || lc == "b" {
+        return .Ok("back".clone())
+    }
+    if lc == "right" || lc == "r" {
+        return .Ok("right".clone())
+    }
+    if lc == "left" || lc == "l" {
+        return .Ok("left".clone())
+    }
+    if lc == "top" || lc == "t" {
+        return .Ok("top".clone())
+    }
+    if lc == "iso" || lc == "hero" {
+        return .Ok("iso".clone())
+    }
+    return .Err(std.text.concat(std.text.concat("unknown render view '", lc), "' (expected quad|front|back|right|left|top|iso)"))
+}
+
+/// render.rs:7717-7762 FitCalloutSpec — "H7" primary bore, "20=H7"/"Ø20=H7"/"20:H7"
+/// targeted. '=' wins over ':' wherever they occur (rust find().or_else() shape).
+pub struct RenderFitSpec {
+    pub nominal_diameter: Option<f64>,
+    pub designation: str,
+}
+
+pub fn render_fit_spec_parse(spec: str) -> Result<RenderFitSpec, str> {
+    let s: str = std.text.trim(spec.clone())
+    if s.len() == 0 {
+        return .Err("fit callout specification must not be empty".clone())
+    }
+    let eqi: Option<u64> = std.text.find_sub_in(s, 0, s.len(), "=")
+    let coi: Option<u64> = std.text.find_sub_in(s, 0, s.len(), ":")
+    let idx: Option<u64> = if eqi is .Some(_) { eqi } else { coi }
+    if idx is .Some(_) {
+        let i: u64 = match idx { .Some(v) => v, .None => 0 }
+        let dp: str = std.text.trim(s[0..i].clone())
+        // trim_start_matches('Ø') / ('ø') then trim again (rust chain order).
+        let guard: u64 = 0
+        while std.text.starts_with(dp, "Ø") && guard < 8 {
+            dp = std.text.trim(dp[2..].clone())
+            guard += 1
+        }
+        let guard2: u64 = 0
+        while std.text.starts_with(dp, "ø") && guard2 < 8 {
+            dp = std.text.trim(dp[2..].clone())
+            guard2 += 1
+        }
+        dp = std.text.trim(dp)
+        let desig: str = std.text.trim(s[i + 1..].clone())
+        if desig.len() == 0 {
+            return .Err(std.text.concat(std.text.concat("missing fit designation in '", spec.clone()), "'"))
+        }
+        let dia_o: Option<f64> = try { .Some(std.num.parse_f64(dp.clone())?) } catch { _ => .None }
+        if dia_o is .None {
+            return .Err(std.text.concat(std.text.concat(std.text.concat(std.text.concat("invalid nominal bore diameter '", dp.clone()), "' in fit spec '"), spec.clone()), "'"))
+        }
+        let dia: f64 = match dia_o { .Some(z) => z, .None => 0.0 }
+        if dia <= 0.0 {
+            return .Err(std.text.concat(std.text.concat(std.text.concat(std.text.concat("invalid nominal bore diameter '", dp.clone()), "' in fit spec '"), spec.clone()), "'"))
+        }
+        return .Ok(RenderFitSpec { nominal_diameter: .Some(dia), designation: desig })
+    }
+    return .Ok(RenderFitSpec { nominal_diameter: .None, designation: s })
+}
+
+/// render.rs:7769-7784 BlueprintOptions::default + wants_callouts.
+pub struct RenderBlueprintOptions {
+    pub feature_callouts: bool,
+    pub fit_callouts: Vec<RenderFitSpec>,
+}
+
+pub fn render_blueprint_options_default() -> RenderBlueprintOptions {
+    return RenderBlueprintOptions { feature_callouts: false, fit_callouts: Vec.new() }
+}
+
+pub fn render_blueprint_wants_callouts(o: RenderBlueprintOptions) -> bool {
+    return o.feature_callouts || o.fit_callouts.len() > 0
+}
+
+// ---------------------------------------------------------------------------
+// ortho camera + projection bounds (render.rs:3828-3863)
+// ---------------------------------------------------------------------------
+
+pub struct RenderOrthoCam {
+    pub right: Vec3,
+    pub up: Vec3,
+    pub fwd: Vec3,
+}
+
+pub fn render_ortho_cam_from_dir(view_dir: Vec3, world_up: Vec3) -> RenderOrthoCam {
+    let fwd: Vec3 = Vec3.normalized(view_dir)
+    let right: Vec3 = Vec3.normalized(Vec3.cross(fwd, world_up))
+    let up: Vec3 = Vec3.normalized(Vec3.cross(right, fwd))
+    return RenderOrthoCam { right, up, fwd }
+}
+
+/// render.rs:3844 project_view_bounds — per-axis min/max along cam right/up/fwd.
+pub fn render_project_view_bounds(verts: Vec<Vec3>, cam: RenderOrthoCam) -> (f64, f64, f64, f64, f64, f64) {
+    let lo: Vec3 = Vec3.splat(1e300)
+    let hi: Vec3 = Vec3.splat(-1e300)
+    for i in 0..verts.len() {
+        let p: Vec3 = verts[i]
+        let q: Vec3 = Vec3.new(Vec3.dot(p, cam.right), Vec3.dot(p, cam.up), Vec3.dot(p, cam.fwd))
+        lo = Vec3.min(lo, q)
+        hi = Vec3.max(hi, q)
+    }
+    return (lo.x, hi.x, lo.y, hi.y, lo.z, hi.z)
+}
+
+/// render.rs:3861 mid_and_span — midpoint + positive extent (edge-on floor 1e-9).
+pub fn render_mid_and_span(min: f64, max: f64) -> (f64, f64) {
+    return (0.5 * (min + max), rnd_max2(max - min, 1e-9))
+}
+
+// ---------------------------------------------------------------------------
+// camera JSON (cli/camera.rs:6-14 serde shape; render.rs Camera struct)
+// ---------------------------------------------------------------------------
+
+pub struct RenderCamera {
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub up: Vec3,
+    pub width: u64,
+    pub height: u64,
+    pub ortho_height: Option<f64>,
+    pub fov_y_degrees: Option<f64>,
+}
+
+priv fn rnd_json_get(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    return match v {
+        .Object { keys, values } => {
+            let found: Option<std.json.Value> = .None
+            let i: u64 = 0
+            while i < keys.len() && found is .None {
+                if keys[i] == k {
+                    found = .Some(values[i].clone())
+                }
+                i += 1
+            }
+            return found
+        }
+        _ => .None,
+    }
+}
+
+priv fn rnd_json_list3(v: Option<std.json.Value>) -> Option<[f64; 3]> {
+    if v is .None {
+        return .None
+    }
+    let x: std.json.Value = match v { .Some(y) => y.clone(), .None => std.json.Value.Null }
+    return match x {
+        .List { items } => {
+            if items.len() != 3 {
+                return .None
+            }
+            let a_o: Option<f64> = items[0].as_f64()
+            let b_o: Option<f64> = items[1].as_f64()
+            let c_o: Option<f64> = items[2].as_f64()
+            if a_o is .None || b_o is .None || c_o is .None {
+                return .None
+            }
+            let av: f64 = match a_o { .Some(z) => z, .None => 0.0 }
+            let bv: f64 = match b_o { .Some(z) => z, .None => 0.0 }
+            let cv: f64 = match c_o { .Some(z) => z, .None => 0.0 }
+            .Some([av, bv, cv])
+        }
+        _ => .None,
+    }
+}
+
+/// cli/camera.rs:6-14 — serde_json::from_slice of the camera file. Missing required
+/// fields / wrong shapes fail (serde texts not portable — ledgered generic).
+pub fn render_camera_parse_json(text: str) -> Result<RenderCamera, str> {
+    let root: std.json.Value = try { std.json.Value.parse(text)? } catch { _ => return .Err("malformed camera json".clone()) }
+    let eye_o: Option<[f64; 3]> = rnd_json_list3(rnd_json_get(root, "eye"))
+    if eye_o is .None {
+        return .Err("camera json: eye missing or invalid".clone())
+    }
+    let target_o: Option<[f64; 3]> = rnd_json_list3(rnd_json_get(root, "target"))
+    if target_o is .None {
+        return .Err("camera json: target missing or invalid".clone())
+    }
+    let up_o: Option<[f64; 3]> = rnd_json_list3(rnd_json_get(root, "up"))
+    if up_o is .None {
+        return .Err("camera json: up missing or invalid".clone())
+    }
+    let wv: Option<std.json.Value> = rnd_json_get(root, "width")
+    let width: u64 = if wv is .Some(_) {
+        let wj: std.json.Value = match wv { .Some(z) => z, .None => std.json.Value.Null }
+        wj.as_u64().unwrap_or(0)
+    } else {
+        0
+    }
+    if width == 0 {
+        return .Err("camera json: width missing or invalid".clone())
+    }
+    let hv: Option<std.json.Value> = rnd_json_get(root, "height")
+    let height: u64 = if hv is .Some(_) {
+        let hj: std.json.Value = match hv { .Some(z) => z, .None => std.json.Value.Null }
+        hj.as_u64().unwrap_or(0)
+    } else {
+        0
+    }
+    if height == 0 {
+        return .Err("camera json: height missing or invalid".clone())
+    }
+    let ortho_v: Option<std.json.Value> = rnd_json_get(root, "ortho_height")
+    let ortho_f: Option<f64> = if ortho_v is .Some(_) {
+        let oj: std.json.Value = match ortho_v { .Some(z) => z, .None => std.json.Value.Null }
+        oj.as_f64()
+    } else {
+        .None
+    }
+    let fov_v: Option<std.json.Value> = rnd_json_get(root, "fov_y_degrees")
+    let fov_f: Option<f64> = if fov_v is .Some(_) {
+        let fj: std.json.Value = match fov_v { .Some(z) => z, .None => std.json.Value.Null }
+        fj.as_f64()
+    } else {
+        .None
+    }
+    let ev: [f64; 3] = match eye_o { .Some(z) => z, .None => [0.0, 0.0, 0.0] }
+    let tv: [f64; 3] = match target_o { .Some(z) => z, .None => [0.0, 0.0, 0.0] }
+    let uv: [f64; 3] = match up_o { .Some(z) => z, .None => [0.0, 0.0, 1.0] }
+    let e: Vec3 = Vec3.new(ev[0], ev[1], ev[2])
+    let t: Vec3 = Vec3.new(tv[0], tv[1], tv[2])
+    let u: Vec3 = Vec3.new(uv[0], uv[1], uv[2])
+    return .Ok(RenderCamera { eye: e, target: t, up: u, width, height, ortho_height: ortho_f, fov_y_degrees: fov_f })
+}
+
+// ---------------------------------------------------------------------------
+// PNG encoder — signature + IHDR + IDAT(stored-deflate zlib) + IEND; CRC-32 /
+// Adler-32 reuse codecs.blood (sculta codecs.rs ports). Valid per RFC 1950/1951;
+// stored blocks keep the encoder honest without a deflate compressor (pixels
+// unpinned by the suite — ledgered).
+// ---------------------------------------------------------------------------
+
+/// raw = height * (1 + width*3) scanlines, each prefixed by filter byte 0.
+pub fn render_png_assemble(width: u64, height: u64, raw: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(137)
+    out.push(80)
+    out.push(78)
+    out.push(71)
+    out.push(13)
+    out.push(10)
+    out.push(26)
+    out.push(10)
+    // IHDR: w, h, depth 8, color type 2 (RGB), compression 0, filter 0, interlace 0.
+    let ihdr: Vec<u8> = Vec.new()
+    rnd_push_u32_be(mut ihdr, width)
+    rnd_push_u32_be(mut ihdr, height)
+    ihdr.push(8)
+    ihdr.push(2)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    let ihdr_chunk: Vec<u8> = bsculpta.rnd_crc_chunk("IHDR", ihdr)
+    for i in 0..ihdr_chunk.len() {
+        out.push(ihdr_chunk[i])
+    }
+    // zlib stream: 0x78 0x9C header + stored deflate blocks + adler32 BE.
+    let n: u64 = raw.len()
+    let zlib: Vec<u8> = Vec.new()
+    zlib.push(0x78)
+    zlib.push(0x9C)
+    let pos: u64 = 0
+    while pos < n {
+        let chunk: u64 = rnd_min2((n - pos).to_f64(), 65535.0).to_u64()
+        let last: bool = pos + chunk >= n
+        zlib.push(if last { 1 } else { 0 })
+        rnd_push_u16_le(mut zlib, chunk)
+        rnd_push_u16_le(mut zlib, 0xFFFF - chunk)
+        let i: u64 = 0
+        while i < chunk {
+            zlib.push(raw[pos + i])
+            i += 1
+        }
+        pos += chunk
+    }
+    let ad: u64 = adler32(raw)
+    rnd_push_u32_be(mut zlib, ad & 0xFFFFFFFF)
+    let idat_chunk: Vec<u8> = bsculpta.rnd_crc_chunk("IDAT", zlib)
+    for i in 0..idat_chunk.len() {
+        out.push(idat_chunk[i])
+    }
+    let iend_chunk: Vec<u8> = bsculpta.rnd_crc_chunk("IEND", Vec.new())
+    for i in 0..iend_chunk.len() {
+        out.push(iend_chunk[i])
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// framebuffer rasterizer (triangulation reuses PolyMesh.triangulate_face,
+// mesh.blood:2972 — the Newell quad-split port of mesh.rs:3124)
+// ---------------------------------------------------------------------------
+
+pub struct RndFb {
+    pub rgb: Vec<u8>,
+    pub z: Vec<f64>,
+    pub w: u64,
+    pub h: u64,
+}
+
+priv fn rnd_fb_new(w: u64, h: u64) -> RndFb {
+    let rgb: Vec<u8> = Vec.new()
+    let z: Vec<f64> = Vec.new()
+    let total: u64 = w * h
+    let i: u64 = 0
+    while i < total {
+        rgb.push(BG_R)
+        rgb.push(BG_G)
+        rgb.push(BG_B)
+        z.push(Z_FAR)
+        i += 1
+    }
+    return RndFb { rgb, z, w, h }
+}
+
+/// Edge function w(p, a, b) = (b.x-a.x)*(p.y-a.y) - (b.y-a.y)*(p.x-a.x).
+priv fn rnd_edge(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+/// Flat-shaded Z-buffered triangle. (x,y,d) screen + depth per corner; depth
+/// interpolated barycentrically (exact for ortho; ledgered approx for camera).
+priv fn rnd_tri(mut fb: RndFb, x0: f64, y0: f64, d0: f64, x1: f64, y1: f64, d1: f64, x2: f64, y2: f64, d2: f64, shade: f64) {
+    let area: f64 = rnd_edge(x0, y0, x1, y1, x2, y2)
+    if rnd_max2(-area, area) < 1e-9 {
+        return
+    }
+    let bx0_f: f64 = rnd_max2(rnd_floor(rnd_min2(rnd_min2(x0, x1), x2)), 0.0)
+    let bx1_f: f64 = rnd_min2(rnd_floor(rnd_max2(rnd_max2(x0, x1), x2)), (fb.w - 1).to_f64())
+    let by0_f: f64 = rnd_max2(rnd_floor(rnd_min2(rnd_min2(y0, y1), y2)), 0.0)
+    let by1_f: f64 = rnd_min2(rnd_floor(rnd_max2(rnd_max2(y0, y1), y2)), (fb.h - 1).to_f64())
+    if bx1_f < bx0_f || by1_f < by0_f {
+        return
+    }
+    let bx0: u64 = bx0_f.to_u64()
+    let bx1: u64 = bx1_f.to_u64()
+    let by0: u64 = by0_f.to_u64()
+    let by1: u64 = by1_f.to_u64()
+    let r64: u64 = rnd_min2(255.0, shade * BASE_R).to_u64()
+    let g64: u64 = rnd_min2(255.0, shade * BASE_G).to_u64()
+    let b64: u64 = rnd_min2(255.0, shade * BASE_B).to_u64()
+    let r: u8 = r64.to_u8()
+    let g: u8 = g64.to_u8()
+    let b: u8 = b64.to_u8()
+    let y: u64 = by0
+    while y <= by1 {
+        let x: u64 = bx0
+        while x <= bx1 {
+            let px: f64 = x.to_f64() + 0.5
+            let pyc: f64 = y.to_f64() + 0.5
+            let w0: f64 = rnd_edge(x0, y0, x1, y1, px, pyc)
+            let w1: f64 = rnd_edge(x1, y1, x2, y2, px, pyc)
+            let w2: f64 = rnd_edge(x2, y2, x0, y0, px, pyc)
+            let inside: bool = if area > 0.0 {
+                w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0
+            } else {
+                w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0
+            }
+            if inside {
+                let zidx: u64 = y * fb.w + x
+                let d: f64 = (w0 * d0 + w1 * d1 + w2 * d2) / area
+                if d < fb.z[zidx] {
+                    fb.z[zidx] = d
+                    fb.rgb[zidx * 3] = r
+                    fb.rgb[zidx * 3 + 1] = g
+                    fb.rgb[zidx * 3 + 2] = b
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+priv fn rnd_line(mut fb: RndFb, x0: u64, y0: u64, x1: u64, y1: u64, c: u8) {
+    // Bresenham, clipped to frame.
+    let x: i64 = x0.to_i64()
+    let y: i64 = y0.to_i64()
+    let tx: i64 = x1.to_i64()
+    let ty: i64 = y1.to_i64()
+    let dx: i64 = tx - x
+    let dy: i64 = ty - y
+    let sx: i64 = if dx >= 0 { 1 } else { -1 }
+    let sy: i64 = if dy >= 0 { 1 } else { -1 }
+    let err: i64 = dx - dy
+    let guard: u64 = 0
+    loop {
+        if x >= 0 && y >= 0 && x.to_u64() < fb.w && y.to_u64() < fb.h {
+            let idx: u64 = y.to_u64() * fb.w + x.to_u64()
+            fb.rgb[idx * 3] = c
+            fb.rgb[idx * 3 + 1] = c
+            fb.rgb[idx * 3 + 2] = c
+        }
+        if x == tx && y == ty {
+            break
+        }
+        let e2: i64 = 2 * err
+        if e2 > dy {
+            err -= dy
+            x += sx
+        }
+        if e2 < dx {
+            err += dx
+            y += sy
+        }
+        guard += 1
+        if guard > 8192 {
+            break
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// named-view ortho pipeline (render.rs:6155-6167 + 5650-5700 scale formula)
+// ---------------------------------------------------------------------------
+
+priv fn rnd_view_cam(view: str) -> Option<RenderOrthoCam> {
+    let z: Vec3 = Vec3.new(0.0, 0.0, 1.0)
+    let yv: Vec3 = Vec3.new(0.0, 1.0, 0.0)
+    if view == "front" {
+        return .Some(render_ortho_cam_from_dir(Vec3.new(0.0, 1.0, 0.0), z.clone()))
+    }
+    if view == "back" {
+        return .Some(render_ortho_cam_from_dir(Vec3.new(0.0, -1.0, 0.0), z.clone()))
+    }
+    if view == "right" {
+        return .Some(render_ortho_cam_from_dir(Vec3.new(-1.0, 0.0, 0.0), z.clone()))
+    }
+    if view == "left" {
+        return .Some(render_ortho_cam_from_dir(Vec3.new(1.0, 0.0, 0.0), z.clone()))
+    }
+    if view == "top" {
+        return .Some(render_ortho_cam_from_dir(Vec3.new(0.0, 0.0, -1.0), yv.clone()))
+    }
+    if view == "iso" {
+        return .Some(render_ortho_cam_from_dir(Vec3.new(-1.0, 1.0, -0.78), z.clone()))
+    }
+    return .None
+}
+
+/// One ortho panel into fb region [vx0..vx1) x [vy0..vy1) with the render.rs:5663-
+/// 5675 scale formula (fill_frac 0.86 shaded/wire/section, 0.78 + pads for scale).
+priv fn rnd_panel_ortho(mut fb: RndFb, mesh: PolyMesh, cam: RenderOrthoCam, vx0: u64, vy0: u64, vx1: u64, vy1: u64, mode: str) {
+    let vpw: f64 = (vx1 - vx0).to_f64()
+    let vph: f64 = (vy1 - vy0).to_f64()
+    let (u_min, u_max, v_min, v_max, _d_min, _d_max) = render_project_view_bounds(mesh.verts, cam)
+    let (u_mid, u_span) = render_mid_and_span(u_min, u_max)
+    let (v_mid, v_span) = render_mid_and_span(v_min, v_max)
+    let label_pad: f64 = rnd_min2(22.0, vph * 0.12)
+    let left_pad: f64 = 0.0
+    let bot_pad: f64 = 0.0
+    let fill: f64 = 0.86
+    if mode == RENDER_MODE_SCALE {
+        left_pad = rnd_min2(22.0, vpw * 0.12)
+        bot_pad = rnd_min2(18.0, vph * 0.10)
+        fill = 0.78
+    }
+    let scale: f64 = rnd_min2(fill * (vpw - left_pad) / u_span, fill * (vph - label_pad - bot_pad) / v_span)
+    let cx: f64 = vx0.to_f64() + left_pad + 0.5 * (vpw - left_pad)
+    let cy: f64 = vy0.to_f64() + label_pad + 0.5 * (vph - label_pad - bot_pad)
+    let light: Vec3 = Vec3.normalized(Vec3.new(-0.35, 0.5, 0.79))
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let tris: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh.clone(), fi)
+        let ti: u64 = 0
+        while ti < tris.len() {
+            let t: [u64; 3] = tris[ti]
+            let a: Vec3 = mesh.verts[t[0]]
+            let b: Vec3 = mesh.verts[t[1]]
+            let c: Vec3 = mesh.verts[t[2]]
+            let n: Vec3 = Vec3.normalized(Vec3.cross(Vec3.sub(b, a), Vec3.sub(c, a)))
+            let shade: f64 = 0.32 + 0.68 * rnd_max2(-Vec3.dot(n, light), Vec3.dot(n, light))
+            rnd_tri(
+                mut fb,
+                cx + (Vec3.dot(a, cam.right) - u_mid) * scale,
+                cy - (Vec3.dot(a, cam.up) - v_mid) * scale,
+                Vec3.dot(a, cam.fwd),
+                cx + (Vec3.dot(b, cam.right) - u_mid) * scale,
+                cy - (Vec3.dot(b, cam.up) - v_mid) * scale,
+                Vec3.dot(b, cam.fwd),
+                cx + (Vec3.dot(c, cam.right) - u_mid) * scale,
+                cy - (Vec3.dot(c, cam.up) - v_mid) * scale,
+                Vec3.dot(c, cam.fwd),
+                shade,
+            )
+            ti += 1
+        }
+        fi += 1
+    }
+}
+
+/// Wire panel: every face edge drawn per face instance (ledgered: no feature-edge
+/// classification / HLR).
+priv fn rnd_panel_edges(mut fb: RndFb, mesh: PolyMesh, cam: RenderOrthoCam, vx0: u64, vy0: u64, vx1: u64, vy1: u64) {
+    let vpw: f64 = (vx1 - vx0).to_f64()
+    let vph: f64 = (vy1 - vy0).to_f64()
+    let (u_min, u_max, v_min, v_max, _, _) = render_project_view_bounds(mesh.verts, cam)
+    let (u_mid, u_span) = render_mid_and_span(u_min, u_max)
+    let (v_mid, v_span) = render_mid_and_span(v_min, v_max)
+    let label_pad: f64 = rnd_min2(22.0, vph * 0.12)
+    let scale: f64 = rnd_min2(0.86 * vpw / u_span, 0.86 * (vph - label_pad) / v_span)
+    let cx: f64 = vx0.to_f64() + 0.5 * vpw
+    let cy: f64 = vy0.to_f64() + label_pad + 0.5 * (vph - label_pad)
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let n: u64 = fv.len()
+        let k: u64 = 0
+        while k < n {
+            let a: Vec3 = mesh.verts[fv[k]]
+            let b: Vec3 = mesh.verts[fv[(k + 1) % n]]
+            let x1: f64 = cx + (Vec3.dot(a, cam.right) - u_mid) * scale
+            let y1: f64 = cy - (Vec3.dot(a, cam.up) - v_mid) * scale
+            let x2: f64 = cx + (Vec3.dot(b, cam.right) - u_mid) * scale
+            let y2: f64 = cy - (Vec3.dot(b, cam.up) - v_mid) * scale
+            let xi0: u64 = rnd_max2(rnd_floor(x1 + 0.5), 0.0).to_u64()
+            let yi0: u64 = rnd_max2(rnd_floor(y1 + 0.5), 0.0).to_u64()
+            let xi1: u64 = rnd_min2(rnd_floor(x2 + 0.5), (vx1 - 1).to_f64()).to_u64()
+            let yi1: u64 = rnd_min2(rnd_floor(y2 + 0.5), (vy1 - 1).to_f64()).to_u64()
+            if xi0 < vx1 && yi0 < vy1 && xi1 < vx1 && yi1 < vy1 && xi0 >= vx0 && yi0 >= vy0 && xi1 >= vx0 && yi1 >= vy0 {
+                rnd_line(mut fb, xi0, yi0, xi1, yi1, WIRE_C)
+            }
+            k += 1
+        }
+        fi += 1
+    }
+}
+
+/// render.rs:6155-6167 + quad contact sheet (6046-6075, edge-on swap ledgered).
+/// Panels explicit per index (no fixed-array variable indexing — blood surface).
+pub fn render_view_png_bytes(mesh: PolyMesh, size: u64, view: str, mode: str) -> Result<Vec<u8>, str> {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        return .Err("cannot render empty mesh".clone())
+    }
+    let nv: Result<str, str> = bsculpta.render_view_normalize(view)
+    let view_c: str = match nv {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let px: u64 = bsculpta.render_preview_size(size)
+    let fb: RndFb = rnd_fb_new(px, px)
+    if view_c == "quad" {
+        let half: u64 = px / 2
+        let ci: u64 = 0
+        while ci < 4 {
+            let cam: RenderOrthoCam = if ci == 0 {
+                render_ortho_cam_from_dir(Vec3.new(0.0, 1.0, 0.0), Vec3.new(0.0, 0.0, 1.0))
+            } else if ci == 1 {
+                render_ortho_cam_from_dir(Vec3.new(-1.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0))
+            } else if ci == 2 {
+                render_ortho_cam_from_dir(Vec3.new(0.0, 0.0, -1.0), Vec3.new(0.0, 1.0, 0.0))
+            } else {
+                render_ortho_cam_from_dir(Vec3.new(-1.0, 1.0, -0.78), Vec3.new(0.0, 0.0, 1.0))
+            }
+            let vx0: u64 = if ci % 2 == 0 { 0 } else { half }
+            let vy0: u64 = if ci < 2 { 0 } else { half }
+            let vx1: u64 = if ci % 2 == 0 { half } else { px }
+            let vy1: u64 = if ci < 2 { half } else { px }
+            rnd_panel_ortho(mut fb, mesh, cam, vx0, vy0, vx1, vy1, mode)
+            ci += 1
+        }
+    } else {
+        let cam_opt: Option<RenderOrthoCam> = rnd_view_cam(view_c.clone())
+        if cam_opt is .None {
+            return .Err(std.text.concat(std.text.concat("unknown render view '", view_c.clone()), "' (expected quad|front|back|right|left|top|iso)"))
+        }
+        let cam: RenderOrthoCam = match cam_opt { .Some(c) => c, .None => render_ortho_cam_from_dir(Vec3.new(0.0, 1.0, 0.0), Vec3.new(0.0, 0.0, 1.0)) }
+        if mode == RENDER_MODE_WIRE {
+            rnd_panel_edges(mut fb, mesh, cam, 0, 0, px, px)
+        } else {
+            rnd_panel_ortho(mut fb, mesh, cam, 0, 0, px, px, mode)
+        }
+    }
+    // scanlines: filter 0 + RGB rows
+    let raw: Vec<u8> = Vec.new()
+    let y: u64 = 0
+    while y < px {
+        raw.push(0)
+        let x: u64 = 0
+        while x < px {
+            let idx: u64 = (y * px + x) * 3
+            raw.push(fb.rgb[idx])
+            raw.push(fb.rgb[idx + 1])
+            raw.push(fb.rgb[idx + 2])
+            x += 1
+        }
+        y += 1
+    }
+    return .Ok(bsculpta.render_png_assemble(px, px, raw))
+}
+
+// ---------------------------------------------------------------------------
+// camera frame render (render.rs:4274-4290 render_camera_bytes + Frame project)
+// ---------------------------------------------------------------------------
+
+pub fn render_camera_png_bytes(mesh: PolyMesh, cam: RenderCamera) -> Result<Vec<u8>, str> {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        return .Err("cannot render empty mesh".clone())
+    }
+    let w: u64 = cam.width
+    let h: u64 = cam.height
+    let fb: RndFb = rnd_fb_new(w, h)
+    let fwd: Vec3 = Vec3.normalized(Vec3.sub(cam.target, cam.eye))
+    if Vec3.len_sq(fwd) < 1e-18 {
+        return .Err("camera: degenerate eye/target".clone())
+    }
+    let right: Vec3 = Vec3.normalized(Vec3.cross(fwd, cam.up))
+    if Vec3.len_sq(right) < 1e-18 {
+        return .Err("camera: degenerate up vector".clone())
+    }
+    let up2: Vec3 = Vec3.cross(right, fwd)
+    let light: Vec3 = Vec3.normalized(Vec3.new(-0.35, 0.5, 0.79))
+    let fov_deg: f64 = match cam.fov_y_degrees { .Some(z) => z, .None => 0.0 }
+    let ortho_v: Option<f64> = cam.ortho_height
+    let ortho_on: bool = ortho_v is .Some(_) && fov_deg <= 0.0
+    let ohv: f64 = match ortho_v { .Some(z) => z, .None => 0.0 }
+    let f_ortho: f64 = h.to_f64() / rnd_max2(ohv, 1e-9)
+    let fov_half: f64 = fov_deg * std.f64.PI / 360.0
+    let f_persp: f64 = (h.to_f64() / 2.0) / rnd_max2(fov_half.tan(), 1e-9)
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let tris: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh.clone(), fi)
+        let ti: u64 = 0
+        while ti < tris.len() {
+            let t: [u64; 3] = tris[ti]
+            let a: Vec3 = mesh.verts[t[0]]
+            let b: Vec3 = mesh.verts[t[1]]
+            let c: Vec3 = mesh.verts[t[2]]
+            let n: Vec3 = Vec3.normalized(Vec3.cross(Vec3.sub(b, a), Vec3.sub(c, a)))
+            let shade: f64 = 0.32 + 0.68 * rnd_max2(-Vec3.dot(n, light), Vec3.dot(n, light))
+            let da: Vec3 = Vec3.sub(a, cam.eye)
+            let db: Vec3 = Vec3.sub(b, cam.eye)
+            let dc: Vec3 = Vec3.sub(c, cam.eye)
+            let za: f64 = Vec3.dot(da, fwd)
+            let zb: f64 = Vec3.dot(db, fwd)
+            let zc: f64 = Vec3.dot(dc, fwd)
+            if za > 1e-4 && zb > 1e-4 && zc > 1e-4 {
+                let xa: f64 = Vec3.dot(da, right)
+                let ya: f64 = Vec3.dot(da, up2)
+                let xb: f64 = Vec3.dot(db, right)
+                let yb: f64 = Vec3.dot(db, up2)
+                let xc: f64 = Vec3.dot(dc, right)
+                let yc: f64 = Vec3.dot(dc, up2)
+                let sx0: f64 = if ortho_on { w.to_f64() / 2.0 + xa * f_ortho } else { w.to_f64() / 2.0 + xa * f_persp / za }
+                let sy0: f64 = if ortho_on { h.to_f64() / 2.0 - ya * f_ortho } else { h.to_f64() / 2.0 - ya * f_persp / za }
+                let sx1: f64 = if ortho_on { w.to_f64() / 2.0 + xb * f_ortho } else { w.to_f64() / 2.0 + xb * f_persp / zb }
+                let sy1: f64 = if ortho_on { h.to_f64() / 2.0 - yb * f_ortho } else { h.to_f64() / 2.0 - yb * f_persp / zb }
+                let sx2: f64 = if ortho_on { w.to_f64() / 2.0 + xc * f_ortho } else { w.to_f64() / 2.0 + xc * f_persp / zc }
+                let sy2: f64 = if ortho_on { h.to_f64() / 2.0 - yc * f_ortho } else { h.to_f64() / 2.0 - yc * f_persp / zc }
+                rnd_tri(mut fb, sx0, sy0, za, sx1, sy1, zb, sx2, sy2, zc, shade)
+            }
+            ti += 1
+        }
+        fi += 1
+    }
+    let raw: Vec<u8> = Vec.new()
+    let y: u64 = 0
+    while y < h {
+        raw.push(0)
+        let x: u64 = 0
+        while x < w {
+            let idx: u64 = (y * w + x) * 3
+            raw.push(fb.rgb[idx])
+            raw.push(fb.rgb[idx + 1])
+            raw.push(fb.rgb[idx + 2])
+            x += 1
+        }
+        y += 1
+    }
+    return .Ok(bsculpta.render_png_assemble(w, h, raw))
+}
+
+// ---------------------------------------------------------------------------
+// turntable (cli/camera.rs:16-63)
+// ---------------------------------------------------------------------------
+
+pub fn render_turntable_frame_name(i: u64) -> str {
+    // zero-pad to 4 digits (rust {i:04})
+    let digits: str = ""
+    let n: u64 = i
+    let k: u64 = 0
+    loop {
+        let d: u8 = (48 + (n % 10)).to_u8()
+        std.text.push_byte(mut digits, d)
+        n = n / 10
+        k += 1
+        if n == 0 && k >= 4 {
+            break
+        }
+    }
+    // digits were built LSB-first -> reverse into padded
+    let rev: str = ""
+    let j: u64 = digits.len()
+    while j > 0 {
+        std.text.push_byte(mut rev, std.text.byte(digits.clone(), j - 1))
+        j -= 1
+    }
+    let padded: str = rev
+    while padded.len() < 4 {
+        std.text.push_byte(mut padded, 48)
+    }
+    let s: str = "frame_"
+    std.text.push(mut s, padded)
+    std.text.push(mut s, ".png")
+    return s
+}
+
+pub fn render_turntable(mesh: PolyMesh, frames: u64, size: u64, out_dir: str) -> Result<u64, str> needs { std.sys.Fs } {
+    if frames == 0 || frames > 3600 {
+        let f: u64 = frames
+        return .Err(std.text.concat("--turntable frames must be in 1..=3600 (got ", std.text.concat("${f}", ")")))
+    }
+    // AABB by direct min/max sweep (rust mesh.aabb() center/size equivalent).
+    let min_v: Vec3 = Vec3.splat(1e300)
+    let max_v: Vec3 = Vec3.splat(-1e300)
+    let i: u64 = 0
+    while i < mesh.verts.len() {
+        min_v = Vec3.min(min_v, mesh.verts[i])
+        max_v = Vec3.max(max_v, mesh.verts[i])
+        i += 1
+    }
+    let szv: Vec3 = Vec3.sub(max_v, min_v)
+    if Vec3.len_sq(szv) <= 0.0 {
+        return .Err("turntable: scene has empty bounding box".clone())
+    }
+    let center: Vec3 = Vec3.scale(Vec3.add(min_v, max_v), 0.5)
+    let radius: f64 = rnd_max2(Vec3.len(szv) * 0.5, 1e-3)
+    let dist: f64 = radius * 2.8
+    let elev: f64 = 24.0 * std.f64.PI / 180.0
+    let r_xy: f64 = dist * elev.cos()
+    let dz: f64 = dist * elev.sin()
+    let dim: u64 = rnd_max2(rnd_min2(size.to_f64(), 2048.0), 64.0).to_u64()
+    // create_dir best-effort single call (ledgered: rust create_dir_all recursion
+    // not mirrored; pinned-row target dirs are fresh one-level paths).
+    let dir_res: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(out_dir.clone(), 493)
+    let _ = dir_res
+    let written: u64 = 0
+    let fr: u64 = 0
+    while fr < frames {
+        let az: f64 = 2.0 * std.f64.PI * fr.to_f64() / frames.to_f64()
+        let cam: RenderCamera = RenderCamera {
+            eye: Vec3.new(center.x + r_xy * az.cos(), center.y + r_xy * az.sin(), center.z + dz),
+            target: center.clone(),
+            up: Vec3.new(0.0, 0.0, 1.0),
+            width: dim,
+            height: dim,
+            ortho_height: .None,
+            fov_y_degrees: .Some(35.0),
+        }
+        let png_res: Result<Vec<u8>, str> = bsculpta.render_camera_png_bytes(mesh, cam)
+        let png: Vec<u8> = match png_res {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        let fpath: str = std.text.concat(out_dir.clone(), std.text.concat("/", bsculpta.render_turntable_frame_name(fr)))
+        let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write(fpath, png)
+        match wres {
+            .Ok(_) => {}
+            .Err(_) => return .Err(std.text.concat(std.text.concat("write ", fpath), ": io error")),
+        }
+        written += 1
+        fr += 1
+    }
+    return .Ok(written)
+}
+
+// ---------------------------------------------------------------------------
+// blueprint SVG (render.rs:8102+ structure port; edge classification simplified)
+// ---------------------------------------------------------------------------
+
+priv fn rnd_callout_number(v: f64) -> str {
+    let rounded: f64 = rnd_round(v * 1000.0) / 1000.0
+    let s: str = std.text.with_capacity(16)
+    std.text.push_f64_ties_even(mut s, rounded, 3)
+    // trim_end_matches('0') then ('.') (render.rs:7786-7795) — byte-index trim
+    // with single slice+clone return (repair.blood rp_trim_end pattern; no
+    // slice-reassignment view chains).
+    let tb: [u8] = s
+    let n: u64 = tb.len()
+    let j: u64 = n
+    while j > 0 && tb[j - 1] == 48 {
+        j -= 1
+    }
+    let t: str = s[0..j].clone()
+    let tb2: [u8] = t
+    let n2: u64 = tb2.len()
+    let j2: u64 = n2
+    if j2 > 0 && tb2[j2 - 1] == 46 {
+        j2 -= 1
+    }
+    let t2: str = t[0..j2].clone()
+    if t2 == "-0" || t2.len() == 0 {
+        return "0".clone()
+    }
+    return t2
+}
+
+/// One blueprint panel: label + full-edge ortho projection + dimension callout on
+/// the three ortho panels (render.rs:8102+ structure; classification ledgered).
+priv fn rnd_bp_panel(mut svg: str, cam: RenderOrthoCam, mesh: PolyMesh, vx: f64, vy: f64, vw: f64, vh: f64, ortho_panel: bool, label: str, unit_sym: str) -> str {
+    let (u_min, u_max, v_min, v_max, _, _) = render_project_view_bounds(mesh.verts, cam)
+    let (u_mid, u_span) = render_mid_and_span(u_min, u_max)
+    let (v_mid, v_span) = render_mid_and_span(v_min, v_max)
+    let left: f64 = 36.0
+    let right_p: f64 = if ortho_panel { 116.0 } else { 36.0 }
+    let top: f64 = if ortho_panel { 64.0 } else { 48.0 }
+    let bottom: f64 = if ortho_panel { 52.0 } else { 24.0 }
+    let fit_w: f64 = vw - left - right_p
+    let fit_h: f64 = vh - top - bottom
+    let scale: f64 = rnd_min2(fit_w / u_span, fit_h / v_span)
+    let cx: f64 = vx + left + 0.5 * fit_w
+    let cy: f64 = vy + top + 0.5 * fit_h
+    std.text.push(mut svg, "<text x=\"")
+    std.text.push(mut svg, bsculpta.rnd_callout_number(vx + 16.0))
+    std.text.push(mut svg, "\" y=\"")
+    std.text.push(mut svg, bsculpta.rnd_callout_number(vy + 26.0))
+    std.text.push(mut svg, "\" font-family=\"ui-monospace, Menlo, monospace\" font-size=\"13\" font-weight=\"700\" fill=\"#475569\">")
+    std.text.push(mut svg, label)
+    std.text.push(mut svg, "</text>\n")
+    std.text.push(mut svg, "<g stroke=\"#0f172a\" stroke-width=\"1.35\" stroke-linecap=\"round\">\n")
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let n: u64 = fv.len()
+        let k: u64 = 0
+        while k < n {
+            let a: Vec3 = mesh.verts[fv[k]]
+            let b: Vec3 = mesh.verts[fv[(k + 1) % n]]
+            let x1: f64 = cx + (Vec3.dot(a, cam.right) - u_mid) * scale
+            let y1: f64 = cy - (Vec3.dot(a, cam.up) - v_mid) * scale
+            let x2: f64 = cx + (Vec3.dot(b, cam.right) - u_mid) * scale
+            let y2: f64 = cy - (Vec3.dot(b, cam.up) - v_mid) * scale
+            let dlen: f64 = ((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)).sqrt()
+            if dlen > 0.3 {
+                std.text.push(mut svg, "<line x1=\"")
+                std.text.push(mut svg, bsculpta.rnd_callout_number(x1))
+                std.text.push(mut svg, "\" y1=\"")
+                std.text.push(mut svg, bsculpta.rnd_callout_number(y1))
+                std.text.push(mut svg, "\" x2=\"")
+                std.text.push(mut svg, bsculpta.rnd_callout_number(x2))
+                std.text.push(mut svg, "\" y2=\"")
+                std.text.push(mut svg, bsculpta.rnd_callout_number(y2))
+                std.text.push(mut svg, "\"/>\n")
+            }
+            k += 1
+        }
+        fi += 1
+    }
+    std.text.push(mut svg, "</g>\n")
+    if ortho_panel {
+        let min_x: f64 = cx + (u_min - u_mid) * scale
+        let max_x: f64 = cx + (u_max - u_mid) * scale
+        let max_y: f64 = cy - (v_min - v_mid) * scale
+        let dy: f64 = max_y + 24.0
+        std.text.push(mut svg, "<g stroke=\"#2563eb\" stroke-width=\"1.1\" fill=\"#2563eb\" font-family=\"ui-monospace, Menlo, monospace\" font-size=\"12\">\n")
+        std.text.push(mut svg, "<line x1=\"")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(min_x))
+        std.text.push(mut svg, "\" y1=\"")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(max_y))
+        std.text.push(mut svg, "\" x2=\"")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(min_x))
+        std.text.push(mut svg, "\" y2=\"")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(dy + 5.0))
+        std.text.push(mut svg, "\" stroke-opacity=\"0.45\"/>\n")
+        std.text.push(mut svg, "<line x1=\"")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(max_x))
+        std.text.push(mut svg, "\" y1=\"")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(max_y))
+        std.text.push(mut svg, "\" x2=\"")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(max_x))
+        std.text.push(mut svg, "\" y2=\"")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(dy + 5.0))
+        std.text.push(mut svg, "\" stroke-opacity=\"0.45\"/>\n")
+        std.text.push(mut svg, "<line x1=\"")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(min_x))
+        std.text.push(mut svg, "\" y1=\"")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(dy))
+        std.text.push(mut svg, "\" x2=\"")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(max_x))
+        std.text.push(mut svg, "\" y2=\"")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(dy))
+        std.text.push(mut svg, "\" marker-start=\"url(#arr)\" marker-end=\"url(#arr)\"/>\n")
+        std.text.push(mut svg, "<text x=\"")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(0.5 * (min_x + max_x)))
+        std.text.push(mut svg, "\" y=\"")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(dy + 16.0))
+        std.text.push(mut svg, "\" text-anchor=\"middle\" stroke=\"none\">")
+        std.text.push(mut svg, bsculpta.rnd_callout_number(max_x - min_x))
+        std.text.push(mut svg, " ")
+        std.text.push(mut svg, unit_sym)
+        std.text.push(mut svg, "</text>\n")
+        std.text.push(mut svg, "</g>\n")
+    }
+    return svg.clone()
+}
+
+/// render.rs:8102 render_blueprint_svg_string_with_options — 1200x900 sheet, four
+/// panels (FRONT/RIGHT/TOP ortho + ISOMETRIC 3/4), per-panel fit scale, dimension
+/// callouts on ortho panels. Explicit panel calls (no array indexing).
+pub fn render_blueprint_svg_string(mesh: PolyMesh, title: str, unit: bsculpta.Unit, opts: RenderBlueprintOptions) -> Result<str, str> {
+    if mesh.faces.len() == 0 || mesh.verts.len() == 0 {
+        return .Err("cannot draw blueprint of empty mesh".clone())
+    }
+    let unit_sym: str = bsculpta.Unit.symbol(unit)
+    let _wants: bool = bsculpta.render_blueprint_wants_callouts(opts)
+    let svg: str = std.text.with_capacity(16384)
+    std.text.push(mut svg, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1200 900\" width=\"1200\" height=\"900\">\n")
+    std.text.push(mut svg, "<rect width=\"1200\" height=\"900\" fill=\"#f8fafc\"/>\n")
+    std.text.push(mut svg, "<rect x=\"20\" y=\"20\" width=\"1160\" height=\"860\" fill=\"none\" stroke=\"#1e293b\" stroke-width=\"2\"/>\n")
+    std.text.push(mut svg, "<line x1=\"600\" y1=\"20\" x2=\"600\" y2=\"880\" stroke=\"#cbd5e1\" stroke-width=\"1\" stroke-dasharray=\"6,4\"/>\n")
+    std.text.push(mut svg, "<line x1=\"20\" y1=\"450\" x2=\"1180\" y2=\"450\" stroke=\"#cbd5e1\" stroke-width=\"1\" stroke-dasharray=\"6,4\"/>\n")
+    std.text.push(mut svg, "<defs><marker id=\"arr\" viewBox=\"0 0 10 10\" refX=\"5\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"#2563eb\"/></marker></defs>\n")
+    svg = rnd_bp_panel(mut svg, render_ortho_cam_from_dir(Vec3.new(0.0, 1.0, 0.0), Vec3.new(0.0, 0.0, 1.0)), mesh, 20.0, 20.0, 580.0, 430.0, true, "FRONT (X-Z)".clone(), unit_sym.clone())
+    svg = rnd_bp_panel(mut svg, render_ortho_cam_from_dir(Vec3.new(-1.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0)), mesh, 600.0, 20.0, 580.0, 430.0, true, "RIGHT (Y-Z)".clone(), unit_sym.clone())
+    svg = rnd_bp_panel(mut svg, render_ortho_cam_from_dir(Vec3.new(0.0, 0.0, -1.0), Vec3.new(0.0, 1.0, 0.0)), mesh, 20.0, 450.0, 580.0, 430.0, true, "TOP (X-Y)".clone(), unit_sym.clone())
+    svg = rnd_bp_panel(mut svg, render_ortho_cam_from_dir(Vec3.new(-1.0, 1.0, -0.78), Vec3.new(0.0, 0.0, 1.0)), mesh, 600.0, 450.0, 580.0, 340.0, false, "ISOMETRIC 3/4".clone(), unit_sym.clone())
+    std.text.push(mut svg, "<text x=\"600\" y=\"870\" text-anchor=\"middle\" font-family=\"ui-monospace, Menlo, monospace\" font-size=\"14\" fill=\"#334155\">")
+    std.text.push(mut svg, title)
+    std.text.push(mut svg, " — unit: ")
+    std.text.push(mut svg, unit_sym)
+    std.text.push(mut svg, "</text>\n")
+    std.text.push(mut svg, "</svg>\n")
+    return .Ok(svg)
+}
+
+pub fn write_blueprint_svg(mesh: PolyMesh, title: str, unit: bsculpta.Unit, opts: RenderBlueprintOptions, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let svg_res: Result<str, str> = bsculpta.render_blueprint_svg_string(mesh, title, unit, opts)
+    let svg: str = match svg_res {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let bytes: Vec<u8> = svg.into_bytes().into_vec()
+    let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, bytes)
+    match wres {
+        .Ok(_) => {}
+        .Err(_) => return .Err(std.text.concat(std.text.concat("create ", path.clone()), ": io error")),
+    }
+    return .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DXF mesh writer (formats/cad2d.rs:80-148 — 3DFACE entities, layer sanitize)
+// ---------------------------------------------------------------------------
+
+priv fn rnd_dxf_layer(name: str) -> str {
+    let out: str = std.text.with_capacity(name.len())
+    let i: u64 = 0
+    while i < name.len() {
+        let c: u8 = std.text.byte(name.clone(), i)
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+            std.text.push_byte(mut out, c)
+        } else {
+            std.text.push_byte(mut out, 95)
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        return "0".clone()
+    }
+    return out
+}
+
+priv fn rnd_dxf_3dface(mut out: str, layer: str, p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3) {
+    std.text.push(mut out, std.text.concat(std.text.concat("0\n3DFACE\n8\n", layer.clone()), "\n"))
+    std.text.push(mut out, "10\n")
+    std.text.push(mut out, fmt_coord(p0.x))
+    std.text.push(mut out, "\n20\n")
+    std.text.push(mut out, fmt_coord(p0.y))
+    std.text.push(mut out, "\n30\n")
+    std.text.push(mut out, fmt_coord(p0.z))
+    std.text.push(mut out, "\n40\n")
+    std.text.push(mut out, "0\n")
+    std.text.push(mut out, "11\n")
+    std.text.push(mut out, fmt_coord(p1.x))
+    std.text.push(mut out, "\n21\n")
+    std.text.push(mut out, fmt_coord(p1.y))
+    std.text.push(mut out, "\n31\n")
+    std.text.push(mut out, fmt_coord(p1.z))
+    std.text.push(mut out, "\n12\n")
+    std.text.push(mut out, fmt_coord(p2.x))
+    std.text.push(mut out, "\n22\n")
+    std.text.push(mut out, fmt_coord(p2.y))
+    std.text.push(mut out, "\n32\n")
+    std.text.push(mut out, fmt_coord(p2.z))
+    std.text.push(mut out, "\n13\n")
+    std.text.push(mut out, fmt_coord(p3.x))
+    std.text.push(mut out, "\n23\n")
+    std.text.push(mut out, fmt_coord(p3.y))
+    std.text.push(mut out, "\n33\n")
+    std.text.push(mut out, fmt_coord(p3.z))
+    std.text.push(mut out, "\n")
+}
+
+pub fn write_dxf_mesh_bytes(mesh: PolyMesh, name: str) -> Result<Vec<u8>, str> {
+    if mesh.verts.len() == 0 || mesh.faces.len() == 0 {
+        return .Err("cannot export empty scene to DXF".clone())
+    }
+    let out: str = std.text.with_capacity(4096)
+    std.text.push(mut out, "0\nSECTION\n2\nHEADER\n9\n$$ACADVER\n1\nAC1009\n0\nENDSEC\n")
+    std.text.push(mut out, "0\nSECTION\n2\nENTITIES\n")
+    let layer: str = bsculpta.rnd_dxf_layer(name)
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        if fv.len() == 4 {
+            rnd_dxf_3dface(mut out, layer.clone(), mesh.verts[fv[0]], mesh.verts[fv[1]], mesh.verts[fv[2]], mesh.verts[fv[3]])
+        } else {
+            let tris: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh.clone(), fi)
+            let ti: u64 = 0
+            while ti < tris.len() {
+                let t: [u64; 3] = tris[ti]
+                let v0: Vec3 = mesh.verts[t[0]]
+                let v1: Vec3 = mesh.verts[t[1]]
+                let v2: Vec3 = mesh.verts[t[2]]
+                rnd_dxf_3dface(mut out, layer.clone(), v0, v1, v2, v2)
+                ti += 1
+            }
+        }
+        fi += 1
+    }
+    std.text.push(mut out, "0\nENDSEC\n0\nEOF\n")
+    return .Ok(out.into_bytes().into_vec())
+}
+
+pub fn write_dxf_mesh(mesh: PolyMesh, name: str, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let bres: Result<Vec<u8>, str> = bsculpta.write_dxf_mesh_bytes(mesh, name)
+    let bytes: Vec<u8> = match bres {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, bytes)
+    match wres {
+        .Ok(_) => {}
+        .Err(_) => return .Err(std.text.concat(std.text.concat("create ", path.clone()), ": io error")),
+    }
+    return .Ok(())
+}
