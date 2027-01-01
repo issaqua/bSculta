@@ -126,7 +126,7 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
      no panics, certificates consistent. G-05 mitigation.
   5. Repair/remesh fixtures produce sculta-equivalent invariant summaries.
 
-## WP-04 — Primitives, ops, curves, sketch2d, ttf, deform, bevel, topology — PARTIAL (ported: primitives, ops extrude/inset/mirror/array/subsurf/shell/scatter/hull/imprint/offset/conform/grid, curves COMPLETE, sketch2d COMPLETE, ttf, topology modules, print_facets, deform COMPLETE (solidify + D1 subdivide/shear/simple/curve/lattice/taper/wave + D2 noise3/fbm3/deform_noise + map_surface project/wrap/radial), bevel COMPLETE (entry+specialized+general+bevel_pro A/B1/B2a/B2b/B3 profiled engine wired into dispatch) — commits 7c6d0cf..3b53242; container gate at 3b53242: blood check green, native 302/302. Remaining: ops decimate (deferred to WP-07 spatial::CornerColorField))
+## WP-04 — Primitives, ops, curves, sketch2d, ttf, deform, bevel, topology — PARTIAL (ported: primitives, ops extrude/inset/mirror/array/subsurf/shell/scatter/hull/imprint/offset/conform/grid, curves COMPLETE, sketch2d COMPLETE, ttf, topology modules, print_facets, deform COMPLETE (solidify + D1 subdivide/shear/simple/curve/lattice/taper/wave + D2 noise3/fbm3/deform_noise + map_surface project/wrap/radial), bevel COMPLETE (entry+specialized+general+bevel_pro A/B1/B2a/B2b/B3 profiled engine wired into dispatch) — commits 7c6d0cf..3b53242; container gate at 3b53242: blood check green, native 302/302; ops decimate COMPLETE at 8b16e1b (engine ops.rs:4583-5118 + CollapseIndex/FaceTree/SiFrame boolean.rs:11569-11960 clone-threaded D30 + parser decimate|lod arm kw ratio|faces|target_faces; gate 8b16e1b: check ok, native 568/568). Remaining: loud arms with gap ids (decal_anchor D21, op_vcolor D30 — op_vcolor slice landing this run))
 
 - **Ports**: `primitives.rs` → `src/geom/primitives.blood` (all generators, Z-up tagged
   watertight, chord-tol sizing, analytic refs), `ops.rs` → `ops.blood` (extrude/inset/bevel/
@@ -528,8 +528,9 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   ABSENT blood-side — uv module absent), move|translate inner arm (:7744 —
   certified fast path already live at parser :5250), align (:7825) +
   on|place_on (:7844 — sculta_core::spatial align_mesh/place_on_mesh not
-  ported — WP-07 spatial owner), decimate|lod (:8094 — WP-07 deferral per
-  WP-04 ruling), unwrap|uv bare path (:8357 — fn= landed E4b-2i; bare loud
+  ported — WP-07 spatial owner), decimate|lod (:8094 — PORTED at 8b16e1b:
+  engine ops.rs:4583-5118 + collapse-index boolean.rs:11569-11960 + arm,
+  gate 568/568), unwrap|uv bare path (:8357 — fn= landed E4b-2i; bare loud
   stub, uv module absent — D29), decal_anchor|anchor (:8474 — parse_decal_
   anchor_val unported, D21), vcolor|bake_color bare op_vcolor (:8479+ —
   fn= path + full kw validation landed E4b-2j; ops.rs:5118 absent
