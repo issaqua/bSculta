@@ -1,0 +1,43 @@
+// developer@task/t_2af99c74 — uv_policy parity tests (WP-07).
+// Mirrors sculta/crates/sculta-core/src/uv_policy.rs :729-771 module tests verbatim in intent.
+namespace bsculpta
+
+test "uv_policy: int4 determinism + distinct routing (uv_policy.rs:734-745)" {
+    let b: PolyMesh = make_box(2.0, 1.5, 1.0, 1)
+    let s: PolyMesh = make_sphere(1.0, 24, 16, 2)
+    let a_box_1: u64 = uv_predict_policy_arm(b, 45.0, 0.01)
+    let a_box_2: u64 = uv_predict_policy_arm(b.clone(), 45.0, 0.01)
+    let a_sph: u64 = uv_predict_policy_arm(s, 45.0, 0.01)
+    assert a_box_1 == a_box_2
+    assert a_box_1 < UV_NUM_ARMS
+    assert a_sph < UV_NUM_ARMS
+    assert a_box_1 != a_sph
+}
+
+test "uv_policy: nan + empty safety (uv_policy.rs:747-754)" {
+    let empty: PolyMesh = PolyMesh.new()
+    let ae: u64 = uv_predict_policy_arm(empty, 45.0, std.f32.NAN)
+    assert ae < UV_NUM_ARMS
+    let nan_feats: Vec<f32> = [
+        std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN,
+        std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN, std.f32.NAN,
+    ]
+    let scores: Vec<i32> = uv_score_policy_arms(nan_feats)
+    assert scores.len() == UV_NUM_ARMS
+    // rust discards the split-cut result on NaN input; pin determinism of the NaN path instead.
+    assert uv_score_split_cut(nan_feats) == uv_score_split_cut(nan_feats)
+}
+
+test "uv_policy: split ranker prefers high-gain neck cut (uv_policy.rs:756-770)" {
+    let good_cut: Vec<f32> = [
+        0.50f32, 0.0f32, 0.0f32, 1.0f32, 0.50f32, 1.0f32, 0.35f32, 0.35f32,
+        0.30f32, 0.85f32, 0.85f32, 0.04f32, 0.15f32, 0.05f32, 0.55f32, 0.0f32,
+    ]
+    let bad_cut: Vec<f32> = [
+        0.12f32, 0.76f32, 1.0f32, 0.6f32, 0.10f32, 0.2f32, 0.90f32, 0.90f32,
+        -0.45f32, 0.35f32, 0.35f32, 0.35f32, 0.95f32, 0.60f32, 0.55f32, 0.4f32,
+    ]
+    let sg: i32 = uv_score_split_cut(good_cut)
+    let sb: i32 = uv_score_split_cut(bad_cut)
+    assert sg > sb
+}

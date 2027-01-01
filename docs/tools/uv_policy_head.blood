@@ -1,0 +1,56 @@
+// developer@task/t_2af99c74 — uv_policy port (WP-07): sculta/crates/sculta-core/src/uv_policy.rs :1-771 verbatim.
+//
+// Tiny quantized int4 contextual-bandit model (16 -> 24 -> 16 -> 12) + chart split-cut
+// pre-ranker (16 -> 24 -> 12 -> 1). All numeric constants are emitted verbatim from the
+// rust source by docs/tools/gen_uv_policy_literals.py (BYTE-IDENTITY PASS verified;
+// evidence-only per port-plan criterion-4 round-4 ruling — container gate stays native).
+//
+// Deviations (rust -> blood):
+//   D1  usize dims/indices -> u64 (values bounded: dims 6/12/16/24, counts < 2^32).
+//   D2  fixed arrays [f32;16] / [i32;12] -> Vec<f32> / Vec<i32> (indexing identical;
+//       repo-wide convention, mesh.blood header).
+//   D3  quantize arithmetic promoted f32 -> f64: rust computes (f - mean) * inv_std * 32.0
+//       in f32 then rounds half-away-from-zero; blood promotes the exact f32 literals to
+//       f64 and rounds in f64. Differs from rust only if the f32 product lands within an
+//       f32-rounding epsilon of a .5 tie or the +-127 clamp boundary — measure-zero for
+//       the trained constants; the routing pin (box vs sphere distinct arm) guards
+//       determinism end-to-end.
+//   D4  requantize `(acc as i64 * M) >> S` with S = 16 (uv_policy.rs:486/507/664/682) is
+//       taken only when acc > 0, so integer division by 65536 == arithmetic >> 16 exactly.
+//   D5  edge iteration order: rust sort_unstable_by_key(edge tuple) -> blood sorted
+//       keys_view + tuple sort_by without closure capture (closures cannot capture locals);
+//       map keys are unique so the total order is identical.
+//   D6  ext 3-element sort_by(f64::total_cmp) -> manual compare-swap network using
+//       std.f64.total_cmp (same ascending total order, total_cmp is total over all f64).
+//   D7  euler characteristic computed in i64 (rust isize): same arithmetic, no wrap risk.
+//   D8  `as i8` activation storage -> i32 storage: activations are clamped to 0..=127, so
+//       sign-extension in dot_int4_row is identical (rust casts i8 -> i32 per term).
+namespace bsculpta
+
+pub const UV_FEATURE_DIM: u64 = 16;
+pub const UV_NUM_ARMS: u64 = 12;
+pub const UV_SPLIT_FEATURE_DIM: u64 = 16;
+pub const H1: u64 = 24;
+pub const H2: u64 = 16;
+pub const SH1: u64 = 24;
+pub const SH2: u64 = 12;
+pub const MODEL_ENABLED: bool = true;
+pub const SPLIT_MODEL_ENABLED: bool = true;
+// REQUANT_DIV = 1 << 16 (S1 = S2 = SS1 = SS2 = 16); see deviation D4.
+pub const REQUANT_DIV: i64 = 65536;
+
+pub struct UvPolicy {
+    pub seed_dot_min: f64,
+    pub split_fill_thresh: f64,
+    pub split_min_faces: u64,
+    pub split_gain_ratio: f64,
+    pub split_max_depth: u64,
+    pub waste_frac: f64,
+    pub target_max_side_mult: f64,
+    pub strip_gain_ratio: f64,
+    pub strip_max_depth: u64,
+    pub perm_trials: u64,
+    pub primary_sort: u8,
+    pub primary_heur: u8,
+    pub absorb_small: bool,
+}
