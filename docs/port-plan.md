@@ -396,16 +396,22 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   proved by test (smooth clamp + color out-of-range both land in scene.eval_warnings via
   mut p.scene — closes the earlier unverified-warning-path hypothesis); solidify usage
   suffix verified exact vs lib.rs:228; box_uv dep uv::box_uv_project_ex confirmed ABSENT
-  blood-side. Commit d55b426; container gate: check ok, native 513/513. Remaining:
+  blood-side. Commit d55b426; container gate: check ok, native 513/513. Parser slice E4b-2e
+  landed — intent (:8148-8183 verbatim: pos List/scalar expansion + kw kind|tag|intent
+  or-chain, exact missing-intent text, per-label add_intent with exact unknown-intent text)
+  + repair (:8662-8684 verbatim: infallible repair_mesh tuple, summary note via
+  RepairReport.summary, target = p.current_target or "mesh"); intent stub pin in the
+  E4b-2a block replaced with real pins; decal_anchor dep parse_decal_anchor_val confirmed
+  unported (D21 stands). Commit 6b8ba47; container gate: check ok, native 514/514. Remaining:
   apply_pipe_op_inner arms not yet ported — box_uv (:7556, uv::
   box_uv_project_ex confirmed ABSENT blood-side), move|translate inner arm (:7744 —
   certified fast path already live at parser :5250), align (:7825) +
   on|place_on (:7844) — sculta_core::spatial align_mesh/place_on_mesh not
-  ported, intent (:8148, scene-level), decimate|lod (:8094 —
+  ported, intent (:8148) + repair (:8662) landed E4b-2e, decimate|lod (:8094 —
   WP-07 deferral per WP-04 ruling), deform (:8199-8355), map_surface
   (:8356), unwrap|uv (:8357), tangents (:8429), decal_anchor|anchor
-  (:8474), vcolor|bake_color (:8479), smooth_add|sadd|smooth_cut|scut|
-  smooth_intersect|sintersect (:8633, sdf_blend), repair (:8662),
+  (:8474 — parse_decal_anchor_val unported, D21), vcolor|bake_color (:8479), smooth_add|sadd|smooth_cut|scut|
+  smooth_intersect|sintersect (:8633, sdf_blend),
   remesh/bisect/imprint/grid_on/group (:8662-8805) + helper parses
   (:8806-9356; eval_extrude2d_call/parse_extrude2d_plane_and_bounds landed
   E3d),
