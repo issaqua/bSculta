@@ -7159,3 +7159,728 @@ priv fn bvg_bevel_general_multi(
     let (fb, cfb): (PolyMesh, Option<f64>) = bvg_bevel_general_polyhedron(mesh, selected_edges, width, 1, op_id)?
     return (fb, cfb, true)
 }
+// ============================================================================
+// WP-04 decimate slice: sculta ops.rs :4583-5118 verbatim port
+// (decimate_mesh, decimation_triangles, preserves_incident_normal,
+// decimate_to_goal) on top of the boolean.rs collapse-index machinery
+// (boolean.blood: SI_PAIR_PAD/si_bounds_overlap/si_pair_overlaps/SiFrame/
+// LiveFace/FaceTree/CollapseIndex, boolean.rs :11569-11960).
+// Deviations (continuing the card-wide WP-04 series):
+// D24 rust Result<PolyMesh, String> -> blood `fails { MeshErr }` (module
+//     convention, 23 precedents in this file); message texts byte-identical,
+//     parser wraps "${ctx}: ${em}" exactly as rust "{ctx}: {e}" (pipeline.rs:8116).
+// D25 rust EdgeItem Ord (cost total_cmp desc, then (u,v) asc) -> hand-rolled
+//     binary heap with dec_edge_lt mirroring the same total order; f64 >/< vs
+//     total_cmp differ only on exact -0.0/0.0 (cost is finite by construction —
+//     every term guarded), and ties resolve on unique (u,v) keys.
+// D26 rust vert_ver u32 wrapping_add -> blood u64 plain +1 (wrap unreachable:
+//     collapses bounded by face count << 2^63); stale-entry skip identical.
+// D27 rust seen_edges HashSet -> sorted Vec + adjacent dedupe; heap pop order is
+//     determined by the total (cost,u,v) order over unique keys, so the pop
+//     sequence is identical regardless of push order.
+// D28 FaceTree split: select_nth_unstable_by -> keyed sort + split_at(mid)
+//     (boolean.blood D21/D22); dec_hits leaf verdicts are id-ordered, so
+//     intra-leaf order is unobservable.
+// D29 rust once().chain(endpoints).find() short-circuit -> explicit candidate
+//     list (best_pt, then pu/pv filtered by guarded && != best_pt) + guarded
+//     loop; CollapseIndex.dec_try called per candidate exactly as rust (a
+//     refused attempt leaves state unchanged — dec_try returns self unmutated
+//     on !clear).
+// ============================================================================
+
+pub const QEM_AABB_PAD: f64 = 0.25
+pub const QEM_DET_EPS: f64 = 1e-8
+
+/// sculta `DecimationTri` (ops.rs:4632): ([usize;3], u16, SmallVec<[Tag;2]>).
+pub struct DecTri {
+    pub corners: [u64; 3],
+    pub mat_id: u16,
+    pub tags: Vec<Tag>,
+}
+
+/// sculta local `EdgeItem` (ops.rs:4757): heap entry with ver generation stamps.
+@derive(Copy, Eq) pub struct DecEdgeItem {
+    pub cost: f64,
+    pub u: u64,
+    pub v: u64,
+    pub ver_u: u64,
+    pub ver_v: u64,
+    pub best_pt: Vec3,
+}
+
+/// sculta local `Quadric` (ops.rs:4687): 4x4 symmetric QEM stored as 10 upper-
+/// triangular floats, [a*a, a*b, a*c, a*d, b*b, b*c, b*d, c*c, c*d, d*d].
+@derive(Copy, Eq) pub struct Quadric {
+    pub q: [f64; 10],
+}
+
+priv fn dec_quad_zero() -> Quadric {
+    return Quadric { q: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+}
+
+pub fn Quadric.from_plane(a: f64, b: f64, c: f64, d: f64) -> Quadric {
+    return Quadric { q: [a * a, a * b, a * c, a * d, b * b, b * c, b * d, c * c, c * d, d * d] }
+}
+
+pub fn Quadric.add(a: Quadric, o: Quadric) -> Quadric {
+    let r: [f64; 10] = dec_quad_zero().q
+    let i: u64 = 0
+    while i < 10 {
+        r[i] = a.q[i] + o.q[i]
+        i = i + 1
+    }
+    return Quadric { q: r }
+}
+
+pub fn Quadric.eval(quad: Quadric, p: Vec3) -> f64 {
+    let x: f64 = p.x
+    let y: f64 = p.y
+    let z: f64 = p.z
+    let q: [f64; 10] = quad.q
+    let val: f64 = x * (q[0] * x + 2.0 * (q[1] * y + q[2] * z + q[3]))
+        + y * (q[4] * y + 2.0 * (q[5] * z + q[6]))
+        + z * (q[7] * z + 2.0 * q[8])
+        + q[9]
+    return val.max(0.0)
+}
+
+priv fn vec_has_u64(v: Vec<u64>, x: u64) -> bool {
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] == x {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// sculta `dec_edge_lt`: heap top = highest cost, ties on (u,v) ascending —
+/// mirrors EdgeItem::cmp (ops.rs:4771) as "a beats b" priority.
+priv fn dec_edge_lt(a: DecEdgeItem, b: DecEdgeItem) -> bool {
+    if a.cost > b.cost {
+        return true
+    }
+    if a.cost < b.cost {
+        return false
+    }
+    if a.u != b.u {
+        return a.u < b.u
+    }
+    return a.v < b.v
+}
+
+/// sculta BinaryHeap push (sift-up under dec_edge_lt).
+priv fn dec_heap_push(mut heap: Vec<DecEdgeItem>, item: DecEdgeItem) {
+    heap.push(item)
+    let i: u64 = heap.len() - 1
+    while i > 0 {
+        let parent: u64 = (i - 1) / 2
+        if dec_edge_lt(heap[i], heap[parent]) {
+            let tmp: DecEdgeItem = heap[i]
+            heap[i] = heap[parent]
+            heap[parent] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+/// sculta BinaryHeap pop (remove max, sift-down the tail into the root).
+priv fn dec_heap_pop(mut heap: Vec<DecEdgeItem>) -> Option<DecEdgeItem> {
+    let n: u64 = heap.len()
+    if n == 0 {
+        return .None
+    }
+    let top: DecEdgeItem = heap[0]
+    let last: DecEdgeItem = heap.pop() ?? top
+    if n > 1 {
+        heap[0] = last
+    }
+    let i: u64 = 0
+    loop {
+        let l: u64 = 2 * i + 1
+        let best: u64 = i
+        if l < heap.len() && dec_edge_lt(heap[l], heap[best]) {
+            best = l
+        }
+        let r: u64 = 2 * i + 2
+        if r < heap.len() && dec_edge_lt(heap[r], heap[best]) {
+            best = r
+        }
+        if best == i {
+            break
+        }
+        let tmp: DecEdgeItem = heap[i]
+        heap[i] = heap[best]
+        heap[best] = tmp
+        i = best
+    }
+    return .Some(top)
+}
+
+/// sculta `eval_edge` closure (ops.rs:4784): quadric-sum cost with midpoint/
+/// endpoint/Garland-Heckbert candidates, AABB containment pad 0.25, det eps
+/// 1e-8, plus the 1e-10 length tiebreak penalty.
+priv fn dec_eval_edge(u: u64, v: u64, verts: Vec<Vec3>, quadrics: Vec<Quadric>) -> (f64, Vec3) {
+    let q: Quadric = Quadric.add(quadrics[u], quadrics[v])
+    let pu: Vec3 = verts[u]
+    let pv: Vec3 = verts[v]
+    let pm: Vec3 = Vec3.scale(Vec3.add(pu, pv), 0.5)
+    let best: f64 = Quadric.eval(q, pm)
+    let best_pt: Vec3 = pm
+    let eu: f64 = Quadric.eval(q, pu)
+    if eu < best {
+        best = eu
+        best_pt = pu
+    }
+    let ev: f64 = Quadric.eval(q, pv)
+    if ev < best {
+        best = ev
+        best_pt = pv
+    }
+    let a00: f64 = q.q[0]
+    let a01: f64 = q.q[1]
+    let a02: f64 = q.q[2]
+    let b0: f64 = -q.q[3]
+    let a11: f64 = q.q[4]
+    let a12: f64 = q.q[5]
+    let b1: f64 = -q.q[6]
+    let a22: f64 = q.q[7]
+    let b2: f64 = -q.q[8]
+    let c00: f64 = a11 * a22 - a12 * a12
+    let c01: f64 = a02 * a12 - a01 * a22
+    let c02: f64 = a01 * a12 - a02 * a11
+    let det: f64 = a00 * c00 + a01 * c01 + a02 * c02
+    let ddx: f64 = pu.x - pv.x
+    let ddy: f64 = pu.y - pv.y
+    let ddz: f64 = pu.z - pv.z
+    let edge_len_sq: f64 = ddx * ddx + ddy * ddy + ddz * ddz
+    if det.abs() > QEM_DET_EPS {
+        let inv_d: f64 = 1.0 / det
+        let c11: f64 = a00 * a22 - a02 * a02
+        let c12: f64 = a01 * a02 - a00 * a12
+        let c22: f64 = a00 * a11 - a01 * a01
+        let opt: Vec3 = Vec3.new(
+            (c00 * b0 + c01 * b1 + c02 * b2) * inv_d,
+            (c01 * b0 + c11 * b1 + c12 * b2) * inv_d,
+            (c02 * b0 + c12 * b1 + c22 * b2) * inv_d,
+        )
+        let elen: f64 = edge_len_sq.sqrt() * QEM_AABB_PAD
+        let mn: Vec3 = Vec3.new(pu.x.min(pv.x) - elen, pu.y.min(pv.y) - elen, pu.z.min(pv.z) - elen)
+        let mx: Vec3 = Vec3.new(pu.x.max(pv.x) + elen, pu.y.max(pv.y) + elen, pu.z.max(pv.z) + elen)
+        if opt.x.is_finite()
+            && opt.y.is_finite()
+            && opt.z.is_finite()
+            && opt.x >= mn.x
+            && opt.x <= mx.x
+            && opt.y >= mn.y
+            && opt.y <= mx.y
+            && opt.z >= mn.z
+            && opt.z <= mx.z
+        {
+            let eo: f64 = Quadric.eval(q, opt)
+            if eo < best {
+                best = eo
+                best_pt = opt
+            }
+        }
+    }
+    let len_pen: f64 = edge_len_sq * 1e-10
+    return (best + len_pen, best_pt)
+}
+
+/// sculta `preserves_incident_normal` (ops.rs:4645): triangles containing both
+/// endpoints or with no usable normal never object; otherwise the collapse may
+/// not rotate the incident normal past 75 degrees (dot >= 0.25 |b||a|).
+priv fn dec_preserves_incident_normal(t: [u64; 3], verts: Vec<Vec3>, u: u64, v: u64, p: Vec3) -> bool {
+    if (t[0] == u || t[1] == u || t[2] == u) && (t[0] == v || t[1] == v || t[2] == v) {
+        return true
+    }
+    let a: Vec3 = verts[t[0]]
+    let b: Vec3 = verts[t[1]]
+    let c: Vec3 = verts[t[2]]
+    let before: Vec3 = Vec3.cross(Vec3.sub(b, a), Vec3.sub(c, a))
+    let before_len: f64 = Vec3.len(before)
+    if before_len < 1e-12 {
+        return true
+    }
+    if t[0] == u || t[0] == v {
+        a = p
+    }
+    if t[1] == u || t[1] == v {
+        b = p
+    }
+    if t[2] == u || t[2] == v {
+        c = p
+    }
+    let after: Vec3 = Vec3.cross(Vec3.sub(b, a), Vec3.sub(c, a))
+    let after_len: f64 = Vec3.len(after)
+    return after_len >= 1e-12 && Vec3.dot(before, after) >= 0.25 * before_len * after_len
+}
+
+priv fn dec_all_normals_ok(incident: Vec<(u64, [u64; 3])>, verts: Vec<Vec3>, u: u64, v: u64, p: Vec3) -> bool {
+    let ii: u64 = 0
+    while ii < incident.len() {
+        let entry: (u64, [u64; 3]) = incident[ii]
+        if !dec_preserves_incident_normal(entry.1, verts, u, v, p) {
+            return false
+        }
+        ii = ii + 1
+    }
+    return true
+}
+
+/// sculta `decimation_triangles` (ops.rs:4636): triangulate every face, dropping
+/// triangles that repeat a vertex.
+priv fn dec_tri_from_mesh(mesh: PolyMesh) -> Vec<DecTri> {
+    let out: Vec<DecTri> = Vec.new()
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let face: Face = mesh.faces[fi]
+        let face_tris: Vec<[u64; 3]> = PolyMesh.triangulate_face(mesh, fi)
+        let ti: u64 = 0
+        while ti < face_tris.len() {
+            let corners: [u64; 3] = face_tris[ti]
+            if corners[0] != corners[1] && corners[1] != corners[2] && corners[2] != corners[0] {
+                out.push(DecTri { corners: corners, mat_id: face.mat_id, tags: face.tags.clone() })
+            }
+            ti = ti + 1
+        }
+        fi = fi + 1
+    }
+    return out
+}
+
+/// rust format!("{target_ratio}") Display parity via the parser's ec_f64_disp
+/// idiom (parser.blood:2197 — std.text.push_f64_shortest_compact).
+priv fn dec_f64_disp(v: f64) -> str {
+    let out: str = ""
+    std.text.push_f64_shortest_compact(mut out, v)
+    return out
+}
+
+/// sculta `decimate_to_goal` (ops.rs:4664): collapse edges in quadric-cost order
+/// until <= goal triangles remain or no edge qualifies. `guarded` refuses
+/// collapses that would make the surface cross itself (CollapseIndex).
+pub fn decimate_to_goal(mesh: PolyMesh, mut tris: Vec<DecTri>, goal: u64, guarded: bool, op_id: u32) -> PolyMesh {
+    let verts: Vec<Vec3> = mesh.verts.clone()
+    let orig_tris: u64 = tris.len()
+    let index_o: Option<CollapseIndex> = .None
+    if guarded {
+        let tri_corners: Vec<[u64; 3]> = Vec.new()
+        let tci: u64 = 0
+        while tci < tris.len() {
+            tri_corners.push(tris[tci].corners)
+            tci = tci + 1
+        }
+        index_o = CollapseIndex.new(PolyMesh.aabb(mesh), verts, tri_corners)
+    }
+    let quadrics: Vec<Quadric> = Vec.new()
+    let qi: u64 = 0
+    while qi < verts.len() {
+        quadrics.push(dec_quad_zero())
+        qi = qi + 1
+    }
+    let v_tris: Vec<Vec<u64>> = Vec.new()
+    let vti: u64 = 0
+    while vti < verts.len() {
+        v_tris.push(Vec.new())
+        vti = vti + 1
+    }
+    let alive_tri: Vec<bool> = Vec.new()
+    let ati: u64 = 0
+    while ati < tris.len() {
+        alive_tri.push(true)
+        ati = ati + 1
+    }
+    let alive_vert: Vec<bool> = Vec.new()
+    let avi: u64 = 0
+    while avi < verts.len() {
+        alive_vert.push(true)
+        avi = avi + 1
+    }
+    // Per-vertex quadric accumulation + incident-triangle lists (ops.rs:4729-4753).
+    let ti0: u64 = 0
+    while ti0 < tris.len() {
+        let t: [u64; 3] = tris[ti0].corners
+        let p0: Vec3 = verts[t[0]]
+        let p1: Vec3 = verts[t[1]]
+        let p2: Vec3 = verts[t[2]]
+        let cr: Vec3 = Vec3.cross(Vec3.sub(p1, p0), Vec3.sub(p2, p0))
+        let area2: f64 = Vec3.len(cr)
+        if area2 > 1e-12 {
+            let scale: f64 = (area2 * 0.5).sqrt().max(1e-4) / area2
+            let nw: Vec3 = Vec3.scale(cr, scale)
+            let dw: f64 = -Vec3.dot(nw, p0)
+            let pq: Quadric = Quadric.from_plane(nw.x, nw.y, nw.z, dw)
+            let ci: u64 = 0
+            while ci < 3 {
+                let vi: u64 = t[ci]
+                quadrics[vi] = Quadric.add(quadrics[vi], pq)
+                ci = ci + 1
+            }
+        }
+        let ci2: u64 = 0
+        while ci2 < 3 {
+            let vi: u64 = t[ci2]
+            let vt: Vec<u64> = v_tris[vi].clone()
+            vt.push(ti0)
+            v_tris[vi] = vt
+            ci2 = ci2 + 1
+        }
+        ti0 = ti0 + 1
+    }
+    // Initial heap: unique undirected edges, ver stamps 0 (ops.rs:4855-4875).
+    let edge_pairs: Vec<(u64, u64)> = Vec.new()
+    let tei: u64 = 0
+    while tei < tris.len() {
+        let t: [u64; 3] = tris[tei].corners
+        let e0: (u64, u64) = if t[0] < t[1] { (t[0], t[1]) } else { (t[1], t[0]) }
+        let e1: (u64, u64) = if t[1] < t[2] { (t[1], t[2]) } else { (t[2], t[1]) }
+        let e2: (u64, u64) = if t[2] < t[0] { (t[2], t[0]) } else { (t[0], t[2]) }
+        edge_pairs.push(e0)
+        edge_pairs.push(e1)
+        edge_pairs.push(e2)
+        tei = tei + 1
+    }
+    edge_pairs.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+        if a.0 != b.0 {
+            return std.Ord.cmp(a.0, b.0)
+        }
+        return std.Ord.cmp(a.1, b.1)
+    });
+    let heap: Vec<DecEdgeItem> = Vec.new()
+    let prev_e: (u64, u64) = (0, 0)
+    let first_e: bool = true
+    let sei: u64 = 0
+    while sei < edge_pairs.len() {
+        let e: (u64, u64) = edge_pairs[sei]
+        if first_e || e != prev_e {
+            let eb: (f64, Vec3) = dec_eval_edge(e.0, e.1, verts, quadrics)
+            dec_heap_push(mut heap, DecEdgeItem { cost: eb.0, u: e.0, v: e.1, ver_u: 0, ver_v: 0, best_pt: eb.1 })
+        }
+        prev_e = e
+        first_e = false
+        sei = sei + 1
+    }
+    let live_count: u64 = orig_tris
+    // rust ops.rs:4880 shares one `&mut index` across all heap pops — collapse
+    // state must persist between iterations (no per-pop reset).
+    let idx_state: Option<CollapseIndex> = index_o.clone()
+    // Main collapse loop (ops.rs:4877-5028): stale-entry skip, incident gather,
+    // Edelsbrunner link condition, candidate acceptance, collapse bookkeeping,
+    // incident-edge re-scoring.
+    let vert_ver: Vec<u64> = Vec.new()
+    let vvi: u64 = 0
+    while vvi < verts.len() {
+        vert_ver.push(0)
+        vvi = vvi + 1
+    }
+    while live_count > goal {
+        let item_o: Option<DecEdgeItem> = dec_heap_pop(mut heap)
+        if item_o is .Some(item) {
+            let u: u64 = item.u
+            let v: u64 = item.v
+            if !alive_vert[u] || !alive_vert[v] || vert_ver[u] != item.ver_u || vert_ver[v] != item.ver_v {
+                continue
+            }
+            // Gather neighbors of u and v across live incident triangles, caching
+            // live incident triangles once for link-condition, normal-preservation
+            // and CollapseIndex checks (ops.rs:4893-4921).
+            let nbrs_u: Vec<u64> = Vec.new()
+            let nbrs_v: Vec<u64> = Vec.new()
+            let incident_buf: Vec<(u64, [u64; 3])> = Vec.new()
+            let shared_tris: u64 = 0
+            let ui: u64 = 0
+            while ui < v_tris[u].len() {
+                let ti: u64 = v_tris[u][ui]
+                if !alive_tri[ti] {
+                    ui = ui + 1
+                    continue
+                }
+                let t: [u64; 3] = tris[ti].corners
+                incident_buf.push((ti, t))
+                if t[0] == v || t[1] == v || t[2] == v {
+                    shared_tris = shared_tris + 1
+                }
+                let wi: u64 = 0
+                while wi < 3 {
+                    let w: u64 = t[wi]
+                    if w != u && !vec_has_u64(nbrs_u, w) {
+                        nbrs_u.push(w)
+                    }
+                    wi = wi + 1
+                }
+                ui = ui + 1
+            }
+            if shared_tris != 2 {
+                // Skip boundary or non-2-manifold edges to guarantee closed manifold preservation.
+                continue
+            }
+            let u_inc_len: u64 = incident_buf.len()
+            let vi_: u64 = 0
+            while vi_ < v_tris[v].len() {
+                let ti: u64 = v_tris[v][vi_]
+                if !alive_tri[ti] {
+                    vi_ = vi_ + 1
+                    continue
+                }
+                let t: [u64; 3] = tris[ti].corners
+                incident_buf.push((ti, t))
+                let wi: u64 = 0
+                while wi < 3 {
+                    let w: u64 = t[wi]
+                    if w != v && !vec_has_u64(nbrs_v, w) {
+                        nbrs_v.push(w)
+                    }
+                    wi = wi + 1
+                }
+                vi_ = vi_ + 1
+            }
+            // Full Edelsbrunner link condition (ops.rs:4923-4951).
+            let common_verts: [u64; 2] = [0, 0]
+            let common: u64 = 0
+            let nui: u64 = 0
+            while nui < nbrs_u.len() {
+                let w: u64 = nbrs_u[nui]
+                if w != v && vec_has_u64(nbrs_v, w) {
+                    if common < 2 {
+                        common_verts[common] = w
+                    }
+                    common = common + 1
+                }
+                nui = nui + 1
+            }
+            if common != 2 {
+                continue
+            }
+            let c0: u64 = common_verts[0]
+            let c1: u64 = common_verts[1]
+            let u_has_c0c1: bool = false
+            let ui2: u64 = 0
+            while ui2 < u_inc_len {
+                let entry: (u64, [u64; 3]) = incident_buf[ui2]
+                let t: [u64; 3] = entry.1
+                if (t[0] == c0 || t[1] == c0 || t[2] == c0) && (t[0] == c1 || t[1] == c1 || t[2] == c1) {
+                    u_has_c0c1 = true
+                }
+                ui2 = ui2 + 1
+            }
+            let v_has_c0c1: bool = false
+            let vi2: u64 = u_inc_len
+            while vi2 < incident_buf.len() {
+                let entry: (u64, [u64; 3]) = incident_buf[vi2]
+                let t: [u64; 3] = entry.1
+                if (t[0] == c0 || t[1] == c0 || t[2] == c0) && (t[0] == c1 || t[1] == c1 || t[2] == c1) {
+                    v_has_c0c1 = true
+                }
+                vi2 = vi2 + 1
+            }
+            if u_has_c0c1 && v_has_c0c1 {
+                continue
+            }
+            // The quadric optimum comes first; guarded runs may fall back to either
+            // endpoint (ops.rs:4953-4966, D29).
+            let pu: Vec3 = verts[u]
+            let pv: Vec3 = verts[v]
+            let cands: Vec<Vec3> = Vec.new()
+            cands.push(item.best_pt)
+            if guarded {
+                if pu != item.best_pt {
+                    cands.push(pu)
+                }
+                if pv != item.best_pt {
+                    cands.push(pv)
+                }
+            }
+            let new_p_o: Option<Vec3> = .None
+            let ci: u64 = 0
+            while ci < cands.len() && new_p_o is .None {
+                let p: Vec3 = cands[ci]
+                if p.is_finite() && dec_all_normals_ok(incident_buf, verts, u, v, p) {
+                    if idx_state is .Some(idx) {
+                        let tc: (bool, CollapseIndex) = CollapseIndex.dec_try(idx, u, v, p, verts, incident_buf)
+                        idx_state = .Some(tc.1)
+                        if tc.0 {
+                            new_p_o = .Some(p)
+                        }
+                    } else {
+                        new_p_o = .Some(p)
+                    }
+                }
+                ci = ci + 1
+            }
+            if new_p_o is .None {
+                continue
+            }
+            let new_p: Vec3 = new_p_o ?? V3_ZERO
+            // Perform collapse: merge v into u at new_p (ops.rs:4968-5005).
+            verts[u] = new_p
+            let sum_q: Quadric = Quadric.add(quadrics[u], quadrics[v])
+            quadrics[u] = sum_q
+            alive_vert[v] = false
+            vert_ver[u] = vert_ver[u] + 1
+            let moved_v: Vec<u64> = v_tris[v].clone()
+            let mi: u64 = 0
+            while mi < moved_v.len() {
+                let ti: u64 = moved_v[mi]
+                if !alive_tri[ti] {
+                    mi = mi + 1
+                    continue
+                }
+                let corners: [u64; 3] = tris[ti].corners
+                if corners[0] == u || corners[1] == u || corners[2] == u {
+                    alive_tri[ti] = false
+                    // rust saturating_sub(1): loop guard live_count > goal >= 4 keeps it positive.
+                    live_count = live_count - 1
+                } else {
+                    let t3m: [u64; 3] = corners
+                    let si: u64 = 0
+                    while si < 3 {
+                        if t3m[si] == v {
+                            t3m[si] = u
+                        }
+                        si = si + 1
+                    }
+                    tris[ti].corners = t3m
+                    let vu: Vec<u64> = v_tris[u].clone()
+                    vu.push(ti)
+                    v_tris[u] = vu
+                }
+                mi = mi + 1
+            }
+            let keep_u: Vec<u64> = Vec.new()
+            let ku: u64 = 0
+            while ku < v_tris[u].len() {
+                let ti: u64 = v_tris[u][ku]
+                if alive_tri[ti] {
+                    keep_u.push(ti)
+                }
+                ku = ku + 1
+            }
+            v_tris[u] = keep_u
+            // Re-score incident edges of u (ops.rs:5007-5027).
+            let uniq_n: Vec<u64> = Vec.new()
+            let tu: u64 = 0
+            while tu < v_tris[u].len() {
+                let ti: u64 = v_tris[u][tu]
+                let corners: [u64; 3] = tris[ti].corners
+                let wi: u64 = 0
+                while wi < 3 {
+                    let w: u64 = corners[wi]
+                    if w != u && alive_vert[w] && !vec_has_u64(uniq_n, w) {
+                        uniq_n.push(w)
+                    }
+                    wi = wi + 1
+                }
+                tu = tu + 1
+            }
+            let nw_i: u64 = 0
+            while nw_i < uniq_n.len() {
+                let w: u64 = uniq_n[nw_i]
+                let a: u64 = if u < w { u } else { w }
+                let b: u64 = if u < w { w } else { u }
+                let eb: (f64, Vec3) = dec_eval_edge(a, b, verts, quadrics)
+                dec_heap_push(mut heap, DecEdgeItem { cost: eb.0, u: a, v: b, ver_u: vert_ver[a], ver_v: vert_ver[b], best_pt: eb.1 })
+                nw_i = nw_i + 1
+            }
+        } else {
+            break
+        }
+    }
+    // Compact live vertices and triangles into output PolyMesh (ops.rs:5030-5060).
+    let out: PolyMesh = PolyMesh.new()
+    out.materials = mesh.materials.clone()
+    out.surfaces = mesh.surfaces.clone()
+    out.smooth_angle_deg = mesh.smooth_angle_deg
+    out.weighted_normals = mesh.weighted_normals
+    out.pivot = mesh.pivot
+    out.render_meta = mesh.render_meta.clone()
+    let remap: Vec<Option<u64>> = Vec.new()
+    let ri: u64 = 0
+    while ri < verts.len() {
+        remap.push(.None)
+        ri = ri + 1
+    }
+    let ti: u64 = 0
+    while ti < tris.len() {
+        if !alive_tri[ti] {
+            ti = ti + 1
+            continue
+        }
+        let corners: [u64; 3] = tris[ti].corners
+        let nv: Vec<u64> = Vec.new()
+        let ci: u64 = 0
+        while ci < 3 {
+            let vi: u64 = corners[ci]
+            let mapped_o: Option<u64> = remap[vi]
+            if mapped_o is .Some(id) {
+                nv.push(id)
+            } else {
+                let av_r: (u64, PolyMesh) = PolyMesh.add_vert(out, verts[vi])
+                out = av_r.1
+                remap[vi] = .Some(av_r.0)
+                nv.push(av_r.0)
+            }
+            ci = ci + 1
+        }
+        let af_r: (u64, PolyMesh) = PolyMesh.add_face(out, nv, op_id, .None)
+        out = af_r.1
+        out.faces[af_r.0].mat_id = tris[ti].mat_id
+        out.faces[af_r.0].tags = tris[ti].tags.clone()
+        ti = ti + 1
+    }
+    if CornerColorField.of(mesh) is .Some(field) {
+        CornerColorField.paint(field, mut out)
+    }
+    let ew_r: (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut out)
+    return ew_r.1
+}
+
+/// sculta `decimate_mesh` (ops.rs:4583): ratio-validated entry point. Unclean
+/// input skips the guard; clean input runs guarded with a verification loop
+/// (retry at half the collapses while the output self-intersects, falling back
+/// to the input mesh), then certifies.
+pub fn decimate_mesh(mesh: PolyMesh, target_ratio: f64, target_faces: Option<u64>, op_id: u32) -> PolyMesh fails { MeshErr } {
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        fail MeshErr { msg: "decimate: empty mesh" }
+    }
+    if !(target_ratio > 0.0 && target_ratio <= 1.0) {
+        fail MeshErr { msg: "decimate: ratio must be greater than 0 and at most 1 (got ${dec_f64_disp(target_ratio)}); use faces= for an absolute triangle target" }
+    }
+    let ratio: f64 = target_ratio.max(0.05)
+    let tris: Vec<DecTri> = dec_tri_from_mesh(mesh)
+    let orig_tris: u64 = tris.len()
+    let goal: u64 = 0
+    if target_faces is .Some(tf) {
+        goal = if tf < 4 { 4 } else { tf }
+    } else {
+        goal = (orig_tris.to_f64() * ratio).round().max(4.0).to_u64()
+    }
+    if orig_tris <= goal {
+        return mesh.clone()
+    }
+    let si_clear: bool = check_self_intersections(mesh.clone(), SELF_INTERSECTION_BUDGET) is .Clear
+    if !si_clear {
+        return decimate_to_goal(mesh, mut tris, goal, false, op_id)
+    }
+    let out: PolyMesh = decimate_to_goal(mesh, mut tris.clone(), goal, true, op_id)
+    let clear_o: bool = check_self_intersections(out.clone(), SELF_INTERSECTION_BUDGET) is .Clear
+    while !clear_o {
+        let collapses: u64 = 0
+        if orig_tris > out.faces.len() {
+            collapses = (orig_tris - out.faces.len()) / 4
+        }
+        if collapses <= 1 {
+            out = mesh.clone()
+            break
+        }
+        let new_goal: u64 = orig_tris - 2 * collapses
+        out = decimate_to_goal(mesh, mut tris.clone(), new_goal, true, op_id)
+        clear_o = check_self_intersections(out.clone(), SELF_INTERSECTION_BUDGET) is .Clear
+    }
+    out = PolyMesh.add_certificates(out, true, false)
+    return out
+}

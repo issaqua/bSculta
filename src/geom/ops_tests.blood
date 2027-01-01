@@ -324,3 +324,41 @@ test "bevel: custom shape on sphere runs the profiled engine, stays valid" {
     let inv: MeshInvariants = MeshInvariants.compute(out)
     assert inv.watertight && inv.non_manifold_edges == 0 && inv.signed_volume > 0.0 && inv.signed_volume < 4.2
 }
+
+// ---- slice WP-04 (decimate, ops.rs :4583-5118 + fixtures :7053-7067) ----
+
+/// sculta subsurf_flat_quad_steps_and_decimate_collapse_meta (decimate part,
+/// ops.rs:7053-7067): sphere ratio 0.3 stays watertight with zero non-manifold
+/// edges and halves the triangle count; the boolean plate (box minus cylinder)
+/// at ratio 0.5 stays watertight.
+test "ops decimate sphere and plate preserve invariants" {
+    let sph_hi: PolyMesh = make_sphere(1.0, 24, 16, 6)
+    let orig_inv: MeshInvariants = MeshInvariants.compute(sph_hi)
+    let orig_tris: u64 = orig_inv.tris
+    let dec: PolyMesh = decimate_mesh(sph_hi, 0.3, .None, 7)?
+    let inv_d: MeshInvariants = MeshInvariants.compute(dec)
+    assert inv_d.watertight && inv_d.non_manifold_edges == 0 && inv_d.tris < orig_tris / 2
+    let b: PolyMesh = make_box(2.0, 2.0, 1.0, 3)
+    let plate_b: PolyMesh = PolyMesh.translate(mut b, Vec3.new(0.0, 0.0, 0.5))
+    let cyl: PolyMesh = make_cylinder(0.3, 2.0, 16, 8)
+    let plate: PolyMesh = boolean_op(plate_b, cyl, BoolOp.Difference, .None, 9)?
+    let dec_p: PolyMesh = decimate_mesh(plate, 0.5, .None, 10)?
+    let inv_dp: MeshInvariants = MeshInvariants.compute(dec_p)
+    assert inv_dp.watertight && inv_dp.non_manifold_edges == 0
+}
+
+/// sculta ops.rs:4590/4594 exact error texts (decimate_mesh entry guards) +
+/// the faces= clamp path (goal = max(tf, 4) stays runnable on a sphere).
+test "ops decimate exact error texts and faces clamp" {
+    let sph: PolyMesh = make_sphere(1.0, 8, 6, 1)
+    let e1: str = try { decimate_mesh(sph, 0.0, .None, 1)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert e1 == "decimate: ratio must be greater than 0 and at most 1 (got 0); use faces= for an absolute triangle target"
+    let e2: str = try { decimate_mesh(sph, 1.5, .None, 1)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert e2 == "decimate: ratio must be greater than 0 and at most 1 (got 1.5); use faces= for an absolute triangle target"
+    let empty: PolyMesh = PolyMesh.new()
+    let e3: str = try { decimate_mesh(empty, 0.5, .None, 1)?; "" } catch { MeshErr { msg: mm } => mm }
+    assert e3 == "decimate: empty mesh"
+    let dec_c: PolyMesh = decimate_mesh(sph, 0.5, .Some(2), 1)?
+    let inv_c: MeshInvariants = MeshInvariants.compute(dec_c)
+    assert inv_c.watertight && inv_c.non_manifold_edges == 0
+}

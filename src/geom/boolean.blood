@@ -2274,6 +2274,508 @@ pub fn largest_coordinate(v: Vec3) -> f64 {
     return a[0].max(a[1]).max(a[2])
 }
 
+// ============================================================================
+// Collapse-index machinery (WP-04 decimate slice): sculta boolean.rs
+// :11569-11960 — SI_PAIR_PAD, si_bounds_overlap, si_pair_overlaps, SiFrame,
+// LiveFace, FaceTree (median-split face box tree), CollapseIndex
+// (incremental self-intersection guard for edge collapse). Ported verbatim;
+// deviations recorded at each site below. DEVIATION(WP-04-D30): rust `&mut
+// self` threading -> blood read-borrow params that clone-thread (refit_all/
+// refit_face/rebuild_tree/dec_hits/dec_try clone the receiver, mutate the
+// clone, return it owned) — verdicts and state transitions identical, cost is
+// clone churn only; blood has no `&mut self` receiver form.
+// ============================================================================
+
+pub const SI_AABB_EPS: f64 = 1e-6
+pub const SI_PAIR_PAD: f64 = 2.0 * SI_AABB_EPS
+
+/// sculta `si_bounds_overlap` (boolean.rs:11574): padded closed-interval AABB overlap.
+pub fn si_bounds_overlap(a: Aabb, b: Aabb) -> bool {
+    return a.min.x <= b.max.x + SI_PAIR_PAD
+        && a.max.x >= b.min.x - SI_PAIR_PAD
+        && a.min.y <= b.max.y + SI_PAIR_PAD
+        && a.max.y >= b.min.y - SI_PAIR_PAD
+        && a.min.z <= b.max.z + SI_PAIR_PAD
+        && a.max.z >= b.min.z - SI_PAIR_PAD
+}
+
+/// sculta `arr.contains` for a fixed [u64; 3] corner triple (boolean.rs call sites).
+pub fn arr3_has(a: [u64; 3], x: u64) -> bool {
+    return a[0] == x || a[1] == x || a[2] == x
+}
+
+/// sculta `si_pair_overlaps` (boolean.rs:11622): first-corner fan rejection,
+/// index adjacency + padded bounds filter, then the full SI geometry predicate.
+pub fn si_pair_overlaps(vi: [u64; 3], ti: Tri, vj: [u64; 3], tj: Tri) -> bool {
+    if vi[0] == vj[0] || vi[0] == vj[1] || vi[0] == vj[2] {
+        return false
+    }
+    if arr3_has(vj, vi[1]) || arr3_has(vj, vi[2]) || !si_bounds_overlap(tj.aabb, ti.aabb) {
+        return false
+    }
+    return si_geometry_overlaps(ti, tj)
+}
+
+/// sculta `SiFrame` (boolean.rs:11586): unit-extent recentring frame for the
+/// self-intersection predicate. DEVIATION(WP-04-D20): rust `then(|| ...)`
+/// optionality kept as is .None early return; coordinates identical.
+@derive(Copy, Eq) pub struct SiFrame {
+    pub shift: Vec3,
+    pub inv_scale: f64,
+}
+
+pub fn SiFrame.new(bb: Aabb) -> Option<SiFrame> {
+    let extent: f64 = largest_coordinate(Aabb.size(bb))
+    if !(extent > 0.0 && extent.is_finite()) {
+        return .None
+    }
+    let center: Vec3 = Aabb.center(bb)
+    let is_far: bool = largest_coordinate(Vec3.max(center, Vec3.neg(center))) > 2.0 * extent
+    let shift: Vec3 = if is_far { center } else { V3_ZERO }
+    let inv_scale: f64 = 1.0 / extent
+    return .Some(SiFrame { shift: shift, inv_scale: inv_scale })
+}
+
+pub fn SiFrame.point(f: SiFrame, p: Vec3) -> Vec3 {
+    return Vec3.scale(Vec3.sub(p, f.shift), f.inv_scale)
+}
+
+/// sculta `SiFrame::triangle` (boolean.rs:11612): .None on degenerate.
+pub fn SiFrame.triangle(f: SiFrame, v: [Vec3; 3]) -> Option<Tri> {
+    let a: Vec3 = SiFrame.point(f, v[0])
+    let b: Vec3 = SiFrame.point(f, v[1])
+    let c: Vec3 = SiFrame.point(f, v[2])
+    return tri_from_verts_rel(a, b, c)
+}
+
+/// sculta `LiveFace` (boolean.rs:11807): a non-degenerate face in the unit frame.
+@derive(Copy, Eq) pub struct LiveFace {
+    pub verts: [u64; 3],
+    pub tri: Tri,
+}
+
+/// sculta `FaceTree::build` split recursion (boolean.rs:11694-11730).
+/// DEVIATION(WP-04-D21): rust `select_nth_unstable_by(mid, total_cmp-then-id)`
+/// reimplemented as full keyed sort (dot-axis, face-id) + split_at(mid) — the
+/// median value and the partition property (all <= mid left, all >= mid right)
+/// are identical; intra-partition order differs from quickselect, which is
+/// unobservable (leaf verdicts are id-ordered in dec_hits, bounds refit per leaf).
+/// DEVIATION(WP-04-D22): std.Ord.cmp on the f64 key vs rust total_cmp — identical
+/// for finite values except exact -0.0/0.0 (total_cmp orders -0.0 first; cmp says
+/// Equal and falls through to the face-id tiebreak). Coordinates are finite by
+/// construction (degenerate faces carry V3_ZERO centroids).
+/// DEVIATION(WP-04-D31): rust split() partitions order in place (split_at_mut)
+/// and pushes leaf boundaries into &mut starts separately; blood has no
+/// split_at_mut -> slice recursion returning the sorted group per call,
+/// concatenated low-then-high (DFS order identical to rust split(low); split(high),
+/// so starts[k]..starts[k+1] ranges match order ranges exactly).
+priv fn dec_split_faces(mut faces: Vec<u64>, leaves: u64, centers: Vec<Vec3>, mut starts: Vec<u64>) -> Vec<u64> {
+    if leaves == 1 {
+        let last: u64 = starts[starts.len() - 1]
+        starts.push(last + faces.len())
+        return faces.clone()
+    }
+    let mid: u64 = faces.len() / 2
+    if faces.len() > 1 {
+        let bounds: Aabb = Aabb.empty()
+        let fi: u64 = 0
+        while fi < faces.len() {
+            let f: u64 = faces[fi]
+            Aabb.include(mut bounds, centers[f])
+            fi = fi + 1
+        }
+        let size: Vec3 = Aabb.size(bounds)
+        let axis: Vec3 = if size.x >= size.y && size.x >= size.z {
+            V3_X
+        } else if size.y >= size.z {
+            V3_Y
+        } else {
+            V3_Z
+        }
+        let keyed: Vec<(f64, u64)> = Vec.new()
+        let ki: u64 = 0
+        while ki < faces.len() {
+            let f: u64 = faces[ki]
+            keyed.push((Vec3.dot(centers[f], axis), f))
+            ki = ki + 1
+        }
+        keyed.sort_by(|a: (f64, u64), b: (f64, u64)| -> std.Ordering {
+            let c: std.Ordering = std.Ord.cmp(a.0, b.0)
+            if c != std.Ordering.Equal {
+                return c
+            }
+            return std.Ord.cmp(a.1, b.1)
+        });
+        let ni: u64 = 0
+        while ni < faces.len() {
+            faces[ni] = keyed[ni].1
+            ni = ni + 1
+        }
+    }
+    let low: Vec<u64> = faces.slice(0, mid)
+    let high: Vec<u64> = faces.slice(mid, faces.len())
+    let low_sorted: Vec<u64> = dec_split_faces(mut low, leaves / 2, centers, mut starts)
+    let high_sorted: Vec<u64> = dec_split_faces(mut high, leaves / 2, centers, mut starts)
+    let out: Vec<u64> = Vec.new()
+    let li: u64 = 0
+    while li < low_sorted.len() {
+        out.push(low_sorted[li])
+        li = li + 1
+    }
+    let hi: u64 = 0
+    while hi < high_sorted.len() {
+        out.push(high_sorted[hi])
+        hi = hi + 1
+    }
+    return out
+}
+
+priv fn dec_div_ceil(n: u64, d: u64) -> u64 {
+    return (n + d - 1) / d
+}
+
+priv fn dec_next_pow2(n: u64) -> u64 {
+    let p: u64 = 1
+    while p < n {
+        p = p * 2
+    }
+    return p
+}
+
+/// sculta `FaceTree` (boolean.rs:11676): heap-ordered box tree over face numbers;
+/// children of node n are 2n+1/2n+2, leaves last (node >= starts.len()-2).
+pub struct FaceTree {
+    pub boxes: Vec<Aabb>,
+    pub order: Vec<u64>,
+    pub starts: Vec<u64>,
+    pub leaf_of: Vec<u64>,
+}
+
+/// sculta `FaceTree::build` (boolean.rs:11694): LEAF_FACES = 4 median splits.
+pub fn FaceTree.build(mut order_in: Vec<u64>, centers: Vec<Vec3>) -> FaceTree {
+    let leaves: u64 = dec_next_pow2(dec_div_ceil(order_in.len(), 4))
+    let starts: Vec<u64> = Vec.new()
+    starts.push(0)
+    let order: Vec<u64> = dec_split_faces(mut order_in, leaves, centers, mut starts)
+    let leaf_of: Vec<u64> = Vec.new()
+    let li: u64 = 0
+    while li < centers.len() {
+        leaf_of.push(0)
+        li = li + 1
+    }
+    let wi: u64 = 0
+    while wi + 1 < starts.len() {
+        let s0: u64 = starts[wi]
+        let s1: u64 = starts[wi + 1]
+        let fj: u64 = s0
+        while fj < s1 {
+            leaf_of[order[fj]] = wi
+            fj = fj + 1
+        }
+        wi = wi + 1
+    }
+    let boxes: Vec<Aabb> = Vec.new()
+    let bi: u64 = 0
+    while bi < 2 * leaves - 1 {
+        boxes.push(Aabb.empty())
+        bi = bi + 1
+    }
+    return FaceTree { boxes: boxes, order: order, starts: starts, leaf_of: leaf_of }
+}
+
+/// sculta `FaceTree::refit_all` (boolean.rs:11766): bottom-up recompute of every
+/// node box (leaf bounds from live faces, inner from children). Inlined leaf
+/// lookup: node is a leaf iff node + 1 >= starts.len() - 1 (rust checked_sub).
+pub fn FaceTree.refit_all(t: FaceTree, faces: Vec<Option<LiveFace>>) -> FaceTree {
+    let tt: FaceTree = t.clone()
+    let lv: u64 = tt.starts.len() - 1
+    let inner: u64 = lv - 1
+    let node: u64 = tt.boxes.len()
+    while node > 0 {
+        node = node - 1
+        if node >= inner {
+            let bounds: Aabb = Aabb.empty()
+            if node + 1 >= lv {
+                let leaf: u64 = node + 1 - lv
+                let s0: u64 = tt.starts[leaf]
+                let s1: u64 = tt.starts[leaf + 1]
+                let fi: u64 = s0
+                while fi < s1 {
+                    let f: u64 = tt.order[fi]
+                    let fo: Option<LiveFace> = faces[f]
+                    if fo is .Some(face) {
+                        Aabb.include(mut bounds, face.tri.aabb.min)
+                        Aabb.include(mut bounds, face.tri.aabb.max)
+                    }
+                    fi = fi + 1
+                }
+            }
+            tt.boxes[node] = bounds
+        } else {
+            let a: Aabb = tt.boxes[2 * node + 1]
+            let b: Aabb = tt.boxes[2 * node + 2]
+            tt.boxes[node] = Aabb { min: Vec3.min(a.min, b.min), max: Vec3.max(a.max, b.max) }
+        }
+    }
+    return tt
+}
+
+/// sculta `FaceTree::refit_face` (boolean.rs:11784): walk from the face leaf to
+/// the root while the box disagrees with the refit bounds.
+pub fn FaceTree.refit_face(t: FaceTree, face: u64, faces: Vec<Option<LiveFace>>) -> FaceTree {
+    let tt: FaceTree = t.clone()
+    let lv: u64 = tt.starts.len() - 1
+    let node: u64 = lv - 1 + tt.leaf_of[face]
+    // inline leaf_bounds(node)
+    let bounds: Aabb = Aabb.empty()
+    if node + 1 >= lv {
+        let leaf: u64 = node + 1 - lv
+        let s0: u64 = tt.starts[leaf]
+        let s1: u64 = tt.starts[leaf + 1]
+        let fi: u64 = s0
+        while fi < s1 {
+            let f: u64 = tt.order[fi]
+            let fo: Option<LiveFace> = faces[f]
+            if fo is .Some(face_live) {
+                Aabb.include(mut bounds, face_live.tri.aabb.min)
+                Aabb.include(mut bounds, face_live.tri.aabb.max)
+            }
+            fi = fi + 1
+        }
+    }
+    loop {
+        if tt.boxes[node] == bounds {
+            break
+        }
+        tt.boxes[node] = bounds
+        if node == 0 {
+            break
+        }
+        node = (node - 1) / 2
+        let a: Aabb = tt.boxes[2 * node + 1]
+        let b: Aabb = tt.boxes[2 * node + 2]
+        bounds = Aabb { min: Vec3.min(a.min, b.min), max: Vec3.max(a.max, b.max) }
+    }
+    return tt
+}
+
+/// sculta `CollapseIndex` (boolean.rs:11818): the live triangles of a mesh under
+/// edge collapse, refusing collapses that would make two of them intersect.
+pub struct CollapseIndex {
+    pub frame: SiFrame,
+    pub faces: Vec<Option<LiveFace>>,
+    pub removed: Vec<bool>,
+    pub live: u64,
+    pub built_live: u64,
+    pub tree: FaceTree,
+    pub moved: Vec<(u64, LiveFace)>,
+    pub stack: Vec<u64>,
+}
+
+/// sculta `CollapseIndex::new` (boolean.rs:11824): index all triangles in the
+/// unit frame; .None when bounds span no frame or 32-bit indices would overflow.
+pub fn CollapseIndex.new(bb: Aabb, points: Vec<Vec3>, triangles: Vec<[u64; 3]>) -> Option<CollapseIndex> {
+    let n: u64 = triangles.len()
+    if n >= 4294967295u64 || points.len() >= 4294967295u64 {
+        return .None
+    }
+    let frame_o: Option<SiFrame> = SiFrame.new(bb)
+    if frame_o is .None {
+        return .None
+    }
+    if frame_o is .Some(frame) {
+        let faces: Vec<Option<LiveFace>> = Vec.new()
+        let ti: u64 = 0
+        while ti < triangles.len() {
+            let verts: [u64; 3] = triangles[ti]
+            let tri_o: Option<Tri> = SiFrame.triangle(frame, [points[verts[0]], points[verts[1]], points[verts[2]]])
+            if tri_o is .Some(tri) {
+                faces.push(.Some(LiveFace { verts: verts, tri: tri }))
+            } else {
+                faces.push(.None)
+            }
+            ti = ti + 1
+        }
+        let removed: Vec<bool> = Vec.new()
+        let ri: u64 = 0
+        while ri < faces.len() {
+            removed.push(false)
+            ri = ri + 1
+        }
+        let live_n: u64 = faces.len()
+        let index: CollapseIndex = CollapseIndex {
+            frame: frame,
+            faces: faces,
+            removed: removed,
+            live: live_n,
+            built_live: 0,
+            tree: FaceTree.build(mut Vec.new(), Vec.new()),
+            moved: Vec.new(),
+            stack: Vec.new(),
+        }
+        index = CollapseIndex.rebuild_tree(index)
+        return .Some(index)
+    }
+    return .None
+}
+
+/// sculta `CollapseIndex::rebuild_tree` (boolean.rs:11861): degenerate faces get
+/// a leaf too; rebuild centers/order/tree and refit all boxes.
+pub fn CollapseIndex.rebuild_tree(idx: CollapseIndex) -> CollapseIndex {
+    let ix: CollapseIndex = idx.clone()
+    let centers: Vec<Vec3> = Vec.new()
+    let fi: u64 = 0
+    while fi < ix.faces.len() {
+        let fo: Option<LiveFace> = ix.faces[fi]
+        if fo is .Some(f) {
+            centers.push(Tri.centroid(f.tri))
+        } else {
+            centers.push(V3_ZERO)
+        }
+        fi = fi + 1
+    }
+    let order: Vec<u64> = Vec.new()
+    let oi: u64 = 0
+    while oi < ix.faces.len() {
+        if !ix.removed[oi] {
+            order.push(oi)
+        }
+        oi = oi + 1
+    }
+    ix.tree = FaceTree.build(mut order, centers)
+    ix.tree = FaceTree.refit_all(ix.tree, ix.faces)
+    ix.built_live = ix.live
+    return ix
+}
+
+/// sculta `CollapseIndex::hits_other_face` (boolean.rs:11920): whether face
+/// `id` intersects a live face touching neither u nor v; tree walk with padded
+/// bounds pruning, id-ordered predicate arguments.
+pub fn CollapseIndex.dec_hits(idx: CollapseIndex, id: u64, face: LiveFace, u: u64, v: u64) -> (bool, CollapseIndex) {
+    let ix: CollapseIndex = idx.clone()
+    let stack: Vec<u64> = Vec.new()
+    stack.push(0)
+    let hit: bool = false
+    let lv: u64 = ix.tree.starts.len() - 1
+    while stack.len() > 0 {
+        let node: u64 = stack.pop() ?? 0
+        let nb: Aabb = ix.tree.boxes[node]
+        if !si_bounds_overlap(nb, face.tri.aabb) {
+            continue
+        }
+        if node + 1 < lv {
+            stack.push(2 * node + 2)
+            stack.push(2 * node + 1)
+            continue
+        }
+        let leaf: u64 = node + 1 - lv
+        let s0: u64 = ix.tree.starts[leaf]
+        let s1: u64 = ix.tree.starts[leaf + 1]
+        let ni: u64 = s0
+        while ni < s1 {
+            let other_id: u64 = ix.tree.order[ni]
+            let other_o: Option<LiveFace> = ix.faces[other_id]
+            if other_o is .Some(other) {
+                if arr3_has(other.verts, u) || arr3_has(other.verts, v) {
+                    ni = ni + 1
+                    continue
+                }
+                let lo: bool = id < other_id
+                let a_tri: Tri = if lo { face.tri } else { other.tri }
+                let b_tri: Tri = if lo { other.tri } else { face.tri }
+                let a_v: [u64; 3] = if lo { face.verts } else { other.verts }
+                let b_v: [u64; 3] = if lo { other.verts } else { face.verts }
+                if si_pair_overlaps(a_v, a_tri, b_v, b_tri) {
+                    hit = true
+                    break
+                }
+            }
+            ni = ni + 1
+        }
+        if hit {
+            break
+        }
+    }
+    return (hit, ix)
+}
+
+/// sculta `CollapseIndex::try_collapse` (boolean.rs:11875): merge vertex v into
+/// u at new_p if no two live faces intersect; a refused collapse changes nothing.
+/// DEVIATION(WP-04-D23): rust refits per-face inside the clear branch; blood
+/// keeps per-face refit_face calls (identical final box state — refit_face walks
+/// the leaf-to-root path with the same bounds computation refit_all would do).
+pub fn CollapseIndex.dec_try(idx: CollapseIndex, u: u64, v: u64, new_p: Vec3, points: Vec<Vec3>, incident: Vec<(u64, [u64; 3])>) -> (bool, CollapseIndex) {
+    let ix: CollapseIndex = idx.clone()
+    let moved: Vec<(u64, LiveFace)> = Vec.new()
+    let all_usable: bool = true
+    let ii: u64 = 0
+    while ii < incident.len() {
+        let entry: (u64, [u64; 3]) = incident[ii]
+        let id: u64 = entry.0
+        let old: [u64; 3] = entry.1
+        if arr3_has(old, u) && arr3_has(old, v) {
+            ii = ii + 1
+            continue
+        }
+        let corners: [Vec3; 3] = [V3_ZERO, V3_ZERO, V3_ZERO]
+        let mapped: [u64; 3] = [0, 0, 0]
+        let ci: u64 = 0
+        while ci < 3 {
+            let w: u64 = old[ci]
+            corners[ci] = if w == u || w == v { new_p } else { points[w] }
+            mapped[ci] = if w == v { u } else { w }
+            ci = ci + 1
+        }
+        let tri_o: Option<Tri> = SiFrame.triangle(ix.frame, corners)
+        if tri_o is .Some(tri) {
+            moved.push((id, LiveFace { verts: mapped, tri: tri }))
+        } else {
+            all_usable = false
+            break
+        }
+        ii = ii + 1
+    }
+    // The moved faces all share u, so they cannot count as intersecting each
+    // other (rust comment boolean.rs:11899) — only hits_other_face per moved face.
+    let clear: bool = all_usable
+    let mi: u64 = 0
+    while clear && mi < moved.len() {
+        let m: (u64, LiveFace) = moved[mi]
+        let hr: (bool, CollapseIndex) = CollapseIndex.dec_hits(ix, m.0, m.1, u, v)
+        ix = hr.1
+        if hr.0 {
+            clear = false
+        }
+        mi = mi + 1
+    }
+    if clear {
+        let jj: u64 = 0
+        while jj < incident.len() {
+            let entry: (u64, [u64; 3]) = incident[jj]
+            let id: u64 = entry.0
+            let old: [u64; 3] = entry.1
+            if arr3_has(old, u) && arr3_has(old, v) && !ix.removed[id] {
+                ix.removed[id] = true
+                ix.live = ix.live - 1
+                ix.faces[id] = .None
+                ix.tree = FaceTree.refit_face(ix.tree, id, ix.faces)
+            }
+            jj = jj + 1
+        }
+        let mk: u64 = 0
+        while mk < moved.len() {
+            let m: (u64, LiveFace) = moved[mk]
+            ix.faces[m.0] = .Some(m.1)
+            ix.tree = FaceTree.refit_face(ix.tree, m.0, ix.faces)
+            mk = mk + 1
+        }
+        if ix.live * 2 < ix.built_live {
+            ix = CollapseIndex.rebuild_tree(ix)
+        }
+    }
+    return (clear, ix)
+}
+
 /// DEVIATION(WP-03): local copy of `crate::spatial::closest_pt_on_tri` (spatial.rs:192,
 /// Ericson RTCD) — spatial.rs is WP-07 and not ported yet; the gate needs it for the
 /// clearance test. Replace when WP-07 lands.

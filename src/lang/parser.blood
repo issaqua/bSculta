@@ -278,8 +278,9 @@
 //       this list entry was stale, corrected in E4b-2m), mat inner arm
 //       (:7855 — certified fast path covers),
 //       decal_anchor|anchor (:8474 — parse_decal_anchor_val unported, D21),
-//       decimate|lod (:8094 —
-//       WP-07 deferral per port-plan WP-04), vcolor|bake_color bare
+//       decimate|lod (:8094 — PORTED in the WP-04 decimate slice; ratio/faces
+//       kw resolution, clamp warning, exact error texts, ops.blood engine),
+//       vcolor|bake_color bare
 //       op_vcolor call (:8479+ — kw validation landed E4b-2j, ops.rs:5118
 //       absent, D30),
 //       imprint (:8709-8740 — LANDED E4b-2k; parse helpers
@@ -8107,6 +8108,35 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
             // (mesh is a read-borrow param — result goes through a typed local.)
             let mesh_r: PolyMesh = try { PolyMesh.assign_material(mesh.clone(), mat, tag_filter)? } catch { MeshErr { .. } => mesh.clone() };
             return mesh_r;
+        } else if op_name == "decimate" || op_name == "lod" {
+            // pipeline.rs:8094-8118 verbatim (WP-04 decimate slice): ratio from
+            // ratio=|pos[0] def 0.5; target_faces from faces=|target_faces= (kw
+            // only — argcheck max_pipe_positional=1, argcheck.blood:772), finite
+            // x < 4.0 clamped to 4.0 with the exact warning text (ec_f64_disp
+            // Display parity); decimate_mesh (ops.blood, fails { MeshErr }) result
+            // wrapped "${ctx}: ${em}" exactly as rust "{ctx}: {e}" (ops.rs:4626
+            // String error → D24 MeshErr convention). Usage suffix rides the
+            // lib.rs:238 op_usage_hint entry (parser.blood:8160).
+            let rt_o: Option<Val> = KwArgs.get(kw, "ratio");
+            let rt_v: Option<Val> = if rt_o.is_some() { rt_o } else { pl_pos_get(pos.clone(), 0) };
+            let ratio: f64 = 0.5;
+            if rt_v is .Some(rtv) {
+                ratio = Val.as_num(rtv, ctx)?;
+            }
+            let tf_o: Option<Val> = KwArgs.get_any(kw, ["faces", "target_faces"].to_vec());
+            let target_faces: Option<u64> = .None;
+            if tf_o is .Some(tfv) {
+                let x: f64 = Val.as_num(tfv, ctx)?;
+                if x.is_finite() && x < 4.0 {
+                    Scene.push_warning(mut p.scene, "decimate: faces=${ec_f64_disp(x)} clamped to 4 (a closed solid has at least 4 faces)");
+                }
+                target_faces = .Some(x.max(4.0).to_u64());
+            }
+            let dm_r: (Option<PolyMesh>, Option<str>) = try { (.Some(decimate_mesh(mesh.clone(), ratio, target_faces, op_id)?), .None) } catch { MeshErr { msg: em_dec } => (.None, .Some(em_dec)) };
+            if dm_r.1 is .Some(em_dec2) {
+                fail LangErr { msg: "${ctx}: ${em_dec2}" };
+            }
+            return dm_r.0.unwrap_or(PolyMesh.new());
         }
     // Loud fallback: arms not yet ported stay stub-loud (E4b-2 series) — the text is
     // the pinned stub text, so unported-op pins keep passing unchanged.
