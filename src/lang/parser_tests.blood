@@ -574,6 +574,28 @@ test "parser: E4b-2a bevel arm real dispatch + stub coverage (pipeline.rs:7599-7
     assert e2_err("box(6, 6, 6) | intent(\"seated\")") == "apply_pipe_op_inner('intent'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2) (usage: intent(\"seated\"|\"reveal\"|\"display\"|\"sheet\"))"
 }
 
+test "parser: E4b-2b subsurf arm real dispatch (pipeline.rs:7678-7745)" {
+    // real subsurf: box subdivided once -> more faces than the raw box
+    let v = e2_eval("box(6, 6, 6) | subsurf(1)")?
+    if v is .Mesh(m) {
+        assert m.faces.len() > 6
+    } else {
+        fail bsculpta.LangErr { msg: "subsurf op-call did not produce a mesh" }
+    }
+    // invalid crease (bare-word string at pos[1]) -> rust's exact text;
+    // subsurf has NO op_usage_hint entry (lib.rs:226-268 table has no arm),
+    // so attach_topic_usage_hint leaves the text untouched.
+    assert e2_err("box(6, 6, 6) | subsurf(1, x)") == "line 1: | subsurf(): invalid crease value (expected bool or finite angle in degrees)"
+    // crease=true path returns a mesh (55.0 deg seam creases; before_sharp
+    // skipped when crease_deg is Some)
+    let v2 = e2_eval("box(6, 6, 6) | subsurf(1, crease=true)")?
+    if v2 is .Mesh(m2) {
+        assert m2.faces.len() > 6
+    } else {
+        fail bsculpta.LangErr { msg: "subsurf crease=true did not produce a mesh" }
+    }
+}
+
 test "parser: E4b-1 at= batch limit exact text (pipeline.rs:7099-7112)" {
     let src: str = "box(1, 1, 1) | cut(sphere(0.5), at=["
     let pi: u64 = 0

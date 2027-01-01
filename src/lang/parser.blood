@@ -5899,6 +5899,83 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
         }
         return in_r.0.unwrap_or(PolyMesh.new());
     }
+    if op_name == "subsurf" || op_name == "subdiv" {
+        // pipeline.rs:7678-7745 — levels (kw levels|level|n, then pos[0],
+        // default 1.0) whole_count + clamp warning 0..=4; crease (kw "crease",
+        // then pos[1]): true -> (55.0, true), false -> (none, false), finite
+        // deg > 0 -> (Some(deg), false), finite <= 0 -> (none, false), else
+        // invalid-crease error; eff_lv = min(lv, 4); face budget vs
+        // max_faces_per_part with saturating 4^(eff_lv-1); before_sharp
+        // sharp-edge count when eff_lv > 0 && no crease_deg; seam-wrinkle
+        // warning chain (conc_before >= 4, conv_after >= before+12 && >
+        // before*2) recorded on scene.subsurf_seam_warnings + push_warning.
+        let kw_lv_opt: Option<Val> = KwArgs.get_any(kw, ["levels", "level", "n"].to_vec());
+        let lv_opt: Option<Val> = if kw_lv_opt is .Some(_) { kw_lv_opt.clone() } else { pl_pos_get(pos, 0) };
+        let lv_f: f64 = 1.0;
+        if lv_opt is .Some(sv) {
+            lv_f = Val.as_num(sv, ctx)?;
+        }
+        let lv: u64 = whole_count(lv_f, ctx)?;
+        // read before warn_if_clamped (which takes scene by value)
+        let mfp: u64 = p.scene.max_faces_per_part;
+        warn_if_clamped(mut p.scene, "subsurf", "levels", lv, 0, 4);
+        let crease_deg: Option<f64> = .None;
+        let crease_seams: bool = false;
+        let kw_cv_opt: Option<Val> = KwArgs.get(kw, "crease");
+        let cv_opt: Option<Val> = if kw_cv_opt is .Some(_) { kw_cv_opt.clone() } else { pl_pos_get(pos, 1) };
+        if cv_opt is .Some(cv) {
+            if cv is .Bool(b) {
+                if b {
+                    crease_deg = .Some(55.0);
+                    crease_seams = true;
+                }
+            } else if cv is .Num(d) {
+                if !d.is_finite() {
+                    fail LangErr { msg: "${ctx}: invalid crease value (expected bool or finite angle in degrees)" };
+                }
+                if d > 0.0 {
+                    crease_deg = .Some(d);
+                }
+            } else {
+                fail LangErr { msg: "${ctx}: invalid crease value (expected bool or finite angle in degrees)" };
+            }
+        }
+        let eff_lv: u64 = if lv < 4 { lv } else { 4 };
+        if mfp > 0 && eff_lv > 0 {
+            let corners: u64 = 0;
+            for f in mesh.faces {
+                corners += f.verts.len();
+            }
+            // eff_lv in 1..=4 here, so 4^(eff_lv-1) in {1,4,16,64} — exact,
+            // no saturation needed (rust saturating_pow is unreachable).
+            let pw4: u64 = if eff_lv == 1 { 1 } else if eff_lv == 2 { 4 } else if eff_lv == 3 { 16 } else { 64 };
+            let est_faces: u64 = std.u64.saturating_mul(corners, pw4);
+            if est_faces > mfp {
+                fail LangErr { msg: "${ctx}: subsurf(${lv}) would produce ~${est_faces} faces, exceeding max_faces_per_part (${mfp}). Lower levels (e.g. subsurf(1)) or reduce input segs before subsurf" };
+            }
+        }
+        let before_sharp: Option<(u64, u64)> = if eff_lv > 0 && crease_deg is .None {
+            .Some(count_sharp_dihedral_edges(mesh.clone(), 15.0))
+        } else {
+            .None
+        };
+        let out: PolyMesh = subsurf_catmull_clark_with_seam_creases(mesh.clone(), lv, crease_deg, crease_seams, op_id);
+        if before_sharp is .Some(bs) {
+            let cb: u64 = bs.0;
+            let nb: u64 = bs.1;
+            if nb >= 4 {
+                let after_r: (u64, u64) = count_sharp_dihedral_edges(out.clone(), 15.0);
+                let ca: u64 = after_r.0;
+                if ca >= cb + 12 && ca > cb * 2 {
+                    let new_spikes: u64 = ca - cb;
+                    let msg: str = "subsurf: smooth subdivision creased/wrinkled a seam (${new_spikes} new sharp convex edges >15°); pass crease=true or crease=20 to keep boolean seams clean";
+                    p.scene.subsurf_seam_warnings.push(msg.clone());
+                    Scene.push_warning(mut p.scene, msg);
+                }
+            }
+        }
+        return out;
+    }
     // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c) — the text is
     // the pinned stub text, so unported-op pins keep passing unchanged.
     fail LangErr { msg: "apply_pipe_op_inner('${op_name}'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2)" };
