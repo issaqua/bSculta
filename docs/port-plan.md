@@ -458,7 +458,20 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   pushed as rust does), only the op_vcolor call (ops.rs:5118, absent
   blood-side) stubs loud — so all validation texts + warnings are parity-
   exact and only op_vcolor's own errors are unreachable; 10 pins exact incl.
-  lib.rs:237 suffix. Commit 696f3b4; container gate: check ok, native 519/519. Remaining:
+  lib.rs:237 suffix. Commit 696f3b4; container gate: check ok, native 519/519.
+  Parser slice E4b-2k landed — imprint (:8709-8740) + parse_imprint_curves
+  (:8909-8985) + parse_single_imprint_polyline (:9187-9245) verbatim:
+  mesh-segments / single-polyline / list-of-polylines dispatch, auto-close
+  detection (3D Vec3.len < 1e-6, 2D hypot < 1e-6, closed default), faces|pos[1]
+  selector (parse_simple Tag fallback — never fails, ctx-wrapped), tag kw
+  default "imprint", imprint_curves_on_faces ctx-wrapped (ops.blood:4279;
+  mesh.clone perf-only D29 class + unwrap_or(mesh.clone) return-site idiom).
+  New idiom: fail-in-catch MeshErr->LangErr wrapping (ops_tests.blood:239
+  pattern) — nested tuple-in-generic-in-tuple type annotations do not parse
+  in blood, so the catch arm fails directly with the ctx text. 11 pins exact
+  incl. success path + Tag-0-faces text; literal classification note: 3-num
+  tuples parse as Num3, 4-tuples as List (pins adjusted to rust-identical
+  dispatch). Commit 86c616f; container gate: check ok, native 520/520. Remaining:
   apply_pipe_op_inner arms not yet ported — box_uv (:7556, uv::
   box_uv_project_ex confirmed ABSENT blood-side), move|translate inner arm (:7744 —
   certified fast path already live at parser :5250), align (:7825) +
@@ -469,9 +482,8 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   (:8474 — parse_decal_anchor_val unported, D21), vcolor|bake_color bare
   op_vcolor call (:8479+ — fn= path + full kw validation landed E4b-2j;
   ops.rs:5118 absent blood-side, loud stub),
-  bisect/imprint/grid_on/group (:8662-8805; remesh landed E4b-2f, bisect+grid_on+group
-  landed E4b-2g; imprint :8708-8740 remains — parse_imprint_curves/
-  parse_single_imprint_polyline unported, core deps ported ops.blood) + helper parses
+  bisect/imprint/grid_on/group (:8662-8805 ALL landed — remesh E4b-2f, bisect+
+  grid_on+group E4b-2g, imprint+parse helpers E4b-2k) + helper parses
   (:8806-9356; eval_extrude2d_call/parse_extrude2d_plane_and_bounds landed
   E3d, parse_dir_vec landed E4b-2f),
   json_to_val (:9245) + load_texture_asset (:9276),

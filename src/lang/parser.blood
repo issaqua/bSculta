@@ -200,6 +200,16 @@
 //       order is preserved (all validation texts + scene warnings parity-
 //       exact), then the op_vcolor call stubs loud — only op_vcolor's own
 //       errors are unreachable. fn= path shares D29's perf-only idioms.
+//   D31 (slice E4b-2k) imprint parse helpers: (a) fail-in-catch idiom — the
+//       catch arm of `try { extract(...)? } catch { MeshErr { msg: em } =>
+//       fail LangErr { msg: "${ctx}: ${em}" } }` wraps MeshErr texts exactly
+//       like rust's map_err; needed because nested tuple-in-generic-in-tuple
+//       type annotations do not parse in blood (the old tuple-returning
+//       try/catch pattern only works with simple element types). (b) Vec.pop()
+//       refuses unhandled failure — auto-close pop rewritten as rebuild-
+//       without-last-element. (c) literal classification: `(a, b, c)` numeric
+//       tuples parse as Val.Num3, `(a, b, c, d)` as Val.List — pins must
+//       route inputs through the same classification rust's Val uses.
 //   E4b-2 arm ledger (pipeline.rs:7533-8805). LANDED real: head guards
 //       (:7542-7551), hull (:7553), merge (:7555), offset (:7589), bevel (:7599,
 //       #859 positional shift + current_target warning loc), shell (:7641,
@@ -242,7 +252,9 @@
 //       pipe_op :9025-9092, E4b-2i verbatim), unwrap|uv fn= path (:8357-8427,
 //       E4b-2i verbatim; D29 perf-only clones + bare-path stub ordering),
 //       vcolor|bake_color (:8479-8632, E4b-2j: fn= verbatim + full kw
-//       validation order preserved, D30). STAY
+//       validation order preserved, D30), imprint (:8709-8740 + parse
+//       helpers :8909-8985/:9187-9245, E4b-2k verbatim; fail-in-catch
+//       MeshErr->LangErr idiom, D31). STAY
 //       LOUD (deferred, deps missing or out of slice): box_uv (:7556, uv::
 //       box_uv_project_ex verified ABSENT blood-side), move|translate inner arm
 //       (:7744 — the certified fast path :5250 covers the pipe route), align
@@ -254,8 +266,8 @@
 //       uv::unwrap_lscm ABSENT blood-side, D29), vcolor|bake_color bare
 //       op_vcolor call (:8479+ — kw validation landed E4b-2j, ops.rs:5118
 //       absent, D30),
-//       imprint (:8708-8740 — parse_imprint_curves/parse_single_imprint_polyline
-//       unported; core deps ported ops.blood:3425/3688/4279).
+//       imprint (:8709-8740 — LANDED E4b-2k; parse helpers
+//       parse_imprint_curves/parse_single_imprint_polyline ported verbatim).
 //       Loud-fallback text is the pinned stub text, so unported-op pins keep
 //       passing unchanged slice by slice.
 
