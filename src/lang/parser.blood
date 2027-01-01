@@ -1,0 +1,275 @@
+// parser.blood — sculta pipeline.rs Parser struct + cursor + scene-error mapping,
+// on top of val.blood / lex.blood / argcheck.blood / pipe_helpers.blood.
+//
+// Port map:
+//   pipeline.rs:1685-1719   Parser struct             -> Parser (owned Scene, Vec toks)
+//   pipeline.rs:9311-9349   eval_pipe_inner construct -> Parser.new (vars seeded from
+//                            scene.scalars(), current_dir from scene.script_dir())
+//   pipeline.rs:2193-2243   enter/leave/peek/line/advance/bump/expect
+//   pipeline.rs:2296-2347   warn_name_only_mats
+//   pipeline.rs:2349-2356   map_scene_err
+//   lib.rs:31-48,202-204    LangError::from_scene / is_invariant_violation(_err)
+//                           -> LangErr associated fns in val.blood
+// Deferred (need the expression parser / statement dispatch, later WP-06 slices):
+//   pipeline.rs:2245-2274   run_stmts
+//   pipeline.rs:2276-2291   run
+//   pipeline.rs:2358+       parse_stmt dispatch
+//
+// Deviations:
+//   D1  Rust `Parser<'a>` holds `&'a mut Scene` + `Arc<[(Tok, usize)]>`; blood Parser
+//       owns `scene: Scene` (blood Scene methods take value/mut Scene and copy) and
+//       `toks: Vec<(Tok, u64)>`; usize -> u64 under the ported bounds.
+//   D2  pipeline.rs:70-72 `type CachedChecks` / `type TrackedPipeVal` aliases — blood
+//       has no `type` aliases; the tuple types are written inline at use sites.
+//   D3  warn_name_only_mats drops the `Arc::ptr_eq` consecutive-prototype dedup —
+//       blood has no pointer identity and placed_nodes returns owned meshes.
+//       Reprocessing a structurally identical mesh is idempotent (same `used`
+//       marks, same `other_owner`), so the warning set is identical.
+//   D4  `std::mem::take(&mut self.name_only_mats)` -> read the field, reset with
+//       `std.Map.new()`.
+//   D5  conflict ordering — Rust `sort_unstable` on (line, name, owner) tuples; blood
+//       sort_by compares (line, name) only. `other_owner` is a function of the map
+//       key `name` (one owner per name), so the total order is identical
+//       (pipe_helpers D7 reasoning).
+//   D6  `Vec::with_capacity(8)` locals / `Vec::with_capacity(4)` pos_pool ->
+//       `Vec.new()` (pure perf pre-allocation, no behaviour change).
+//   D7  `LangError::from_scene` / `is_invariant_violation` land on `LangErr`
+//       (val.blood D4 collapse); both Rust from_scene arms produce the same
+//       "context: display" string, and the invariant check is the lib.rs:202
+//       substring test.
+
+namespace bsculpta
+
+// pipeline.rs:1685-1719 — parser state. Blood holds the Scene by value (D1).
+pub struct Parser {
+    pub toks: Vec<(Tok, u64)>,
+    pub pos: u64,
+    pub depth: u64,
+    pub stmts: u64,
+    pub comp_steps: u64,
+    pub join_bytes_left: u64,
+    pub macro_depth: u64,
+    pub macro_calls: u64,
+    pub current_dir: Option<str>,
+    pub include_stack: Vec<str>,
+    pub scene: Scene,
+    pub vars: std.Map<str, Val>,
+    /// Lexical stack for macro parameters and list-comprehension loop variables,
+    /// searched in reverse before `vars` (pipeline.rs:1697-1698 comment).
+    pub locals: Vec<(str, Val)>,
+    pub macros: Vec<(str, MacroDef)>,
+    pub last_stmt_bare_selector: Option<(u64, str, str)>,
+    pub current_target: Option<str>,
+    pub pending_group: Option<(str, Option<Pivot>)>,
+    pub bool_read_depth: u64,
+    pub consumed_reads: Vec<str>,
+    pub refined_reads: Vec<str>,
+    pub invariant_err: Option<LangErr>,
+    /// First name-only assignment for each material in this evaluation.
+    pub name_only_mats: std.Map<str, NameOnlyMaterial>,
+    /// Fresh (si_ok, manifold_ok, already_stamped) certificates for the mesh just
+    /// returned by eval_call / eval_macro_call (pipeline.rs:1710-1712 comment).
+    pub last_fresh_certs: Option<(bool, bool, bool)>,
+    /// Reusable positional-argument buffers (pipeline.rs:1714 comment).
+    pub pos_pool: Vec<Vec<Val>>,
+    /// Reusable keyword-argument buffers (pipeline.rs:1716 comment).
+    pub kw_pool: Vec<KwArgs>,
+}
+
+// pipeline.rs:9311-9349 — eval_pipe_inner constructs the Parser inline; blood keeps
+// the same field seeding (vars from scene.scalars(), current_dir from script_dir()).
+pub fn Parser.new(move toks: Vec<(Tok, u64)>, move scene: Scene) -> Parser {
+    let vars: std.Map<str, Val> = std.Map.new();
+    let scalars: std.Map<str, f64> = Scene.scalars(scene);
+    for e in std.Map.into_entries(move scalars) {
+        std.Map.insert(mut vars, e.0.clone(), Val.Num(e.1));
+    }
+    let current_dir: Option<str> = Scene.script_dir(scene);
+    return Parser {
+        toks: toks,
+        pos: 0,
+        depth: 0,
+        stmts: 0,
+        comp_steps: 0,
+        join_bytes_left: MAX_JOIN_BYTES,
+        macro_depth: 0,
+        macro_calls: 0,
+        current_dir: current_dir,
+        include_stack: Vec.new(),
+        scene: scene,
+        vars: vars,
+        locals: Vec.new(),
+        macros: Vec.new(),
+        last_stmt_bare_selector: .None,
+        current_target: .None,
+        pending_group: .None,
+        bool_read_depth: 0,
+        consumed_reads: Vec.new(),
+        refined_reads: Vec.new(),
+        invariant_err: .None,
+        name_only_mats: std.Map.new(),
+        last_fresh_certs: .None,
+        pos_pool: Vec.new(),
+        kw_pool: Vec.new(),
+    };
+}
+
+// pipeline.rs:2194-2207 — enter: depth guard with the nesting-limit message.
+pub fn Parser.enter(mut p: Parser) -> () fails { LangErr } {
+    p.depth = p.depth + 1;
+    if p.depth > MAX_PARSE_DEPTH {
+        let limit: u64 = MAX_PARSE_DEPTH / 2 - 1;
+        let maxd: u64 = MAX_PARSE_DEPTH;
+        let line: u64 = Parser.line(p);
+        fail LangErr {
+            msg: "line ${line}: expression nesting exceeds limit (${maxd} parser levels). Brackets and calls use two levels each, so they can nest about ${limit} deep; break nested expressions into named _tmp variables",
+        };
+    }
+    return ();
+}
+
+// pipeline.rs:2208-2210 — leave: saturating decrement.
+pub fn Parser.leave(mut p: Parser) {
+    if p.depth > 0 {
+        p.depth = p.depth - 1;
+    }
+}
+
+// pipeline.rs:2211-2216 — peek/line (Rust borrows; blood returns owned clones).
+pub fn Parser.peek(p: Parser) -> Tok {
+    return p.toks[p.pos].0.clone();
+}
+
+pub fn Parser.line(p: Parser) -> u64 {
+    return p.toks[p.pos].1;
+}
+
+// pipeline.rs:2217-2227 — advance/bump.
+pub fn Parser.advance(mut p: Parser) {
+    if p.pos + 1 < p.toks.len() {
+        p.pos = p.pos + 1;
+    }
+}
+
+pub fn Parser.bump(mut p: Parser) -> Tok {
+    let t: Tok = p.toks[p.pos].0.clone();
+    if p.pos + 1 < p.toks.len() {
+        p.pos = p.pos + 1;
+    }
+    return t;
+}
+
+// pipeline.rs:2229-2243 — expect: Tok equality (val.blood @derive(std.Eq)) else the
+// "expected X, got Y" message.
+pub fn Parser.expect(mut p: Parser, expected: Tok) -> () fails { LangErr } {
+    if Parser.peek(p) == expected {
+        Parser.advance(mut p);
+        return ();
+    }
+    let want: str = Tok.describe(expected);
+    let got: str = Tok.describe(Parser.peek(p));
+    let line: u64 = Parser.line(p);
+    fail LangErr { msg: "line ${line}: expected ${want}, got ${got}" };
+}
+
+// pipeline.rs:2296-2347 — warn_name_only_mats. Deviations D3/D4/D5 in the header.
+pub fn Parser.warn_name_only_mats(mut p: Parser) {
+    let checks: std.Map<str, NameOnlyMaterial> = p.name_only_mats;
+    p.name_only_mats = std.Map.new();
+    if checks.len() == 0 {
+        return;
+    }
+    let nodes: Vec<SceneExportNode> = Scene.placed_nodes(p.scene);
+    for node in nodes {
+        let materials: Vec<Material> = node.mesh.materials.clone();
+        if materials.len() == 0 {
+            continue;
+        }
+        let any_check: bool = false;
+        for m in materials {
+            if std.Map.contains(checks, m.name.clone()) {
+                any_check = true;
+            }
+        }
+        if !any_check {
+            continue;
+        }
+        let used: Vec<bool> = Vec.filled(materials.len(), false);
+        for face in node.mesh.faces {
+            if face.mat_id < used.len() {
+                used[face.mat_id.to_u64()] = true;
+            }
+        }
+        let i: u64 = 0;
+        while i < materials.len() {
+            let mat: Material = materials[i];
+            if !used[i] {
+                i = i + 1;
+                continue;
+            }
+            let check_o: Option<NameOnlyMaterial> = std.Map.lookup(checks, mat.name.clone());
+            if check_o is .Some(check) {
+                let new_used: bool = check.used;
+                let new_owner: Option<str> = check.other_owner;
+                if mat == check.material {
+                    new_used = true;
+                } else if new_owner is .None {
+                    new_owner = .Some(node.name.clone());
+                }
+                std.Map.insert(
+                    mut checks,
+                    mat.name.clone(),
+                    NameOnlyMaterial {
+                        line: check.line,
+                        material: check.material,
+                        used: new_used,
+                        other_owner: new_owner,
+                    },
+                );
+            }
+            i = i + 1;
+        }
+    }
+    let conflicts: Vec<(u64, str, str)> = Vec.new();
+    for e in std.Map.into_entries(move checks) {
+        let name: str = e.0.clone();
+        let check: NameOnlyMaterial = e.1;
+        if check.used {
+            if check.other_owner is .Some(owner) {
+                conflicts.push((check.line, name, owner.clone()));
+            }
+        }
+    }
+    conflicts.sort_by(wm_conflict_ord);
+    for c in conflicts {
+        let line: u64 = c.0;
+        let name: str = c.1;
+        let owner: str = c.2;
+        Scene.push_warning(
+            mut p.scene,
+            "line ${line}: mat(\"${name}\") with only a name creates a default material. To reuse the material on ${owner}, repeat its arguments.",
+        );
+    }
+}
+
+// pipeline.rs:2349-2356 — map_scene_err: typed message + invariant capture.
+// Rust copies the Display string first, then conditionally moves the typed error;
+// blood mirrors that with msg.clone() before the store (the helper's substring
+// test is lib.rs:202 itself, so the inline check is the same parity).
+pub fn Parser.map_scene_err(mut p: Parser, ctx: str, err: SceneError) -> str {
+    let typed: LangErr = LangErr.from_scene(ctx, err);
+    let msg: str = typed.msg.clone();
+    if msg.contains("invariant violation on '") {
+        p.invariant_err = .Some(typed);
+    }
+    return msg;
+}
+
+// D5 comparator: (line, name) — `other_owner` is a function of `name`, so this is
+// the same total order as Rust's (line, name, owner) tuple sort.
+priv fn wm_conflict_ord(a: (u64, str, str), b: (u64, str, str)) -> std.Ordering {
+    return match std.Ord.cmp(a.0, b.0) {
+        std.Ordering.Equal => std.Ord.cmp(a.1, b.1),
+        other => other,
+    };
+}

@@ -32,6 +32,20 @@ pub struct LangErr {
     pub msg: str,
 }
 
+// lib.rs:31-40 — LangError::from_scene. val.blood D4 collapses the Rust enum to
+// LangErr{msg}: the InvariantViolation arm's Display and the Message arm's
+// "{context}: {other}" both reduce to "context: <SceneError display>".
+pub fn LangErr.from_scene(context: str, err: SceneError) -> LangErr {
+    let display: str = SceneError.message(err);
+    return LangErr { msg: "${context}: ${display}" };
+}
+
+// lib.rs:43-45 (typed arm) + lib.rs:202-204 (string sniff for exit code 3) —
+// one substring test serves both once the enum is collapsed (D4).
+pub fn LangErr.is_invariant_violation(e: LangErr) -> bool {
+    return e.msg.contains("invariant violation on '");
+}
+
 // pipeline.rs:75 — tokenizer variants. The parser (Tok -> statements) lands with
 // pipeline.blood; the enum + LambdaDef are ported now because Val::Lambda needs them.
 @derive(std.Eq)

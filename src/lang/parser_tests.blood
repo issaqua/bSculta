@@ -1,0 +1,52 @@
+// src/lang/parser_tests.blood — parity tests for parser.blood slice A:
+// Parser struct/cursor + scene-error mapping (pipeline.rs :1685-1719, :2193-2356;
+// lib.rs :31-48, :202-204).
+
+test "parser: LangErr.from_scene arms + invariant sniff (lib.rs:31-48,202)" {
+    let m = bsculpta.LangErr.from_scene("ctx", bsculpta.SceneError.OpFailed { msg: "boom" })
+    assert m.msg == "ctx: operation failed: boom"
+    assert !bsculpta.LangErr.is_invariant_violation(m)
+    let v = bsculpta.LangErr.from_scene(
+        "eval",
+        bsculpta.SceneError.InvariantViolation { part: "p1", reason: "not closed" },
+    )
+    assert v.msg == "eval: invariant violation on 'p1': not closed (auto-rolled back)"
+    assert bsculpta.LangErr.is_invariant_violation(v)
+}
+
+test "parser: expect error text + advance parity (pipeline.rs:2231-2243)" {
+    let toks: Vec<(bsculpta.Tok, u64)> = [(bsculpta.Tok.Eq, 7), (bsculpta.Tok.Eof, 7)]
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let e: str = try { bsculpta.Parser.expect(mut p, bsculpta.Tok.Ident("x"))?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "line 7: expected identifier 'x', got '='"
+    let p2 = bsculpta.Parser.new([(bsculpta.Tok.Eq, 7), (bsculpta.Tok.Eof, 7)], bsculpta.Scene.new())
+    bsculpta.Parser.expect(mut p2, bsculpta.Tok.Eq)?
+    assert p2.pos == 1
+    let t = bsculpta.Parser.bump(mut p2)
+    assert t == bsculpta.Tok.Eof
+    assert p2.pos == 1 // saturating at the last token
+}
+
+test "parser: new seeds vars from scene scalars (pipeline.rs:9311-9349)" {
+    let s = bsculpta.Scene.new()
+    bsculpta.Scene.set_scalar(mut s, "w", 3.5)
+    let p = bsculpta.Parser.new([(bsculpta.Tok.Eof, 1)], s)
+    let wv: bsculpta.Val = std.Map.lookup(p.vars, "w").unwrap_or(bsculpta.Val.Num(-1.0))
+    let wn: f64 = bsculpta.Val.as_num(wv, "t")?
+    assert wn == 3.5
+    assert p.join_bytes_left == bsculpta.MAX_JOIN_BYTES
+    assert p.pos == 0 && p.stmts == 0 && p.depth == 0
+    assert p.current_dir is .None
+}
+
+test "parser: enter depth-limit message parity (pipeline.rs:2194-2207)" {
+    let p = bsculpta.Parser.new([(bsculpta.Tok.Eof, 4)], bsculpta.Scene.new())
+    p.depth = bsculpta.MAX_PARSE_DEPTH
+    let e: str = try { bsculpta.Parser.enter(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "line 4: expression nesting exceeds limit (128 parser levels). Brackets and calls use two levels each, so they can nest about 63 deep; break nested expressions into named _tmp variables"
+    // leave: saturating decrement. Rust increments depth BEFORE the limit check and
+    // the Err does not roll it back (pipeline.rs:2195-2206), so after the failed
+    // enter depth is MAX+1 and leave brings it back to MAX.
+    bsculpta.Parser.leave(mut p)
+    assert p.depth == bsculpta.MAX_PARSE_DEPTH
+}
