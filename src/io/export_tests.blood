@@ -37,7 +37,53 @@ test "export E1: indexed-triangles byte layout" {
 
 test "export E1: unported extension fails loudly with TODO(WP-05)" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
-        let m: str = try { let _b: Vec<u8> = export_mesh_bytes(ex_t_mesh(), "stl")?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
+        // wave-2 slice-2 (t_726f4ac6): stl/ply/off gained real writers; E1
+        // repoints at a still-unported ext so the loud-fail contract is kept.
+        let m: str = try { let _b: Vec<u8> = export_mesh_bytes(ex_t_mesh(), "dae")?; "" } catch { bsculpta.MeshErr { msg: mm } => mm }
         assert m.starts_with("export_mesh_bytes_with_unit: TODO(WP-05)")
+    }
+}
+
+// ---- wave-2 slice-2 writer layout pins (t_726f4ac6; rust anchors:
+// export.rs:3589 STL, formats/mod.rs:1891 PLY, :2180 OFF, export.rs:3495 OBJ) ----
+
+test "export slice-2: STL binary layout (80B header + LE count + 50B record)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let out: Vec<u8> = write_stl_binary_bytes(ex_t_mesh())?
+        assert out.len() == 80 + 4 + 50
+        assert out[0] == 115u8 // 's' of "sculta-core 0.4 binary STL"
+        assert out[80] == 1u8 && out[81] == 0u8 && out[82] == 0u8 && out[83] == 0u8 // tri count LE
+        // normal (0,0,1): rec starts at out[84]; z f32-le 00 00 80 3f at out[92..96]
+        assert out[92] == 0u8 && out[94] == 0x80u8 && out[95] == 0x3fu8
+        assert out[96] == 0u8 // v0 x first byte (0.0)
+    }
+}
+
+test "export slice-2: PLY binary header + record lengths" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let out: Vec<u8> = write_ply_bytes(ex_t_mesh())?
+        // "ply\nformat binary_little_endian 1.0\n..."
+        assert out[0] == 112u8 && out[1] == 108u8 && out[2] == 121u8 && out[3] == 10u8
+        assert out[4] == 102u8 && out[5] == 111u8 && out[6] == 114u8 && out[7] == 109u8 // "form"
+        // header(~208B) + 3 verts * 12B + face (1B len + 3 * 4B idx); relaxed floor
+        assert out.len() >= 150
+    }
+}
+
+test "export slice-2: OFF header line" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let out: Vec<u8> = write_off_bytes(ex_t_mesh())?
+        // "OFF\n3 1 0\n"
+        assert out[0] == 79u8 && out[1] == 70u8 && out[2] == 70u8 && out[3] == 10u8
+        assert out[4] == 51u8 && out[5] == 32u8 && out[6] == 49u8 && out[7] == 32u8 && out[8] == 48u8 && out[9] == 10u8
+    }
+}
+
+test "export slice-2: OBJ header + up axis" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let out: Vec<u8> = write_obj_bytes_with_yup(ex_t_mesh(), true)?
+        // "# Exported by sculta-core 0.4\n" then "# up: Y\n"
+        assert out[0] == 35u8 && out[1] == 32u8 && out[2] == 69u8 && out[29] == 10u8
+        assert out[30] == 35u8 && out[31] == 32u8 && out[32] == 117u8 && out[33] == 112u8 && out[36] == 89u8 && out[37] == 10u8
     }
 }

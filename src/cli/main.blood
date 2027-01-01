@@ -838,6 +838,28 @@ fn run_eval_like(args: Vec<str>, cmd: str) -> u8 needs { std.sys.Stdio, std.sys.
                     vi += 1u64
                 }
             }
+            // rust main.rs:1176-1216 export loop (wave-2 slice-2 writers landed):
+            // per-path scene vs last-part dispatch, fail-fast -> fail_output
+            // (stdout stays empty, exit 1). png preview arm loud until WP-08
+            // lands (CLI-12a-f rows stay ledgered meanwhile).
+            let ei: u64 = 0u64
+            while ei < ea.out_list.len() {
+                let seg: str = ea.out_list[ei].clone()
+                let ext_seg: str = seg_ext_lower(seg)
+                if ext_seg == "png" {
+                    return fail_output(obs, std.text.concat(seg, ": render preview not ported (WP-08 slice; render.rs:4248)".clone()), ea.as_json)
+                }
+                if ea.scene {
+                    try { ex_export_scene_path(scene0.clone(), seg.clone())? } catch {
+                        MeshErr { msg: m } => return fail_output(obs, std.text.concat(seg, std.text.concat(": ", m)), ea.as_json)
+                    };
+                } else {
+                    try { ex_export_last_part(scene0.clone(), seg.clone())? } catch {
+                        MeshErr { msg: m } => return fail_output(obs, std.text.concat(seg, std.text.concat(": ", m)), ea.as_json)
+                    };
+                }
+                ei += 1u64
+            }
             // scene.report() already appends " unit=<sym>" to the header when
             // scene.unit != default (scene.rs:4177-4179; mirrored scene.blood:3283).
             // rust main.rs does NOT re-append it — the CLI-14a golden is

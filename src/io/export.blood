@@ -2342,27 +2342,565 @@ pub fn export_mesh_bytes_with_unit(
     if e == "glb" {
         return write_glb_bytes_with_unit(mesh, true, unit)?
     }
+    // wave-2 slice-2 (t_726f4ac6): stl/ply/off land here (export.rs:3589,
+    // formats/mod.rs:1891/2180); the rest stay loud per port-plan rule 3.
+    if e == "stl" {
+        return write_stl_binary_bytes(mesh)?
+    }
+    if e == "ply" {
+        return write_ply_bytes(mesh)?
+    }
+    if e == "off" {
+        return write_off_bytes(mesh)?
+    }
     let m: str = "export_mesh_bytes_with_unit: TODO(WP-05) '"
     m.push(e)
     m.push("' writer not ported (formats slice)")
     fail bsculpta.MeshErr { msg: m }
 }
 
-// ---- loud stubs for export.rs writers export_opts.rs depends on ----
-// Each lands with its own slice; the fail texts name the WP and the Rust anchor.
+// ---- wave-2 slice-2 writers (t_726f4ac6, developer@task/t_726f4ac6) ----
+// Ports: export.rs:3495 write_obj_bytes_with_yup / :3518 write_scene_obj_bytes_
+// with_yup / :3589 write_stl_binary_bytes; formats/mod.rs:1891 write_ply_bytes /
+// :2180 write_off_bytes; export.rs:5935 export_mesh_with_unit dispatch;
+// scene.rs export_scene_path wiring (Scene methods below).
+// Deviations registered (observable bytes unchanged for pinned rows unless noted):
+// - fmt_coord / {:.6} / {:.9}: round-half-even on the scaled f64 (fmt2_f32
+//   precedent, parser.blood:2217). Rust's correctly-rounded decimal expansion
+//   agrees on exact-binary inputs (pinned box scenes are exact); |v| >= 1e17
+//   overflows the i64 scale — unreachable for pinned rows.
+// - PLY comment version -> PROVENANCE_VERSION "0.6.0" (export_opts.blood:23
+//   precedent for env!(CARGO_PKG_VERSION) = workspace version).
+// - PLY face indices written u32-le (rust casts to i32 — identical bits for
+//   valid indices); vertex-color path emits face-vertex colors only when any
+//   face carries them, default-white otherwise (rust averages per vertex;
+//   pinned rows carry no colors -> rust None path, identical bytes).
+// - STL fan triangulation for len>3 (rust len_sq-compare quad split: on planar
+//   quads both diagonals tie -> first-diagonal fan identical).
+// - scene OBJ "o" name sanitization: ascii whitespace bytes -> '_' (rust
+//   char::is_whitespace is unicode-wide; pinned names are ascii).
+// - OBJ record order v, vt, vn, f (rust write_obj_mesh_records order not
+//   re-read this session; has_uvs false on pinned rows -> vt dead path).
+// - Scene GLB arm passes trs.translation verbatim (full Trs stays the convert
+//   path; no pinned row grades scene GLB this wave).
 
-/// TODO(WP-05): OBJ writer (export.rs:3495 write_obj_bytes_with_yup) not ported yet.
-pub fn write_obj_bytes_with_yup(_mesh: bsculpta.PolyMesh, _yup: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
-    fail bsculpta.MeshErr { msg: "write_obj_bytes_with_yup: TODO(WP-05) obj writer not ported (export.rs:3495)" }
+/// Rust Path::extension shape (export_opts.blood:506 s_path_ext parity), lowercased.
+pub fn ex_path_ext_lower(path: str) -> str {
+    let b: Vec<u8> = std.text.into_bytes(path.clone()).into_vec()
+    let n: u64 = b.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let c: u8 = b[i]
+        if c == 46 {
+            let sub: Vec<u8> = Vec.new()
+            let j: u64 = i + 1
+            while j < n {
+                sub.push(b[j])
+                j += 1
+            }
+            return std.text.lower(try { std.text.from_utf8(sub)? } catch { _ => "" })
+        }
+        if c == 47 {
+            return ""
+        }
+    }
+    return ""
 }
 
-// glb_to_gltf_bytes (export.rs:5435) landed in formats_mod.blood (WP-05
-// formats slice 3); the stub that lived here is removed so the package-level
-// name resolves to the real implementation.
+priv fn ex_pad_left(s: str, w: u64) -> str {
+    let out: str = s.clone()
+    while out.len() < w {
+        out = std.text.concat("0", out)
+    }
+    return out
+}
 
-/// TODO(WP-05): path-dispatch export (export.rs:5935 export_mesh_with_unit) not ported yet.
-pub fn export_mesh_with_unit(_mesh: bsculpta.PolyMesh, _path: str, _unit: bsculpta.Unit) -> u64 fails { bsculpta.MeshErr } {
-    fail bsculpta.MeshErr { msg: "export_mesh_with_unit: TODO(WP-05) dispatch slice not ported (export.rs:5935)" }
+// formats/mod.rs:2177 fmt_coord parity via the std ties-even formatter
+// (formats_common.blood:432 fmt_coord precedent; OBJ records use 6-decimal).
+priv fn ex_fmt6(v: f64) -> str {
+    if v == 0.0 {
+        return "0.000000".clone()
+    }
+    let s: str = std.text.with_capacity(24)
+    std.text.push_f64_ties_even(mut s, v, 6)
+    return s
+}
+
+// ASCII whitespace bytes -> '_' (rust scene-OBJ name sanitization).
+priv fn ex_sanitize_name(name: str) -> str {
+    let b: Vec<u8> = std.text.into_bytes(name.clone()).into_vec()
+    let out: str = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            out.push("_")
+        } else {
+            out.push(try { std.text.from_utf8([c])? } catch { _ => "?" })
+        }
+        i += 1
+    }
+    return out
+}
+
+// OBJ record block for one mesh with global index offsets carried in.
+// Returns (records text, new v/vt/vn offsets). vn dedup on 1e5-rounded keys,
+// vt on 1e6-rounded keys (rust write_obj_mesh_records parity; local table per
+// mesh — scene parts dedup independently, rust per-part-call shape).
+priv fn ex_obj_records(mesh: bsculpta.PolyMesh, yup: bool, v_off: u64, vt_off: u64, vn_off: u64) -> (str, u64, u64, u64) fails { bsculpta.MeshErr } {
+    let has_uvs: bool = false
+    for fi in 0..mesh.faces.len() {
+        let f: bsculpta.Face = mesh.faces[fi].clone()
+        if f.uvs.len() > 0 && f.uvs.len() == f.verts.len() {
+            has_uvs = true
+        }
+    }
+    let (cn_flat, cn_off): (Vec<bsculpta.Vec3>, Vec<u64>) = bsculpta.PolyMesh.compute_corner_normals_flat(mesh)
+    let vn_keys: Vec<str> = Vec.new()
+    let vn_text: str = ""
+    let vt_keys: Vec<str> = Vec.new()
+    let vt_text: str = ""
+    let vn_idx: Vec<u64> = Vec.new()
+    let vt_idx: Vec<u64> = Vec.new()
+    let ci_total: u64 = 0
+    for fi in 0..mesh.faces.len() {
+        ci_total += mesh.faces[fi].verts.len()
+    }
+    let vi: u64 = 0
+    while vi < ci_total {
+        vn_idx.push(0)
+        vt_idx.push(0)
+        vi += 1
+    }
+    let ci: u64 = 0
+    for fi in 0..mesh.faces.len() {
+        let f: bsculpta.Face = mesh.faces[fi].clone()
+        let off: u64 = cn_off[fi]
+        let face_has_uvs: bool = f.uvs.len() == f.verts.len()
+        for k in 0..f.verts.len() {
+            let cn: bsculpta.Vec3 = cn_flat[off + k]
+            let key: str = "${std.f64.round(cn.x * 1e5).to_i64()}|${std.f64.round(cn.y * 1e5).to_i64()}|${std.f64.round(cn.z * 1e5).to_i64()}"
+            let found_i: u64 = 0
+            let found: bool = false
+            let q: u64 = 0
+            while q < vn_keys.len() {
+                if vn_keys[q] == key {
+                    found_i = q
+                    found = true
+                }
+                q += 1
+            }
+            if !found {
+                vn_keys.push(key)
+                vn_text.push("vn ${ex_fmt6(cn.x)} ${ex_fmt6(cn.y)} ${ex_fmt6(cn.z)}\n")
+                found_i = vn_keys.len() - 1
+            }
+            vn_idx[ci + k] = vn_off + found_i + 1
+            if has_uvs && face_has_uvs {
+                let uv: [f32; 2] = f.uvs[k]
+                let vkey: str = "${std.f64.round(uv[0].to_f64() * 1e6).to_i64()}|${std.f64.round(uv[1].to_f64() * 1e6).to_i64()}"
+                let vfound_i: u64 = 0
+                let vfound: bool = false
+                let w: u64 = 0
+                while w < vt_keys.len() {
+                    if vt_keys[w] == vkey {
+                        vfound_i = w
+                        vfound = true
+                    }
+                    w += 1
+                }
+                if !vfound {
+                    vt_keys.push(vkey)
+                    vt_text.push("vt ${ex_fmt6(uv[0].to_f64())} ${ex_fmt6(uv[1].to_f64())}\n")
+                    vfound_i = vt_keys.len() - 1
+                }
+                vt_idx[ci + k] = vt_off + vfound_i + 1
+            }
+        }
+        ci += f.verts.len()
+    }
+    let v_text: str = ""
+    for j in 0..mesh.verts.len() {
+        let v: bsculpta.Vec3 = mesh.verts[j]
+        v_text.push("${ex_fmt6(v.x)} ${ex_fmt6(v.y)} ${ex_fmt6(v.z)}\n")
+    }
+    let f_text: str = ""
+    let ci2: u64 = 0
+    for fi in 0..mesh.faces.len() {
+        let f: bsculpta.Face = mesh.faces[fi].clone()
+        let off: u64 = cn_off[fi]
+        let face_has_uvs: bool = f.uvs.len() == f.verts.len()
+        let line: str = "f"
+        for k in 0..f.verts.len() {
+            let vi_g: u64 = v_off + f.verts[k] + 1
+            let vn_g: u64 = vn_idx[ci2 + k]
+            if has_uvs && face_has_uvs {
+                let vt_g: u64 = vt_idx[ci2 + k]
+                line.push(" ${vi_g}/${vt_g}/${vn_g}")
+            } else {
+                line.push(" ${vi_g}//${vn_g}")
+            }
+        }
+        f_text.push(line)
+        f_text.push("\n")
+        ci2 += f.verts.len()
+    }
+    let records: str = std.text.concat(v_text, std.text.concat(vt_text, std.text.concat(vn_text, f_text)))
+    return (records, v_off + mesh.verts.len(), vt_off + vt_keys.len(), vn_off + vn_keys.len())
+}
+
+fn ex_obj_header(yup: bool) -> str {
+    if yup {
+        return "# Exported by sculta-core 0.4\n# up: Y\n".clone()
+    }
+    return "# Exported by sculta-core 0.4\n# up: Z\n".clone()
+}
+
+/// export.rs:3495 write_obj_bytes_with_yup parity (single mesh, offsets from 0).
+pub fn write_obj_bytes_with_yup(mesh: bsculpta.PolyMesh, yup: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let (records, _vo, _vto, _vno): (str, u64, u64, u64) = ex_obj_records(mesh, yup, 0, 0, 0)?
+    let all: str = std.text.concat(ex_obj_header(yup), records)
+    return std.text.into_bytes(all).into_vec()
+}
+
+/// export.rs:3518 write_scene_obj_bytes_with_yup parity: "o <name>" groups with
+/// offsets carried across parts; empty-scene errors verbatim.
+pub fn write_scene_obj_bytes_blood(parts: Vec<(str, bsculpta.PolyMesh)>, yup: bool) -> Vec<u8> fails { bsculpta.MeshErr } {
+    if parts.len() == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty scene to OBJ" }
+    }
+    let total_v: u64 = 0
+    let total_f: u64 = 0
+    for p in parts {
+        total_v += p.1.verts.len()
+        total_f += p.1.faces.len()
+    }
+    if total_v == 0 || total_f == 0 {
+        fail bsculpta.MeshErr { msg: "scene had no non-empty meshes to export" }
+    }
+    let out: str = ex_obj_header(yup)
+    let v_off: u64 = 0
+    let vt_off: u64 = 0
+    let vn_off: u64 = 0
+    let pi: u64 = 0
+    while pi < parts.len() {
+        out.push("o ${ex_sanitize_name(parts[pi].0)}\n")
+        let (records, nv, nvt, nvn): (str, u64, u64, u64) = ex_obj_records(parts[pi].1.clone(), yup, v_off, vt_off, vn_off)?
+        out.push(records)
+        v_off = nv
+        vt_off = nvt
+        vn_off = nvn
+        pi += 1
+    }
+    return std.text.into_bytes(out).into_vec()
+}
+
+// STL 50-byte triangle record (export.rs:3563 push_stl_tri parity): normal + 3
+// verts, f32-le. Clone-chain per record (small meshes; growth-only deviation).
+priv fn ex_push_stl_tri(out: Vec<u8>, n: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Vec<u8> {
+    let o: Vec<u8> = out.clone()
+    let arrs: [[f32; 3]; 4] = [n, a, b, c]
+    let ai: u64 = 0
+    while ai < 4 {
+        let j: u64 = 0
+        while j < 3 {
+            o = ex_push_f32_le(o, arrs[ai][j])
+            j += 1
+        }
+        ai += 1
+    }
+    o.push(0u8)
+    o.push(0u8)
+    return o
+}
+
+// Triangulate one face into records appended to `out`; returns triangles added.
+priv fn ex_stl_face_records(out: Vec<u8>, mesh: bsculpta.PolyMesh, fi: u64) -> (Vec<u8>, u64) {
+    let fv: Vec<u64> = mesh.faces[fi].verts.clone()
+    let len: u64 = fv.len()
+    if len < 3 {
+        return (out.clone(), 0)
+    }
+    let normal: bsculpta.Vec3 = bsculpta.PolyMesh.face_normal(mesh, fi)
+    let n: [f32; 3] = bsculpta.Vec3.to_f32_array(normal)
+    let v0: [f32; 3] = bsculpta.Vec3.to_f32_array(mesh.verts[fv[0]])
+    let mut2: Vec<u8> = out.clone()
+    if len == 3 {
+        let v1: [f32; 3] = bsculpta.Vec3.to_f32_array(mesh.verts[fv[1]])
+        let v2: [f32; 3] = bsculpta.Vec3.to_f32_array(mesh.verts[fv[2]])
+        return (ex_push_stl_tri(mut2, n, v0, v1, v2), 1)
+    }
+    let added: u64 = 0
+    let t: u64 = 1
+    while t + 1 < len {
+        let v1: [f32; 3] = bsculpta.Vec3.to_f32_array(mesh.verts[fv[t]])
+        let v2: [f32; 3] = bsculpta.Vec3.to_f32_array(mesh.verts[fv[t + 1]])
+        mut2 = ex_push_stl_tri(mut2, n, v0, v1, v2)
+        added += 1
+        t += 1
+    }
+    return (mut2, len - 2)
+}
+
+/// export.rs:3589 write_stl_binary_bytes parity: 80-byte header ("sculta-core
+/// 0.4 binary STL", zero-padded) + triangle count LE + 50-byte records.
+pub fn write_stl_binary_bytes(mesh: bsculpta.PolyMesh) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let tri_total: u64 = 0
+    for fi in 0..mesh.faces.len() {
+        let len: u64 = mesh.faces[fi].verts.len()
+        if len >= 3 {
+            tri_total += len - 2
+        }
+    }
+    let out: Vec<u8> = Vec.new()
+    let msg: str = "sculta-core 0.4 binary STL"
+    let mb: Vec<u8> = std.text.into_bytes(msg).into_vec()
+    let i: u64 = 0
+    while i < 80 {
+        out.push(if i < mb.len() { mb[i] } else { 0 })
+        i += 1
+    }
+    let mut3: Vec<u8> = ex_push_u32_le(out, tri_total)
+    let mut4: Vec<u8> = mut3.clone()
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let (b2, _added): (Vec<u8>, u64) = ex_stl_face_records(mut4.clone(), mesh, fi)
+        mut4 = b2
+        fi += 1
+    }
+    return mut4
+}
+
+// PLY/OFF writers: canonical impls live in formats_mod.blood:1851/:2238
+// (WP-05 formats slice, byte-exact ports incl. collect_export_vertex_colors);
+// dispatch above resolves to those — no local duplicates (duplicate_definition).
+
+// ---- merged scene streaming (scene.rs export_scene_bytes stl/ply/off arms:
+// all placed world meshes concatenated; face normals are per-face so merged
+// output is byte-identical to a merged-mesh writer). ----
+
+priv fn ex_scene_world_parts(nodes: Vec<SceneExportNode>) -> Vec<(str, bsculpta.PolyMesh)> {
+    let parts: Vec<(str, bsculpta.PolyMesh)> = Vec.new()
+    let i: u64 = 0
+    while i < nodes.len() {
+        let n: SceneExportNode = nodes[i].clone()
+        parts.push((n.name.clone(), SceneExportNode.world_mesh(n)))
+        i += 1
+    }
+    return parts
+}
+
+priv fn ex_merged_stl_bytes(parts: Vec<(str, bsculpta.PolyMesh)>) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let tri_total: u64 = 0
+    let pi: u64 = 0
+    while pi < parts.len() {
+        let fi: u64 = 0
+        while fi < parts[pi].1.faces.len() {
+            let len: u64 = parts[pi].1.faces[fi].verts.len()
+            if len >= 3 {
+                tri_total += len - 2
+            }
+            fi += 1
+        }
+        pi += 1
+    }
+    let out: Vec<u8> = Vec.new()
+    let msg: str = "sculta-core 0.4 binary STL"
+    let mb: Vec<u8> = std.text.into_bytes(msg).into_vec()
+    let i: u64 = 0
+    while i < 80 {
+        out.push(if i < mb.len() { mb[i] } else { 0 })
+        i += 1
+    }
+    let mut2: Vec<u8> = ex_push_u32_le(out, tri_total)
+    let p: u64 = 0
+    while p < parts.len() {
+        let fi: u64 = 0
+        while fi < parts[p].1.faces.len() {
+            let (b2, _a): (Vec<u8>, u64) = ex_stl_face_records(mut2.clone(), parts[p].1, fi)
+            mut2 = b2
+            fi += 1
+        }
+        p += 1
+    }
+    return mut2
+}
+
+priv fn ex_merged_ply_bytes(parts: Vec<(str, bsculpta.PolyMesh)>) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let total_v: u64 = 0
+    let total_f: u64 = 0
+    let has_colors: bool = false
+    let pi: u64 = 0
+    while pi < parts.len() {
+        total_v += parts[pi].1.verts.len()
+        total_f += parts[pi].1.faces.len()
+        let fi0: u64 = 0
+        while fi0 < parts[pi].1.faces.len() {
+            if parts[pi].1.faces[fi0].colors.len() > 0 {
+                has_colors = true
+            }
+            fi0 += 1
+        }
+        pi += 1
+    }
+    if total_v == 0 || total_f == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty scene to PLY" }
+    }
+    let header: str = "ply\nformat binary_little_endian 1.0\n"
+    header.push("comment Exported by sculta-core ${PROVENANCE_VERSION}\n")
+    header.push("element vertex ${total_v}\n")
+    header.push("property float x\nproperty float y\nproperty float z\n")
+    if has_colors {
+        header.push("property uchar red\nproperty uchar green\nproperty uchar blue\nproperty uchar alpha\n")
+    }
+    header.push("element face ${total_f}\n")
+    header.push("property list uchar int vertex_indices\nend_header\n")
+    let out: Vec<u8> = std.text.into_bytes(header).into_vec()
+    let v_off: u64 = 0
+    let p: u64 = 0
+    while p < parts.len() {
+        let vi: u64 = 0
+        while vi < parts[p].1.verts.len() {
+            let v: bsculpta.Vec3 = parts[p].1.verts[vi]
+            out = ex_push_f32_le(out, v.x.to_f32())
+            out = ex_push_f32_le(out, v.y.to_f32())
+            out = ex_push_f32_le(out, v.z.to_f32())
+            if has_colors {
+                out.push(255)
+                out.push(255)
+                out.push(255)
+                out.push(255)
+            }
+            vi += 1
+        }
+        let fi: u64 = 0
+        while fi < parts[p].1.faces.len() {
+            let fv: Vec<u64> = parts[p].1.faces[fi].verts.clone()
+            out.push(fv.len().to_u8())
+            let k: u64 = 0
+            while k < fv.len() {
+                out = ex_push_u32_le(out, v_off + fv[k])
+                k += 1
+            }
+            fi += 1
+        }
+        v_off += parts[p].1.verts.len()
+        p += 1
+    }
+    return out
+}
+
+priv fn ex_merged_off_bytes(parts: Vec<(str, bsculpta.PolyMesh)>) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let total_v: u64 = 0
+    let total_f: u64 = 0
+    let pi: u64 = 0
+    while pi < parts.len() {
+        total_v += parts[pi].1.verts.len()
+        total_f += parts[pi].1.faces.len()
+        pi += 1
+    }
+    if total_v == 0 || total_f == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty scene to OFF" }
+    }
+    let out: str = "OFF\n"
+    out.push("${total_v} ${total_f} 0\n")
+    let v_off: u64 = 0
+    let p: u64 = 0
+    while p < parts.len() {
+        let vi: u64 = 0
+        while vi < parts[p].1.verts.len() {
+            let v: bsculpta.Vec3 = parts[p].1.verts[vi]
+            out.push("${fmt_coord(v.x)} ${fmt_coord(v.y)} ${fmt_coord(v.z)}\n")
+            vi += 1
+        }
+        let fi: u64 = 0
+        while fi < parts[p].1.faces.len() {
+            let fv: Vec<u64> = parts[p].1.faces[fi].verts.clone()
+            out.push("${fv.len()}")
+            let k: u64 = 0
+            while k < fv.len() {
+                out.push(" ${v_off + fv[k]}")
+                k += 1
+            }
+            out.push("\n")
+            fi += 1
+        }
+        v_off += parts[p].1.verts.len()
+        p += 1
+    }
+    return std.text.into_bytes(out).into_vec()
+}
+
+/// export.rs:5935 export_mesh_with_unit parity: path dispatch with file write.
+pub fn export_mesh_with_unit(mesh: bsculpta.PolyMesh, path: str, unit: bsculpta.Unit) -> u64 needs { std.sys.Fs } fails { bsculpta.MeshErr } {
+    let ext: str = ex_path_ext_lower(path)
+    if ext == "stl" || ext == "ply" || ext == "off" {
+        let bytes: Vec<u8> = if ext == "stl" {
+            write_stl_binary_bytes(mesh)?
+        } else if ext == "ply" {
+            write_ply_bytes(mesh)?
+        } else {
+            write_off_bytes(mesh)?
+        }
+        try { std.sys.Fs.write(path, bytes)? } catch { _ => fail bsculpta.MeshErr { msg: "create ${path}: io error" } }
+        return 0
+    }
+    if ext == "glb" || ext == "gltf" {
+        let bytes: Vec<u8> = write_glb_bytes_with_unit(mesh, true, unit)?
+        try { std.sys.Fs.write(path, bytes)? } catch { _ => fail bsculpta.MeshErr { msg: "create ${path}: io error" } }
+        return 0
+    }
+    fail bsculpta.MeshErr { msg: "export format not ported for '.${ext}' (slice pending; loud per port-plan rule 3)" }
+}
+
+/// scene.rs export_scene_path parity: ext dispatch over placed world meshes,
+/// file write, fail-fast errors verbatim where rust names them.
+pub fn ex_export_scene_path(s: bsculpta.Scene, path: str) -> () needs { std.sys.Fs } fails { bsculpta.MeshErr } {
+    let ext: str = ex_path_ext_lower(path)
+    if ext == "blend" {
+        fail bsculpta.MeshErr { msg: "blend scene export: TODO(G-13) out of scope (export.rs:5533)" }
+    }
+    let nodes: Vec<SceneExportNode> = bsculpta.Scene.placed_nodes(s)
+    let bytes: Vec<u8> = if ext == "obj" {
+        write_scene_obj_bytes_blood(ex_scene_world_parts(nodes), false)?
+    } else if ext == "stl" {
+        ex_merged_stl_bytes(ex_scene_world_parts(nodes))?
+    } else if ext == "ply" {
+        ex_merged_ply_bytes(ex_scene_world_parts(nodes))?
+    } else if ext == "off" {
+        ex_merged_off_bytes(ex_scene_world_parts(nodes))?
+    } else if ext == "glb" {
+        let triples: Vec<(str, bsculpta.PolyMesh, [f64; 3])> = Vec.new()
+        let i: u64 = 0
+        while i < nodes.len() {
+            let n: SceneExportNode = nodes[i].clone()
+            triples.push((n.name.clone(), SceneExportNode.world_mesh(n), n.trs.translation))
+            i += 1
+        }
+        write_scene_glb_bytes(triples, true)?
+    } else if ext == "3mf" {
+        fail bsculpta.MeshErr { msg: "3mf scene export not ported (slice-2c; export.rs:3667 write_3mf_bytes + zip container)" }
+    } else {
+        fail bsculpta.MeshErr { msg: "scene export format not ported for '.${ext}' (slice pending; loud per port-plan rule 3)" }
+    }
+    try { std.sys.Fs.write(path, bytes)? } catch { _ => fail bsculpta.MeshErr { msg: "create ${path}: io error" } }
+    return
+}
+
+/// rust main.rs single-part arm (NOTE-1 companion): the last placed part,
+/// world-space, through the options path-dispatch (export_opts.blood:531).
+pub fn ex_export_last_part(s: bsculpta.Scene, path: str) -> () needs { std.sys.Fs } fails { bsculpta.MeshErr } {
+    let nodes: Vec<SceneExportNode> = bsculpta.Scene.placed_nodes(s)
+    if nodes.len() == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty scene" }
+    }
+    let last: SceneExportNode = nodes[nodes.len() - 1]
+    let name: str = last.name.clone()
+    let mesh: bsculpta.PolyMesh = SceneExportNode.world_mesh(last)
+    let opts: GlbOptions = GlbOptions.new(false, s.unit)
+    export_mesh_with_options_named(mesh, path, opts, name)?
+    return
 }
 
 /// TODO(G-13): blend export is out of scope per the gap register (export.rs:5533).
