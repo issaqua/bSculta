@@ -1712,3 +1712,2100 @@ pub fn uv_solve_chart_lscm(mesh: PolyMesh, prep: UvMeshPrep, faces: Vec<u64>) ->
 
     return uv_orient_and_normalize_chart(mesh, faces, face_local_verts, mut uvs, area_3d, best_bad, .Some(tris));
 }
+// ============================================================================
+// SLICE 2: uv.rs :1101-2585 — analytic curved charts, quad grids, strip bisection
+// Deviations (continuation of slice-1 D1-D12 numbering; per card criterion 4):
+//   D13  BinaryHeap<Reverse((u64,u64))> -> in-place Vec binary min-heap
+//        (uv_heap_push/uv_heap_pop): pop order is lexicographic min (key, slot),
+//        identical to rust's Reverse max-heap pop order; lazy-deletion key check
+//        (uv.rs:1117) preserved verbatim.
+//   D14  BTreeMap ascending-key iteration reproduced via std.Map.keys + tuple
+//        sort before iterating (edge_inc_local uv.rs:1574, global_edge_inc
+//        uv.rs:2213, comp_edge_hes valence loop uv.rs:2358). Consumers are
+//        order-insensitive (min/max/sum/set-membership or sorted downstream),
+//        the sort removes any residual order deviation.
+//   D15  HashMap<usize,usize> (slot_of/parent_slot/key_to_local/dist_map/
+//        prev_map/v_adj/v_quads/v_bdy_out/v_bdy_in) -> std.Map; hash order is
+//        never observable (lookup-only or D14-sorted iteration).
+//   D16  usize::from(bool) / u8::from(bool) -> if-expression 1/0 (uv.rs:1836, 1987-1988).
+//   D17  (0.04..=0.92).contains(&x) -> x >= 0.04 && x <= 0.92 (uv.rs:1755).
+//   D18  capturing closures (vert_th_z/is_apex_vert/map_iso_pt/
+//        unroll_subset_around/farthest_from/torus_angles/next_he family/
+//        advance_right/advance_up/shorter) -> module fns with explicit params
+//        (established G-03 pattern, spatial/step_brep precedent).
+//   D19  is_none_or/is_some_and -> is_some/is_none guard + ?? fallback.
+//   D20  BTreeSet<(usize,usize)> cut_edges -> sorted Vec + linear contains
+//        (membership-only); BTreeSet<usize> bot_verts -> sort + adjacent dedup
+//        (max_by iterates ascending in rust); top_verts -> Set<u64>.
+//   D21  get().copied().unwrap_or(INFINITY) -> std.Map.lookup ?? std.f64.INFINITY.
+//   D22  Chart needs no @derive(Clone): blood non-linear types implement Clone
+//        automatically by their fields (gate reject evidence), mirroring rust
+//        uv.rs:79's #[derive(Clone)] semantics; needed for the work-queue
+//        clone-on-push idiom established in slice 1.
+//   D4 continues: f64 total_cmp -> std.Ord.cmp / plain > < on f64 scores;
+//        da/db tie-break magnitudes are |theta| >= 0 so sign parity is exact.
+// ============================================================================
+
+/// Lexicographic (u64, u64) comparator (uv.rs tuple sorts; D4).
+pub fn uv_cmp_u64_pair(a: (u64, u64), b: (u64, u64)) -> std.Ordering {
+    let c: std.Ordering = std.Ord.cmp(a.0, b.0);
+    if c != std.Ordering.Equal {
+        return c;
+    }
+    return std.Ord.cmp(a.1, b.1);
+}
+
+/// Zero-valued Chart for ?? fallbacks after is_some guards (never observable).
+priv fn uv_zero_chart() -> Chart {
+    return Chart { faces: Vec.new(), face_local_verts: Vec.new(), uvs: Vec.new(), w: 0.0, h: 0.0, bad_tris: 0, analytic_iso: false };
+}
+
+/// Single-element Vec<Chart> for rust `vec![ch]` returns.
+priv fn uv_one_chart(ch: Chart) -> Vec<Chart> {
+    let out: Vec<Chart> = Vec.new();
+    out.push(ch.clone());
+    return out;
+}
+
+/// In-place binary min-heap push on (key, slot) lexicographic order (D13).
+pub fn uv_heap_push(mut heap: Vec<(u64, u64)>, item: (u64, u64)) {
+    heap.push(item);
+    let i: u64 = heap.len() - 1;
+    while i > 0 {
+        let parent: u64 = (i - 1) / 2;
+        let ci: std.Ordering = uv_cmp_u64_pair(heap[i], heap[parent]);
+        if ci == std.Ordering.Less {
+            let tmp: (u64, u64) = heap[i];
+            heap[i] = heap[parent];
+            heap[parent] = tmp;
+            i = parent;
+        } else {
+            break;
+        }
+    }
+}
+
+/// In-place binary min-heap pop, lexicographic min (key, slot) first (D13).
+pub fn uv_heap_pop(mut heap: Vec<(u64, u64)>) -> Option<(u64, u64)> {
+    let n: u64 = heap.len();
+    if n == 0 {
+        return .None;
+    }
+    let top: (u64, u64) = heap[0];
+    if n == 1 {
+        heap.clear();
+        return .Some(top);
+    }
+    heap[0] = heap[n - 1];
+    let _dropped: (u64, u64) = heap.pop() ?? (0, 0);
+    let sz: u64 = n - 1;
+    let i: u64 = 0;
+    loop {
+        let l: u64 = 2 * i + 1;
+        let r: u64 = 2 * i + 2;
+        let smallest: u64 = i;
+        if l < sz {
+            let cl: std.Ordering = uv_cmp_u64_pair(heap[l], heap[smallest]);
+            if cl == std.Ordering.Less {
+                smallest = l;
+            }
+        }
+        if r < sz {
+            let cr: std.Ordering = uv_cmp_u64_pair(heap[r], heap[smallest]);
+            if cr == std.Ordering.Less {
+                smallest = r;
+            }
+        }
+        if smallest != i {
+            let tmp: (u64, u64) = heap[i];
+            heap[i] = heap[smallest];
+            heap[smallest] = tmp;
+            i = smallest;
+        } else {
+            break;
+        }
+    }
+    return .Some(top);
+}
+
+// ============================================================================
+// face_distances (uv.rs:1101-1137) — Dijkstra over face adjacency with
+// bend-weighted centroid steps; heap keys are f64 bit patterns (non-negative
+// floats sort like their bits, uv.rs:1116 comment); lazy deletion at uv.rs:1117.
+// ============================================================================
+
+/// Shortest surface distance from the nearest source to every listed face,
+/// walking centroid-to-centroid and charging extra for bends, plus the index
+/// of that source. Unreached faces keep an infinite distance. Ties go to the
+/// lower list position (heap lexicographic (key, slot) order, D13).
+pub fn uv_face_distances(prep: UvMeshPrep, faces: Vec<u64>, slot_of: Map<u64, u64>, sources: Vec<u64>) -> (Vec<f64>, Vec<u64>) {
+    let dist: Vec<f64> = Vec.filled(faces.len(), std.f64.INFINITY);
+    let owner: Vec<u64> = Vec.filled(faces.len(), 0);
+    let heap: Vec<(u64, u64)> = Vec.new();
+    for si in 0..sources.len() {
+        let slot: u64 = sources[si];
+        dist[slot] = 0.0;
+        owner[slot] = si;
+        uv_heap_push(mut heap, (0, slot));
+    }
+    let top: Option<(u64, u64)> = uv_heap_pop(mut heap);
+    while top.is_some() {
+        let pr: (u64, u64) = top ?? (0, 0);
+        let key: u64 = pr.0;
+        let slot: u64 = pr.1;
+        // Bit patterns of non-negative floats sort like the floats themselves (uv.rs:1116).
+        if key != dist[slot].to_bits() {
+            top = uv_heap_pop(mut heap);
+            continue;
+        }
+        let fi: u64 = faces[slot];
+        for nb in prep.face_nbrs[fi] {
+            let to_opt: Option<u64> = std.Map.lookup(slot_of, nb);
+            if to_opt.is_none() {
+                continue;
+            }
+            let to: u64 = to_opt ?? std.u64.MAX;
+            let bend: f64 = 1.0 - Vec3.dot(prep.face_n[fi], prep.face_n[nb]);
+            let step: f64 = Vec3.len(Vec3.sub(prep.face_c[nb], prep.face_c[fi])) * (1.0 + 2.0 * bend);
+            if !step.is_finite() {
+                step = 1.0;
+            } else {
+                step = step.max(0.0);
+            }
+            let reach: f64 = dist[slot] + step;
+            if reach < dist[to] {
+                dist[to] = reach;
+                owner[to] = owner[slot];
+                uv_heap_push(mut heap, (reach.to_bits(), to));
+            }
+        }
+        top = uv_heap_pop(mut heap);
+    }
+    return (dist, owner);
+}
+
+/// uv.rs:1143-1152 farthest_from closure (D18): the slot furthest from `from`
+/// on the surface graph; ties keep the lower slot position (first strict max).
+pub fn uv_farthest_from(prep: UvMeshPrep, faces: Vec<u64>, slot_of: Map<u64, u64>, from: u64) -> u64 {
+    let src1: Vec<u64> = Vec.new();
+    src1.push(from);
+    let res = uv_face_distances(prep, faces, slot_of, src1);
+    let dist: Vec<f64> = res.0;
+    let best: u64 = 0;
+    if from == 0 {
+        best = 1;
+    }
+    for i in 0..dist.len() {
+        if i != from && dist[i] > dist[best] {
+            best = i;
+        }
+    }
+    return best;
+}
+
+/// Halve a face list (two or more faces) between two faces that are far apart
+/// on the surface (uv.rs:1141-1165). Each face goes to the nearer one, so both
+/// halves are non-empty and hang together.
+pub fn uv_halve_by_distance(prep: UvMeshPrep, faces: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    let slot_of: Map<u64, u64> = Map.new();
+    for i in 0..faces.len() {
+        std.Map.insert(mut slot_of, faces[i], i);
+    }
+    let first: u64 = uv_farthest_from(prep, faces, slot_of, 0);
+    let second: u64 = uv_farthest_from(prep, faces, slot_of, first);
+    let src2: Vec<u64> = Vec.new();
+    src2.push(first);
+    src2.push(second);
+    let res = uv_face_distances(prep, faces, slot_of, src2);
+    let dist: Vec<f64> = res.0;
+    let owner: Vec<u64> = res.1;
+    let a: Vec<u64> = Vec.new();
+    let b: Vec<u64> = Vec.new();
+    for i in 0..faces.len() {
+        if owner[i] == 0 && dist[i].is_finite() {
+            a.push(faces[i]);
+        } else {
+            b.push(faces[i]);
+        }
+    }
+    return (a, b);
+}
+
+// ============================================================================
+// developable-patch helpers (uv.rs:1495-1521 closures -> module fns, D18)
+// ============================================================================
+
+/// uv.rs:1498-1506 vert_th_z closure: surface angle + axial height of a vertex,
+/// None when the vertex sits on the axis (radial distance <= 1e-6 * diag).
+pub fn uv_vert_th_z(mesh: PolyMesh, vi: u64, origin: Vec3, axis: Vec3, v_ax: Vec3, u_ax: Vec3, diag: f64) -> Option<(f64, f64)> {
+    let d: Vec3 = Vec3.sub(mesh.verts[vi], origin);
+    let z: f64 = Vec3.dot(d, axis);
+    let rv: Vec3 = Vec3.sub(d, Vec3.scale(axis, z));
+    if Vec3.len(rv) <= 1e-6 * diag {
+        return .None;
+    }
+    return .Some((Vec3.dot(rv, v_ax).atan2(Vec3.dot(rv, u_ax)), z));
+}
+
+/// uv.rs:1495-1497 is_apex_vert closure (D19 is_some_and).
+pub fn uv_is_apex_vert(mesh: PolyMesh, vi: u64, cone_apex_sin: Option<(Vec3, f64)>, apex_tol: f64) -> bool {
+    if cone_apex_sin.is_none() {
+        return false;
+    }
+    let pr: (Vec3, f64) = cone_apex_sin ?? (V3_ZERO, 0.0);
+    return Vec3.len(Vec3.sub(mesh.verts[vi], pr.0)) <= apex_tol;
+}
+
+/// uv.rs:1507-1521 map_iso_pt closure (exhaustive arms; rust `_ => None` covers
+/// Plane/Sphere/Torus).
+pub fn uv_map_iso_pt(mesh: PolyMesh, vi: u64, surf: AnalyticSurface, cone_apex_sin: Option<(Vec3, f64)>, dth: f64, z: f64) -> Option<[f64; 2]> {
+    match surf {
+        .Cylinder { origin, axis, ref_dir, radius } => {
+            return .Some([radius * dth, z]);
+        }
+        .Cone { origin, axis, ref_dir, base_radius, semi_angle } => {
+            if cone_apex_sin.is_none() {
+                return .None;
+            }
+            let pr: (Vec3, f64) = cone_apex_sin ?? (V3_ZERO, 0.0);
+            let p_apex: Vec3 = pr.0;
+            let sin_a: f64 = pr.1;
+            if (sin_a * dth).abs() >= std.f64.PI * 0.97 {
+                return .None;
+            }
+            let s: f64 = Vec3.len(Vec3.sub(mesh.verts[vi], p_apex));
+            let phi: f64 = sin_a * dth;
+            return .Some([s * phi.cos(), s * phi.sin()]);
+        }
+        .Plane { origin, normal, ref_dir } => {
+            return .None;
+        }
+        .Sphere { center, axis, ref_dir, radius } => {
+            return .None;
+        }
+        .Torus { center, axis, ref_dir, major_radius, minor_radius } => {
+            return .None;
+        }
+    }
+}
+
+// ============================================================================
+// build_chart_from_face_corner_uvs (uv.rs:1373-1453) — seam-corner dedup on
+// quantized (global_vid, u, v) keys; rust BTreeMap -> std.Map (D15, lookup-only
+// after build); sign flip via unary minus on f64 (exact negation).
+// ============================================================================
+
+/// Assemble a Chart from per-face corner 2D coordinates, flipping U if total
+/// signed 2D area is negative, deduplicating shared seam corners
+/// deterministically, and rejecting any chart with bad_tris > 0.
+pub fn uv_build_chart_from_face_corner_uvs(mesh: PolyMesh, prep: UvMeshPrep, faces: Vec<u64>, mut corner_uvs: Vec<Vec<[f64; 2]>>) -> Option<Chart> {
+    if faces.is_empty() || faces.len() != corner_uvs.len() {
+        return .None;
+    }
+    let area_3d: f64 = 0.0;
+    let signed_sum: f64 = 0.0;
+    let max_coord: f64 = 1e-6;
+    for lfi in 0..faces.len() {
+        let fi: u64 = faces[lfi];
+        area_3d += prep.face_a[fi];
+        let cu: Vec<[f64; 2]> = corner_uvs[lfi];
+        if cu.len() != mesh.faces[fi].verts.len() {
+            return .None;
+        }
+        for uv in cu {
+            let u: f64 = uv[0];
+            let v: f64 = uv[1];
+            if !u.is_finite() || !v.is_finite() {
+                return .None;
+            }
+            max_coord = max_coord.max(u.abs()).max(v.abs());
+        }
+        for t in PolyMesh.triangulate_face_corners(mesh, fi) {
+            let ca: u64 = t[0];
+            let cb: u64 = t[1];
+            let cc: u64 = t[2];
+            let a: [f64; 2] = cu[ca];
+            let b: [f64; 2] = cu[cb];
+            let c2: [f64; 2] = cu[cc];
+            signed_sum += 0.5 * ((b[0] - a[0]) * (c2[1] - a[1]) - (c2[0] - a[0]) * (b[1] - a[1]));
+        }
+    }
+    if signed_sum.abs() <= 1e-16 {
+        return .None;
+    }
+    if signed_sum < 0.0 {
+        for ci in 0..corner_uvs.len() {
+            for vi in 0..corner_uvs[ci].len() {
+                corner_uvs[ci][vi][0] = -corner_uvs[ci][vi][0];
+            }
+        }
+    }
+    let q_scale: f64 = 1e8 / max_coord;
+    let key_to_local: Map<(u64, i64, i64), u64> = Map.new();
+    let uvs: Vec<[f64; 2]> = Vec.new();
+    let face_local_verts: Vec<Vec<u64>> = Vec.with_capacity(faces.len());
+    for lfi in 0..faces.len() {
+        let fi: u64 = faces[lfi];
+        let fv: Vec<u64> = mesh.faces[fi].verts;
+        let cu: Vec<[f64; 2]> = corner_uvs[lfi];
+        let lv: Vec<u64> = Vec.with_capacity(fv.len());
+        for ci in 0..fv.len() {
+            let gvi: u64 = fv[ci];
+            let p: [f64; 2] = cu[ci];
+            let key: (u64, i64, i64) = (gvi, (p[0] * q_scale).round().to_i64(), (p[1] * q_scale).round().to_i64());
+            let existing: Option<u64> = std.Map.lookup(key_to_local, key);
+            if existing.is_some() {
+                lv.push(existing ?? std.u64.MAX);
+            } else {
+                let idx: u64 = uvs.len();
+                uvs.push(p);
+                std.Map.insert(mut key_to_local, key, idx);
+                lv.push(idx);
+            }
+        }
+        face_local_verts.push(lv);
+    }
+    let bad_res = uv_count_bad_uv_tris(mesh, faces, face_local_verts, uvs, area_3d);
+    if bad_res.0 > 0 {
+        return .None;
+    }
+    let ch = uv_orient_and_normalize_chart(mesh, faces, face_local_verts, mut uvs, area_3d, 0, .None);
+    ch.analytic_iso = true;
+    return .Some(ch);
+}
+
+/// Linear membership for the small boundary-edge sets (D20).
+priv fn uv_contains_u64(xs: Vec<u64>, x: u64) -> bool {
+    for v in xs {
+        if v == x {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Linear membership for cut-edge pairs (D20).
+priv fn uv_contains_pair(xs: Vec<(u64, u64)>, x: (u64, u64)) -> bool {
+    for v in xs {
+        if v.0 == x.0 && v.1 == x.1 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ============================================================================
+// unroll_subset_around (uv.rs:1593-1619 closure -> module fn, D18): wrap each
+// face's angle around th_center, reject > 0.90*pi face drift / > 0.94*pi vertex
+// drift, map iso points, build the chart from corner UVs.
+// ============================================================================
+
+pub fn uv_unroll_subset_around(mesh: PolyMesh, prep: UvMeshPrep, p_faces: Vec<u64>, face_th: Vec<f64>, sub_lis: Vec<u64>, th_center: f64, is_cone: bool, cone_apex_sin: Option<(Vec3, f64)>, origin: Vec3, axis: Vec3, v_ax: Vec3, u_ax: Vec3, diag: f64, apex_tol: f64, surf: AnalyticSurface) -> Option<Chart> {
+    let sub_faces: Vec<u64> = Vec.with_capacity(sub_lis.len());
+    let corner_uvs: Vec<Vec<[f64; 2]>> = Vec.with_capacity(sub_lis.len());
+    for li in sub_lis {
+        let fi: u64 = p_faces[li];
+        sub_faces.push(fi);
+        let fth_d: f64 = uv_wrap_pi_uv(face_th[li] - th_center);
+        if fth_d.abs() > 0.90 * std.f64.PI {
+            return .None;
+        }
+        let fv: Vec<u64> = mesh.faces[fi].verts;
+        let cu: Vec<[f64; 2]> = Vec.with_capacity(fv.len());
+        for vi in fv {
+            if is_cone && uv_is_apex_vert(mesh, vi, cone_apex_sin, apex_tol) {
+                cu.push([0.0, 0.0]);
+                continue;
+            }
+            let tz: Option<(f64, f64)> = uv_vert_th_z(mesh, vi, origin, axis, v_ax, u_ax, diag);
+            if tz.is_none() {
+                return .None;
+            }
+            let pr: (f64, f64) = tz ?? (0.0, 0.0);
+            let th: f64 = pr.0;
+            let z: f64 = pr.1;
+            let dth: f64 = fth_d + uv_wrap_pi_uv(th - face_th[li]);
+            if dth.abs() > 0.94 * std.f64.PI {
+                return .None;
+            }
+            let pt: Option<[f64; 2]> = uv_map_iso_pt(mesh, vi, surf, cone_apex_sin, dth, z);
+            if pt.is_none() {
+                return .None;
+            }
+            cu.push(pt ?? [0.0, 0.0]);
+        }
+        corner_uvs.push(cu);
+    }
+    return uv_build_chart_from_face_corner_uvs(mesh, prep, sub_faces, mut corner_uvs);
+}
+
+// ============================================================================
+// try_unroll_developable_patch (uv.rs:1460-1874) — exact isometric unrolling of
+// Cylinder/Cone patches: Fast Path 1 partial arc, Fast Path 2 single-cut 360
+// band/frustum/cone, Path 3 <= 2 half-shells avoiding cross-bores.
+// ============================================================================
+
+pub fn uv_try_unroll_developable_patch(mesh: PolyMesh, prep: UvMeshPrep, surf: AnalyticSurface, p_faces: Vec<u64>, diag: f64) -> Option<Vec<Chart>> {
+    // uv.rs:1467-1490 frame extraction (rust `_ => return None` = Plane/Sphere/Torus arms).
+    let frame: (Vec3, Vec3, Vec3, bool, Option<(Vec3, f64)>) = match surf {
+        .Cylinder { origin, axis, ref_dir, radius } => {
+            (origin, Vec3.normalized(axis), ref_dir, false, .None)
+        }
+        .Cone { origin, axis, ref_dir, base_radius, semi_angle } => {
+            let ax: Vec3 = Vec3.normalized(axis);
+            let tan_a: f64 = semi_angle.tan();
+            if tan_a.abs() <= 1e-7 {
+                return .None;
+            }
+            let p_apex: Vec3 = Vec3.sub(origin, Vec3.scale(ax, base_radius / tan_a));
+            (origin, ax, ref_dir, true, .Some((p_apex, semi_angle.sin())))
+        }
+        .Plane { origin, normal, ref_dir } => {
+            return .None;
+        }
+        .Sphere { center, axis, ref_dir, radius } => {
+            return .None;
+        }
+        .Torus { center, axis, ref_dir, major_radius, minor_radius } => {
+            return .None;
+        }
+    };
+    let origin: Vec3 = frame.0;
+    let axis: Vec3 = frame.1;
+    let ref_dir: Vec3 = frame.2;
+    let is_cone: bool = frame.3;
+    let cone_apex_sin: Option<(Vec3, f64)> = frame.4;
+
+    let u_ax: Vec3 = ortho_ref_dir(axis, .Some(ref_dir));
+    let v_ax: Vec3 = Vec3.normalized(Vec3.cross(axis, u_ax));
+    let apex_tol: f64 = 1e-4 * diag;
+
+    let face_to_li: Map<u64, u64> = Map.new();
+    let face_th: Vec<f64> = Vec.with_capacity(p_faces.len());
+    let apex_vid_opt: Option<u64> = .None;
+    let z_min: f64 = std.f64.INFINITY;
+    let z_max: f64 = std.f64.NEG_INFINITY;
+    let cs_all: f64 = 0.0;
+    let sn_all: f64 = 0.0;
+
+    for li in 0..p_faces.len() {
+        let fi: u64 = p_faces[li];
+        std.Map.insert(mut face_to_li, fi, li);
+        let cs: f64 = 0.0;
+        let sn: f64 = 0.0;
+        let cnt: u64 = 0;
+        let fv: Vec<u64> = mesh.faces[fi].verts;
+        for vi in fv {
+            let z: f64 = Vec3.dot(Vec3.sub(mesh.verts[vi], origin), axis);
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+            if is_cone && uv_is_apex_vert(mesh, vi, cone_apex_sin, apex_tol) {
+                apex_vid_opt = .Some(vi);
+                continue;
+            }
+            let tz: Option<(f64, f64)> = uv_vert_th_z(mesh, vi, origin, axis, v_ax, u_ax, diag);
+            if tz.is_none() {
+                return .None;
+            }
+            let pr: (f64, f64) = tz ?? (0.0, 0.0);
+            let th: f64 = pr.0;
+            cs += th.cos();
+            sn += th.sin();
+            cnt += 1;
+        }
+        if cnt < 2 {
+            return .None;
+        }
+        let fth: f64 = sn.atan2(cs);
+        cs_all += fth.cos() * prep.face_a[fi];
+        sn_all += fth.sin() * prep.face_a[fi];
+        face_th.push(fth);
+    }
+    let z_span: f64 = (z_max - z_min).max(1e-6 * diag);
+    let rim_tol: f64 = 0.03 * z_span;
+
+    // Build interior dual edges and patch boundary edges (uv.rs:1561-1589);
+    // rust BTreeMap ascending-key iteration -> sorted keys (D14).
+    let edge_inc_local: Map<(u64, u64), Vec<u64>> = Map.new();
+    for li in 0..p_faces.len() {
+        let fi: u64 = p_faces[li];
+        let fv: Vec<u64> = mesh.faces[fi].verts;
+        let k: u64 = fv.len();
+        for i in 0..k {
+            let ek: (u64, u64) = edge_key(fv[i], fv[(i + 1) % k]);
+            let inc: Vec<u64> = std.Map.lookup(edge_inc_local, ek) ?? Vec.new();
+            inc.push(li);
+            std.Map.insert(mut edge_inc_local, ek, inc);
+        }
+    }
+    let dual_edges: Vec<(u64, u64, (u64, u64))> = Vec.new();
+    let bdy_edges: Vec<(u64, u64)> = Vec.new();
+    let hole_edge_ths: Vec<f64> = Vec.new();
+    let ekeys: Vec<(u64, u64)> = std.Map.keys(edge_inc_local);
+    ekeys.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { uv_cmp_u64_pair(a, b) });
+    for ek in ekeys {
+        let inc: Vec<u64> = std.Map.lookup(edge_inc_local, ek) ?? Vec.new();
+        if inc.len() == 2 {
+            dual_edges.push((inc[0], inc[1], ek));
+        } else if inc.len() == 1 {
+            bdy_edges.push(ek);
+            let zu: f64 = Vec3.dot(Vec3.sub(mesh.verts[ek.0], origin), axis);
+            let zv: f64 = Vec3.dot(Vec3.sub(mesh.verts[ek.1], origin), axis);
+            let on_end_rim: bool = ((zu - z_min).abs() <= rim_tol && (zv - z_min).abs() <= rim_tol)
+                || ((zu - z_max).abs() <= rim_tol && (zv - z_max).abs() <= rim_tol);
+            if !on_end_rim {
+                let tu_opt: Option<(f64, f64)> = uv_vert_th_z(mesh, ek.0, origin, axis, v_ax, u_ax, diag);
+                let tv_opt: Option<(f64, f64)> = uv_vert_th_z(mesh, ek.1, origin, axis, v_ax, u_ax, diag);
+                if tu_opt.is_some() && tv_opt.is_some() {
+                    let tu: f64 = (tu_opt ?? (0.0, 0.0)).0;
+                    let tv: f64 = (tv_opt ?? (0.0, 0.0)).0;
+                    hole_edge_ths.push((tu.sin() + tv.sin()).atan2(tu.cos() + tv.cos()));
+                }
+            }
+        }
+    }
+
+    // Fast Path 1: partial arc (< 324 deg) that does not wrap all the way around (uv.rs:1591-1624).
+    let th_mean_all: f64 = sn_all.atan2(cs_all);
+    let all_lis: Vec<u64> = Vec.with_capacity(p_faces.len());
+    for li in 0..p_faces.len() {
+        all_lis.push(li);
+    }
+    let single_arc: Option<Chart> = uv_unroll_subset_around(mesh, prep, p_faces, face_th, all_lis, th_mean_all, is_cone, cone_apex_sin, origin, axis, v_ax, u_ax, diag, apex_tol, surf);
+    if single_arc.is_some() {
+        return .Some(uv_one_chart(single_arc ?? uv_zero_chart()));
+    }
+
+    // Fast Path 2: single-cut 360 deg unpunctured pointed cone OR cylinder band / cone frustum (uv.rs:1626-1795).
+    if hole_edge_ths.is_empty() {
+        let bot_verts: Vec<u64> = Vec.new();
+        let top_verts: Vec<u64> = Vec.new();
+        if apex_vid_opt.is_some() {
+            let v_ap: u64 = apex_vid_opt ?? 0;
+            bot_verts.push(v_ap);
+            for ek in bdy_edges {
+                let u: u64 = ek.0;
+                let v: u64 = ek.1;
+                if u != v_ap {
+                    top_verts.push(u);
+                }
+                if v != v_ap {
+                    top_verts.push(v);
+                }
+            }
+        } else {
+            for ek in bdy_edges {
+                let u: u64 = ek.0;
+                let v: u64 = ek.1;
+                for vi in [u, v] {
+                    let z: f64 = Vec3.dot(Vec3.sub(mesh.verts[vi], origin), axis);
+                    if (z - z_min).abs() <= rim_tol * 1.5 {
+                        bot_verts.push(vi);
+                    } else if (z - z_max).abs() <= rim_tol * 1.5 {
+                        top_verts.push(vi);
+                    }
+                }
+            }
+        }
+        // rust BTreeSet ascending iteration for max_by: sort + adjacent dedup (D20).
+        bot_verts.sort_by(|a: u64, b: u64| -> std.Ordering { std.Ord.cmp(a, b) });
+        let bot_sorted: Vec<u64> = Vec.with_capacity(bot_verts.len());
+        let prev_v: u64 = std.u64.MAX;
+        let has_prev: bool = false;
+        for v in bot_verts {
+            if has_prev && v == prev_v {
+                continue;
+            }
+            prev_v = v;
+            has_prev = true;
+            bot_sorted.push(v);
+        }
+
+        if !bot_sorted.is_empty() && !top_verts.is_empty() {
+            // Deterministic start vertex: apex, else furthest |theta| from the -u_ax
+            // back meridian; ties to the lower vertex index (uv.rs:1655-1667).
+            let start_v: u64 = 0;
+            let best_da: f64 = -1.0;
+            let found: bool = false;
+            if apex_vid_opt.is_some() {
+                start_v = apex_vid_opt ?? 0;
+                found = true;
+            } else {
+                for v in bot_sorted {
+                    let tz: Option<(f64, f64)> = uv_vert_th_z(mesh, v, origin, axis, v_ax, u_ax, diag);
+                    let da: f64 = 0.0;
+                    let da2: f64 = if tz.is_some() { (tz ?? (0.0, 0.0)).0.abs() } else { 0.0 };
+                    let _ = da;
+                    if !found || da2 > best_da || (da2 == best_da && v < start_v) {
+                        best_da = da2;
+                        start_v = v;
+                        found = true;
+                    }
+                }
+            }
+
+            // Seam-graph adjacency with ruling-aware costs (uv.rs:1669-1684).
+            let v_adj: Map<u64, Vec<(u64, (u64, u64), f64)>> = Map.new();
+            for step3 in dual_edges {
+                let ek: (u64, u64) = step3.2;
+                let len: f64 = Vec3.len(Vec3.sub(mesh.verts[ek.1], mesh.verts[ek.0]));
+                let tu_opt: Option<(f64, f64)> = uv_vert_th_z(mesh, ek.0, origin, axis, v_ax, u_ax, diag);
+                let tv_opt: Option<(f64, f64)> = uv_vert_th_z(mesh, ek.1, origin, axis, v_ax, u_ax, diag);
+                let dth: f64 = 0.0;
+                if tu_opt.is_some() && tv_opt.is_some() && !uv_is_apex_vert(mesh, ek.0, cone_apex_sin, apex_tol) && !uv_is_apex_vert(mesh, ek.1, cone_apex_sin, apex_tol) {
+                    dth = uv_wrap_pi_uv((tv_opt ?? (0.0, 0.0)).0 - (tu_opt ?? (0.0, 0.0)).0).abs();
+                }
+                let cost: f64 = len * (1.0 + 12.0 * dth) + 1e-9;
+                let nbs_a: Vec<(u64, (u64, u64), f64)> = std.Map.lookup(v_adj, ek.0) ?? Vec.new();
+                nbs_a.push((ek.1, ek, cost));
+                std.Map.insert(mut v_adj, ek.0, nbs_a);
+                let nbs_b: Vec<(u64, (u64, u64), f64)> = std.Map.lookup(v_adj, ek.1) ?? Vec.new();
+                nbs_b.push((ek.0, ek, cost));
+                std.Map.insert(mut v_adj, ek.1, nbs_b);
+            }
+
+            // Dijkstra seam search from start_v to the top rim (uv.rs:1686-1712, D13 heap).
+            let dist_map: Map<u64, f64> = Map.new();
+            let prev_map: Map<u64, (u64, (u64, u64))> = Map.new();
+            let heap: Vec<(u64, u64)> = Vec.new();
+            std.Map.insert(mut dist_map, start_v, 0.0);
+            uv_heap_push(mut heap, (0, start_v));
+            let hit_top: Option<u64> = .None;
+            let top: Option<(u64, u64)> = uv_heap_pop(mut heap);
+            while top.is_some() {
+                let pr: (u64, u64) = top ?? (0, 0);
+                let d_bits: u64 = pr.0;
+                let cur_v: u64 = pr.1;
+                let d_cur: f64 = std.f64.from_bits(d_bits);
+                let dmap: f64 = std.Map.lookup(dist_map, cur_v) ?? std.f64.INFINITY;
+                if d_cur > dmap + 1e-15 {
+                    top = uv_heap_pop(mut heap);
+                    continue;
+                }
+                if cur_v != start_v && uv_contains_u64(top_verts, cur_v) {
+                    hit_top = .Some(cur_v);
+                    break;
+                }
+                let nbs: Vec<(u64, (u64, u64), f64)> = std.Map.lookup(v_adj, cur_v) ?? Vec.new();
+                for step in nbs {
+                    let nxt_v: u64 = step.0;
+                    let ek2: (u64, u64) = step.1;
+                    let w: f64 = step.2;
+                    let nd: f64 = d_cur + w;
+                    let dnxt: f64 = std.Map.lookup(dist_map, nxt_v) ?? std.f64.INFINITY;
+                    if nd + 1e-15 < dnxt {
+                        std.Map.insert(mut dist_map, nxt_v, nd);
+                        std.Map.insert(mut prev_map, nxt_v, (cur_v, ek2));
+                        uv_heap_push(mut heap, (nd.to_bits(), nxt_v));
+                    }
+                }
+                top = uv_heap_pop(mut heap);
+            }
+
+            if hit_top.is_some() {
+                // Walk the prev chain back to start_v collecting cut edges (uv.rs:1714-1723).
+                let cur_v: u64 = hit_top ?? 0;
+                let cut_edges: Vec<(u64, u64)> = Vec.new();
+                loop {
+                    if cur_v == start_v {
+                        break;
+                    }
+                    let pm: Option<(u64, (u64, u64))> = std.Map.lookup(prev_map, cur_v);
+                    if pm.is_none() {
+                        cut_edges.clear();
+                        break;
+                    }
+                    let pv_ek: (u64, (u64, u64)) = pm ?? (0, (0, 0));
+                    cut_edges.push(pv_ek.1);
+                    cur_v = pv_ek.0;
+                }
+                if !cut_edges.is_empty() {
+                    let adj: Vec<Vec<u64>> = Vec.filled(p_faces.len(), Vec.new());
+                    for step3 in dual_edges {
+                        let ek3: (u64, u64) = step3.2;
+                        if !uv_contains_pair(cut_edges, ek3) {
+                            adj[step3.0].push(step3.1);
+                            adj[step3.1].push(step3.0);
+                        }
+                    }
+                    let vis: Vec<bool> = Vec.filled(p_faces.len(), false);
+                    let uth: Vec<f64> = Vec.filled(p_faces.len(), 0.0);
+                    let bfs: Vec<u64> = Vec.new();
+                    vis[0] = true;
+                    uth[0] = face_th[0];
+                    bfs.push(0);
+                    let vis_cnt: u64 = 0;
+                    let min_u: f64 = std.f64.INFINITY;
+                    let max_u: f64 = std.f64.NEG_INFINITY;
+                    let bh: u64 = 0;
+                    while bh < bfs.len() {
+                        let cur: u64 = bfs[bh];
+                        bh += 1;
+                        vis_cnt += 1;
+                        min_u = min_u.min(uth[cur]);
+                        max_u = max_u.max(uth[cur]);
+                        for nb in adj[cur] {
+                            if !vis[nb] {
+                                vis[nb] = true;
+                                uth[nb] = uth[cur] + uv_wrap_pi_uv(face_th[nb] - face_th[cur]);
+                                bfs.push(nb);
+                            }
+                        }
+                    }
+                    let tau: f64 = std.f64.TAU;
+                    let cone_sector_ok: bool = true;
+                    if cone_apex_sin.is_some() {
+                        let sin_a: f64 = (cone_apex_sin ?? (V3_ZERO, 0.0)).1;
+                        cone_sector_ok = sin_a >= 0.04 && sin_a <= 0.92 && (max_u - min_u) * sin_a <= tau * 0.94;
+                    }
+                    if vis_cnt == p_faces.len() && (max_u - min_u) <= tau + 0.35 && cone_sector_ok {
+                        let th_mid: f64 = 0.5 * (min_u + max_u);
+                        let corner_uvs: Vec<Vec<[f64; 2]>> = Vec.with_capacity(p_faces.len());
+                        let all_ok: bool = true;
+                        for li in 0..p_faces.len() {
+                            let fi: u64 = p_faces[li];
+                            let fv: Vec<u64> = mesh.faces[fi].verts;
+                            let cu: Vec<[f64; 2]> = Vec.with_capacity(fv.len());
+                            for vi in fv {
+                                if is_cone && uv_is_apex_vert(mesh, vi, cone_apex_sin, apex_tol) {
+                                    cu.push([0.0, 0.0]);
+                                    continue;
+                                }
+                                let tz: Option<(f64, f64)> = uv_vert_th_z(mesh, vi, origin, axis, v_ax, u_ax, diag);
+                                if tz.is_none() {
+                                    all_ok = false;
+                                    break;
+                                }
+                                let pr: (f64, f64) = tz ?? (0.0, 0.0);
+                                let th_raw: f64 = pr.0;
+                                let z: f64 = pr.1;
+                                let k_turn: f64 = ((uth[li] - th_raw) / tau).round();
+                                let dth: f64 = (th_raw + k_turn * tau) - th_mid;
+                                let pt: Option<[f64; 2]> = uv_map_iso_pt(mesh, vi, surf, cone_apex_sin, dth, z);
+                                if pt.is_none() {
+                                    all_ok = false;
+                                    break;
+                                }
+                                cu.push(pt ?? [0.0, 0.0]);
+                            }
+                            if !all_ok {
+                                break;
+                            }
+                            corner_uvs.push(cu);
+                        }
+                        if all_ok {
+                            let ch: Option<Chart> = uv_build_chart_from_face_corner_uvs(mesh, prep, p_faces, mut corner_uvs);
+                            if ch.is_some() {
+                                return .Some(uv_one_chart(ch ?? uv_zero_chart()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Path 3: punctured / cross-drilled patch -> <= 2 half-shell charts (uv.rs:1797-1873).
+    let pi_c: f64 = std.f64.PI;
+    let half_pi: f64 = std.f64.HALF_PI;
+    let best_th_cut: f64 = 0.0;
+    let best_score: f64 = std.f64.NEG_INFINITY;
+    for k in 0..36 {
+        let cand: f64 = pi_c * k.to_f64() / 36.0;
+        let mid0: f64 = cand + half_pi;
+        let min_hole_clr: f64 = half_pi;
+        for hth in hole_edge_ths {
+            let d0: f64 = uv_wrap_pi_uv(hth - cand).abs();
+            let d1: f64 = uv_wrap_pi_uv(hth - (cand + pi_c)).abs();
+            min_hole_clr = min_hole_clr.min(d0.min(d1));
+        }
+        let non_ruling_pen: f64 = 0.0;
+        let cut_len: f64 = 0.0;
+        for step3 in dual_edges {
+            let ek: (u64, u64) = step3.2;
+            let ha: bool = uv_wrap_pi_uv(face_th[step3.0] - mid0).abs() <= half_pi;
+            let hb: bool = uv_wrap_pi_uv(face_th[step3.1] - mid0).abs() <= half_pi;
+            if ha != hb {
+                let seg: Vec3 = Vec3.sub(mesh.verts[ek.1], mesh.verts[ek.0]);
+                let len: f64 = Vec3.len(seg);
+                cut_len += len;
+                if !is_cone && len > 1e-9 {
+                    let axial: f64 = Vec3.dot(Vec3.div(seg, len), axis).abs();
+                    non_ruling_pen += (1.0 - axial) * len * 12.0;
+                }
+            }
+        }
+        let score: f64 = min_hole_clr * 4.0 * z_span - non_ruling_pen - 0.15 * cut_len;
+        if score > best_score {
+            best_score = score;
+            best_th_cut = cand;
+        }
+    }
+
+    let mid0: f64 = best_th_cut + half_pi;
+    let half_of: Vec<u8> = Vec.with_capacity(face_th.len());
+    for th in face_th {
+        if uv_wrap_pi_uv(th - mid0).abs() > half_pi {
+            half_of.push(1u8);
+        } else {
+            half_of.push(0u8);
+        }
+    }
+    let adj: Vec<Vec<u64>> = Vec.filled(p_faces.len(), Vec.new());
+    for step3 in dual_edges {
+        if half_of[step3.0] == half_of[step3.1] {
+            adj[step3.0].push(step3.1);
+            adj[step3.1].push(step3.0);
+        }
+    }
+
+    let seen: Vec<bool> = Vec.filled(p_faces.len(), false);
+    let bfs: Vec<u64> = Vec.new();
+    let out: Vec<Chart> = Vec.new();
+    for seed in 0..p_faces.len() {
+        if seen[seed] {
+            continue;
+        }
+        seen[seed] = true;
+        bfs.push(seed);
+        let comp_lis: Vec<u64> = Vec.new();
+        let cs: f64 = 0.0;
+        let sn: f64 = 0.0;
+        let bh: u64 = 0;
+        while bh < bfs.len() {
+            let cur: u64 = bfs[bh];
+            bh += 1;
+            comp_lis.push(cur);
+            cs += face_th[cur].cos() * prep.face_a[p_faces[cur]];
+            sn += face_th[cur].sin() * prep.face_a[p_faces[cur]];
+            for nb in adj[cur] {
+                if !seen[nb] {
+                    seen[nb] = true;
+                    bfs.push(nb);
+                }
+            }
+        }
+        comp_lis.sort_unstable();
+        let th_center: f64 = sn.atan2(cs);
+        let sub_chart: Option<Chart> = uv_unroll_subset_around(mesh, prep, p_faces, face_th, comp_lis, th_center, is_cone, cone_apex_sin, origin, axis, v_ax, u_ax, diag, apex_tol, surf);
+        if sub_chart.is_none() {
+            return .None;
+        }
+        out.push(sub_chart ?? uv_zero_chart());
+    }
+    if out.is_empty() {
+        return .None;
+    }
+    return .Some(out);
+}
+
+// ============================================================================
+// torus_angles (uv.rs:1970-1981 closure -> module fn, D18): major/minor angles
+// of a point about the torus frame; None on the axis (r_xy <= 1e-9).
+// ============================================================================
+
+pub fn uv_torus_angles(p: Vec3, center: Vec3, ax: Vec3, u_ax: Vec3, v_ax: Vec3, major_radius: f64) -> Option<(f64, f64)> {
+    let d: Vec3 = Vec3.sub(p, center);
+    let z: f64 = Vec3.dot(d, ax);
+    let rv: Vec3 = Vec3.sub(d, Vec3.scale(ax, z));
+    let r_xy: f64 = Vec3.len(rv);
+    if r_xy <= 1e-9 {
+        return .None;
+    }
+    let th: f64 = Vec3.dot(rv, v_ax).atan2(Vec3.dot(rv, u_ax));
+    let phi: f64 = z.atan2(r_xy - major_radius);
+    return .Some((th, phi));
+}
+
+// ============================================================================
+// try_unwrap_sphere_patch (uv.rs:1880-1951) — area-weighted average-normal gate
+// (>= 0.32) straight to LSCM, else cube-normal bucketing + per-component LSCM.
+// ============================================================================
+
+pub fn uv_try_unwrap_sphere_patch(mesh: PolyMesh, prep: UvMeshPrep, center: Vec3, axis: Vec3, ref_dir: Vec3, radius: f64, p_faces: Vec<u64>, diag: f64) -> Option<Vec<Chart>> {
+    if radius <= 1e-6 * diag {
+        return .None;
+    }
+    let avg_n: Vec3 = V3_ZERO;
+    for fi in p_faces {
+        avg_n = Vec3.add(avg_n, Vec3.scale(prep.face_n[fi], prep.face_a[fi]));
+    }
+    if avg_n.len_sq() > 1e-18 {
+        let n_dir: Vec3 = Vec3.normalized(avg_n);
+        let all_ok: bool = true;
+        for fi in p_faces {
+            if Vec3.dot(prep.face_n[fi], n_dir) < 0.32 {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            let ch: Chart = uv_solve_chart_lscm(mesh, prep, p_faces);
+            if ch.bad_tris == 0 {
+                return .Some(uv_one_chart(ch));
+            }
+        }
+    }
+
+    let ez: Vec3 = if axis.len_sq() > 1e-16 { Vec3.normalized(axis) } else { V3_Z };
+    let ex: Vec3 = ortho_ref_dir(ez, .Some(ref_dir));
+    let ey: Vec3 = Vec3.normalized(Vec3.cross(ez, ex));
+    let cube_normals: Vec<Vec3> = Vec.new();
+    cube_normals.push(ex);
+    cube_normals.push(Vec3.scale(ex, -1.0));
+    cube_normals.push(ey);
+    cube_normals.push(Vec3.scale(ey, -1.0));
+    cube_normals.push(ez);
+    cube_normals.push(Vec3.scale(ez, -1.0));
+
+    let buckets: Vec<Vec<u64>> = Vec.filled(6, Vec.new());
+    for fi in p_faces {
+        let d: Vec3 = Vec3.sub(prep.face_c[fi], center);
+        let w: Vec3 = if d.len_sq() > 1e-18 { Vec3.normalized(d) } else { prep.face_n[fi] };
+        let best_b: u64 = 0;
+        let best_dot: f64 = std.f64.NEG_INFINITY;
+        for bi in 0..6 {
+            let dot: f64 = Vec3.dot(w, cube_normals[bi]);
+            if dot > best_dot {
+                best_dot = dot;
+                best_b = bi;
+            }
+        }
+        buckets[best_b].push(fi);
+    }
+
+    let out: Vec<Chart> = Vec.new();
+    for bucket in buckets {
+        if bucket.is_empty() {
+            continue;
+        }
+        let comps: Vec<Vec<u64>> = uv_split_connected_components(bucket, prep.face_nbrs);
+        for ci in 0..comps.len() {
+            let comp: Vec<u64> = comps[ci];
+            comp.sort_unstable();
+            let ch: Chart = uv_solve_chart_lscm(mesh, prep, comp);
+            if ch.bad_tris > 0 {
+                return .None;
+            }
+            out.push(ch);
+        }
+    }
+    if out.is_empty() {
+        return .None;
+    }
+    return .Some(out);
+}
+
+// ============================================================================
+// try_unwrap_torus_patch (uv.rs:1957-2052) — 2x2 fold-free quadrant partition,
+// area-weighted circular means, iso corner-UV attempt with 0.92*pi guards,
+// per-component LSCM fallback; None when any bad_tris > 0.
+// ============================================================================
+
+pub fn uv_try_unwrap_torus_patch(mesh: PolyMesh, prep: UvMeshPrep, center: Vec3, axis: Vec3, ref_dir: Vec3, major_radius: f64, minor_radius: f64, p_faces: Vec<u64>) -> Option<Vec<Chart>> {
+    let ax: Vec3 = Vec3.normalized(axis);
+    let u_ax: Vec3 = ortho_ref_dir(ax, .Some(ref_dir));
+    let v_ax: Vec3 = Vec3.normalized(Vec3.cross(ax, u_ax));
+
+    // Partition into 2 x 2 = 4 fold-free torus quadrants (uv.rs:1983-1990); D16 usize::from(bool).
+    let buckets: Vec<Vec<u64>> = Vec.filled(4, Vec.new());
+    for fi in p_faces {
+        let ang: Option<(f64, f64)> = uv_torus_angles(prep.face_c[fi], center, ax, u_ax, v_ax, major_radius);
+        if ang.is_none() {
+            return .None;
+        }
+        let pr: (f64, f64) = ang ?? (0.0, 0.0);
+        let th: f64 = pr.0;
+        let phi: f64 = pr.1;
+        let b_maj: u64 = if th < 0.0 { 1 } else { 0 };
+        let b_min: u64 = if phi < 0.0 { 1 } else { 0 };
+        buckets[b_maj * 2 + b_min].push(fi);
+    }
+
+    let out: Vec<Chart> = Vec.new();
+    for bucket in buckets {
+        if bucket.is_empty() {
+            continue;
+        }
+        let comps: Vec<Vec<u64>> = uv_split_connected_components(bucket, prep.face_nbrs);
+        for ci in 0..comps.len() {
+            let comp: Vec<u64> = comps[ci];
+            comp.sort_unstable();
+            // Area-weighted circular means per component (uv.rs:1999-2012).
+            let cs_th: f64 = 0.0;
+            let sn_th: f64 = 0.0;
+            let cs_ph: f64 = 0.0;
+            let sn_ph: f64 = 0.0;
+            for fi in comp {
+                let ang: Option<(f64, f64)> = uv_torus_angles(prep.face_c[fi], center, ax, u_ax, v_ax, major_radius);
+                if ang.is_none() {
+                    return .None;
+                }
+                let pr: (f64, f64) = ang ?? (0.0, 0.0);
+                let w: f64 = prep.face_a[fi];
+                cs_th += pr.0.cos() * w;
+                sn_th += pr.0.sin() * w;
+                cs_ph += pr.1.cos() * w;
+                sn_ph += pr.1.sin() * w;
+            }
+            let th_c: f64 = sn_th.atan2(cs_th);
+            let ph_c: f64 = sn_ph.atan2(cs_ph);
+
+            // Iso corner-UV attempt with 0.92*pi guards (uv.rs:2014-2043).
+            let corner_uvs: Vec<Vec<[f64; 2]>> = Vec.with_capacity(comp.len());
+            let iso_ok: bool = true;
+            for fi in comp {
+                let fv: Vec<u64> = mesh.faces[fi].verts;
+                let cu: Vec<[f64; 2]> = Vec.with_capacity(fv.len());
+                for vi in fv {
+                    let ang: Option<(f64, f64)> = uv_torus_angles(mesh.verts[vi], center, ax, u_ax, v_ax, major_radius);
+                    if ang.is_none() {
+                        iso_ok = false;
+                        break;
+                    }
+                    let pr: (f64, f64) = ang ?? (0.0, 0.0);
+                    let dth: f64 = uv_wrap_pi_uv(pr.0 - th_c);
+                    let dph: f64 = uv_wrap_pi_uv(pr.1 - ph_c);
+                    if dth.abs() > 0.92 * std.f64.PI || dph.abs() > 0.92 * std.f64.PI {
+                        iso_ok = false;
+                        break;
+                    }
+                    cu.push([major_radius * dth, minor_radius * dph]);
+                }
+                if !iso_ok {
+                    break;
+                }
+                corner_uvs.push(cu);
+            }
+            if iso_ok {
+                let ch: Option<Chart> = uv_build_chart_from_face_corner_uvs(mesh, prep, comp, mut corner_uvs);
+                if ch.is_some() {
+                    out.push(ch ?? uv_zero_chart());
+                    continue;
+                }
+            }
+            let ch: Chart = uv_solve_chart_lscm(mesh, prep, comp);
+            if ch.bad_tris > 0 {
+                return .None;
+            }
+            out.push(ch);
+        }
+    }
+    if out.is_empty() {
+        return .None;
+    }
+    return .Some(out);
+}
+
+// ============================================================================
+// extract_analytic_curved_charts (uv.rs:1279-1368) — same-surface BFS
+// components over Curved analytically-tagged faces; dispatch per variant;
+// claim faces only when the patch covers every face with zero bad tris.
+// ============================================================================
+
+pub fn uv_extract_analytic_curved_charts(mesh: PolyMesh, prep: UvMeshPrep) -> (Vec<bool>, Vec<Chart>) {
+    let nf: u64 = mesh.faces.len();
+    let claimed: Vec<bool> = Vec.filled(nf, false);
+    let out_charts: Vec<Chart> = Vec.new();
+    if mesh.surfaces.is_empty() || mesh.verts.is_empty() {
+        return (claimed, out_charts);
+    }
+
+    let bb_min: Vec3 = mesh.verts[0];
+    let bb_max: Vec3 = mesh.verts[0];
+    for v in mesh.verts {
+        bb_min = bb_min.min(v);
+        bb_max = bb_max.max(v);
+    }
+    let diag: f64 = Vec3.len(Vec3.sub(bb_max, bb_min)).max(1e-6);
+
+    let visited: Vec<bool> = Vec.filled(nf, false);
+    for start in 0..nf {
+        if visited[start] || prep.face_a[start] <= 1e-14 {
+            continue;
+        }
+        let sr0_opt: Option<SurfaceRef> = mesh.faces[start].surface;
+        if sr0_opt.is_none() {
+            continue;
+        }
+        let sr0: SurfaceRef = sr0_opt ?? SurfaceRef.new(0, false);
+        // rust surfaces.get(sr0.id)? -> bounds-checked lookup; sentinel never observed.
+        let surf: AnalyticSurface = AnalyticSurface.Plane { origin: V3_ZERO, normal: V3_Y, ref_dir: V3_X };
+        let have_surf: bool = false;
+        if sr0.id.to_u64() < mesh.surfaces.len() {
+            surf = mesh.surfaces[sr0.id.to_u64()];
+            have_surf = true;
+        }
+        if !have_surf {
+            continue;
+        }
+        let is_plane: bool = match surf {
+            .Plane { .. } => true,
+            .Cylinder { .. } => false,
+            .Cone { .. } => false,
+            .Sphere { .. } => false,
+            .Torus { .. } => false,
+        };
+        if !surf.is_valid() || is_plane {
+            continue;
+        }
+
+        visited[start] = true;
+        let queue: Vec<u64> = Vec.new();
+        queue.push(start);
+        let p_faces: Vec<u64> = Vec.new();
+        let qh: u64 = 0;
+        while qh < queue.len() {
+            let fi: u64 = queue[qh];
+            qh += 1;
+            p_faces.push(fi);
+            for nb in prep.face_nbrs[fi] {
+                if !visited[nb] && prep.face_a[nb] > 1e-14 {
+                    let sf: Option<SurfaceRef> = mesh.faces[nb].surface;
+                    if sf.is_some() {
+                        let sfv: SurfaceRef = sf ?? SurfaceRef.new(0, false);
+                        if sfv.id == sr0.id && sfv.same_sense == sr0.same_sense {
+                            visited[nb] = true;
+                            queue.push(nb);
+                        }
+                    }
+                }
+            }
+        }
+        if p_faces.len() < 2 {
+            continue;
+        }
+        p_faces.sort_unstable();
+
+        // Dispatch per variant (uv.rs:1327-1354); Plane arm unreachable (filtered above).
+        let built: Option<Vec<Chart>> = match surf {
+            .Cylinder { .. } => uv_try_unroll_developable_patch(mesh, prep, surf, p_faces, diag),
+            .Cone { .. } => uv_try_unroll_developable_patch(mesh, prep, surf, p_faces, diag),
+            .Sphere { center, axis, ref_dir, radius } => uv_try_unwrap_sphere_patch(mesh, prep, center, axis, ref_dir, radius, p_faces, diag),
+            .Torus { center, axis, ref_dir, major_radius, minor_radius } => uv_try_unwrap_torus_patch(mesh, prep, center, axis, ref_dir, major_radius, minor_radius, p_faces),
+            .Plane { .. } => .None,
+        };
+
+        if built.is_some() {
+            let patch_charts: Vec<Chart> = built ?? Vec.new();
+            let sum_faces: u64 = 0;
+            let all_clean: bool = true;
+            for c in patch_charts {
+                sum_faces += c.faces.len();
+                if c.bad_tris != 0 {
+                    all_clean = false;
+                }
+            }
+            if sum_faces == p_faces.len() && all_clean {
+                for fi in p_faces {
+                    claimed[fi] = true;
+                }
+                for ci in 0..patch_charts.len() {
+                    out_charts.push(patch_charts[ci].clone());
+                }
+            }
+        }
+    }
+
+    return (claimed, out_charts);
+}
+
+/// Lexicographic (f64, f64, f64) comparator for the Case B seam score (D4).
+priv fn uv_cmp_f64_triple(a: (f64, f64, f64), b: (f64, f64, f64)) -> std.Ordering {
+    let c1: std.Ordering = std.Ord.cmp(a.0, b.0);
+    if c1 != std.Ordering.Equal {
+        return c1;
+    }
+    let c2: std.Ordering = std.Ord.cmp(a.1, b.1);
+    if c2 != std.Ordering.Equal {
+        return c2;
+    }
+    return std.Ord.cmp(a.2, b.2);
+}
+
+// ============================================================================
+// half-edge helpers (uv.rs:2292-2296 closures -> module fns, D18).
+// (h & !3) == h - (h & 3) for all u64 h.
+// ============================================================================
+
+pub fn uv_next_he(h: u64) -> u64 {
+    let ci: u64 = h & 3;
+    return (h - ci) + ((h + 1) & 3);
+}
+
+pub fn uv_prev_he(h: u64) -> u64 {
+    let ci: u64 = h & 3;
+    return (h - ci) + ((h + 3) & 3);
+}
+
+pub fn uv_opp_he(h: u64) -> u64 {
+    let ci: u64 = h & 3;
+    return (h - ci) + ((h + 2) & 3);
+}
+
+pub fn uv_he_orig(mesh: PolyMesh, comp: Vec<u64>, h: u64) -> u64 {
+    return mesh.faces[comp[h / 4]].verts[h & 3];
+}
+
+pub fn uv_he_dest(mesh: PolyMesh, comp: Vec<u64>, h: u64) -> u64 {
+    return mesh.faces[comp[h / 4]].verts[(h + 1) & 3];
+}
+
+/// advance_right (uv.rs:2372): twin[next_he(h)].map(next_he) — next_he applied
+/// to the TWIN, not to h (gate-test caught the conflation).
+pub fn uv_advance_right(twin: Vec<Option<u64>>, h: u64) -> Option<u64> {
+    let t: Option<u64> = twin[uv_next_he(h)];
+    if t.is_some() {
+        return .Some(uv_next_he(t ?? 0));
+    }
+    return .None;
+}
+
+/// advance_up (uv.rs:2373): twin[opp_he(h)].
+pub fn uv_advance_up(twin: Vec<Option<u64>>, h: u64) -> Option<u64> {
+    return twin[uv_opp_he(h)];
+}
+
+// ============================================================================
+// try_unwrap_quad_grid_component (uv.rs:2283-2585) — Case A open sheet /
+// Case B singly-periodic mantle with scored seam column / Case C doubly-periodic
+// closed ring split into 2x2 quadrants. All walks mirror the rust ?-propagation
+// and seen-all checks verbatim.
+// ============================================================================
+
+pub fn uv_try_unwrap_quad_grid_component(mesh: PolyMesh, prep: UvMeshPrep, comp: Vec<u64>, global_edge_inc: Map<(u64, u64), Vec<u64>>, cos_thresh: f64, diag: f64) -> Option<Vec<Chart>> {
+    let nf_c: u64 = comp.len();
+
+    // Component half-edge incidence (uv.rs:2298-2310).
+    let comp_edge_hes: Map<(u64, u64), Vec<u64>> = Map.new();
+    for lfi in 0..nf_c {
+        let fv: Vec<u64> = mesh.faces[comp[lfi]].verts;
+        for c in 0..4 {
+            let u: u64 = fv[c];
+            let v: u64 = fv[(c + 1) & 3];
+            if u == v {
+                return .None;
+            }
+            let key: (u64, u64) = if u < v { (u, v) } else { (v, u) };
+            let lst: Vec<u64> = std.Map.lookup(comp_edge_hes, key) ?? Vec.new();
+            lst.push(4 * lfi + c);
+            std.Map.insert(mut comp_edge_hes, key, lst);
+        }
+    }
+
+    // Twin pairing over smooth shared edges (uv.rs:2312-2333); D14 sorted keys.
+    let twin: Vec<Option<u64>> = Vec.with_capacity(4 * nf_c);
+    let ti: u64 = 0;
+    while ti < 4 * nf_c {
+        twin.push(.None);
+        ti += 1;
+    }
+    let cekeys: Vec<(u64, u64)> = std.Map.keys(comp_edge_hes);
+    cekeys.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { uv_cmp_u64_pair(a, b) });
+    for key in cekeys {
+        let hes: Vec<u64> = std.Map.lookup(comp_edge_hes, key) ?? Vec.new();
+        if hes.len() > 2 {
+            return .None;
+        }
+        if hes.len() == 2 {
+            let h0: u64 = hes[0];
+            let h1: u64 = hes[1];
+            if uv_he_orig(mesh, comp, h0) != uv_he_dest(mesh, comp, h1) || uv_he_dest(mesh, comp, h0) != uv_he_orig(mesh, comp, h1) {
+                return .None;
+            }
+            let fa: u64 = comp[h0 / 4];
+            let fb: u64 = comp[h1 / 4];
+            let ginc: Option<Vec<u64>> = std.Map.lookup(global_edge_inc, key);
+            let global_two: bool = false;
+            if ginc.is_some() {
+                global_two = (ginc ?? Vec.new()).len() == 2;
+            }
+            if global_two && mesh.faces[fa].mat_id == mesh.faces[fb].mat_id && Vec3.dot(prep.face_n[fa], prep.face_n[fb]) >= cos_thresh {
+                twin[h0] = .Some(h1);
+                twin[h1] = .Some(h0);
+            }
+        }
+    }
+
+    // Pure-regular valence check (uv.rs:2335-2370); D14 sorted keys for v_quads.
+    let v_quads: Map<u64, u64> = Map.new();
+    let v_bdy_out: Map<u64, u64> = Map.new();
+    let v_bdy_in: Map<u64, u64> = Map.new();
+    let bdy_hes: Vec<u64> = Vec.new();
+    let corners: Vec<u64> = Vec.new();
+    for lfi in 0..nf_c {
+        for c in 0..4 {
+            let h: u64 = 4 * lfi + c;
+            let u: u64 = uv_he_orig(mesh, comp, h);
+            let v: u64 = uv_he_dest(mesh, comp, h);
+            let qc: u64 = std.Map.lookup(v_quads, u) ?? 0;
+            std.Map.insert(mut v_quads, u, qc + 1);
+            let th_opt: Option<u64> = twin[h];
+            if th_opt.is_none() {
+                bdy_hes.push(h);
+                let bo: u64 = std.Map.lookup(v_bdy_out, u) ?? 0;
+                std.Map.insert(mut v_bdy_out, u, bo + 1);
+                let bi: u64 = std.Map.lookup(v_bdy_in, v) ?? 0;
+                std.Map.insert(mut v_bdy_in, v, bi + 1);
+                let tp_opt: Option<u64> = twin[uv_prev_he(h)];
+                if tp_opt.is_none() {
+                    corners.push(h);
+                }
+            }
+        }
+    }
+    let vkeys: Vec<u64> = std.Map.keys(v_quads);
+    vkeys.sort_by(|a: u64, b: u64| -> std.Ordering { std.Ord.cmp(a, b) });
+    for vi in vkeys {
+        let qc: u64 = std.Map.lookup(v_quads, vi) ?? 0;
+        let bo: u64 = std.Map.lookup(v_bdy_out, vi) ?? 0;
+        let bi: u64 = std.Map.lookup(v_bdy_in, vi) ?? 0;
+        if bo != bi || bo > 1 {
+            return .None;
+        }
+        if bo == 0 && qc != 4 {
+            return .None;
+        }
+        if bo == 1 && qc != 1 && qc != 2 {
+            return .None;
+        }
+    }
+
+    // Case A: open R x C curved quad sheet (uv.rs:2375-2429).
+    if corners.len() == 4 {
+        // rust sort_by_key((orig, dest)) is stable; add h as total-order tiebreak
+        // so an unstable blood sort reproduces the rust insertion order exactly.
+        corners.sort_by(|a: u64, b: u64| -> std.Ordering {
+            let ka: (u64, u64) = (uv_he_orig(mesh, comp, a), uv_he_dest(mesh, comp, a));
+            let kb: (u64, u64) = (uv_he_orig(mesh, comp, b), uv_he_dest(mesh, comp, b));
+            let c: std.Ordering = uv_cmp_u64_pair(ka, kb);
+            if c != std.Ordering.Equal {
+                return c;
+            }
+            return std.Ord.cmp(a, b);
+        });
+        let h00: u64 = corners[0];
+        let row0: Vec<u64> = Vec.new();
+        let cur: Option<u64> = .Some(h00);
+        while cur.is_some() {
+            let h: u64 = cur ?? 0;
+            if row0.len() > nf_c {
+                return .None;
+            }
+            row0.push(h);
+            let th_opt: Option<u64> = twin[h];
+            if th_opt.is_some() {
+                return .None;
+            }
+            cur = uv_advance_right(twin, h);
+        }
+        let cols: u64 = row0.len();
+        if cols == 0 || nf_c % cols != 0 {
+            return .None;
+        }
+        let rows: u64 = nf_c / cols;
+        let grid: Vec<Vec<u64>> = Vec.filled(rows, Vec.filled(cols, 0));
+        let seen: Vec<bool> = Vec.filled(nf_c, false);
+        for c in 0..cols {
+            let h_opt: Option<u64> = .Some(row0[c]);
+            let r: u64 = 0;
+            while r < rows {
+                if h_opt.is_none() {
+                    return .None;
+                }
+                let h: u64 = h_opt ?? 0;
+                let lfi: u64 = h / 4;
+                if seen[lfi] {
+                    return .None;
+                }
+                seen[lfi] = true;
+                grid[r][c] = h;
+                h_opt = uv_advance_up(twin, h);
+                r += 1;
+            }
+            if h_opt.is_some() {
+                return .None;
+            }
+        }
+        let seen_all: bool = true;
+        for s in seen {
+            if !s {
+                seen_all = false;
+                break;
+            }
+        }
+        if !seen_all {
+            return .None;
+        }
+        for row in grid {
+            let tp_opt: Option<u64> = twin[uv_prev_he(row[0])];
+            let tn_opt: Option<u64> = twin[uv_next_he(row[cols - 1])];
+            if tp_opt.is_some() || tn_opt.is_some() {
+                return .None;
+            }
+            for c in 0..(cols - 1) {
+                let ar: Option<u64> = uv_advance_right(twin, row[c]);
+                if ar.is_none() {
+                    return .None;
+                }
+                if (ar ?? std.u64.MAX) != row[c + 1] {
+                    return .None;
+                }
+            }
+        }
+        let ch: Option<Chart> = uv_build_quad_grid_subchart(mesh, prep, comp, grid, diag);
+        if ch.is_none() {
+            return .None;
+        }
+        return .Some(uv_one_chart(ch ?? uv_zero_chart()));
+    }
+
+    // Case B: singly-periodic R x C mantle (uv.rs:2431-2516).
+    if corners.is_empty() && !bdy_hes.is_empty() {
+        // rust min_by_key returns the LAST minimum on ties; replace on <= matches.
+        let h_seed: u64 = 0;
+        let best_key: (u64, u64) = (0, 0);
+        let found_seed: bool = false;
+        for h in bdy_hes {
+            let key: (u64, u64) = (uv_he_orig(mesh, comp, h), uv_he_dest(mesh, comp, h));
+            let cmp: std.Ordering = uv_cmp_u64_pair(key, best_key);
+            if !found_seed || cmp != std.Ordering.Greater {
+                best_key = key;
+                h_seed = h;
+                found_seed = true;
+            }
+        }
+        if !found_seed {
+            return .None;
+        }
+        let ring0: Vec<u64> = Vec.new();
+        let cur: u64 = h_seed;
+        loop {
+            if ring0.len() > nf_c {
+                return .None;
+            }
+            let th_opt: Option<u64> = twin[cur];
+            if th_opt.is_some() {
+                return .None;
+            }
+            ring0.push(cur);
+            let ar: Option<u64> = uv_advance_right(twin, cur);
+            if ar.is_none() {
+                return .None;
+            }
+            cur = ar ?? 0;
+            if cur == h_seed {
+                break;
+            }
+        }
+        let cols: u64 = ring0.len();
+        if cols < 3 || nf_c % cols != 0 {
+            return .None;
+        }
+        let rows: u64 = nf_c / cols;
+
+        // Unrotated rows x cols grid + seen-all + wrap checks (uv.rs:2452-2485).
+        let raw_grid: Vec<Vec<u64>> = Vec.filled(rows, Vec.filled(cols, 0));
+        let seen: Vec<bool> = Vec.filled(nf_c, false);
+        for c in 0..cols {
+            let h_opt: Option<u64> = .Some(ring0[c]);
+            let r: u64 = 0;
+            while r < rows {
+                if h_opt.is_none() {
+                    return .None;
+                }
+                let h: u64 = h_opt ?? 0;
+                let lfi: u64 = h / 4;
+                if seen[lfi] {
+                    return .None;
+                }
+                seen[lfi] = true;
+                raw_grid[r][c] = h;
+                h_opt = uv_advance_up(twin, h);
+                r += 1;
+            }
+            if h_opt.is_some() {
+                return .None;
+            }
+        }
+        let seen_all: bool = true;
+        for s in seen {
+            if !s {
+                seen_all = false;
+                break;
+            }
+        }
+        if !seen_all {
+            return .None;
+        }
+        for row in raw_grid {
+            for c in 0..cols {
+                let ar: Option<u64> = uv_advance_right(twin, row[c]);
+                if ar.is_none() {
+                    return .None;
+                }
+                if (ar ?? std.u64.MAX) != row[(c + 1) % cols] {
+                    return .None;
+                }
+            }
+        }
+        for h_top in raw_grid[rows - 1] {
+            let to_opt: Option<u64> = twin[uv_opp_he(h_top)];
+            if to_opt.is_some() {
+                return .None;
+            }
+        }
+
+        // Deterministic seam column: sharpest longitudinal crease, tie-break by -X back seam (uv.rs:2487-2505).
+        let best_c: u64 = 0;
+        let best_score: (f64, f64, f64) = (std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY);
+        for c in 0..cols {
+            let c_prev: u64 = (c + cols - 1) % cols;
+            let dot_sum: f64 = 0.0;
+            for row in raw_grid {
+                let fa: u64 = comp[row[c_prev] / 4];
+                let fb: u64 = comp[row[c] / 4];
+                dot_sum += Vec3.dot(prep.face_n[fa], prep.face_n[fb]);
+            }
+            let mean_dot: f64 = (dot_sum / rows.to_f64() * 1e3).round();
+            let p_seam: Vec3 = mesh.verts[uv_he_orig(mesh, comp, raw_grid[0][c])];
+            let score: (f64, f64, f64) = (mean_dot, p_seam.x, p_seam.y.abs());
+            if uv_cmp_f64_triple(score, best_score) == std.Ordering.Less {
+                best_score = score;
+                best_c = c;
+            }
+        }
+        let grid: Vec<Vec<u64>> = Vec.with_capacity(rows);
+        for row in raw_grid {
+            let rot: Vec<u64> = Vec.with_capacity(cols);
+            for dc in 0..cols {
+                rot.push(row[(best_c + dc) % cols]);
+            }
+            grid.push(rot);
+        }
+        let ch: Option<Chart> = uv_build_quad_grid_subchart(mesh, prep, comp, grid, diag);
+        if ch.is_none() {
+            return .None;
+        }
+        return .Some(uv_one_chart(ch ?? uv_zero_chart()));
+    }
+
+    // Case C: doubly-periodic closed ring -> 2 x 2 quadrants (uv.rs:2518-2582).
+    if bdy_hes.is_empty() {
+        let h_seed: u64 = 0;
+        let ring0: Vec<u64> = Vec.new();
+        let ring_faces: Vec<bool> = Vec.filled(nf_c, false);
+        let cur: u64 = h_seed;
+        loop {
+            let lfi: u64 = cur / 4;
+            if ring_faces[lfi] {
+                return .None;
+            }
+            ring_faces[lfi] = true;
+            ring0.push(cur);
+            let ar: Option<u64> = uv_advance_right(twin, cur);
+            if ar.is_none() {
+                return .None;
+            }
+            cur = ar ?? 0;
+            if cur == h_seed {
+                break;
+            }
+        }
+        let cols: u64 = ring0.len();
+        if cols < 3 || nf_c % cols != 0 {
+            return .None;
+        }
+        let rows: u64 = nf_c / cols;
+        if rows < 3 {
+            return .None;
+        }
+        let grid: Vec<Vec<u64>> = Vec.filled(rows, Vec.filled(cols, 0));
+        let seen: Vec<bool> = Vec.filled(nf_c, false);
+        for c in 0..cols {
+            let h: u64 = ring0[c];
+            let r: u64 = 0;
+            while r < rows {
+                let lfi: u64 = h / 4;
+                if seen[lfi] {
+                    return .None;
+                }
+                seen[lfi] = true;
+                grid[r][c] = h;
+                let au: Option<u64> = uv_advance_up(twin, h);
+                if au.is_none() {
+                    return .None;
+                }
+                h = au ?? 0;
+                r += 1;
+            }
+        }
+        let seen_all: bool = true;
+        for s in seen {
+            if !s {
+                seen_all = false;
+                break;
+            }
+        }
+        if !seen_all {
+            return .None;
+        }
+        for row in grid {
+            for c in 0..cols {
+                let ar: Option<u64> = uv_advance_right(twin, row[c]);
+                if ar.is_none() {
+                    return .None;
+                }
+                if (ar ?? std.u64.MAX) != row[(c + 1) % cols] {
+                    return .None;
+                }
+            }
+        }
+
+        let r_mid: u64 = rows / 2;
+        let c_mid: u64 = cols / 2;
+        let out: Vec<Chart> = Vec.with_capacity(4);
+        for ri in 0..2 {
+            let r0: u64 = if ri == 0 { 0 } else { r_mid };
+            let r1: u64 = if ri == 0 { r_mid } else { rows };
+            for ci2 in 0..2 {
+                let c0: u64 = if ci2 == 0 { 0 } else { c_mid };
+                let c1: u64 = if ci2 == 0 { c_mid } else { cols };
+                let sub: Vec<Vec<u64>> = Vec.new();
+                for rr in r0..r1 {
+                    sub.push(std.slice.to_vec(grid[rr][c0..c1]));
+                }
+                let ch: Option<Chart> = uv_build_quad_grid_subchart(mesh, prep, comp, sub, diag);
+                if ch.is_none() {
+                    return .None;
+                }
+                out.push(ch ?? uv_zero_chart());
+            }
+        }
+        return .Some(out);
+    }
+
+    return .None;
+}
+
+// ============================================================================
+// build_quad_grid_subchart (uv.rs:2056-2153) — aspect-preserving rectangular
+// chart from an R x C half-edge grid; corner UVs indexed by corner id ci
+// exactly as rust :2143-2146 (NOT pushed in order).
+// ============================================================================
+
+pub fn uv_build_quad_grid_subchart(mesh: PolyMesh, prep: UvMeshPrep, comp: Vec<u64>, grid: Vec<Vec<u64>>, diag: f64) -> Option<Chart> {
+    let rows: u64 = grid.len();
+    if rows == 0 {
+        return .None;
+    }
+    let cols: u64 = grid[0].len();
+    if cols == 0 {
+        return .None;
+    }
+    let min_step: f64 = 1e-6 * diag;
+    let col_du: Vec<f64> = Vec.filled(cols, 0.0);
+    let row_dv: Vec<f64> = Vec.filled(rows, 0.0);
+    let min_row_perim: f64 = std.f64.INFINITY;
+    let max_row_perim: f64 = 0.0;
+    let min_col_len: f64 = std.f64.INFINITY;
+    let max_col_len: f64 = 0.0;
+
+    for r in 0..rows {
+        let r_perim: f64 = 0.0;
+        for c in 0..cols {
+            let h: u64 = grid[r][c];
+            let fi: u64 = comp[h / 4];
+            let ci: u64 = h % 4;
+            let fv: Vec<u64> = mesh.faces[fi].verts;
+            let p00: Vec3 = mesh.verts[fv[ci]];
+            let p10: Vec3 = mesh.verts[fv[(ci + 1) % 4]];
+            let p11: Vec3 = mesh.verts[fv[(ci + 2) % 4]];
+            let p01: Vec3 = mesh.verts[fv[(ci + 3) % 4]];
+            let w_u: f64 = 0.5 * (Vec3.len(Vec3.sub(p10, p00)) + Vec3.len(Vec3.sub(p11, p01)));
+            let w_v: f64 = 0.5 * (Vec3.len(Vec3.sub(p01, p00)) + Vec3.len(Vec3.sub(p11, p10)));
+            col_du[c] += w_u;
+            row_dv[r] += w_v;
+            r_perim += w_u;
+        }
+        min_row_perim = min_row_perim.min(r_perim);
+        max_row_perim = max_row_perim.max(r_perim);
+    }
+    for c in 0..cols {
+        let c_len: f64 = 0.0;
+        for r in 0..rows {
+            let h: u64 = grid[r][c];
+            let fi: u64 = comp[h / 4];
+            let ci: u64 = h % 4;
+            let fv: Vec<u64> = mesh.faces[fi].verts;
+            let p00: Vec3 = mesh.verts[fv[ci]];
+            let p10: Vec3 = mesh.verts[fv[(ci + 1) % 4]];
+            let p11: Vec3 = mesh.verts[fv[(ci + 2) % 4]];
+            let p01: Vec3 = mesh.verts[fv[(ci + 3) % 4]];
+            c_len += 0.5 * (Vec3.len(Vec3.sub(p01, p00)) + Vec3.len(Vec3.sub(p11, p10)));
+        }
+        min_col_len = min_col_len.min(c_len);
+        max_col_len = max_col_len.max(c_len);
+    }
+
+    // Reject extreme cone/annulus flares (> 3.2x taper, uv.rs:2112-2119).
+    if min_row_perim <= 1e-12 || min_col_len <= 1e-12 || max_row_perim > 3.2 * min_row_perim || max_col_len > 3.2 * min_col_len {
+        return .None;
+    }
+
+    let u_pos: Vec<f64> = Vec.with_capacity(cols + 1);
+    u_pos.push(0.0);
+    for du_sum in col_du {
+        let du: f64 = (du_sum / rows.to_f64()).max(min_step);
+        let prev: f64 = u_pos[u_pos.len() - 1];
+        u_pos.push(prev + du);
+    }
+    let v_pos: Vec<f64> = Vec.with_capacity(rows + 1);
+    v_pos.push(0.0);
+    for dv_sum in row_dv {
+        let dv: f64 = (dv_sum / cols.to_f64()).max(min_step);
+        let prev: f64 = v_pos[v_pos.len() - 1];
+        v_pos.push(prev + dv);
+    }
+
+    let faces: Vec<u64> = Vec.with_capacity(rows * cols);
+    let corner_uvs: Vec<Vec<[f64; 2]>> = Vec.with_capacity(rows * cols);
+    for r in 0..rows {
+        for c in 0..cols {
+            let h: u64 = grid[r][c];
+            let fi: u64 = comp[h / 4];
+            let ci: u64 = h % 4;
+            let cu: Vec<[f64; 2]> = Vec.filled(4, [0.0, 0.0]);
+            cu[ci] = [u_pos[c], v_pos[r]];
+            cu[(ci + 1) % 4] = [u_pos[c + 1], v_pos[r]];
+            cu[(ci + 2) % 4] = [u_pos[c + 1], v_pos[r + 1]];
+            cu[(ci + 3) % 4] = [u_pos[c], v_pos[r + 1]];
+            faces.push(fi);
+            corner_uvs.push(cu);
+        }
+    }
+
+    return uv_build_chart_from_face_corner_uvs(mesh, prep, faces, mut corner_uvs);
+}
+
+// ============================================================================
+// extract_structured_quad_grid_charts (uv.rs:2160-2281) — smooth-adjacency
+// BFS over eligible curved quads; flat planar grids skipped; claim on full
+// zero-bad-tris coverage. claimed is mutated in place (rust &mut [bool]).
+// ============================================================================
+
+pub fn uv_extract_structured_quad_grid_charts(mesh: PolyMesh, prep: UvMeshPrep, mut claimed: Vec<bool>, angle_deg: f64) -> Vec<Chart> {
+    let nf: u64 = mesh.faces.len();
+    let out_charts: Vec<Chart> = Vec.new();
+    if nf < 4 || mesh.verts.is_empty() {
+        return out_charts;
+    }
+
+    let bb_min: Vec3 = mesh.verts[0];
+    let bb_max: Vec3 = mesh.verts[0];
+    for v in mesh.verts {
+        bb_min = bb_min.min(v);
+        bb_max = bb_max.max(v);
+    }
+    let diag: f64 = Vec3.len(Vec3.sub(bb_max, bb_min)).max(1e-6);
+    let cos_thresh: f64 = (angle_deg.clamp(15.0, 85.0) * (std.f64.PI / 180.0)).cos();
+
+    // Eligibility (uv.rs:2180-2192): unclaimed, non-degenerate, 4-vertex, non-plane surface.
+    let eligible: Vec<bool> = Vec.with_capacity(nf);
+    for fi in 0..nf {
+        let e: bool = true;
+        if claimed[fi] {
+            e = false;
+        }
+        if prep.face_a[fi] <= 1e-14 {
+            e = false;
+        }
+        if mesh.faces[fi].verts.len() != 4 {
+            e = false;
+        }
+        if e {
+            let sr_opt: Option<SurfaceRef> = mesh.faces[fi].surface;
+            if sr_opt.is_some() {
+                let sr: SurfaceRef = sr_opt ?? SurfaceRef.new(0, false);
+                if sr.id.to_u64() < mesh.surfaces.len() {
+                    let surf: AnalyticSurface = mesh.surfaces[sr.id.to_u64()];
+                    let is_plane: bool = match surf {
+                        .Plane { .. } => true,
+                        .Cylinder { .. } => false,
+                        .Cone { .. } => false,
+                        .Sphere { .. } => false,
+                        .Torus { .. } => false,
+                    };
+                    if is_plane {
+                        e = false;
+                    }
+                }
+            }
+        }
+        eligible.push(e);
+    }
+    let any_eligible: bool = false;
+    for e in eligible {
+        if e {
+            any_eligible = true;
+            break;
+        }
+    }
+    if !any_eligible {
+        return out_charts;
+    }
+
+    // Whole-mesh undirected edge incidence (uv.rs:2197-2210).
+    let global_edge_inc: Map<(u64, u64), Vec<u64>> = Map.new();
+    for fi in 0..nf {
+        if prep.face_a[fi] <= 1e-14 {
+            continue;
+        }
+        let fv: Vec<u64> = mesh.faces[fi].verts;
+        let k: u64 = fv.len();
+        for ki in 0..k {
+            let u: u64 = fv[ki];
+            let v: u64 = fv[(ki + 1) % k];
+            let key: (u64, u64) = if u < v { (u, v) } else { (v, u) };
+            let inc: Vec<u64> = std.Map.lookup(global_edge_inc, key) ?? Vec.new();
+            inc.push(fi);
+            std.Map.insert(mut global_edge_inc, key, inc);
+        }
+    }
+
+    // Smooth-adjacency over edges shared by two eligible, same-material, shallow-crease faces (uv.rs:2212-2225); D14 sorted keys.
+    let smooth_adj: Vec<Vec<u64>> = Vec.filled(nf, Vec.new());
+    let ekeys: Vec<(u64, u64)> = std.Map.keys(global_edge_inc);
+    ekeys.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { uv_cmp_u64_pair(a, b) });
+    for ek in ekeys {
+        let inc: Vec<u64> = std.Map.lookup(global_edge_inc, ek) ?? Vec.new();
+        if inc.len() == 2 {
+            let fa: u64 = inc[0];
+            let fb: u64 = inc[1];
+            if eligible[fa] && eligible[fb] && mesh.faces[fa].mat_id == mesh.faces[fb].mat_id && Vec3.dot(prep.face_n[fa], prep.face_n[fb]) >= cos_thresh {
+                smooth_adj[fa].push(fb);
+                smooth_adj[fb].push(fa);
+            }
+        }
+    }
+
+    // BFS components + flat-grid skip + component unwrap (uv.rs:2227-2278).
+    let visited: Vec<bool> = Vec.filled(nf, false);
+    for start in 0..nf {
+        if !eligible[start] || visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let queue: Vec<u64> = Vec.new();
+        queue.push(start);
+        let comp: Vec<u64> = Vec.new();
+        let qh: u64 = 0;
+        while qh < queue.len() {
+            let fi: u64 = queue[qh];
+            qh += 1;
+            comp.push(fi);
+            for nb in smooth_adj[fi] {
+                if !visited[nb] {
+                    visited[nb] = true;
+                    queue.push(nb);
+                }
+            }
+        }
+        if comp.len() < 4 {
+            continue;
+        }
+        comp.sort_unstable();
+
+        // Skip flat planar quad grids (standard LSCM already preserves exact planar outlines).
+        let avg_n: Vec3 = V3_ZERO;
+        for fi in comp {
+            avg_n = Vec3.add(avg_n, Vec3.scale(prep.face_n[fi], prep.face_a[fi]));
+        }
+        let flat: bool = false;
+        if avg_n.len_sq() > 1e-16 {
+            let n_dir: Vec3 = Vec3.normalized(avg_n);
+            let all_ok: bool = true;
+            for fi in comp {
+                if Vec3.dot(prep.face_n[fi], n_dir) < 0.998 {
+                    all_ok = false;
+                    break;
+                }
+            }
+            flat = all_ok;
+        }
+        if flat {
+            continue;
+        }
+
+        let comp_charts_opt: Option<Vec<Chart>> = uv_try_unwrap_quad_grid_component(mesh, prep, comp, global_edge_inc, cos_thresh, diag);
+        if comp_charts_opt.is_some() {
+            let comp_charts: Vec<Chart> = comp_charts_opt ?? Vec.new();
+            let covered: u64 = 0;
+            let all_clean: bool = true;
+            for c in comp_charts {
+                covered += c.faces.len();
+                if c.bad_tris != 0 {
+                    all_clean = false;
+                }
+            }
+            if covered == comp.len() && all_clean {
+                for fi in comp {
+                    claimed[fi] = true;
+                }
+                for ci in 0..comp_charts.len() {
+                    out_charts.push(comp_charts[ci].clone());
+                }
+            }
+        }
+    }
+
+    return out_charts;
+}
+
+// ============================================================================
+// Strip functions: slice_into_bands (uv.rs:1170-1196), shorten_long_charts
+// (uv.rs:1200-1228), slice_existing_chart_uvs (uv.rs:1232-1274).
+// ============================================================================
+
+/// Cut a solved chart across its long side into `bands` equal-length slices,
+/// reusing its UVs; faces join the slice holding their centre. None when fewer
+/// than two non-empty groups or a slice could not be lifted without folds.
+pub fn uv_slice_into_bands(mesh: PolyMesh, prep: UvMeshPrep, chart: Chart, bands: u64) -> Option<Vec<Chart>> {
+    let axis: u64 = 0;
+    let span: f64 = chart.w;
+    if chart.w < chart.h {
+        axis = 1;
+        span = chart.h;
+    }
+    let groups: Vec<Vec<u64>> = Vec.filled(bands, Vec.new());
+    for i in 0..chart.face_local_verts.len() {
+        let lv: Vec<u64> = chart.face_local_verts[i];
+        let fi: u64 = chart.faces[i];
+        let lo: f64 = std.f64.INFINITY;
+        let hi: f64 = std.f64.NEG_INFINITY;
+        for v in lv {
+            let t: f64 = chart.uvs[v][axis];
+            lo = lo.min(t);
+            hi = hi.max(t);
+        }
+        let at: f64 = 0.5 * (lo + hi) / span * bands.to_f64();
+        let gi: u64 = std.num.min(at.max(0.0).to_u64(), bands - 1);
+        groups[gi].push(fi);
+    }
+    let nonempty: u64 = 0;
+    for g in groups {
+        if !g.is_empty() {
+            nonempty += 1;
+        }
+    }
+    if nonempty < 2 {
+        return .None;
+    }
+    let out: Vec<Chart> = Vec.new();
+    for g in groups {
+        if g.is_empty() {
+            continue;
+        }
+        let parts: Vec<Vec<u64>> = uv_split_connected_components(g, prep.face_nbrs);
+        for pi in 0..parts.len() {
+            let part_res: Option<Chart> = uv_slice_existing_chart_uvs(mesh, chart, parts[pi]);
+            if part_res.is_none() {
+                return .None;
+            }
+            out.push(part_res ?? uv_zero_chart());
+        }
+    }
+    return .Some(out);
+}
+
+/// Slice charts much longer than the square-root-of-area side budget; exact
+/// unrolled bands get extra room (exact_limit). Recursive work queue with a
+/// depth cap (rust VecDeque pop_front -> Vec head cursor, D2 slice-1 idiom).
+pub fn uv_shorten_long_charts(mesh: PolyMesh, prep: UvMeshPrep, charts: Vec<Chart>, policy: UvPolicy) -> Vec<Chart> {
+    let square: f64 = prep.total_area.sqrt();
+    let limit: f64 = (square * policy.target_max_side_mult).max(1e-4);
+    // Exact unrolled bands are distortion-free with a single seam, so they get more room.
+    let exact_limit: f64 = limit.max(square * 1.5);
+    let out: Vec<Chart> = Vec.with_capacity(charts.len());
+    let todo: Vec<(Chart, u64)> = Vec.with_capacity(charts.len());
+    for i in 0..charts.len() {
+        todo.push((charts[i].clone(), 0));
+    }
+    let th: u64 = 0;
+    while th < todo.len() {
+        let chart: Chart = todo[th].0.clone();
+        let depth: u64 = todo[th].1;
+        th += 1;
+        let long: f64 = chart.w.max(chart.h);
+        let short: f64 = chart.w.min(chart.h);
+        let allowed: f64 = if chart.analytic_iso { exact_limit.max(2.4 * short) } else { limit };
+        let taken: bool = false;
+        if long > allowed && depth < policy.strip_max_depth && chart.faces.len() >= 2 {
+            let bands0: u64 = (long / allowed).ceil().to_u64();
+            let bands: u64 = std.num.min(std.num.max(bands0, 2), chart.faces.len());
+            let parts_res: Option<Vec<Chart>> = uv_slice_into_bands(mesh, prep, chart, bands);
+            if parts_res.is_some() {
+                let parts: Vec<Chart> = parts_res ?? Vec.new();
+                let shorter: bool = true;
+                for c in parts {
+                    if c.w.max(c.h) > long * policy.strip_gain_ratio {
+                        shorter = false;
+                        break;
+                    }
+                }
+                if shorter {
+                    for pi in 0..parts.len() {
+                        todo.push((parts[pi].clone(), depth + 1));
+                    }
+                    taken = true;
+                }
+            }
+        }
+        if !taken {
+            out.push(chart);
+        }
+    }
+    return out;
+}
+
+/// Slice a subset directly out of an already-unwrapped zero-inversion Chart,
+/// preserving seam cuts and isometric unroll coordinates during strip bisection.
+pub fn uv_slice_existing_chart_uvs(mesh: PolyMesh, parent: Chart, sub_faces: Vec<u64>) -> Option<Chart> {
+    if sub_faces.is_empty() {
+        return .None;
+    }
+    let parent_slot: Map<u64, u64> = Map.new();
+    for i in 0..parent.faces.len() {
+        std.Map.insert(mut parent_slot, parent.faces[i], i);
+    }
+    let old_to_new: Vec<u64> = Vec.filled(parent.uvs.len(), std.u64.MAX);
+    let new_uvs: Vec<[f64; 2]> = Vec.new();
+    let face_local_verts: Vec<Vec<u64>> = Vec.with_capacity(sub_faces.len());
+    let area_3d: f64 = 0.0;
+
+    for fi in sub_faces {
+        let p_idx_opt: Option<u64> = std.Map.lookup(parent_slot, fi);
+        if p_idx_opt.is_none() {
+            return .None;
+        }
+        let p_idx: u64 = p_idx_opt ?? 0;
+        area_3d += PolyMesh.face_area(mesh, fi);
+        let p_lv: Vec<u64> = parent.face_local_verts[p_idx];
+        let lv: Vec<u64> = Vec.with_capacity(p_lv.len());
+        for old_v in p_lv {
+            if old_to_new[old_v] == std.u64.MAX {
+                old_to_new[old_v] = new_uvs.len();
+                new_uvs.push(parent.uvs[old_v]);
+            }
+            lv.push(old_to_new[old_v]);
+        }
+        face_local_verts.push(lv);
+    }
+    let bad_res = uv_count_bad_uv_tris(mesh, sub_faces, face_local_verts, new_uvs, area_3d);
+    if bad_res.0 > 0 {
+        return .None;
+    }
+    let sliced: Chart = uv_orient_and_normalize_chart(mesh, sub_faces, face_local_verts, mut new_uvs, area_3d, bad_res.0, .None);
+    sliced.analytic_iso = parent.analytic_iso;
+    return .Some(sliced);
+}

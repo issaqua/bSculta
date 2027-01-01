@@ -1,0 +1,124 @@
+// Slice-2 parity pins for uv.blood (WP-07, task t_2af99c74).
+//
+// rust uv.rs module tests (:4019-4155) all target the unwrap_lscm pipeline
+// (slice 3); these pins exercise the slice-2 analytic-chart extractors
+// directly on the same primitive meshes the rust tests use, asserting the
+// behaviour contract rust proves via assert_sound_layout: zero bad tris,
+// full face coverage, analytic-isometric flags where the unroll path fires.
+namespace bsculpta
+
+test "uv_extract_analytic_cylinder_unroll_covers_side" {
+    let mesh: PolyMesh = make_cylinder(0.2, 9.0, 32, 1)
+    let prep: UvMeshPrep = uv_prep_new(mesh)
+    let res = uv_extract_analytic_curved_charts(mesh, prep)
+    let claimed: Vec<bool> = res.0
+    let charts: Vec<Chart> = res.1
+    assert charts.len() == 1
+    let ch: Chart = charts[0]
+    assert ch.bad_tris == 0
+    assert ch.faces.len() == 32
+    assert ch.analytic_iso
+    let side_count: u64 = 0
+    let side_claimed: u64 = 0
+    for fi in 0..mesh.faces.len() {
+        let sr_opt: Option<SurfaceRef> = mesh.faces[fi].surface
+        if sr_opt.is_some() {
+            let sr: SurfaceRef = sr_opt ?? SurfaceRef.new(0, false)
+            if sr.id.to_u64() < mesh.surfaces.len() {
+                let surf: AnalyticSurface = mesh.surfaces[sr.id.to_u64()]
+                let is_cyl: bool = match surf {
+                    .Cylinder { .. } => true,
+                    .Cone { .. } => false,
+                    .Sphere { .. } => false,
+                    .Torus { .. } => false,
+                    .Plane { .. } => false,
+                }
+                if is_cyl {
+                    side_count += 1
+                    if claimed[fi] {
+                        side_claimed += 1
+                    }
+                }
+            }
+        }
+    }
+    assert side_count == 32
+    assert side_claimed == 32
+}
+
+test "uv_extract_analytic_sphere_buckets_cover_all" {
+    let mesh: PolyMesh = make_sphere(1.0, 48, 32, 1)
+    let prep: UvMeshPrep = uv_prep_new(mesh)
+    let res = uv_extract_analytic_curved_charts(mesh, prep)
+    let claimed: Vec<bool> = res.0
+    let charts: Vec<Chart> = res.1
+    assert !charts.is_empty()
+    let sum: u64 = 0
+    for c in charts {
+        assert c.bad_tris == 0
+        sum += c.faces.len()
+    }
+    assert sum == mesh.faces.len()
+    for fi in 0..mesh.faces.len() {
+        assert claimed[fi]
+    }
+}
+
+test "uv_extract_analytic_torus_quadrants_cover_all" {
+    let mesh: PolyMesh = make_torus(2.0, 0.6, 40, 20, 1)
+    let prep: UvMeshPrep = uv_prep_new(mesh)
+    let res = uv_extract_analytic_curved_charts(mesh, prep)
+    let claimed: Vec<bool> = res.0
+    let charts: Vec<Chart> = res.1
+    assert !charts.is_empty()
+    let sum: u64 = 0
+    for c in charts {
+        assert c.bad_tris == 0
+        sum += c.faces.len()
+    }
+    assert sum == mesh.faces.len()
+    for fi in 0..mesh.faces.len() {
+        assert claimed[fi]
+    }
+}
+
+test "uv_extract_quad_grid_case_a_curved_sheet" {
+    // Hand-built 3x2 curved quad sheet on a unit cylinder (theta 0..90 deg, z 0..2),
+    // all faces tagged Cylinder -> Case A open-sheet rectangular iso chart.
+    let mesh0: PolyMesh = PolyMesh.new()
+    let mesh: PolyMesh = mesh0
+    for i in 0..4 {
+        for j in 0..3 {
+            let th: f64 = i.to_f64() * (std.f64.PI / 6.0)
+            let p: Vec3 = Vec3.new(th.cos(), th.sin(), j.to_f64())
+            let (_, m1): (u64, PolyMesh) = PolyMesh.add_vert(mesh, p)
+            mesh = m1
+        }
+    }
+    let (sid, m2): (u32, PolyMesh) = PolyMesh.add_surface(mesh, AnalyticSurface.cylinder(V3_ZERO, V3_Z, 1.0))
+    mesh = m2
+    for i in 0..3 {
+        for j in 0..2 {
+            let v00: u64 = i * 3 + j
+            let v10: u64 = (i + 1) * 3 + j
+            let v11: u64 = (i + 1) * 3 + j + 1
+            let v01: u64 = i * 3 + j + 1
+            let (fi, m3): (u64, PolyMesh) = PolyMesh.add_face_with_tag(mesh, [v00, v10, v11, v01], 1, .None)
+            mesh = m3
+            let f: Face = mesh.faces[fi].clone()
+            f.surface = .Some(SurfaceRef.new(sid, true))
+            mesh.faces[fi] = f
+        }
+    }
+    let prep: UvMeshPrep = uv_prep_new(mesh)
+    let claimed: Vec<bool> = Vec.filled(6, false)
+    let charts: Vec<Chart> = uv_extract_structured_quad_grid_charts(mesh, prep, mut claimed, 45.0)
+    assert charts.len() == 1
+    let ch: Chart = charts[0]
+    assert ch.bad_tris == 0
+    assert ch.faces.len() == 6
+    assert ch.analytic_iso
+    for fi in 0..6 {
+        assert claimed[fi]
+    }
+}
