@@ -54,7 +54,7 @@ Phase 2 (ruled deferred, §12.2): print + cad — not scheduled here.
 | WP-05 io | COMPLETE | `c205c5d`, `cf48e71`, `f8bb9b9`, `26ef3c1`, `5baac17`, `3c3da0e`, `3f8482c`, `cb798a0`, `0c08448`, `819c2f3`, `daaebbe`, `603ce46`, `dd229a5`, `e600f07`, `5c8cbe2`, `091c4af`, asset-loader `7a87b8f`/`0d2de3a`/`516ebc5` |
 | WP-06 lang | COMPLETE | `751cf96`..`c859212` (slice chain in the WP-06 progress note) + parser wiring `1701cc3` |
 | WP-07 diagnostics | COMPLETE | uv `ca604ba`/`cc8ac23`/`1c0ab14`, uv_policy `3ccd923`, lint `d4a5d78`, features `cdcd58e`, spatial `e484295`/`e44195f`/`e6fdf38`, parser wiring `1701cc3`, stamp `30dc073` |
-| WP-08 render + blueprint | **NOT PORTED** | — (no `src/render/` on trunk; routed to overall-parity Phase 1, §12 ruling 1) |
+| WP-08 render + blueprint | **PARTIAL — slice A landed** | cont.A `t_4f58b962` @ `bcb89fb`: `src/render/render.blood` (ortho quad/single views, Z-buffer raster, stored-deflate PNG, camera frames, turntable, blueprint SVG, DXF 3DFACE) + cli render/draw ladder wiring; harness 70/96 → 84/96. Residual (cont.B/cont.C): PDF blueprint writer, feature/fit callout overlays, pixel-level parity, quad edge-on swap |
 | WP-09 cli | **PARTIAL** | config `3cdfb55` (gate 330/330); dispatch `fce311a`; cert-defect fixes `e30e307` (harness 64/96); residual ledger open |
 | WP-10 mcp | **NOT PORTED** | — (MCP rows bin-env red; round-9 routing flagged) |
 | WP-11 server | **NOT PORTED** | — (SRV rows bin-env red; same routing) |
@@ -708,13 +708,45 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
 
 ## WP-08 — Render + blueprint
 
-- **Status**: **NOT PORTED at fce311a/cfdccec** — no `src/render/` on trunk (measured
+- **Status**: **PARTIAL — slice A landed at `bcb89fb`** (cont.A `t_4f58b962`, 2027-01-02).
+  Previously NOT PORTED at fce311a/cfdccec — no `src/render/` on trunk (measured
   2027-01-02). The scene.blood render_preview*/blueprint_pdf/blueprint_svg calls
   (:4482-4569) route loudly. CLI rows REN-01, REN-02a/b, REN-04 + CLI-12a–f, CLI-13a–c
-  fail against loud TODO stubs (cert §6.2 ledger). Owner: overall-parity Phase 1 per
+  failed against loud TODO stubs (cert §6.2 ledger). Owner: overall-parity Phase 1 per
   analysis §12 ruling 1 (round-8 correction: §12 places render/mcp/server in
   overall-parity Phase 1 — NOT excluded from the parity effort, only from the domain card).
   G-12 ruling stands: PNG parity only, no JPEG parity claimed.
+
+- **Slice A progress note** (cont.A @ `bcb89fb`): `src/render/render.blood` lands the
+  functional render surface — ortho quad contact sheet + seven named views (render.rs:6028-6167
+  pipeline, 5650-5700 scale formula, 3828-3863 OrthoCam/project_view_bounds/mid_and_span),
+  Z-buffered flat-shaded triangle rasterizer (triangulation reuses PolyMesh.triangulate_face,
+  mesh.blood:2972 = mesh.rs:3124 Newell quad-split), stored-deflate PNG encoder (signature +
+  IHDR/IDAT/IEND, crc32/adler32 from io/codecs.blood), camera frame render (render.rs:4274-4290
+  perspective/ortho projection), turntable (cli/camera.rs:16-63 radius/2.8 distance, 24° elevation,
+  35° fov, frame_{i:04}.png), blueprint SVG four-panel sheet (render.rs:8102+ structure;
+  FRONT/RIGHT/TOP ortho + ISOMETRIC 3/4 with dimension callouts), DXF 3DFACE writer
+  (formats/cad2d.rs:80-148, layer sanitize, $$ACADVER AC1009 header). CLI wiring: full flag
+  ladder (main.rs:726-880 exact error texts incl. --turntable range, --size clamp WARN,
+  --view/--mode alias families), validation order main.rs:1019-1040, export-loop ordering
+  main.rs:1162-1251 (turntable → render paths → draw paths → observation last).
+  Parity contract: suite files_out is an existence probe (suite.blood check_row read_text →
+  Malformed == present), so PNG/SVG/DXF content is NOT byte-pinned — the port is functional,
+  stdout/stderr/exit are the pinned surfaces (all 14 rows green at the gate).
+  Deviations (module header carries the full list): pixel-level PBR parity deferred (no golden
+  grades pixels; simple headlight flat shading); AA 2× parsed not applied; section/scale modes
+  render shaded without cut plane/ruler overlay; quad edge-on panel swap not applied (pinned
+  box panels never edge-on); wire mode draws full edge set, not feature-edge subset; blueprint
+  edge classification simplified to full-edge projection; bore/fit callout overlays deferred
+  (features::extract_features unported — --fit parsed + validated structurally); PDF blueprint
+  writer deferred (draw --out .pdf loud-fails with anchor text); camera near-plane clip simplified
+  to per-triangle skip, depth screen-space-linear (exact ortho, approx perspective); serde
+  camera error texts not portable (ledgered generic); turntable create_dir best-effort single
+  call (rust create_dir_all recursion not mirrored — pinned-row target dirs exist).
+  Acceptance criteria grade: 1 determinism ✓ (deterministic by construction, no RNG in the
+  pipeline); 2 view/mode parity structural ✓ (rows green; pixel checks not gradeable);
+  3 blueprint SVG structural ✓ (existence + valid content; PDF pending cont.B); 4 turntable ✓
+  (CLI-12c frames green). Remaining scope routes to cont.B (PDF, callouts) / cont.C.
 
 - **Ports**: `render.rs` (+`render/camera.rs`, `projection.rs`, `blend.rs`, `checksum.rs`) →
   `src/render/render.blood` (2×2 contact sheet + single views, GGX PBR, softbox, ACES, contact
@@ -867,6 +899,12 @@ Expressibility register: docs/gap-register.md (G-01..G-15). Counts at certified 
 fce311a: 62 green · 33 ledgered · 3 NEW defects · 12 bin-env · 7 exempt = 117 rows.
 Post-fix at `e30e307`: **66 green · 32 ledgered · 0 NEW** · 12 bin-env · 7 exempt (NEW-1/2/3
 + CLI-21 discharged → green; harness 64/96).
+Post cont.A (`t_4f58b962` @ `bcb89fb`, 2027-01-02): harness **84/96** (+14: REN-01,
+REN-02a/b, REN-04, CLI-12a–f, CLI-13a–c, CLI-06a — WP-08 row group + eval png arm);
+native 610/610; check --all-errors ok; build 5523864B; smoke rc0; pins 13/13 host.
+Remaining 12 reds: export slice (IO-02), core-card dependency (CLI-09a/b), WP-09 slices
+(CLI-16a–d, CLI-17, CLI-18, CLI-18b, IO-06a/b). Zero regressions (70→84 chain), zero
+unledgered reds.
 
 ### Port defects — FIXED at `e30e307` (cert §6.1; routed to developer via root task t_d5b1e45e, all landed + container-verified)
 
@@ -884,9 +922,9 @@ Removed from the core-card dependency row below.
 
 | group | rows | cause | workaround/stub status | unblocks on |
 |---|---|---|---|---|
-| export slice unmerged | CLI-06a, CLI-07, CLI-08, IO-02 | sibling-workspace export slice untracked (see D-C: trunk export.blood is tracked since 3f8482c; the unmerged slice carries the non-GLB writers + NOTE wiring these rows grade) | loud TODO stubs where writers unported (convert.blood loud arms); NOTE-1 line itself implemented at fce311a | merge/routing decision (orchestrator, round-9 flag stands) |
+| export slice unmerged | ~~CLI-06a~~ **GREEN at cont.A** (png arm landed; cert caveat: this row's cause label was stale — true residual cause was the WP-08 png arm, t_726f4ac6 handoff), CLI-07, CLI-08, IO-02 | sibling-workspace export slice untracked (see D-C: trunk export.blood is tracked since 3f8482c; the unmerged slice carries the non-GLB writers + NOTE wiring these rows grade) | loud TODO stubs where writers unported (convert.blood loud arms); NOTE-1 line itself implemented at fce311a | merge/routing decision (orchestrator, round-9 flag stands) |
 | core-card dependency | CLI-05c, CLI-05d, LANG-02d, CLI-09a, CLI-09b, LANG-11 | strict InvariantViolation / boolean-approximate / pipe-op dispatch absent from the trunk tree | t_9e14cfde patch COMPLETE (golden texts proven byte-exact at parser level via full Parser.run); trunk still downgrades to observation warnings | patch merge (owner, after review) + facade exit-3/JSON wiring |
-| WP-08 render unported | CLI-12a–f, CLI-13a–c, REN-01, REN-02a, REN-02b, REN-04 | render/draw surface absent (no src/render/) | loud TODO stubs per port-plan rule 3 | overall-parity Phase 1 (§12 ruling 1) |
+| ~~WP-08 render unported~~ **RESOLVED at cont.A** | ~~CLI-12a–f, CLI-13a–c, REN-01, REN-02a, REN-02b, REN-04~~ → all 14 rows GREEN at `bcb89fb` | render/draw surface absent (no src/render/) | `src/render/render.blood` landed (t_4f58b962): harness 84/96, fail set 12 == ledgered baseline minus targets | cont.B/cont.C: PDF writer, callout overlays, pixel parity |
 | WP-09 slices unported | CLI-16a–d, CLI-17, CLI-18, CLI-18b, IO-06a, IO-06b | inspect/convert/ledger/doctor slices absent from trunk | loud TODO stubs per rule 3 | WP-09 completion slices |
 
 ### Bin-env reds (12 shell rows; cert §6.3)
