@@ -402,19 +402,27 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   + repair (:8662-8684 verbatim: infallible repair_mesh tuple, summary note via
   RepairReport.summary, target = p.current_target or "mesh"); intent stub pin in the
   E4b-2a block replaced with real pins; decal_anchor dep parse_decal_anchor_val confirmed
-  unported (D21 stands). Commit 6b8ba47; container gate: check ok, native 514/514. Remaining:
+  unported (D21 stands). Commit 6b8ba47; container gate: check ok, native 514/514. Parser slice E4b-2f
+  landed — tangents (:8429-8473 verbatim: mode kw/pos[0] trim+ascii-lower, mikk|uv|auto guard
+  exact text, radial infer + origin/axis kw-or-pos + parse_dir_vec helper (:8835-8852 verbatim
+  port) + zero-axis exact text + unknown-mode exact text quoting the normalized value) +
+  smooth_add|sadd|smooth_cut|scut|smooth_intersect|sintersect (:8633-8661 verbatim: other
+  pos[0]/kw other|b with List->mesh_or_union, at= translate, r required exact text,
+  voxel_size def 0.0, SmoothBoolOp by name, single-catch ctx wrap) + remesh (:8685-8690
+  verbatim: voxel_size kw voxel_size|size or pos[0] def 0.0, single-catch ctx wrap);
+  usage suffixes verified exact vs lib.rs:235/239/241; 22 pins exact first-run.
+  Commit 288162a; container gate: check ok, native 515/515. Remaining:
   apply_pipe_op_inner arms not yet ported — box_uv (:7556, uv::
   box_uv_project_ex confirmed ABSENT blood-side), move|translate inner arm (:7744 —
   certified fast path already live at parser :5250), align (:7825) +
   on|place_on (:7844) — sculta_core::spatial align_mesh/place_on_mesh not
-  ported, intent (:8148) + repair (:8662) landed E4b-2e, decimate|lod (:8094 —
+  ported, decimate|lod (:8094 —
   WP-07 deferral per WP-04 ruling), deform (:8199-8355), map_surface
-  (:8356), unwrap|uv (:8357), tangents (:8429), decal_anchor|anchor
-  (:8474 — parse_decal_anchor_val unported, D21), vcolor|bake_color (:8479), smooth_add|sadd|smooth_cut|scut|
-  smooth_intersect|sintersect (:8633, sdf_blend),
-  remesh/bisect/imprint/grid_on/group (:8662-8805) + helper parses
+  (:8356), unwrap|uv (:8357), decal_anchor|anchor
+  (:8474 — parse_decal_anchor_val unported, D21), vcolor|bake_color (:8479),
+  bisect/imprint/grid_on/group (:8662-8805; remesh landed E4b-2f) + helper parses
   (:8806-9356; eval_extrude2d_call/parse_extrude2d_plane_and_bounds landed
-  E3d),
+  E3d, parse_dir_vec landed E4b-2f),
   json_to_val (:9245) + load_texture_asset (:9276),
   compact.rs (609), lib.rs spec (663), load_scene var-removal tail
   (:4663), include nested-exec (:3487).

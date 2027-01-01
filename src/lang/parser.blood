@@ -204,7 +204,13 @@
 //       assign_material returns () and never surfaces errors)), intent (:8148,
 //       pos List/scalar expansion + kw kind|tag|intent chain, add_intent
 //       mesh.blood:4060 exact unknown-intent text), repair (:8662, infallible
-//       repair_mesh tuple + summary note via p.current_target or "mesh"). STAY
+//       repair_mesh tuple + summary note via p.current_target or "mesh"),
+//       tangents (:8429, mode trim+ascii-lower, mikk guard exact text, radial
+//       infer + parse_dir_vec helper (:8835-8852 verbatim port, unknown-axis
+//       exact text), smooth_* family (:8633, other pos[0]/kw other|b with
+//       List->mesh_or_union, at= translate, r required exact text, voxel_size
+//       def 0.0, SmoothBoolOp by name), remesh (:8685, voxel_size kw
+//       voxel_size|size or pos[0] def 0.0). STAY
 //       LOUD (deferred, deps missing or out of slice): box_uv (:7556, uv::
 //       box_uv_project_ex verified ABSENT blood-side), move|translate inner arm
 //       (:7744 — the certified fast path :5250 covers the pipe route), align
@@ -213,8 +219,8 @@
 //       decal_anchor|anchor (:8474 — parse_decal_anchor_val unported, D21),
 //       decimate|lod (:8094 —
 //       WP-07 deferral per port-plan WP-04), deform (:8199-8355), map_surface
-//       (:8356), unwrap|uv (:8357), tangents (:8429), vcolor|bake_color (:8479), smooth_* family (:8633, sdf_blend),
-//       remesh/bisect/imprint/grid_on/group (:8662-8805).
+//       (:8356), unwrap|uv (:8357), vcolor|bake_color (:8479),
+//       bisect/imprint/grid_on/group (:8662-8805; remesh landed E4b-2f).
 //       Loud-fallback text is the pinned stub text, so unported-op pins keep
 //       passing unchanged slice by slice.
 
@@ -6575,7 +6581,7 @@ pub fn Parser.apply_pipe_op_inner(mut p: Parser, mesh: PolyMesh, op_name: str, p
         }
         return rm_r.0.unwrap_or(PolyMesh.new());
     }
-    // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c/d) — the text is
+    // Loud fallback: arms not yet ported stay stub-loud (E4b-2b/c/d/f) — the text is
     // the pinned stub text, so unported-op pins keep passing unchanged.
     fail LangErr { msg: "apply_pipe_op_inner('${op_name}'): TODO(WP-06) pipeline.rs:7533 apply_pipe_op_inner not ported (slice E4b-2)" };
     return mesh;
