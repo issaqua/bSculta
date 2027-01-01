@@ -306,10 +306,17 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   load_csv pattern; loud tail narrowed to :6262-6289 unknown-function tail,
   unknown_name_hint :1362 not ported) + 2 slice-E3c3 tests (pinned counts
   24/34, 16/12, 4/4, 12/10 + conform miss text + 5 error texts). Commit
-  5eb6326; container gate: check ok, native 502/502. The plan's
+  5eb6326; container gate: check ok, native 502/502. Parser slice E3c4 landed —
+  unknown-function tail + unknown_name_hint (pipeline.rs :6262-6272,
+  :1346-1391: known = CALL_NAMES + pipe ops not in CALL_NAMES; synonym
+  Rename/Hint first, then RENDER_SCENE/LEAN_TRANSFORM/DEFORM_MODE name-set
+  hints — sets + hint constants already in argcheck.blood — then edit
+  distance with (distance, name) min tie-break and cutoff
+  distance <= (name.len()/3).max(2); hint paths pinned by substring tests
+  incl. the camera()-is-a-real-command lamp() correction). Commit f1526ba;
+  container gate: check ok, native 502/502. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
-  foundation). Remaining: pipeline.rs eval_call_inner unknown-function tail
-  (:6262-6289 — unknown_name_hint :1362) + extrude2d dispatch
+  foundation). Remaining: pipeline.rs extrude2d dispatch
   (eval_extrude2d_call :9091) +
   apply_pipe_op*/apply_sketch_pipe_op/mesh_or_union family (:6690-9459 op dispatch),
   compact.rs (609), lib.rs spec (663).
