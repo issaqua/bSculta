@@ -24,6 +24,12 @@ named). Companion to `docs/architecture-analysis.md` (§9–§12) and `docs/port
 | G-14 | WASM C-ABI + Node/browser JS bindings (`sculta-wasm`, `bin/*.mjs`, `lib/`) | out of scope for this test | — |
 | G-15 | Python API (`python/sculta_api`) | out of scope for this test | — |
 
+> **Residual operational status (2027-01-02):** this register covers blood *expressibility*
+> gaps only. Row-level acceptance reds, open port defects (NEW-1/2/3), unmerged patches
+> (t_9e14cfde strict-validation), and loud deviations (D2/D18/D21/D30/D31 + dormant
+> strict_manifold chain) are ledgered with ids in `docs/port-plan.md` §Residual gaps, with
+> row-level evidence in `docs/certification/bscult-parity-cert-2027-01-02.md` §5–§6.
+
 ---
 
 ## G-01 — No arithmetic operator overloading

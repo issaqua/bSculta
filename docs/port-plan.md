@@ -41,6 +41,59 @@ QA suite (t_11ce9bbc) runs red-from-birth in parallel from WP-00; gates every WP
 Phase 2 (ruled deferred, §12.2): print + cad — not scheduled here.
 ```
 
+**Port status board — measured 2027-01-02 at HEAD `cfdccec` (certified bytes `fce311a`;
+`git diff --stat fce311a..HEAD` is docs-only, proven): **
+
+| WP | Status | Done-mark commits |
+|---|---|---|
+| WP-00 scaffold/pin/container | DONE | `e5b69e9` |
+| WP-01 core types/math/units/analytic | DONE | `5cbbb1a` |
+| WP-02 mesh/scene/invariants/tx/selector/opcache | DONE | `49105d6`, `7191245`, `1c74a10` |
+| WP-03 geometry kernels | DONE | `b392373`, `0ad3b5e`, `238b864`, `2df0647`, `e98a0a5`, `900de24`, `abd0c3f` |
+| WP-04 primitives/ops/curves/sketch/ttf/deform/bevel/topology | COMPLETE | `7c6d0cf`..`3b53242`; decimate `8b16e1b`; op_vcolor `5c208a0` |
+| WP-05 io | COMPLETE | `c205c5d`, `cf48e71`, `f8bb9b9`, `26ef3c1`, `5baac17`, `3c3da0e`, `3f8482c`, `cb798a0`, `0c08448`, `819c2f3`, `daaebbe`, `603ce46`, `dd229a5`, `e600f07`, `5c8cbe2`, `091c4af`, asset-loader `7a87b8f`/`0d2de3a`/`516ebc5` |
+| WP-06 lang | COMPLETE | `751cf96`..`c859212` (slice chain in the WP-06 progress note) + parser wiring `1701cc3` |
+| WP-07 diagnostics | COMPLETE | uv `ca604ba`/`cc8ac23`/`1c0ab14`, uv_policy `3ccd923`, lint `d4a5d78`, features `cdcd58e`, spatial `e484295`/`e44195f`/`e6fdf38`, parser wiring `1701cc3`, stamp `30dc073` |
+| WP-08 render + blueprint | **NOT PORTED** | — (no `src/render/` on trunk; routed to overall-parity Phase 1, §12 ruling 1) |
+| WP-09 cli | **PARTIAL** | config `3cdfb55` (gate 330/330); dispatch `fce311a` (harness 60/96); ledger + NEW defects open |
+| WP-10 mcp | **NOT PORTED** | — (MCP rows bin-env red; round-9 routing flagged) |
+| WP-11 server | **NOT PORTED** | — (SRV rows bin-env red; same routing) |
+| WP-12 satellites sheet+fem | COMPLETE (phase-1) | sheet `0b2b508` (+STEP writer `1da04f6`), fem `f8db9b4`; stamps `d2d63d2`/`8862437`; gate 585/585 |
+| QA suite t_11ce9bbc | **SUITE VERIFIED** at `fce311a` | authoring `082cb91`; driver bugfix + re-pin `fce311a` (ratified, cert §7); pins ok 13/13 at HEAD 2027-01-02 |
+| Phase 2 print/cad | deferred §12.2 | — |
+
+Certification verdict at `fce311a` (docs/certification/bscult-parity-cert-2027-01-02.md):
+**SUITE VERIFIED · PORT CERTIFICATION BLOCKED** — 3 open port defects (NEW-1/2/3),
+33 ledgered reds, 12 bin-env reds, 7 exempt, 62 green of 117. Ledger: §Residual gaps below.
+
+**Discrepancy flags — measured 2027-01-02 (documenter card t_e5633b22; flagged, not fixed; routed):**
+
+- **D-A · `make run` target broken at HEAD.** Makefile `ENTRY ?= src/main.blood` fails as a
+  single file: `[load] rejected unbound_name: bsculpta.run is not bound` (exit 1; `run` is
+  defined at `src/cli/main.blood:609` and is not linked when main.blood runs standalone).
+  Measured in-pod at `cfdccec`. Working substitutes verified exit 0: `blood run bsculpta.main
+  -- <args>`; `blood build bsculpta.main -o <path>` + run the binary. Compounding: `make` is
+  absent inside the image (measured), so the Makefile container targets are unreachable
+  in-container as-is. Route: developer queue (card spawned by t_e5633b22). Root Makefile is
+  not pin-protected (pins cover tests/*), but the fix is build glue — owner lands it.
+- **D-B · `bin/cluster.sh` is not in the repo.** The README dev-loop section referenced
+  `bin/cluster.sh` — it lives outside the repo (workspace-external estate tooling). Removed
+  from README per acceptance criterion "no host-only instructions remain"; the cert doc §8
+  preserves the exact reproduction commands for the estate path.
+- **D-C · export ledger wording vs tracked tree.** The WP-09 red-line ledger cites "export
+  slice (src/io/export.blood untracked in sibling workspace)" — but `src/io/export.blood` IS
+  tracked on trunk since `3f8482c` (WP-05 E1 GLB writer). The ledger cause is the unmerged
+  sibling-workspace export slice (non-GLB writers + NOTE wiring needed by CLI-06a/07/08/IO-02
+  files_out); merge/routing decision pending with orchestrator (t_0b594766 round-9 flag stands).
+- **D-D · `t_9e14cfde` strict-validation patch complete but unmerged.** Gate 601/601 green,
+  CLI-05c/05d golden texts proven byte-exact at parser level; artifact attached to that card;
+  no commit per worker rule (owner commits after review). Ledger rows CLI-05c/05d + LANG-02d
+  are blocked on the merge + facade exit-3/JSON wiring, not on port work. Hotspot:
+  package.blood (byte-identical uncommitted facade patch — orchestrator to sequence).
+- **D-E · stale docs corrected by this card.** docs/README.md claimed all analysis docs
+  "planned" / "nothing beyond toolchain.md exists"; src/README.md claimed no code; README.md
+  claimed "Port in progress (WP-04)". All three updated to measured HEAD state 2027-01-02.
+
 **Card acceptance status — t_2af99c74 (domain logic), 2027-01-01, round-8 code HEAD 8ad857e:**
 1. Compiles + tests in-container: `blood check . --all-errors` ok, native 587/587 at 8ad857e
    (round-8 contract fixes 7c1ed76 + 8ad857e; docs-only stamps follow, excluded from sync).
@@ -88,6 +141,15 @@ Phase 2 (ruled deferred, §12.2): print + cad — not scheduled here.
      (:7855) covered by certified fast paths.
 4. No host-only build steps: round-3 ruling — docs/tools generators are evidence-only, zero
    build-time refs from src/*.blood to docs/tools (grep-proven).
+
+**Round-9 + certification update (2027-01-02, documenter card t_e5633b22):** WP-09 dispatch
+slice landed `fce311a` (t_0b594766); the harness moved 2/96 → 60/96 via the suite.blood
+driver bugfix (subst/normalize_timing empty-buffer; ratified, cert §7). Certification at
+`fce311a` (t_0a175be9): **SUITE VERIFIED · PORT CERTIFICATION BLOCKED** — NEW-1/2/3 open
+defects + 33 ledgered reds + 12 bin-env reds; 62/117 green. Strict-validation core card
+`t_9e14cfde` complete (gate 601/601) but patch unmerged (D-D above). Fresh HEAD
+re-verification 2027-01-02: check/build/version/eval green in-pod at `cfdccec`, pins 13/13,
+`make run` target broken (D-A). Residual gaps: §Residual gaps below.
 
 Parallelism: WP-03/04/05/12 parallel after WP-02; WP-06 after WP-02+04; WP-07…11 sequential.
 WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geometry kernels.
@@ -634,6 +696,14 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
 
 ## WP-08 — Render + blueprint
 
+- **Status**: **NOT PORTED at fce311a/cfdccec** — no `src/render/` on trunk (measured
+  2027-01-02). The scene.blood render_preview*/blueprint_pdf/blueprint_svg calls
+  (:4482-4569) route loudly. CLI rows REN-01, REN-02a/b, REN-04 + CLI-12a–f, CLI-13a–c
+  fail against loud TODO stubs (cert §6.2 ledger). Owner: overall-parity Phase 1 per
+  analysis §12 ruling 1 (round-8 correction: §12 places render/mcp/server in
+  overall-parity Phase 1 — NOT excluded from the parity effort, only from the domain card).
+  G-12 ruling stands: PNG parity only, no JPEG parity claimed.
+
 - **Ports**: `render.rs` (+`render/camera.rs`, `projection.rs`, `blend.rs`, `checksum.rs`) →
   `src/render/render.blood` (2×2 contact sheet + single views, GGX PBR, softbox, ACES, contact
   shadows, feature edges, pure-blood PNG encoder — `pkg/image` PNG available as substitute only
@@ -703,6 +773,12 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
 
 ## WP-10 — MCP server
 
+- **Status**: **NOT PORTED at fce311a/cfdccec** — no `src/mcp/` on trunk (measured
+  2027-01-02). Shell rows MCP-01a–06a red on `BSCUL_MCP_BIN` unset (cert §6.3); rows are
+  correctly wired and grade once the binary lands. Round-9 routing question open with the
+  orchestrator (the WP-09 card cannot build WP-10 binaries). pkg/mcp is favourable
+  (gap register): sans-I/O core ports onto a library.
+
 - **Ports**: `mcp/main.rs` → `src/mcp/server.blood` over `pkg/mcp` + `pkg/mcp/stdio` (favourable:
   sans-I/O core, typed events), `tools.blood` (eval/inspect/tx/export handlers incl. `out[]`
   fused build+render+export, `inline=false`, base64 PNG embeds + dimension probe),
@@ -723,6 +799,12 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
      BH-MCP-02/05.
 
 ## WP-11 — HTTP server
+
+- **Status**: **NOT PORTED at fce311a/cfdccec** — no `src/server/` on trunk (measured
+  2027-01-02). Shell rows SRV-01a–02b red on `BSCUL_SRV_BIN` unset (cert §6.3); rows
+  correctly wired, grade once the binary lands. Same round-9 routing question as WP-10.
+  SRV-02a reference behaviour recorded in cert §6.5 (400 on control-char body, not idealized
+  413; 20.8 MB valid JSON → connection reset).
 
 - **Ports**: `server/main.rs` → `src/server/http.blood` over `pkg/http` (or `std.sys` if
   pkg/http's server surface proves insufficient — record the choice in the commit), endpoints
@@ -763,6 +845,70 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
      byte- or documented-diff parity. BH-SAT-03.
   2. fem: solve_static_fem on a fixture mesh yields sculta-equivalent report numbers. BH-SAT-04.
   3. CLI usage/exit-code parity for both. BH-SAT-03/04.
+
+## Residual gaps — ledger at certified bytes fce311a / HEAD cfdccec
+
+Every outstanding gap by id, what it blocks, and whether a workaround or a loud stub is in
+place. Row-level evidence: docs/certification/bscult-parity-cert-2027-01-02.md §5–§6.
+Expressibility register: docs/gap-register.md (G-01..G-15). Counts at certified bytes:
+62 green · 33 ledgered · 3 NEW defects · 12 bin-env · 7 exempt = 117 rows.
+
+### Open port defects (NEW per cert §6.1 — block certification; routed to developer via root task t_d5b1e45e)
+
+| id | row | defect | expected vs measured | workaround/stub status |
+|---|---|---|---|---|
+| NEW-1 | CLI-14a | observation header emits the unit symbol twice | golden `OK [T] parts=1 unit=mm`; port `unit=mm mm` (timing mask does not cover the duplicate) | none — contract break; fix = emit unit exactly once. Reproduced in-pod at HEAD 2027-01-02 |
+| NEW-2 | CLI-15a | `--no-fs` accepted but not enforced | expected exit 1 + sandbox-rejection text; port exit 0 + import executed | none — security-adjacent containment control silently bypassed; louder than a stub would be, fix mandatory |
+| NEW-3 | CLI-15b | `--max-faces` rejected as unknown flag | expected exit 1 + budget text; port exit 2 usage text | none — wrong exit class + text; flag-side twin of ledgered CLI-21, fix together |
+
+### Ledgered reds (33 harness rows — recorded causes, loud not silent; cert §6.2)
+
+| group | rows | cause | workaround/stub status | unblocks on |
+|---|---|---|---|---|
+| export slice unmerged | CLI-06a, CLI-07, CLI-08, IO-02 | sibling-workspace export slice untracked (see D-C: trunk export.blood is tracked since 3f8482c; the unmerged slice carries the non-GLB writers + NOTE wiring these rows grade) | loud TODO stubs where writers unported (convert.blood loud arms); NOTE-1 line itself implemented at fce311a | merge/routing decision (orchestrator, round-9 flag stands) |
+| core-card dependency | CLI-05c, CLI-05d, LANG-02d, CLI-09a, CLI-09b, LANG-11, CLI-21 | strict InvariantViolation / boolean-approximate / pipe-op dispatch / face-safety budget absent from the trunk tree | t_9e14cfde patch COMPLETE (golden texts proven byte-exact at parser level via full Parser.run); trunk still downgrades to observation warnings | patch merge (owner, after review) + facade exit-3/JSON wiring |
+| WP-08 render unported | CLI-12a–f, CLI-13a–c, REN-01, REN-02a, REN-02b, REN-04 | render/draw surface absent (no src/render/) | loud TODO stubs per port-plan rule 3 | overall-parity Phase 1 (§12 ruling 1) |
+| WP-09 slices unported | CLI-16a–d, CLI-17, CLI-18, CLI-18b, IO-06a, IO-06b | inspect/convert/ledger/doctor slices absent from trunk | loud TODO stubs per rule 3 | WP-09 completion slices |
+
+### Bin-env reds (12 shell rows; cert §6.3)
+
+MCP-01a–06a, SRV-01a–02b: `BSCUL_MCP_BIN`/`BSCUL_SRV_BIN` unset — WP-10/11 binaries do not
+exist at fce311a. Rows correctly wired; grade once binaries land. Round-9 routing question
+open with orchestrator (WP-09 card cannot build WP-10/11 binaries; ruling needed).
+
+### Exempt rows (7; cert §6.4, SUITE.md contract — unchanged since authoring)
+
+SAT-03/SAT-04 (no sculta release satellite binaries; pending WP-12 CLI usage parity),
+LIB-GEOM-03, LIB-TX-01, LIB-TX-03, LIB-WP01, LIB-KERNEL (library-level — verified by the
+port's own tests suites named in each row's notes; no CLI reference surface).
+
+### Expressibility register status (G-01..G-15, docs/gap-register.md)
+
+- **Workarounds implemented** (landed with their WPs; WP-00..WP-07 COMPLETE on the board
+  above): G-01 (pkg/math methods + local helpers), G-02 (enums for closed families), G-03
+  (for-loops + data-lambda structs), G-04 (worklists, no recursion), G-06 (index-based
+  handles), G-08 (std.simd.f32x4 in bvh4), G-09 (Bytes/Reader parsing + explicit validation),
+  G-10 (hand-ported algorithms — sculta is zero-dep, 1:1 algorithmic port).
+- **Risk accepted** with named mitigations: G-05 (ownership soundness — asan/tsan flags in
+  `make test`, pinned-seed property tests + `--replay`, `--fuzz`, parity suite as independent
+  oracle), G-11 (pre-alpha churn — compiler pin in workspace.blood + snapshot c816a99 +
+  `blood rewrite --to` + suite re-run on any bump).
+- **Out of scope by ruling** (revisit triggers recorded in the register): G-07 (wasm
+  single-threaded), G-12 (vendored C JPEG encoder — PNG parity only), G-13 (Blender CLI
+  bridge — container has no Blender; FBX import stays in scope and is ported), G-14 (wasm
+  C-ABI + JS bindings), G-15 (python API).
+
+### Loud deviations on trunk (recorded, not gaps — module headers + acceptance-block item 3)
+
+D2 compact placeholder selectors (engine ported ops.blood:154-6047, parser dispatches
+directly; compact.blood:3824-3852 fails loudly — honest D2 texts at 8ad857e); D18
+add_instances identity-Trs loud wrap (parser.blood:3863); D21 decal_anchor parse unported
+(parser.blood:8474); D30/D31 op_vcolor f64-intermediate-chain deviation vs rust f32 chain
+(ops header); dormant strict_manifold chain (scene.blood:3574/3627 — strict validation patch
+unmerged, see D-D); scene export wrappers loud (scene.blood:3692-3724, WP-05 owner);
+RECORDED GAPS family: map_world_vertices/meshes (G-03), op_cache family (WP-02-opcache perf
+— lint uses live verdicts, values identical), G-13 blend/fbx arms (convert.blood:1036/1291/1293,
+D1/D8), move|translate + mat inner covered by certified fast paths.
 
 ## Phase 2 — ruled deferred (not scheduled)
 
