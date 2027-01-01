@@ -45,6 +45,14 @@ pub const MAX_ICOSPHERE_SUBDIV: u64 = 5
 /// Rings per pitch that `make_thread` keeps for the trapezoid profile.
 pub const THREAD_RINGS_PER_PITCH: u64 = 8
 
+/// Rust `{}`-parity f64 display (shortest repr, integral values without ".0");
+/// raw `${v}` interpolation renders 3.0 as "3.0" and breaks message parity.
+priv fn prim_f64_disp(v: f64) -> str {
+    let out: str = ""
+    std.text.push_f64_shortest_compact(mut out, v)
+    return out
+}
+
 /// Upper bound on thread rings (256 turns at full resolution).
 pub const THREAD_MAX_RINGS: u64 = 2048
 
@@ -781,10 +789,14 @@ pub fn make_icosphere(radius: f64, subdiv_in: u64, op_id: u32) -> PolyMesh {
 /// `validate_torus_radii` and `make_torus_with_max_segs`.
 priv fn torus_radii_err(major: f64, minor: f64) -> Option<str> {
     if !major.is_finite() || !minor.is_finite() || major <= 1e-9 || minor <= 1e-9 {
-        return .Some("torus requires positive major and minor radii (R=$major, r=$minor)")
+        let ms: str = prim_f64_disp(major)
+        let rs: str = prim_f64_disp(minor)
+        return .Some("torus requires positive major and minor radii (R=${ms}, r=${rs})")
     }
     if minor >= major {
-        return .Some("torus minor radius (r=$minor) must be less than the major radius (R=$major)")
+        let ms: str = prim_f64_disp(major)
+        let rs: str = prim_f64_disp(minor)
+        return .Some("torus minor radius (r=${rs}) must be less than the major radius (R=${ms})")
     }
     return .None
 }
@@ -936,13 +948,16 @@ pub fn make_revolve_with_max_segs(
     for i in 0..profile.len() {
         let (r, z): (f64, f64) = profile[i]
         if !r.is_finite() || !z.is_finite() {
-            fail MeshErr { msg: "revolve: profile point $i is not finite (r=$r, z=$z)" }
+            let rs: str = prim_f64_disp(r)
+            let zs: str = prim_f64_disp(z)
+            fail MeshErr { msg: "revolve: profile point $i is not finite (r=${rs}, z=${zs})" }
         }
     }
     for i in 0..profile.len() {
         let (r, _z): (f64, f64) = profile[i]
         if r < 0.0 {
-            fail MeshErr { msg: "revolve: profile point $i has a negative radius ($r); keep the outline at r >= 0" }
+            let rs: str = prim_f64_disp(r)
+            fail MeshErr { msg: "revolve: profile point $i has a negative radius (${rs}); keep the outline at r >= 0" }
         }
     }
     let segs: u64 = prim_clamp_u64(segs_in, 3, prim_clamp_u64(max_segs, 3, MAX_CHORD_SEGS))
@@ -1707,7 +1722,9 @@ pub fn make_extrude_2d(pts_2d: Vec<(f64, f64)>, z0: f64, z1: f64, op_id: u32) ->
         fail MeshErr { msg: "extrude_2d requires at least 3 2D points" }
     }
     if !z0.is_finite() || !z1.is_finite() || (z1 - z0).abs() <= 1e-9 {
-        fail MeshErr { msg: "extrude_2d requires |z1 - z0| > 0 (got z0=$z0, z1=$z1)" }
+        let z0s: str = prim_f64_disp(z0)
+        let z1s: str = prim_f64_disp(z1)
+        fail MeshErr { msg: "extrude_2d requires |z1 - z0| > 0 (got z0=${z0s}, z1=${z1s})" }
     }
     // Ensure CCW winding in XY
     let area2: f64 = 0.0
@@ -1790,7 +1807,9 @@ pub fn make_pipe_with_max_segs(
     op_id: u32,
 ) -> PolyMesh fails { MeshErr } {
     if r_out <= 1e-6 || r_in <= 1e-6 || r_in >= r_out - 1e-6 {
-        fail MeshErr { msg: "pipe requires 0 < r_in ($r_in) < r_out ($r_out)" }
+        let ris: str = prim_f64_disp(r_in)
+        let ros: str = prim_f64_disp(r_out)
+        fail MeshErr { msg: "pipe requires 0 < r_in (${ris}) < r_out (${ros})" }
     }
     if height <= 1e-6 {
         fail MeshErr { msg: "pipe height must be positive" }
@@ -2073,7 +2092,8 @@ pub fn make_loft_interp(
         fail MeshErr { msg: "loft requires at least 2 (z, profile) sections" }
     }
     if !thickness.is_finite() || thickness < 0.0 {
-        fail MeshErr { msg: "loft thickness must be finite and >= 0 (got $thickness)" }
+        let ts: str = prim_f64_disp(thickness)
+        fail MeshErr { msg: "loft thickness must be finite and >= 0 (got ${ts})" }
     }
     for entry in sections {
         let (z, _p): (f64, Vec<(f64, f64)>) = entry
