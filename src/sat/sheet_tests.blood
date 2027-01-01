@@ -1,0 +1,128 @@
+namespace bsculpta
+
+// ---- sheet pins (WP-12 satellite phase-1).
+// Mirrors sculta-sheet/tests/sheet_tests.rs: bend-math goldens (:7-21),
+// u_bracket unfold/DXF/fold/STEP integration (:23-92), plus exact
+// SheetError Display texts (lib.rs:12-20 thiserror strings) and the
+// validate flange-length format (lib.rs:240-243).
+
+test "sheet bend math matches standard formulas" {
+    let (mat_o, mat_e): (Option<SheetMaterial>, Option<SheetError>) = sb_lookup_material("alu5052")
+    assert mat_e is .None
+    if mat_o is .Some(m) {
+        assert (m.default_k_factor - 0.40).abs() < 1e-9
+    } else {
+        assert false
+    }
+    assert sb_list_materials().len() >= 6
+    // 2 mm sheet, 2 mm inside radius, 90 deg bend, K = 0.40 (sheet_tests.rs:13-20)
+    let (c_o, c_e): (Option<BendCalc>, Option<SheetError>) = sb_compute_bend(2.0, 2.0, 90.0, 0.40)
+    assert c_e is .None
+    if c_o is .Some(c) {
+        assert (c.bend_allowance - (std.f64.PI * 0.5 * 2.8)).abs() < 1e-6
+        assert (c.outside_setback - 4.0).abs() < 1e-6
+        assert (c.bend_deduction - (8.0 - std.f64.PI * 0.5 * 2.8)).abs() < 1e-6
+    } else {
+        assert false
+    }
+}
+
+test "sheet error texts exact parity" {
+    // unknown material keeps the ORIGINAL id (lib.rs:92), Display lib.rs:16-17
+    let (_, e1): (Option<SheetMaterial>, Option<SheetError>) = sb_lookup_material("STEEL ")
+    if e1 is .Some(ev1) {
+        assert sb_sheet_error_text(ev1) == "unknown sheet material 'STEEL '"
+    } else {
+        assert false
+    }
+    // compute_bend validation texts (lib.rs:117-135); rust f64 Display shortest
+    let (_, e2): (Option<BendCalc>, Option<SheetError>) = sb_compute_bend(0.0, 2.0, 90.0, 0.40)
+    if e2 is .Some(ev2) {
+        assert sb_sheet_error_text(ev2) == "invalid sheet parameter: thickness must be > 0 (got 0)"
+    } else {
+        assert false
+    }
+    let (_, e3): (Option<BendCalc>, Option<SheetError>) = sb_compute_bend(2.0, 2.0, 200.0, 0.40)
+    if e3 is .Some(ev3) {
+        assert sb_sheet_error_text(ev3) == "invalid sheet parameter: angle_deg magnitude must be in (0, 179.5) (got 200)"
+    } else {
+        assert false
+    }
+    let (_, e4): (Option<BendCalc>, Option<SheetError>) = sb_compute_bend(2.0, 2.0, 90.0, 0.99)
+    if e4 is .Some(ev4) {
+        assert sb_sheet_error_text(ev4) == "invalid sheet parameter: k_factor must be in [0.05, 0.95] (got 0.99)"
+    } else {
+        assert false
+    }
+    // flange length format (lib.rs:240-243): {:?} edge + {:.3} lengths
+    let bad: SheetPart = SheetPart {
+        name: "bad_flange", width: 60.0, depth: 30.0, thickness: 2.0, bend_radius: 2.0,
+        material: .Some("alu5052"), k_factor: .None, flanges: Vec.new(), holes: Vec.new(),
+    }
+    bad.flanges.push(BendFlange { edge: .East, length: 3.0, angle_deg: 90.0, bend_radius: .None })
+    let (_, e5): (Option<f64>, Option<SheetError>) = SheetPart.validate(bad.clone())
+    if e5 is .Some(ev5) {
+        assert sb_sheet_error_text(ev5) == "invalid sheet parameter: flange on East length 3.000 must exceed outside setback 4.000"
+    } else {
+        assert false
+    }
+}
+
+test "sheet unfold dxf + fold analytic watertight step" {
+    let bracket: SheetPart = SheetPart {
+        name: "u_bracket", width: 60.0, depth: 30.0, thickness: 2.0, bend_radius: 2.0,
+        material: .Some("alu5052"), k_factor: .None, flanges: Vec.new(), holes: Vec.new(),
+    }
+    bracket.flanges.push(BendFlange { edge: .East, length: 20.0, angle_deg: 90.0, bend_radius: .None })
+    bracket.flanges.push(BendFlange { edge: .West, length: 20.0, angle_deg: -90.0, bend_radius: .None })
+    bracket.holes.push(SheetHole { x: -10.0, y: 0.0, diameter: 5.0 })
+    bracket.holes.push(SheetHole { x: 10.0, y: 0.0, diameter: 5.0 })
+    let (fp_o, fp_e): (Option<FlatPattern>, Option<SheetError>) = sb_unfold(bracket.clone())
+    assert fp_e is .None
+    let (c_o, _c_e): (Option<BendCalc>, Option<SheetError>) = sb_compute_bend(2.0, 2.0, 90.0, 0.40)
+    let bd: f64 = if c_o is .Some(c) { c.bend_deduction } else { 0.0 }
+    let expected_flat_w: f64 = 60.0 + 2.0 * (20.0 - bd)
+    if fp_o is .Some(fp) {
+        assert (fp.flat_width - expected_flat_w).abs() < 1e-6
+        assert fp.bend_lines.len() == 2
+        let has_up: bool = false
+        let has_down: bool = false
+        let bi: u64 = 0
+        while bi < fp.bend_lines.len() {
+            if fp.bend_lines[bi].direction is .Up {
+                has_up = true
+            } else if fp.bend_lines[bi].direction is .Down {
+                has_down = true
+            }
+            bi = bi + 1
+        }
+        assert has_up
+        assert has_down
+        let dxf: str = FlatPattern.to_r12_dxf(fp.clone())
+        assert dxf.contains("AC1009")
+        assert dxf.contains("\nCUT\n")
+        assert dxf.contains("\nHOLE\n")
+        assert dxf.contains("\nBEND_UP\n")
+        assert dxf.contains("\nBEND_DOWN\n")
+    } else {
+        assert false
+    }
+    let (fold_o, fold_e): (Option<FoldedSheet>, Option<SheetError>) = sb_fold(bracket.clone())
+    assert fold_e is .None
+    if fold_o is .Some(f) {
+        assert f.watertight
+        assert f.volume_mm3 > 1000.0
+        assert f.analytic_cylinders >= 6
+        let (step_o, step_e): (Option<Vec<u8>>, Option<SheetError>) = FoldedSheet.to_step_bytes(f.clone())
+        assert step_e is .None
+        if step_o is .Some(bs) {
+            let txt: str = std.text.from_utf8(bs)?
+            assert txt.contains("MANIFOLD_SOLID_BREP")
+            assert txt.contains("CYLINDRICAL_SURFACE")
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}

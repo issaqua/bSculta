@@ -1,0 +1,856 @@
+namespace bsculpta
+
+//! sheet.blood — WP-12 satellite phase-1 port of sculta-sheet/src/lib.rs (833 ln).
+//! SheetMetal bend math (DIN 6935 / Machinery's Handbook), R12 DXF flat-pattern
+//! unfold, analytic watertight 3D fold (Plane + Cylinder surfaces), STEP export
+//! via the WP-12 single-mesh scene writer (step_scene.blood).
+//!
+//! Deviations (file-local series SD):
+//!   SD-S1: SheetError enum mirrors lib.rs:12-20; functions return
+//!          (Option<T>, Option<SheetError>) per the uv.blood D24 convention;
+//!          sb_sheet_error_text reproduces the thiserror Display strings
+//!          byte-exactly ("invalid sheet parameter: {0}" etc.) for WP-09 CLI.
+//!   SD-S2: inner/outer/profile point tuples -> parallel f64 arrays (blood has
+//!          no tuple .0/.1 field access; uv indexed_islands D29 precedent).
+//!   SD-S3: push_pt closure -> sb_push_pt_unique module fn; to_3d closure ->
+//!          sb_to3d(u, v, z, swap_xy) (no capturing closures, G-03 precedent).
+//!   SD-S4: rust {thickness}/{angle}/{k} Display -> std.text
+//!          .push_f64_shortest_compact (dec_f64_disp idiom ops.blood:7458);
+//!          {:.6}/{:.3} -> push_f64_ties_even; {:?} on FlangeEdge ->
+//!          sb_edge_debug (Debug derive prints the variant name verbatim).
+//!   SD-S5: `for i in 0..=segs` -> `0..(segs + 1)` (blood has no inclusive range).
+//!   SD-S6: boolean_op try + Result/BoolErr match per ops.blood:355-360;
+//!          BoolErr.msg -> SheetError::Geometry (rust map_err parity).
+//!   SD-S7: no serde derives (blood structs are plain); list_materials returns
+//!          a Vec clone instead of &'static [SheetMaterial].
+//!   SD-S8: unwrap_or -> `??` operator; unreachable-guard returns mirror the
+//!          rust .expect() panics in validate/unfold/fold call chains.
+//!   SD-S9: sat_to_radians = x * (std.f64.PI / 180.0) per ops.blood:1398
+//!          (rust f64::to_radians constant-folded).
+//!   SD-S10: ensure_outward_winding returns (bool, PolyMesh); bool discarded.
+//!   SD-S11: m.surfaces.get(sid) -> direct index (sid always in range by
+//!          construction; rust get+if-let is total here).
+//!   SD-S12: to_step_bytes rides sb_write_step_bytes_with_unit (step_scene.blood
+//!          surfaces fast path); facet-pass deviation SD1 of that file inherits.
+
+// ---------------------------------------------------------------------------
+// error surface
+// ---------------------------------------------------------------------------
+
+pub enum SheetError {
+    InvalidParam(str),
+    UnknownMaterial(str),
+    Geometry(str),
+}
+
+// thiserror Display parity (lib.rs:14-19).
+pub fn sb_sheet_error_text(e: SheetError) -> str {
+    let out: str = ""
+    if e is .InvalidParam(m) {
+        out.push("invalid sheet parameter: ")
+        out.push(m)
+    } else if e is .UnknownMaterial(id) {
+        out.push("unknown sheet material '")
+        out.push(id)
+        out.push("'")
+    } else if e is .Geometry(m) {
+        out.push("geometry error: ")
+        out.push(m)
+    }
+    return out
+}
+
+// rust f64 Display parity helper (SD-S4).
+priv fn sb_disp_f64(v: f64) -> str {
+    let out: str = ""
+    std.text.push_f64_shortest_compact(mut out, v)
+    return out
+}
+
+priv fn sb_f6(v: f64, n: u8) -> str {
+    let out: str = ""
+    std.text.push_f64_ties_even(mut out, v, n)
+    return out
+}
+
+// rust std::f64::consts::PI to_radians constant-folded (SD-S9).
+priv fn sat_to_radians(x: f64) -> f64 {
+    return x * (std.f64.PI / 180.0)
+}
+
+// ---------------------------------------------------------------------------
+// materials (lib.rs:24-93)
+// ---------------------------------------------------------------------------
+
+pub struct SheetMaterial {
+    pub id: str,
+    pub name: str,
+    pub default_k_factor: f64,
+    pub min_bend_radius_ratio: f64,
+    pub density_g_cm3: f64,
+}
+
+priv fn sheet_material_table() -> Vec<SheetMaterial> {
+    let v: Vec<SheetMaterial> = Vec.new()
+    v.push(SheetMaterial { id: "alu5052", name: "Aluminum 5052-H32", default_k_factor: 0.40, min_bend_radius_ratio: 1.0, density_g_cm3: 2.68 })
+    v.push(SheetMaterial { id: "alu6061", name: "Aluminum 6061-T6", default_k_factor: 0.42, min_bend_radius_ratio: 1.5, density_g_cm3: 2.70 })
+    v.push(SheetMaterial { id: "mild_steel", name: "Cold-Rolled Mild Steel (1018)", default_k_factor: 0.44, min_bend_radius_ratio: 1.0, density_g_cm3: 7.87 })
+    v.push(SheetMaterial { id: "stainless304", name: "Stainless Steel 304", default_k_factor: 0.45, min_bend_radius_ratio: 1.5, density_g_cm3: 8.00 })
+    v.push(SheetMaterial { id: "copper", name: "Copper C110", default_k_factor: 0.38, min_bend_radius_ratio: 0.8, density_g_cm3: 8.96 })
+    v.push(SheetMaterial { id: "brass", name: "Brass C260", default_k_factor: 0.40, min_bend_radius_ratio: 1.0, density_g_cm3: 8.53 })
+    return v
+}
+
+pub fn sb_list_materials() -> Vec<SheetMaterial> {
+    return sheet_material_table()
+}
+
+// rust id.trim().to_ascii_lowercase() (primitives.blood:179-183 idiom).
+priv fn sat_ascii_lower(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        std.text.push_byte(mut out, std.text.ascii_lower(s.byte(i)))
+        i = i + 1
+    }
+    return out
+}
+
+pub fn sb_lookup_material(id: str) -> (Option<SheetMaterial>, Option<SheetError>) {
+    let key: str = sat_ascii_lower(std.text.trim(id))
+    let table: Vec<SheetMaterial> = sheet_material_table()
+    let i: u64 = 0
+    while i < table.len() {
+        if table[i].id == key {
+            return (.Some(table[i].clone()), .None)
+        }
+        i = i + 1
+    }
+    return (.None, .Some(SheetError.UnknownMaterial(id.clone())))
+}
+
+// ---------------------------------------------------------------------------
+// bend math (lib.rs:95-152)
+// ---------------------------------------------------------------------------
+
+pub struct BendCalc {
+    pub thickness: f64,
+    pub inside_radius: f64,
+    pub angle_deg: f64,
+    pub k_factor: f64,
+    pub neutral_radius: f64,
+    pub bend_allowance: f64,
+    pub outside_setback: f64,
+    pub bend_deduction: f64,
+}
+
+pub fn sb_compute_bend(
+    thickness: f64,
+    inside_radius: f64,
+    angle_deg: f64,
+    k_factor: f64,
+) -> (Option<BendCalc>, Option<SheetError>) {
+    if !thickness.is_finite() || thickness <= 1e-6 {
+        let d: str = sb_disp_f64(thickness)
+        return (.None, .Some(SheetError.InvalidParam("thickness must be > 0 (got ${d})")))
+    }
+    if !inside_radius.is_finite() || inside_radius <= 1e-6 {
+        let d: str = sb_disp_f64(inside_radius)
+        return (.None, .Some(SheetError.InvalidParam("inside_radius must be > 0 (got ${d})")))
+    }
+    let abs_ang: f64 = angle_deg.abs()
+    if !abs_ang.is_finite() || abs_ang <= 1e-3 || abs_ang >= 179.5 {
+        let d: str = sb_disp_f64(angle_deg)
+        return (.None, .Some(SheetError.InvalidParam("angle_deg magnitude must be in (0, 179.5) (got ${d})")))
+    }
+    if !k_factor.is_finite() || !(k_factor >= 0.05 && k_factor <= 0.95) {
+        let d: str = sb_disp_f64(k_factor)
+        return (.None, .Some(SheetError.InvalidParam("k_factor must be in [0.05, 0.95] (got ${d})")))
+    }
+    let neutral_radius: f64 = inside_radius + k_factor * thickness
+    let rad: f64 = sat_to_radians(abs_ang)
+    let bend_allowance: f64 = rad * neutral_radius
+    let outside_setback: f64 = (inside_radius + thickness) * (0.5 * rad).tan()
+    let bend_deduction: f64 = 2.0 * outside_setback - bend_allowance
+    return (.Some(BendCalc {
+        thickness: thickness,
+        inside_radius: inside_radius,
+        angle_deg: abs_ang,
+        k_factor: k_factor,
+        neutral_radius: neutral_radius,
+        bend_allowance: bend_allowance,
+        outside_setback: outside_setback,
+        bend_deduction: bend_deduction,
+    }), .None)
+}
+
+// ---------------------------------------------------------------------------
+// part spec (lib.rs:154-253)
+// ---------------------------------------------------------------------------
+
+pub enum FlangeEdge {
+    East,
+    West,
+    North,
+    South,
+}
+
+// rust {:?} on the Debug derive prints the variant name verbatim (SD-S4).
+pub fn sb_edge_debug(e: FlangeEdge) -> str {
+    if e is .East { return "East".clone() }
+    if e is .West { return "West".clone() }
+    if e is .North { return "North".clone() }
+    return "South".clone()
+}
+
+pub enum BendDirection {
+    Up,
+    Down,
+}
+
+pub struct BendFlange {
+    pub edge: FlangeEdge,
+    pub length: f64,
+    pub angle_deg: f64,
+    pub bend_radius: Option<f64>,
+}
+
+pub struct SheetHole {
+    pub x: f64,
+    pub y: f64,
+    pub diameter: f64,
+}
+
+pub struct SheetPart {
+    pub name: str,
+    pub width: f64,
+    pub depth: f64,
+    pub thickness: f64,
+    pub bend_radius: f64,
+    pub material: Option<str>,
+    pub k_factor: Option<f64>,
+    pub flanges: Vec<BendFlange>,
+    pub holes: Vec<SheetHole>,
+}
+
+// lib.rs:208-223 effective_k_factor: explicit > material default > 0.42.
+pub fn SheetPart.effective_k_factor(p: SheetPart) -> (Option<f64>, Option<SheetError>) {
+    if p.k_factor is .Some(k) {
+        if !k.is_finite() || !(k >= 0.05 && k <= 0.95) {
+            let d: str = sb_disp_f64(k)
+            return (.None, .Some(SheetError.InvalidParam("k_factor must be in [0.05, 0.95] (got ${d})")))
+        }
+        return (.Some(k), .None)
+    }
+    if p.material is .Some(mat_id) {
+        let (m_o, m_e): (Option<SheetMaterial>, Option<SheetError>) = sb_lookup_material(mat_id)
+        if m_e is .Some(e) {
+            return (.None, .Some(e.clone()))
+        }
+        if m_o is .Some(m) {
+            return (.Some(m.default_k_factor), .None)
+        }
+    }
+    return (.Some(0.42), .None)
+}
+
+// lib.rs:225-252 validate; returns effective k.
+pub fn SheetPart.validate(p: SheetPart) -> (Option<f64>, Option<SheetError>) {
+    if !p.width.is_finite() || p.width <= 1e-3 || !p.depth.is_finite() || p.depth <= 1e-3 {
+        return (.None, .Some(SheetError.InvalidParam("width and depth must be > 0".clone())))
+    }
+    if !p.thickness.is_finite() || p.thickness <= 1e-3 {
+        return (.None, .Some(SheetError.InvalidParam("thickness must be > 0".clone())))
+    }
+    if !p.bend_radius.is_finite() || p.bend_radius <= 1e-3 {
+        return (.None, .Some(SheetError.InvalidParam("bend_radius must be > 0".clone())))
+    }
+    let (k_o, k_e): (Option<f64>, Option<SheetError>) = SheetPart.effective_k_factor(p.clone())
+    if k_e is .Some(e) {
+        return (.None, .Some(e.clone()))
+    }
+    let k: f64 = k_o ?? 0.42
+    let fi: u64 = 0
+    while fi < p.flanges.len() {
+        let f: BendFlange = p.flanges[fi]
+        let r: f64 = f.bend_radius ?? p.bend_radius
+        let (calc_o, calc_e): (Option<BendCalc>, Option<SheetError>) =
+            sb_compute_bend(p.thickness, r, f.angle_deg, k)
+        if calc_e is .Some(e) {
+            return (.None, .Some(e.clone()))
+        }
+        if calc_o is .Some(calc) {
+            if !f.length.is_finite() || f.length <= calc.outside_setback + 1e-3 {
+                let e_dbg: str = sb_edge_debug(f.edge)
+                let e_len: str = sb_f6(f.length, 3)
+                let e_ossb: str = sb_f6(calc.outside_setback, 3)
+                return (.None, .Some(SheetError.InvalidParam(
+                    "flange on ${e_dbg} length ${e_len} must exceed outside setback ${e_ossb}")))
+            }
+        } else {
+            // unreachable guard (SD-S8): rust `?` propagated here.
+            return (.None, .Some(SheetError.InvalidParam("bend calc failed".clone())))
+        }
+        fi = fi + 1
+    }
+    let hi: u64 = 0
+    while hi < p.holes.len() {
+        let h: SheetHole = p.holes[hi]
+        if !h.diameter.is_finite() || h.diameter <= 1e-3 {
+            return (.None, .Some(SheetError.InvalidParam("hole diameter must be > 0".clone())))
+        }
+        hi = hi + 1
+    }
+    return (.Some(k), .None)
+}
+
+// ---------------------------------------------------------------------------
+// flat pattern + R12 DXF (lib.rs:262-476)
+// ---------------------------------------------------------------------------
+
+pub struct FlatBendLine {
+    pub edge: FlangeEdge,
+    pub direction: BendDirection,
+    pub angle_deg: f64,
+    pub radius: f64,
+    pub bend_allowance: f64,
+    pub start: [f64; 2],
+    pub end: [f64; 2],
+}
+
+pub struct FlatPattern {
+    pub name: str,
+    pub thickness: f64,
+    pub k_factor: f64,
+    pub flat_width: f64,
+    pub flat_depth: f64,
+    pub cut_perimeter: f64,
+    pub outer_contour: Vec<[f64; 2]>,
+    pub bend_lines: Vec<FlatBendLine>,
+    pub holes: Vec<SheetHole>,
+}
+
+// lib.rs:425-432 dedup push_pt closure -> module fn (SD-S3).
+priv fn sb_push_pt_unique(mut c: Vec<[f64; 2]>, p: [f64; 2]) -> Vec<[f64; 2]> {
+    if c.len() > 0 {
+        let last: [f64; 2] = c[c.len() - 1]
+        if (last[0] - p[0]).hypot(last[1] - p[1]) < 1e-9 {
+            return c.clone()
+        }
+    }
+    c.push(p)
+    return c.clone()
+}
+
+// lib.rs:291-338 to_r12_dxf; exact group-code layout preserved.
+pub fn FlatPattern.to_r12_dxf(fp: FlatPattern) -> str {
+    let s: str = ""
+    s.push("0\nSECTION\n2\nHEADER\n9\n$$ACADVER\n1\nAC1009\n9\n$$INSUNITS\n70\n4\n0\nENDSEC\n")
+    s.push("0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n4\n")
+    let li: u64 = 0
+    while li < 4 {
+        let layer: str = if li == 0 { "CUT" } else if li == 1 { "HOLE" } else if li == 2 { "BEND_UP" } else { "BEND_DOWN" }
+        let color: u64 = if li == 0 { 7 } else if li == 1 { 3 } else if li == 2 { 1 } else { 5 }
+        s.push("0\nLAYER\n2\n")
+        s.push(layer)
+        s.push("\n70\n0\n62\n")
+        std.text.push_u64(mut s, color)
+        s.push("\n6\nCONTINUOUS\n")
+        li = li + 1
+    }
+    s.push("0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n")
+    // outer cut contour as closed LINE segments on layer CUT
+    let n: u64 = fp.outer_contour.len()
+    let i: u64 = 0
+    while i < n {
+        let a: [f64; 2] = fp.outer_contour[i]
+        let b: [f64; 2] = fp.outer_contour[(i + 1) % n]
+        s.push("0\nLINE\n8\nCUT\n10\n")
+        s.push(sb_f6(a[0], 6))
+        s.push("\n20\n")
+        s.push(sb_f6(a[1], 6))
+        s.push("\n30\n0.0\n11\n")
+        s.push(sb_f6(b[0], 6))
+        s.push("\n21\n")
+        s.push(sb_f6(b[1], 6))
+        s.push("\n31\n0.0\n")
+        i = i + 1
+    }
+    // holes as CIRCLE entities on layer HOLE
+    let hi: u64 = 0
+    while hi < fp.holes.len() {
+        let h: SheetHole = fp.holes[hi]
+        s.push("0\nCIRCLE\n8\nHOLE\n10\n")
+        s.push(sb_f6(h.x, 6))
+        s.push("\n20\n")
+        s.push(sb_f6(h.y, 6))
+        s.push("\n30\n0.0\n40\n")
+        s.push(sb_f6(h.diameter * 0.5, 6))
+        s.push("\n")
+        hi = hi + 1
+    }
+    // bend centerlines on layer BEND_UP / BEND_DOWN
+    let bi: u64 = 0
+    while bi < fp.bend_lines.len() {
+        let bl: FlatBendLine = fp.bend_lines[bi]
+        let layer: str = if bl.direction is .Up { "BEND_UP" } else { "BEND_DOWN" }
+        s.push("0\nLINE\n8\n")
+        s.push(layer)
+        s.push("\n10\n")
+        s.push(sb_f6(bl.start[0], 6))
+        s.push("\n20\n")
+        s.push(sb_f6(bl.start[1], 6))
+        s.push("\n30\n0.0\n11\n")
+        s.push(sb_f6(bl.end[0], 6))
+        s.push("\n21\n")
+        s.push(sb_f6(bl.end[1], 6))
+        s.push("\n31\n0.0\n")
+        bi = bi + 1
+    }
+    s.push("0\nENDSEC\n0\nEOF\n")
+    return s
+}
+
+// lib.rs:342-476 unfold.
+pub fn sb_unfold(part: SheetPart) -> (Option<FlatPattern>, Option<SheetError>) {
+    let (k_o, k_e): (Option<f64>, Option<SheetError>) = SheetPart.validate(part.clone())
+    if k_e is .Some(e) {
+        return (.None, .Some(e.clone()))
+    }
+    let k: f64 = k_o ?? 0.42
+    let hw: f64 = part.width * 0.5
+    let hd: f64 = part.depth * 0.5
+    let ext_e: f64 = 0.0
+    let ext_w: f64 = 0.0
+    let ext_n: f64 = 0.0
+    let ext_s: f64 = 0.0
+    let bend_lines: Vec<FlatBendLine> = Vec.new()
+    let fi: u64 = 0
+    while fi < part.flanges.len() {
+        let f: BendFlange = part.flanges[fi]
+        let r: f64 = f.bend_radius ?? part.bend_radius
+        let (calc_o, calc_e): (Option<BendCalc>, Option<SheetError>) =
+            sb_compute_bend(part.thickness, r, f.angle_deg, k)
+        if calc_e is .Some(e) {
+            return (.None, .Some(e.clone()))
+        }
+        if calc_o is .Some(calc) {
+            let straight_leg: f64 = f.length - calc.outside_setback
+            let flat_add: f64 = f.length - calc.bend_deduction
+            let dir: BendDirection = if f.angle_deg >= 0.0 { .Up } else { .Down }
+            let bco: f64 = calc.outside_setback - 0.5 * calc.bend_allowance
+            if f.edge is .East {
+                ext_e = flat_add.max(straight_leg)
+                let bx: f64 = hw - bco
+                bend_lines.push(FlatBendLine { edge: f.edge, direction: dir, angle_deg: f.angle_deg.abs(), radius: r, bend_allowance: calc.bend_allowance, start: [bx, 0.0 - hd], end: [bx, hd] })
+            } else if f.edge is .West {
+                ext_w = flat_add.max(straight_leg)
+                let bx: f64 = 0.0 - hw + bco
+                bend_lines.push(FlatBendLine { edge: f.edge, direction: dir, angle_deg: f.angle_deg.abs(), radius: r, bend_allowance: calc.bend_allowance, start: [bx, 0.0 - hd], end: [bx, hd] })
+            } else if f.edge is .North {
+                ext_n = flat_add.max(straight_leg)
+                let by: f64 = hd - bco
+                bend_lines.push(FlatBendLine { edge: f.edge, direction: dir, angle_deg: f.angle_deg.abs(), radius: r, bend_allowance: calc.bend_allowance, start: [0.0 - hw, by], end: [hw, by] })
+            } else {
+                ext_s = flat_add.max(straight_leg)
+                let by: f64 = 0.0 - hd + bco
+                bend_lines.push(FlatBendLine { edge: f.edge, direction: dir, angle_deg: f.angle_deg.abs(), radius: r, bend_allowance: calc.bend_allowance, start: [0.0 - hw, by], end: [hw, by] })
+            }
+        } else {
+            return (.None, .Some(SheetError.InvalidParam("bend calc failed".clone())))
+        }
+        fi = fi + 1
+    }
+    // cross-shaped contour with corner cutouts, CCW from South-West (lib.rs:433-453)
+    let contour: Vec<[f64; 2]> = Vec.new()
+    contour = sb_push_pt_unique(mut contour, [0.0 - hw, 0.0 - hd - ext_s])
+    contour = sb_push_pt_unique(mut contour, [hw, 0.0 - hd - ext_s])
+    if ext_s > 0.0 && ext_e > 0.0 {
+        contour = sb_push_pt_unique(mut contour, [hw, 0.0 - hd])
+    }
+    contour = sb_push_pt_unique(mut contour, [hw + ext_e, 0.0 - hd])
+    contour = sb_push_pt_unique(mut contour, [hw + ext_e, hd])
+    if ext_e > 0.0 && ext_n > 0.0 {
+        contour = sb_push_pt_unique(mut contour, [hw, hd])
+    }
+    contour = sb_push_pt_unique(mut contour, [hw, hd + ext_n])
+    contour = sb_push_pt_unique(mut contour, [0.0 - hw, hd + ext_n])
+    if ext_n > 0.0 && ext_w > 0.0 {
+        contour = sb_push_pt_unique(mut contour, [0.0 - hw, hd])
+    }
+    contour = sb_push_pt_unique(mut contour, [0.0 - hw - ext_w, hd])
+    contour = sb_push_pt_unique(mut contour, [0.0 - hw - ext_w, 0.0 - hd])
+    if ext_w > 0.0 && ext_s > 0.0 {
+        contour = sb_push_pt_unique(mut contour, [0.0 - hw, 0.0 - hd])
+    }
+    let cut_perimeter: f64 = 0.0
+    let i: u64 = 0
+    while i < contour.len() {
+        let a: [f64; 2] = contour[i]
+        let b: [f64; 2] = contour[(i + 1) % contour.len()]
+        cut_perimeter = cut_perimeter + (b[0] - a[0]).hypot(b[1] - a[1])
+        i = i + 1
+    }
+    let hi: u64 = 0
+    while hi < part.holes.len() {
+        cut_perimeter = cut_perimeter + std.f64.PI * part.holes[hi].diameter
+        hi = hi + 1
+    }
+    return (.Some(FlatPattern {
+        name: part.name.clone(),
+        thickness: part.thickness,
+        k_factor: k,
+        flat_width: part.width + ext_e + ext_w,
+        flat_depth: part.depth + ext_n + ext_s,
+        cut_perimeter: cut_perimeter,
+        outer_contour: contour,
+        bend_lines: bend_lines,
+        holes: part.holes.clone(),
+    }), .None)
+}
+
+// ---------------------------------------------------------------------------
+// folded solid (lib.rs:478-833)
+// ---------------------------------------------------------------------------
+
+pub struct FoldedSheet {
+    pub mesh: PolyMesh,
+    pub analytic_cylinders: u64,
+    pub analytic_planes: u64,
+    pub watertight: bool,
+    pub volume_mm3: f64,
+}
+
+// lib.rs:488-494 to_step_bytes: mm-unit analytic STEP via step_scene writer.
+pub fn FoldedSheet.to_step_bytes(fs: FoldedSheet) -> (Option<Vec<u8>>, Option<SheetError>) {
+    let (b_o, e_o): (Option<Vec<u8>>, Option<str>) =
+        sb_write_step_bytes_with_unit(fs.mesh.clone(), Unit.Millimeter)
+    if e_o is .Some(t) {
+        return (.None, .Some(SheetError.Geometry(t.clone())))
+    }
+    return (b_o, .None)
+}
+
+priv struct FlangeGeom {
+    edge_pos: f64,
+    sign_x: f64,
+    span_min: f64,
+    span_max: f64,
+    thickness: f64,
+    r_in: f64,
+    length: f64,
+    angle_deg: f64,
+    swap_xy: bool,
+}
+
+// lib.rs:595-601 to_3d closure -> module fn (SD-S3).
+priv fn sb_to3d(u: f64, v: f64, z: f64, swap_xy: bool) -> Vec3 {
+    if swap_xy {
+        return Vec3.new(v, u, z)
+    }
+    return Vec3.new(u, v, z)
+}
+
+// lib.rs:510-713 make_bent_flange_solid — threaded port (SD-S2/S10/S11).
+priv fn sb_make_bent_flange_solid(g: FlangeGeom, op_id: u32) -> PolyMesh {
+    let segs: u64 = 16
+    let abs_rad: f64 = sat_to_radians(g.angle_deg.abs())
+    let up: bool = g.angle_deg >= 0.0
+    let r_out: f64 = g.r_in + g.thickness
+    let ossb: f64 = r_out * (0.5 * abs_rad).tan()
+    let straight_len: f64 = (g.length - ossb).max(0.05)
+    let u_tan: f64 = g.edge_pos - g.sign_x * ossb
+    let cz: f64 = if up { g.thickness + g.r_in } else { 0.0 - g.r_in }
+    let z_inner_base: f64 = if up { g.thickness } else { 0.0 }
+    let cu: f64 = u_tan
+    // arc sampling 0..=segs (SD-S5), parallel arrays per SD-S2
+    let inner_u: Vec<f64> = Vec.new()
+    let inner_z: Vec<f64> = Vec.new()
+    let outer_u: Vec<f64> = Vec.new()
+    let outer_z: Vec<f64> = Vec.new()
+    let i: u64 = 0
+    while i <= segs {
+        let th: f64 = abs_rad * (i.to_f64()) / (segs.to_f64())
+        let (s, c): (f64, f64) = th.sin_cos()
+        if up {
+            inner_u.push(cu + g.sign_x * g.r_in * s)
+            inner_z.push(cz - g.r_in * c)
+            outer_u.push(cu + g.sign_x * r_out * s)
+            outer_z.push(cz - r_out * c)
+        } else {
+            inner_u.push(cu + g.sign_x * g.r_in * s)
+            inner_z.push(cz + g.r_in * c)
+            outer_u.push(cu + g.sign_x * r_out * s)
+            outer_z.push(cz + r_out * c)
+        }
+        i = i + 1
+    }
+    let (s_end, c_end): (f64, f64) = abs_rad.sin_cos()
+    let tu: f64 = if up { g.sign_x * c_end } else { g.sign_x * c_end }
+    let tz: f64 = if up { s_end } else { 0.0 - s_end }
+    let last_iu: f64 = inner_u[segs]
+    let last_iz: f64 = inner_z[segs]
+    inner_u.push(last_iu + tu * straight_len)
+    inner_z.push(last_iz + tz * straight_len)
+    let last_ou: f64 = outer_u[segs]
+    let last_oz: f64 = outer_z[segs]
+    outer_u.push(last_ou + tu * straight_len)
+    outer_z.push(last_oz + tz * straight_len)
+    // overlap anchor back into the base plate (lib.rs:578-582)
+    let overlap: f64 = (g.thickness * 0.5).min(ossb * 0.5).max(0.2)
+    let anchor_u: f64 = u_tan - g.sign_x * overlap
+    let z_outer_base: f64 = if up { 0.0 } else { g.thickness }
+    // closed profile: anchor_inner, inner strip, outer strip (reversed), anchor_outer
+    let profile_u: Vec<f64> = Vec.new()
+    let profile_z: Vec<f64> = Vec.new()
+    profile_u.push(anchor_u)
+    profile_z.push(z_inner_base)
+    let j: u64 = 0
+    while j < inner_u.len() {
+        profile_u.push(inner_u[j])
+        profile_z.push(inner_z[j])
+        j = j + 1
+    }
+    let k: u64 = outer_u.len()
+    while k > 0 {
+        k = k - 1
+        profile_u.push(outer_u[k])
+        profile_z.push(outer_z[k])
+    }
+    profile_u.push(anchor_u)
+    profile_z.push(z_outer_base)
+    // prism extrusion along v in [span_min, span_max]
+    let n: u64 = profile_u.len()
+    let m: PolyMesh = PolyMesh.new()
+    let bot_idx: Vec<u64> = Vec.new()
+    let top_idx: Vec<u64> = Vec.new()
+    let pi: u64 = 0
+    while pi < n {
+        let (bi, m2): (u64, PolyMesh) = PolyMesh.add_vert(m, sb_to3d(profile_u[pi], g.span_min, profile_z[pi], g.swap_xy))
+        m = m2
+        let (ti, m3): (u64, PolyMesh) = PolyMesh.add_vert(m, sb_to3d(profile_u[pi], g.span_max, profile_z[pi], g.swap_xy))
+        m = m3
+        bot_idx.push(bi)
+        top_idx.push(ti)
+        pi = pi + 1
+    }
+    // exact analytic cylinder records for the inner/outer bend fillets
+    let cyl_origin: Vec3 = sb_to3d(cu, 0.5 * (g.span_min + g.span_max), cz, g.swap_xy)
+    let cyl_axis: Vec3 = if g.swap_xy { V3_X } else { V3_Y }
+    let (inner_cyl_id, m4): (u32, PolyMesh) = PolyMesh.add_surface(m, AnalyticSurface.cylinder(cyl_origin, cyl_axis, g.r_in))
+    m = m4
+    let (outer_cyl_id, m5): (u32, PolyMesh) = PolyMesh.add_surface(m, AnalyticSurface.cylinder(cyl_origin, cyl_axis, r_out))
+    m = m5
+    let inner_arc_start: u64 = 1
+    let inner_arc_end: u64 = 1 + segs
+    let outer_arc_start: u64 = segs + 4
+    let outer_arc_end: u64 = outer_arc_start + segs
+    // side quads around the profile perimeter (lib.rs:635-655)
+    let fi: u64 = 0
+    while fi < n {
+        let jj: u64 = (fi + 1) % n
+        let verts: Vec<u64> = [bot_idx[fi], bot_idx[jj], top_idx[jj], top_idx[fi]].to_vec()
+        let (face_i, m6): (u64, PolyMesh) = PolyMesh.add_face(m, verts, op_id, .Some("bend"))
+        m = m6
+        if fi >= inner_arc_start && fi < inner_arc_end {
+            m.faces[face_i].surface = .Some(SurfaceRef.new(inner_cyl_id, false))
+        } else if fi >= outer_arc_start && fi < outer_arc_end {
+            m.faces[face_i].surface = .Some(SurfaceRef.new(outer_cyl_id, true))
+        } else {
+            let p0: Vec3 = m.verts[bot_idx[fi]]
+            let n_face: Vec3 = PolyMesh.face_normal(m, face_i).normalized()
+            if Vec3.len_sq(n_face) > 1e-12 {
+                let (sid, m7): (u32, PolyMesh) = PolyMesh.add_surface(m, AnalyticSurface.plane(p0, n_face))
+                m = m7
+                m.faces[face_i].surface = .Some(SurfaceRef.new(sid, true))
+            }
+        }
+        fi = fi + 1
+    }
+    // end caps fan across inner/outer strip pairs (lib.rs:657-688)
+    let n_strip: u64 = inner_u.len()
+    let cap_n_min: Vec3 = if g.swap_xy { Vec3.neg(V3_X) } else { Vec3.neg(V3_Y) }
+    let cap_n_max: Vec3 = Vec3.neg(cap_n_min)
+    let (sid_min, m8): (u32, PolyMesh) = PolyMesh.add_surface(m, AnalyticSurface.plane(sb_to3d(cu, g.span_min, cz, g.swap_xy), cap_n_min))
+    m = m8
+    let (sid_max, m9): (u32, PolyMesh) = PolyMesh.add_surface(m, AnalyticSurface.plane(sb_to3d(cu, g.span_max, cz, g.swap_xy), cap_n_max))
+    m = m9
+    let kk: u64 = 0
+    while kk < n_strip {
+        let i0: u64 = kk
+        let i1: u64 = kk + 1
+        let o0: u64 = n - 1 - kk
+        let o1: u64 = n - 2 - kk
+        let (f1, m10): (u64, PolyMesh) = PolyMesh.add_face(m, [bot_idx[i0], bot_idx[o0], bot_idx[o1], bot_idx[i1]].to_vec(), op_id, .Some("side"))
+        m = m10
+        m.faces[f1].surface = .Some(SurfaceRef.new(sid_min, true))
+        let (f2, m11): (u64, PolyMesh) = PolyMesh.add_face(m, [top_idx[i0], top_idx[i1], top_idx[o1], top_idx[o0]].to_vec(), op_id, .Some("side"))
+        m = m11
+        m.faces[f2].surface = .Some(SurfaceRef.new(sid_max, true))
+        kk = kk + 1
+    }
+    let (_, m12): (bool, PolyMesh) = PolyMesh.ensure_outward_winding(mut m)
+    m = m12
+    // re-align surface sense with final outward face normals (lib.rs:691-711)
+    let ri: u64 = 0
+    while ri < m.faces.len() {
+        let fn_unit: Vec3 = PolyMesh.face_normal(m, ri).normalized()
+        if Vec3.len_sq(fn_unit) >= 1e-12 {
+            let sref_o: Option<SurfaceRef> = m.faces[ri].surface
+            if sref_o is .Some(sref) {
+                let sid: u64 = sref.id.to_u64()
+                let surf: AnalyticSurface = m.surfaces[sid]
+                if surf is .Plane { normal: nm, .. } {
+                    let same: bool = Vec3.dot(nm, fn_unit) >= 0.0
+                    m.faces[ri].surface = .Some(SurfaceRef.new(sref.id, same))
+                } else if surf is .Cylinder { origin: org, axis: ax, .. } {
+                    let v0: Vec3 = m.verts[m.faces[ri].verts[0]]
+                    let rel: Vec3 = Vec3.sub(v0, org)
+                    let radial: Vec3 = Vec3.normalized(Vec3.sub(rel, Vec3.scale(ax, Vec3.dot(rel, ax))))
+                    let same: bool = Vec3.dot(radial, fn_unit) >= 0.0
+                    m.faces[ri].surface = .Some(SurfaceRef.new(sref.id, same))
+                }
+            }
+        }
+        ri = ri + 1
+    }
+    return m
+}
+
+// lib.rs:717-833 fold.
+pub fn sb_fold(part: SheetPart) -> (Option<FoldedSheet>, Option<SheetError>) {
+    let (k_o, k_e): (Option<f64>, Option<SheetError>) = SheetPart.validate(part.clone())
+    if k_e is .Some(e) {
+        return (.None, .Some(e.clone()))
+    }
+    let k: f64 = k_o ?? 0.42
+    let hw: f64 = part.width * 0.5
+    let hd: f64 = part.depth * 0.5
+    // trim base-plate edges inward by OSSB where flanges attach (lib.rs:722-753)
+    let x_min: f64 = 0.0 - hw
+    let x_max: f64 = hw
+    let y_min: f64 = 0.0 - hd
+    let y_max: f64 = hd
+    let has_e: bool = false
+    let has_w: bool = false
+    let has_n: bool = false
+    let has_s: bool = false
+    let fi: u64 = 0
+    while fi < part.flanges.len() {
+        let f: BendFlange = part.flanges[fi]
+        let r: f64 = f.bend_radius ?? part.bend_radius
+        let (calc_o, calc_e): (Option<BendCalc>, Option<SheetError>) =
+            sb_compute_bend(part.thickness, r, f.angle_deg, k)
+        if calc_e is .Some(e) {
+            return (.None, .Some(e.clone()))
+        }
+        if calc_o is .Some(calc) {
+            if f.edge is .East {
+                x_max = hw - calc.outside_setback
+                has_e = true
+            } else if f.edge is .West {
+                x_min = 0.0 - hw + calc.outside_setback
+                has_w = true
+            } else if f.edge is .North {
+                y_max = hd - calc.outside_setback
+                has_n = true
+            } else {
+                y_min = 0.0 - hd + calc.outside_setback
+                has_s = true
+            }
+        } else {
+            return (.None, .Some(SheetError.InvalidParam("bend calc failed".clone())))
+        }
+        fi = fi + 1
+    }
+    if x_max <= x_min + 0.1 || y_max <= y_min + 0.1 {
+        return (.None, .Some(SheetError.InvalidParam(
+            "base plate is too narrow for the requested bend radii/setbacks".clone())))
+    }
+    let solid: PolyMesh = make_box(x_max - x_min, y_max - y_min, part.thickness, 1)
+    solid = PolyMesh.translate(mut solid, Vec3.new(0.5 * (x_min + x_max), 0.5 * (y_min + y_max), 0.5 * part.thickness))
+    let corner_relief: f64 = part.bend_radius + part.thickness + 0.25
+    let op_id: u32 = 2
+    let li: u64 = 0
+    while li < part.flanges.len() {
+        let f: BendFlange = part.flanges[li]
+        let r: f64 = f.bend_radius ?? part.bend_radius
+        let g: FlangeGeom = FlangeGeom {
+            edge_pos: 0.0, sign_x: 0.0, span_min: 0.0, span_max: 0.0,
+            thickness: part.thickness, r_in: r, length: f.length, angle_deg: f.angle_deg, swap_xy: false,
+        }
+        if f.edge is .East {
+            g = FlangeGeom {
+                edge_pos: hw, sign_x: 1.0,
+                span_min: if has_s { 0.0 - hd + corner_relief } else { 0.0 - hd },
+                span_max: if has_n { hd - corner_relief } else { hd },
+                thickness: part.thickness, r_in: r, length: f.length, angle_deg: f.angle_deg, swap_xy: false,
+            }
+        } else if f.edge is .West {
+            g = FlangeGeom {
+                edge_pos: 0.0 - hw, sign_x: -1.0,
+                span_min: if has_s { 0.0 - hd + corner_relief } else { 0.0 - hd },
+                span_max: if has_n { hd - corner_relief } else { hd },
+                thickness: part.thickness, r_in: r, length: f.length, angle_deg: f.angle_deg, swap_xy: false,
+            }
+        } else if f.edge is .North {
+            g = FlangeGeom {
+                edge_pos: hd, sign_x: 1.0,
+                span_min: if has_w { 0.0 - hw + corner_relief } else { 0.0 - hw },
+                span_max: if has_e { hw - corner_relief } else { hw },
+                thickness: part.thickness, r_in: r, length: f.length, angle_deg: f.angle_deg, swap_xy: true,
+            }
+        } else {
+            g = FlangeGeom {
+                edge_pos: 0.0 - hd, sign_x: -1.0,
+                span_min: if has_w { 0.0 - hw + corner_relief } else { 0.0 - hw },
+                span_max: if has_e { hw - corner_relief } else { hw },
+                thickness: part.thickness, r_in: r, length: f.length, angle_deg: f.angle_deg, swap_xy: true,
+            }
+        }
+        let flange_mesh: PolyMesh = sb_make_bent_flange_solid(g, op_id)
+        op_id = op_id + 1
+        let u_r: Result<PolyMesh, BoolErr> = try boolean_op(solid, flange_mesh, BoolOp.Union, .None, op_id)
+        match u_r {
+            .Ok(v) => solid = v,
+            .Err(be) => return (.None, .Some(SheetError.Geometry(be.msg.clone()))),
+        }
+        op_id = op_id + 1
+        li = li + 1
+    }
+    // subtract base-plate holes with analytic cylinders (lib.rs:799-812)
+    let hi: u64 = 0
+    while hi < part.holes.len() {
+        let h: SheetHole = part.holes[hi]
+        let cyl: PolyMesh = make_cylinder(h.diameter * 0.5, part.thickness * 4.0, 24, op_id)
+        cyl = PolyMesh.translate(mut cyl, Vec3.new(h.x, h.y, 0.5 * part.thickness))
+        op_id = op_id + 1
+        let d_r: Result<PolyMesh, BoolErr> = try boolean_op(solid, cyl, BoolOp.Difference, .None, op_id)
+        match d_r {
+            .Ok(v) => solid = v,
+            .Err(be) => return (.None, .Some(SheetError.Geometry(be.msg.clone()))),
+        }
+        op_id = op_id + 1
+        hi = hi + 1
+    }
+    let inv: MeshInvariants = MeshInvariants.compute(solid.clone())
+    let analytic_cylinders: u64 = 0
+    let analytic_planes: u64 = 0
+    let si: u64 = 0
+    while si < solid.surfaces.len() {
+        let s: AnalyticSurface = solid.surfaces[si]
+        if s is .Cylinder {
+            analytic_cylinders = analytic_cylinders + 1
+        } else if s is .Plane {
+            analytic_planes = analytic_planes + 1
+        }
+        si = si + 1
+    }
+    return (.Some(FoldedSheet {
+        mesh: solid,
+        analytic_cylinders: analytic_cylinders,
+        analytic_planes: analytic_planes,
+        watertight: inv.watertight && inv.non_manifold_edges == 0,
+        volume_mm3: inv.volume,
+    }), .None)
+}
