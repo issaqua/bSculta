@@ -366,3 +366,58 @@ test "scene: set_part computes invariants and placed_nodes lists parts then inst
     let g2: Option<str> = nodes2[1].group.clone()
     assert g2.unwrap_or("") == "g"
 }
+
+// ============================================================================
+// WP-07 lint layer: Scene.lint parity pins (core-level mirror of sculta
+// lane3_polish.rs issue_458_and_396 intent-downgrade semantics)
+// ============================================================================
+
+test "scene: lint unit box is clean with default options" {
+    let s: Scene = Scene.new()
+    Scene.test_insert_raw_part(mut s, "a", st_box(1), st_inv(1.0, 10), (true, false))
+    let rep: LintReport = Scene.lint(s, LintOptions.default())
+    assert rep.clean
+    assert rep.findings.len() == 0
+    assert rep.contacts.len() == 0
+}
+
+test "scene: lint overlapping boxes without intent warns and is not clean" {
+    let s: Scene = Scene.new()
+    Scene.test_insert_raw_part(mut s, "a", st_box(1), st_inv(1.0, 10), (true, false))
+    let mb: PolyMesh = PolyMesh.translate(mut st_box(2), Vec3.new(0.5, 0.0, 0.0))
+    Scene.test_insert_raw_part(mut s, "b", mb, st_inv(1.0, 10), (true, false))
+    let rep: LintReport = Scene.lint(s, LintOptions.default())
+    let has_part_ix: bool = false
+    let any_warn: bool = false
+    for f in rep.findings {
+        if f.code == "PART_INTERSECTION" {
+            has_part_ix = true
+        }
+        if f.severity is .Warn {
+            any_warn = true
+        }
+    }
+    assert has_part_ix
+    assert any_warn
+    assert !rep.clean
+    assert rep.contacts.len() == 1
+}
+
+test "scene: lint seated-intent overlap downgrades to Info and stays clean" {
+    let s: Scene = Scene.new()
+    Scene.test_insert_raw_part(mut s, "a", st_box(1), st_inv(1.0, 10), (true, false))
+    let mb: PolyMesh = PolyMesh.translate(mut st_box(2), Vec3.new(0.5, 0.0, 0.0))
+    mb.intents.push("seated")
+    Scene.test_insert_raw_part(mut s, "b", mb, st_inv(1.0, 10), (true, false))
+    let rep: LintReport = Scene.lint(s, LintOptions.default())
+    let saw_info_ix: bool = false
+    for f in rep.findings {
+        if f.code == "PART_INTERSECTION" {
+            if f.severity is .Info {
+                saw_info_ix = true
+            }
+        }
+    }
+    assert saw_info_ix
+    assert rep.clean
+}

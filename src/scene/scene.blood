@@ -242,9 +242,8 @@ pub struct SceneRenderMode { pub dummy: u64 }
 pub struct ScenePreviewFormat { pub dummy: u64 }
 pub struct SceneBlueprintOptions { pub dummy: u64 }
 
-/// PLACEHOLDER for invariants.rs `LintOptions`/`LintReport` (WP-07 sibling / spatial); opaque.
-pub struct SceneLintOptions { pub dummy: u64 }
-pub struct SceneLintReport { pub dummy: u64 }
+// LintOptions/LintReport placeholders retired WP-07: real types live in invariants.blood
+// (lint-wp07 stamp) and Scene.lint is the real port at the end of this file.
 
 /// PLACEHOLDERS for unported result types carried only by stubbed functions:
 /// features.rs MeshFeatures (WP-07), spatial.rs reports (WP-07), selector.rs selectors
@@ -3839,9 +3838,8 @@ pub fn Scene.section_z(_s: Scene, _part: str, _z: f64) -> SceneSectionReportPlac
     fail SceneError.OpFailed { msg: "section_z: TODO(WP-07) spatial::section_z not ported" };
 }
 
-pub fn Scene.lint(_s: Scene, _opts: SceneLintOptions) -> SceneLintReport fails { SceneError } {
-    fail SceneError.OpFailed { msg: "lint: TODO(WP-07) invariants/spatial/boolean lint not ported" };
-}
+// Scene.lint: real port landed WP-07 (lint-wp07 stamp) at the end of this file —
+// the SceneLintOptions/SceneLintReport loud-stub pair it replaced is deleted.
 
 // --- map_world_* (G-03: sculta takes Fn parameters; capturing closures not portable) ---
 
@@ -3987,4 +3985,476 @@ pub fn Scene.export_blueprint_svg_scene_string(_s: Scene) -> str fails { SceneEr
 
 pub fn Scene.export_blueprint_svg_scene_string_with_options(_s: Scene, _opts: SceneBlueprintOptions) -> str fails { SceneError } {
     fail SceneError.OpFailed { msg: "export_blueprint_svg_scene_string_with_options: TODO(WP-08) render not ported" };
+}
+// ============================================================================
+// Scene.lint — deterministic Layer A craftsmanship lint & pairwise contact graph
+// (sculta scene.rs :4251-4710). WP-07 port. Stamp: worker@task/t_d5b1e45e/lint-wp07
+// Deviations (behaviour-preserving):
+//  - op_cache absent on the ported surface (scene.blood header) -> has_op_cache
+//    is false; `content` is always None, so rust's `exact = report_disjoint ||
+//    (has_op_cache && both contents Some)` collapses to `report_disjoint` — no
+//    observable difference on this surface.
+//  - thread::scope parallel miss evaluation -> sequential loop (blood par_map
+//    not yet available; port plan maps thread::scope -> par_map when it lands).
+//  - entry.inv (cached SceneInv placeholder) is NOT used: MeshInvariants.compute
+//    is re-run per mesh (deterministic; sculta's own tests assert certified
+//    fast-path values equal full-compute values — invariants.rs:2173-2199).
+//  - entries own mesh clones (rust borrows via Arc/&): observable behaviour
+//    identical, cost differs — same class as the scene.blood header deviation 1.
+//  - `'pairs:` labeled breaks -> done-flag breaks (no blood labeled breaks).
+//  - ContactAccel built eagerly per entry (rust lazy `a.accel()` OnceLock):
+//    spatial.blood D12 convention.
+//  - scene.rs cached verdicts (entry.overlap / entry.self_ix / has_op_cache) are
+//    ignored and recomputed live: values identical (cache is perf-only), blood
+//    op_cache unported on this surface.
+//  - lint_part returns Vec<LintFinding> instead of taking &mut out (blood
+//    convention); merge order preserved exactly.
+// ============================================================================
+
+const LINT_MAX_CONTACT_PAIRS: u64 = 4096
+const LINT_MAX_EXTRA_COMPARISONS: u64 = 65536
+
+/// One contact-graph entry (sculta `ContactMesh`; accel eager per D12 above).
+priv struct SceneLintEntry {
+    name: str,
+    bounds: Aabb,
+    mesh: PolyMesh,
+    accel: ContactAccel,
+}
+
+/// Exact-membership scan over consumed_operands (BTreeSet contains parity).
+priv fn scene_str_exact_in(needle: str, hay: Vec<str>) -> bool {
+    for x in hay {
+        if x == needle {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// sculta `Aabb::overlaps` (math.rs:243).
+priv fn scene_aabb_overlaps(a: Aabb, b: Aabb, eps: f64) -> bool {
+    return a.min.x <= b.max.x + eps
+        && a.max.x >= b.min.x - eps
+        && a.min.y <= b.max.y + eps
+        && a.max.y >= b.min.y - eps
+        && a.min.z <= b.max.z + eps
+        && a.max.z >= b.min.z - eps;
+}
+
+/// SceneTrs placeholder -> instancing.blood `Trs` (identical field shapes).
+priv fn scene_trs_to_inst(t: SceneTrs) -> Trs {
+    return Trs {
+        translation: t.translation,
+        rotation: t.rotation,
+        scale: t.scale,
+    };
+}
+
+/// sculta `Scene::lint`'s `eval_pair` closure (scene.rs:4479-4512).
+priv fn scene_lint_eval_pair(entries: Vec<SceneLintEntry>, ia: u64, ib: u64, opts: LintOptions, exact_disjoint: bool) -> (ContactKind, f64) {
+    // Fast AABB-only reject before lazily materializing per-part ContactAccel.
+    let bba: Aabb = entries[ia].bounds;
+    let bbb: Aabb = entries[ib].bounds;
+    if !Aabb.is_valid(bba) || !Aabb.is_valid(bbb) {
+        return (.Disjoint, std.f64.INFINITY);
+    }
+    let union_bb: Aabb = bba;
+    Aabb.include(mut union_bb, bbb.min);
+    Aabb.include(mut union_bb, bbb.max);
+    let scale: f64 = Vec3.len(Aabb.size(union_bb)).max(1e-9);
+    let grazing_max: f64 = match opts.contact_tolerance {
+        .Some(t) => t.max(1e-12),
+        .None => opts.grazing_ratio * scale,
+    };
+    let dx: f64 = (bba.min.x - bbb.max.x).max(bbb.min.x - bba.max.x).max(0.0);
+    let dy: f64 = (bba.min.y - bbb.max.y).max(bbb.min.y - bba.max.y).max(0.0);
+    let dz: f64 = (bba.min.z - bbb.max.z).max(bbb.min.z - bba.max.z).max(0.0);
+    let bb_d2: f64 = dx * dx + dy * dy + dz * dz;
+    if bb_d2 > grazing_max * grazing_max {
+        return (.Disjoint, bb_d2.sqrt());
+    }
+    return classify_contact_with_accel(
+        entries[ia].mesh,
+        entries[ia].accel,
+        entries[ib].mesh,
+        entries[ib].accel,
+        opts.grazing_ratio,
+        opts.contact_tolerance,
+        exact_disjoint,
+    );
+}
+
+/// Run deterministic Layer A geometric craftsmanship lint & pairwise assembly
+/// contact graph (sculta `Scene::lint`).
+pub fn Scene.lint(s: Scene, opts: LintOptions) -> LintReport {
+    let findings: Vec<LintFinding> = Vec.new();
+    if s.boolean_approximate {
+        findings.push(LintFinding {
+            severity: LintSeverity.Warn,
+            code: SCENE_BOOLEAN_APPROXIMATE_CODE,
+            part: "scene",
+            message: "A Boolean used a shifted tool. Its displacement does not bound the output error.",
+        });
+    }
+    for warn in s.subsurf_seam_warnings {
+        findings.push(LintFinding {
+            severity: LintSeverity.Warn,
+            code: "SUBSURF_SEAM_WRINKLE",
+            part: "scene",
+            message: warn.clone(),
+        });
+    }
+    // Active parts: BTreeMap iteration order (sorted names), consumed operands
+    // excluded unless opts.include_consumed_helpers.
+    let active_names: Vec<str> = Vec.new();
+    for k in scene_sorted_part_keys(s.parts) {
+        if opts.include_consumed_helpers || !scene_str_exact_in(k, s.meta.consumed_operands) {
+            active_names.push(k.clone());
+        }
+    }
+    let total_parts: u64 = active_names.len();
+    let total_objs: u64 = total_parts + s.instances.len();
+    if total_objs == 0 {
+        findings.push(LintFinding {
+            severity: LintSeverity.Warn,
+            code: "EMPTY_SCENE",
+            part: "scene",
+            message: "no parts or instances to check",
+        });
+    }
+    for name in active_names {
+        let entry: SceneCachedPart = std.Map.lookup(s.parts, name.clone()).unwrap_or(SceneCachedPart.blank());
+        let inv: MeshInvariants = MeshInvariants.compute(entry.mesh);
+        let part_findings: Vec<LintFinding> = lint_part(
+            name,
+            inv,
+            entry.mesh.placement_count,
+            entry.mesh.intents,
+            .Some(entry.mesh.clone()),
+            total_objs,
+            opts,
+        );
+        for f in part_findings {
+            findings.push(f.clone());
+        }
+        if MeshInvariants.is_valid_solid(inv) {
+            // Cached OnceLock verdicts first, then live boolean.blood checks.
+            let overlap_v: OverlapCheck = if inv.components > 1 {
+                check_overlapping_components(entry.mesh)
+            } else {
+                OverlapCheck.Clear
+            };
+            if overlap_v is .Overlap {
+                let msg: str = "overlapping multi-shell mesh (";
+                std.text.push_u64(mut msg, inv.components);
+                std.text.push(mut msg, " components overlap; boolean-union or split)");
+                findings.push(LintFinding {
+                    severity: LintSeverity.Warn,
+                    code: "OVERLAPPING_SHELLS",
+                    part: name.clone(),
+                    message: msg,
+                });
+                continue;
+            }
+            let self_ix_v: OverlapCheck = if entry.certs.0 {
+                OverlapCheck.Clear
+            } else {
+                check_self_intersections(entry.mesh, SELF_INTERSECTION_BUDGET)
+            };
+            if self_ix_v is .Overlap {
+                findings.push(LintFinding {
+                    severity: LintSeverity.Warn,
+                    code: "SELF_INTERSECTION",
+                    part: name.clone(),
+                    message: "self-intersecting surface (faces of one shell pass through each other)",
+                });
+            }
+        }
+    }
+    // Instance prototype sets (sorted keys; first member is the prototype).
+    for inst_key in scene_sorted_inst_keys(s.instances) {
+        let list: Vec<SceneInstance> = std.Map.lookup(s.instances, inst_key.clone()).unwrap_or(Vec.new());
+        if list.len() == 0 {
+            continue;
+        }
+        let first: SceneInstance = list[0];
+        let inv: MeshInvariants = MeshInvariants.compute(first.mesh);
+        let inst_findings: Vec<LintFinding> = lint_part(
+            inst_key,
+            inv,
+            first.mesh.placement_count,
+            first.mesh.intents,
+            .Some(first.mesh.clone()),
+            total_objs,
+            opts,
+        );
+        for f in inst_findings {
+            findings.push(f.clone());
+        }
+        if MeshInvariants.is_valid_solid(inv) {
+            let overlap_v: OverlapCheck = if inv.components > 1 {
+                check_overlapping_components(first.mesh)
+            } else {
+                OverlapCheck.Clear
+            };
+            if overlap_v is .Overlap {
+                let msg: str = "instance prototype has overlapping shells (";
+                std.text.push_u64(mut msg, inv.components);
+                std.text.push(mut msg, " components)");
+                findings.push(LintFinding {
+                    severity: LintSeverity.Warn,
+                    code: "OVERLAPPING_SHELLS",
+                    part: inst_key.clone(),
+                    message: msg,
+                });
+            } else if check_self_intersections(first.mesh, SELF_INTERSECTION_BUDGET) is .Overlap {
+                findings.push(LintFinding {
+                    severity: LintSeverity.Warn,
+                    code: "SELF_INTERSECTION",
+                    part: inst_key.clone(),
+                    message: "self-intersecting instance prototype",
+                });
+            }
+        }
+    }
+
+    // ---- pairwise contact graph (scene.rs:4369-4467) ----
+    let entries: Vec<SceneLintEntry> = Vec.new();
+    for name in active_names {
+        let part: SceneCachedPart = std.Map.lookup(s.parts, name.clone()).unwrap_or(SceneCachedPart.blank());
+        let inv2: MeshInvariants = MeshInvariants.compute(part.mesh);
+        let bounds: Aabb = Aabb {
+            min: Vec3.from_array(inv2.bbox_min),
+            max: Vec3.from_array(inv2.bbox_max),
+        };
+        let accel: ContactAccel = ContactAccel.build(part.mesh, bounds);
+        entries.push(SceneLintEntry { name: name.clone(), bounds: bounds, mesh: part.mesh.clone(), accel: accel });
+    }
+    for inst_key in scene_sorted_inst_keys(s.instances) {
+        let list: Vec<SceneInstance> = std.Map.lookup(s.instances, inst_key.clone()).unwrap_or(Vec.new());
+        if list.len() == 0 {
+            continue;
+        }
+        let local: Aabb = PolyMesh.aabb(list[0].mesh);
+        for inst in list {
+            let t: Trs = scene_trs_to_inst(inst.trs);
+            let bounds: Aabb = Trs.transform_aabb(t, local);
+            let accel: ContactAccel = ContactAccel.build(inst.mesh, bounds);
+            entries.push(SceneLintEntry { name: inst.name.clone(), bounds: bounds, mesh: inst.mesh.clone(), accel: accel });
+        }
+    }
+    entries.sort_by(|a: SceneLintEntry, b: SceneLintEntry| -> std.Ordering {
+        let cx: std.Ordering = std.Ord.cmp(f64_ord_u64(a.bounds.min.x), f64_ord_u64(b.bounds.min.x));
+        if cx != std.Ordering.Equal {
+            return cx;
+        }
+        return std.text.cmp(a.name, b.name);
+    });
+    let scene_bounds: Aabb = Aabb.empty();
+    for entry in entries {
+        Aabb.include(mut scene_bounds, entry.bounds.min);
+        Aabb.include(mut scene_bounds, entry.bounds.max);
+    }
+    // Every contact window lies within this margin, so box distance alone rules pairs out.
+    let margin: f64 = if opts.report_disjoint {
+        std.f64.INFINITY
+    } else {
+        match opts.contact_tolerance {
+            .Some(t) => t.max(1e-12),
+            .None => opts.grazing_ratio * Vec3.len(Aabb.size(scene_bounds)).max(1e-9),
+        }
+    };
+    // Beyond the limit candidates are only counted, and that for a bounded time.
+    let pair_keys: Vec<(str, str, u64, u64)> = Vec.new();
+    let skipped: u64 = 0;
+    let counted_all: bool = true;
+    let comparisons_left: u64 = LINT_MAX_EXTRA_COMPARISONS;
+    let done: bool = false;
+    let n_entries: u64 = entries.len();
+    let i: u64 = 0;
+    while i < n_entries && !done {
+        let offset: u64 = 0;
+        while i + 1 + offset < n_entries {
+            let j: u64 = i + 1 + offset;
+            if skipped > 0 {
+                if comparisons_left == 0 {
+                    counted_all = false;
+                    done = true;
+                    break;
+                }
+                comparisons_left -= 1;
+            }
+            if entries[j].bounds.min.x > entries[i].bounds.max.x + margin {
+                break;
+            }
+            if !opts.report_disjoint && !scene_aabb_overlaps(entries[i].bounds, entries[j].bounds, margin) {
+                offset += 1;
+                continue;
+            }
+            if pair_keys.len() == LINT_MAX_CONTACT_PAIRS {
+                if opts.report_disjoint {
+                    // Every pair is a candidate.
+                    skipped = n_entries * (n_entries - 1) / 2 - LINT_MAX_CONTACT_PAIRS;
+                    done = true;
+                    break;
+                }
+                skipped += 1;
+                offset += 1;
+                continue;
+            }
+            if std.text.cmp(entries[i].name, entries[j].name) != std.Ordering.Greater {
+                pair_keys.push((entries[i].name.clone(), entries[j].name.clone(), i, j));
+            } else {
+                pair_keys.push((entries[j].name.clone(), entries[i].name.clone(), j, i));
+            }
+            offset += 1;
+        }
+        i += 1;
+    }
+    // Tuple-key sort: blood closures may not capture (G-03) — keys carry the
+    // comparator inputs. Order identical to rust (name_i, name_j).
+    pair_keys.sort_by(|a: (str, str, u64, u64), b: (str, str, u64, u64)| -> std.Ordering {
+        let c1: std.Ordering = std.text.cmp(a.0, b.0);
+        if c1 != std.Ordering.Equal {
+            return c1;
+        }
+        return std.text.cmp(a.1, b.1);
+    });
+    let candidate_pairs: Vec<(u64, u64)> = Vec.new();
+    for pk in pair_keys {
+        candidate_pairs.push((pk.2, pk.3));
+    }
+
+    // has_op_cache == false on the ported surface (op_cache unported; content always None):
+    // exact == report_disjoint, no cache lookups, sequential evaluation.
+    let pair_results: Vec<(ContactKind, f64)> = Vec.new();
+    for idx in 0..candidate_pairs.len() {
+        let pr: (u64, u64) = candidate_pairs[idx];
+        let exact: bool = opts.report_disjoint;
+        pair_results.push(scene_lint_eval_pair(entries, pr.0, pr.1, opts, exact));
+    }
+
+    let contacts: Vec<PartContact> = Vec.new();
+    for idx in 0..candidate_pairs.len() {
+        let pr: (u64, u64) = candidate_pairs[idx];
+        let kind: ContactKind = pair_results[idx].0;
+        let dist: f64 = pair_results[idx].1;
+        let an: str = entries[pr.0].name;
+        let bn: str = entries[pr.1].name;
+        let am: PolyMesh = entries[pr.0].mesh;
+        let bm: PolyMesh = entries[pr.1].mesh;
+        let is_disjoint: bool = kind is .Disjoint;
+        if !is_disjoint || opts.report_disjoint {
+            contacts.push(PartContact {
+                a: an.clone(),
+                b: bn.clone(),
+                kind: kind,
+                min_distance: dist,
+            });
+        }
+        if kind is .Intersecting {
+            let intended: bool = lint_intents_contains(am.intents, "seated")
+                || lint_intents_contains(bm.intents, "seated");
+            let seated_hardware: bool = if opts.allow_seated_hardware_overlaps {
+                let va: f64 = PolyMesh.signed_volume(am).abs();
+                let vb: f64 = PolyMesh.signed_volume(bm).abs();
+                let max_v: f64 = va.max(vb);
+                let min_v: f64 = va.min(vb);
+                max_v > 1e-12 && min_v < 0.15 * max_v
+            } else {
+                false
+            };
+            let part_label: str = "";
+            std.text.push(mut part_label, an);
+            std.text.push(mut part_label, "<->");
+            std.text.push(mut part_label, bn);
+            if intended {
+                findings.push(LintFinding {
+                    severity: LintSeverity.Info,
+                    code: "PART_INTERSECTION",
+                    part: part_label.clone(),
+                    message: "parts volumetrically interpenetrate (intended: seated)",
+                });
+            } else {
+                if !seated_hardware {
+                    findings.push(LintFinding {
+                        severity: LintSeverity.Warn,
+                        code: "PART_INTERSECTION",
+                        part: part_label.clone(),
+                        message: "parts volumetrically interpenetrate (add clearance or boolean-union)",
+                    });
+                }
+            }
+        }
+        if kind is .NearGap {
+            let intended: bool = lint_intents_contains(am.intents, "reveal")
+                || lint_intents_contains(bm.intents, "reveal");
+            let part_label: str = "";
+            std.text.push(mut part_label, an);
+            std.text.push(mut part_label, "<->");
+            std.text.push(mut part_label, bn);
+            let msg: str = "";
+            if intended {
+                msg = "micro-gap (min_dist=";
+                std.text.push_f64_ties_even(mut msg, dist, 5);
+                std.text.push(mut msg, "; intended: reveal)");
+                findings.push(LintFinding {
+                    severity: LintSeverity.Info,
+                    code: "GRAZING_GAP",
+                    part: part_label.clone(),
+                    message: msg,
+                });
+            } else {
+                msg = "unintended micro-gap (min_dist=";
+                std.text.push_f64_ties_even(mut msg, dist, 5);
+                std.text.push(mut msg, "); seat flush with on()/align() or widen clearance");
+                findings.push(LintFinding {
+                    severity: LintSeverity.Warn,
+                    code: "GRAZING_GAP",
+                    part: part_label.clone(),
+                    message: msg,
+                });
+            }
+        }
+        // ContactKind::FlushContact | ContactKind::Disjoint -> no finding.
+    }
+    if skipped > 0 {
+        let msg: str = "";
+        if counted_all {
+            std.text.push_u64(mut msg, LINT_MAX_CONTACT_PAIRS);
+            std.text.push(mut msg, " of ");
+            std.text.push_u64(mut msg, LINT_MAX_CONTACT_PAIRS + skipped);
+            std.text.push(mut msg, " candidate pairs checked, ");
+            std.text.push_u64(mut msg, skipped);
+            std.text.push(mut msg, " skipped");
+        } else {
+            std.text.push_u64(mut msg, LINT_MAX_CONTACT_PAIRS);
+            std.text.push(mut msg, " candidate pairs checked, at least ");
+            std.text.push_u64(mut msg, skipped);
+            std.text.push(mut msg, " skipped");
+        }
+        std.text.push(mut msg, ". Contacts may be missing; lint fewer parts at a time");
+        findings.push(LintFinding {
+            severity: LintSeverity.Warn,
+            code: "CONTACT_CHECK_INCOMPLETE",
+            part: "scene",
+            message: msg,
+        });
+    }
+
+    let clean: bool = true;
+    for f in findings {
+        if f.severity is .Warn {
+            clean = false;
+        }
+        if !scene_str_contains(f.message, "intended:") {
+            clean = false;
+        }
+    }
+    return LintReport {
+        clean: clean,
+        findings: findings,
+        contacts: contacts,
+    };
 }

@@ -3,8 +3,9 @@
 /// `is_valid_solid`, `has_negligible_volume`, `compactness`, `check_manifold_closure`,
 /// `compute_for_blueprint` + `DisplayVolume` formatting helpers.
 /// The lint layer (LintSeverity/LintProfile/LintOptions/LintFinding/LintReport,
-/// critique_text/full_text, intent-aware lint_part) is WP-07 — NOT ported; no
-/// WP-02-scope function references it (verified against the `use` list).
+/// critique_text/full_text, intent-aware lint_part/lint_part_invariants) landed
+/// WP-07 (lint-wp07 stamp, sculta invariants.rs :1580-1961); Scene.lint wiring
+/// (scene.rs :4251-4710) landed in scene.blood same wave.
 /// Deviations (all behaviour-preserving, see worker report):
 ///  - sculta's certified fast path, triangle-packed path and thread-local DSU scratch
 ///    are performance variants; this single general bucketed path reproduces their
@@ -1130,4 +1131,477 @@ pub fn MeshInvariants.compute_for_blueprint(m: PolyMesh, cos_thresh: f64) -> Blu
         feature_edges: feature_edges,
         smooth_edges: smooth_edges,
     };
+}
+// ============================================================================
+// Lint layer (sculta invariants.rs :1580-1961) — WP-07 port
+// Stamp: worker@task/t_d5b1e45e/lint-wp07
+// Deviations (all behaviour-preserving):
+//  - `sealed_cavities: impl FnOnce() -> usize` -> `Option<PolyMesh>` param; the
+//    cavity count is computed inside lint_part only when components > expected
+//    (laziness preserved; G-03 closure class — closures cannot be captured).
+//  - `tags: BTreeMap` lookups are linear scans over the sorted tag_histogram
+//    Vec (same observable membership).
+//  - Rust `{:.nf}` fixed formatters -> std.text.push_f64_ties_even (exact-value
+//    ties-to-even == Rust fmt, established WP-05 convention); usize -> std.text.push_u64.
+//  - LintReport.contacts references spatial.blood's PartContact/ContactKind by
+//    namespace (flat-namespace port rule; spatial.blood already references this
+//    file's dsu_find/dsu_union the same way).
+// ============================================================================
+
+/// Severity of a deterministic Layer A craftsmanship lint finding (sculta `LintSeverity`).
+@derive(Copy, Eq)
+pub enum LintSeverity {
+    Warn,
+    Info,
+}
+
+pub fn LintSeverity.as_str(sev: LintSeverity) -> str {
+    match sev {
+        LintSeverity.Warn => "WARN",
+        LintSeverity.Info => "INFO",
+    }
+}
+
+/// Domain-specific threshold presets (sculta `LintProfile`).
+@derive(Copy, Eq)
+pub enum LintProfile {
+    General,
+    Mechanical,
+    Print,
+    Visual,
+}
+
+pub fn LintProfile.parse(s: str) -> Result<LintProfile, str> {
+    let low: str = std.text.ascii_lower_str(s.trim());
+    if low == "general" {
+        return .Ok(LintProfile.General);
+    }
+    if low == "default" {
+        return .Ok(LintProfile.General);
+    }
+    if low == "mechanical" {
+        return .Ok(LintProfile.Mechanical);
+    }
+    if low == "mech" {
+        return .Ok(LintProfile.Mechanical);
+    }
+    if low == "print" {
+        return .Ok(LintProfile.Print);
+    }
+    if low == "dfm" {
+        return .Ok(LintProfile.Print);
+    }
+    if low == "visual" {
+        return .Ok(LintProfile.Visual);
+    }
+    if low == "prop" {
+        return .Ok(LintProfile.Visual);
+    }
+    if low == "asset" {
+        return .Ok(LintProfile.Visual);
+    }
+    return .Err("unknown lint profile '$low' (valid: general, mechanical, print, visual)");
+}
+
+pub fn LintProfile.as_str(p: LintProfile) -> str {
+    match p {
+        LintProfile.General => "general",
+        LintProfile.Mechanical => "mechanical",
+        LintProfile.Print => "print",
+        LintProfile.Visual => "visual",
+    }
+}
+
+/// sculta `default_sheet_aspect_max`.
+pub const LINT_SHEET_ASPECT_MAX_DEFAULT: f64 = 200.0
+
+/// Configuration for deterministic Layer A craftsmanship lint (sculta `LintOptions`).
+@derive(Copy)
+pub struct LintOptions {
+    pub wall_proxy_min: f64,
+    pub aspect_max: f64,
+    pub sheet_aspect_max: f64,
+    pub degen_ratio_max: f64,
+    pub grazing_ratio: f64,
+    pub contact_tolerance: Option<f64>,
+    pub report_disjoint: bool,
+    pub include_raw_box: bool,
+    pub include_consumed_helpers: bool,
+    pub allow_seated_hardware_overlaps: bool,
+}
+
+pub fn LintOptions.default() -> LintOptions {
+    return LintOptions {
+        wall_proxy_min: 0.005,
+        aspect_max: 45.0,
+        sheet_aspect_max: LINT_SHEET_ASPECT_MAX_DEFAULT,
+        degen_ratio_max: 0.005,
+        grazing_ratio: 3e-4,
+        contact_tolerance: .None,
+        report_disjoint: false,
+        include_raw_box: false,
+        include_consumed_helpers: false,
+        allow_seated_hardware_overlaps: false,
+    };
+}
+
+pub fn LintOptions.for_profile(profile: LintProfile) -> LintOptions {
+    match profile {
+        LintProfile.General => LintOptions.default(),
+        LintProfile.Mechanical => LintOptions {
+            wall_proxy_min: 0.005,
+            aspect_max: 25.0,
+            sheet_aspect_max: 100.0,
+            degen_ratio_max: 0.005,
+            grazing_ratio: 5e-4,
+            contact_tolerance: .None,
+            report_disjoint: false,
+            include_raw_box: false,
+            include_consumed_helpers: false,
+            allow_seated_hardware_overlaps: false,
+        },
+        LintProfile.Print => LintOptions {
+            wall_proxy_min: 0.01,
+            aspect_max: 20.0,
+            sheet_aspect_max: 80.0,
+            degen_ratio_max: 0.005,
+            grazing_ratio: 5e-4,
+            contact_tolerance: .None,
+            report_disjoint: false,
+            include_raw_box: false,
+            include_consumed_helpers: false,
+            allow_seated_hardware_overlaps: false,
+        },
+        LintProfile.Visual => LintOptions {
+            wall_proxy_min: 0.003,
+            aspect_max: 80.0,
+            sheet_aspect_max: 300.0,
+            degen_ratio_max: 0.005,
+            grazing_ratio: 3e-4,
+            contact_tolerance: .None,
+            report_disjoint: false,
+            include_raw_box: false,
+            include_consumed_helpers: false,
+            allow_seated_hardware_overlaps: true,
+        },
+    }
+}
+
+/// A single deterministic craftsmanship lint finding (sculta `LintFinding`).
+pub struct LintFinding {
+    pub severity: LintSeverity,
+    pub code: str,
+    pub part: str,
+    pub message: str,
+}
+
+/// Deterministic Layer A geometric critique & pairwise assembly contact report
+/// (sculta `LintReport`).
+pub struct LintReport {
+    pub clean: bool,
+    pub findings: Vec<LintFinding>,
+    pub contacts: Vec<PartContact>,
+}
+
+/// True if any finding has `Warn` severity (excludes advisory `Info` notices).
+pub fn LintReport.has_warnings(rep: LintReport) -> bool {
+    for f in rep.findings {
+        if f.severity is .Warn {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Compact critique string for `--critique` / `eval` output: `None` (0 tokens) when
+/// clean. EMPTY_SCENE is left out: the eval observation already says `parts=0`.
+pub fn LintReport.critique_text(rep: LintReport) -> Option<str> {
+    let lines: Vec<str> = Vec.new();
+    for f in rep.findings {
+        if f.code == "EMPTY_SCENE" {
+            continue;
+        }
+        let line: str = "lint[";
+        std.text.push(mut line, LintSeverity.as_str(f.severity));
+        std.text.push(mut line, "|");
+        std.text.push(mut line, f.code);
+        std.text.push(mut line, "]: ");
+        std.text.push(mut line, f.part);
+        std.text.push(mut line, ": ");
+        std.text.push(mut line, f.message);
+        lines.push(line);
+    }
+    if lines.len() == 0 {
+        return .None;
+    }
+    let out: str = lines[0].clone();
+    for i in 1..lines.len() {
+        std.text.push(mut out, "\n");
+        std.text.push(mut out, lines[i].clone());
+    }
+    return .Some(out);
+}
+
+/// Full formatted report for explicit `sculta lint` / MCP `inspect(lint=true)` calls.
+pub fn LintReport.full_text(rep: LintReport) -> str {
+    let lines: Vec<str> = Vec.new();
+    if rep.findings.len() == 0 {
+        lines.push("OK lint: 0 findings");
+    } else {
+        let hdr: str = "LINT: ";
+        std.text.push_u64(mut hdr, rep.findings.len());
+        std.text.push(mut hdr, " finding(s)");
+        lines.push(hdr);
+        for f in rep.findings {
+            let ln: str = "- [";
+            std.text.push(mut ln, LintSeverity.as_str(f.severity));
+            std.text.push(mut ln, "|");
+            std.text.push(mut ln, f.code);
+            std.text.push(mut ln, "] ");
+            std.text.push(mut ln, f.part);
+            std.text.push(mut ln, ": ");
+            std.text.push(mut ln, f.message);
+            lines.push(ln);
+        }
+    }
+    if rep.contacts.len() > 0 {
+        let summary: str = "";
+        for c in rep.contacts {
+            if summary.len() > 0 {
+                std.text.push(mut summary, ", ");
+            }
+            std.text.push(mut summary, c.a.clone());
+            std.text.push(mut summary, "<->");
+            std.text.push(mut summary, c.b.clone());
+            std.text.push(mut summary, "=");
+            std.text.push(mut summary, ContactKind.as_str(c.kind));
+            if c.min_distance > 0.0 {
+                std.text.push(mut summary, "(");
+                std.text.push_f64_ties_even(mut summary, c.min_distance, 4);
+                std.text.push(mut summary, ")");
+            }
+        }
+        let cl: str = "contacts: ";
+        std.text.push(mut cl, summary);
+        lines.push(cl);
+    }
+    let out: str = "";
+    for i in 0..lines.len() {
+        if i > 0 {
+            std.text.push(mut out, "\n");
+        }
+        std.text.push(mut out, lines[i].clone());
+    }
+    return out;
+}
+
+/// Rust `{}` bool text ("true"/"false").
+priv fn lint_push_bool(mut out: str, b: bool) {
+    if b {
+        std.text.push(mut out, "true");
+    } else {
+        std.text.push(mut out, "false");
+    }
+}
+
+/// Linear scan over the sorted tag_histogram Vec (BTreeMap membership parity).
+priv fn lint_tags_get(tags: Vec<(str, u64)>, key: str) -> Option<u64> {
+    for t in tags {
+        if t.0 == key {
+            return .Some(t.1);
+        }
+    }
+    return .None;
+}
+
+/// Exact-membership scan over a sorted Vec<str> (BTreeSet parity).
+pub fn lint_intents_contains(intents: Vec<str>, want: str) -> bool {
+    for it in intents {
+        if it == want {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Evaluate per-part deterministic craftsmanship checks (sculta `lint_part_invariants`).
+/// Every shell counts as a body here; `Scene.lint` also leaves out sealed cavities.
+pub fn lint_part_invariants(
+    name: str,
+    inv: MeshInvariants,
+    total_parts: u64,
+    opts: LintOptions,
+) -> Vec<LintFinding> {
+    return lint_part(name, inv, 1, Vec.new(), .None, total_parts, opts);
+}
+
+/// [`lint_part_invariants`] internals (sculta `lint_part`, invariants.rs:1829-1961).
+/// `mesh: Option<PolyMesh>` replaces the rust `sealed_cavities: impl FnOnce() -> usize`
+/// closure (G-03): the count is computed here only when components > expected.
+/// Deviation: rust's `out: &mut Vec<LintFinding>` becomes the return value (blood
+/// convention — callers merge; findings order preserved exactly).
+pub fn lint_part(
+    name: str,
+    inv: MeshInvariants,
+    placement_count: u64,
+    intents: Vec<str>,
+    mesh: Option<PolyMesh>,
+    total_parts: u64,
+    opts: LintOptions,
+) -> Vec<LintFinding> {
+    let out: Vec<LintFinding> = Vec.new();
+    if !MeshInvariants.is_valid_solid(inv) {
+        let msg: str = "non-manifold/open solid (WT=";
+        lint_push_bool(mut msg, inv.watertight);
+        std.text.push(mut msg, " CW=");
+        lint_push_bool(mut msg, inv.consistent_winding);
+        std.text.push(mut msg, " NM=");
+        std.text.push_u64(mut msg, inv.non_manifold_edges);
+        std.text.push(mut msg, " NMV=");
+        std.text.push_u64(mut msg, inv.non_manifold_verts);
+        std.text.push(mut msg, " B=");
+        std.text.push_u64(mut msg, inv.boundary_edges);
+        std.text.push(mut msg, ")");
+        out.push(LintFinding {
+            severity: LintSeverity.Warn,
+            code: "INVALID_SOLID",
+            part: name.clone(),
+            message: msg,
+        });
+        return out;
+    }
+    let text_faces: Option<u64> = lint_tags_get(inv.tags, "text");
+    let is_pure_text: bool = false;
+    if inv.faces > 0 {
+        if text_faces is .Some(tf) {
+            if tf == inv.faces {
+                is_pure_text = true;
+            }
+        }
+    }
+    // One body per requested placement is expected. Still report extra
+    // disconnected bodies and keep every other geometry check active.
+    let expected: u64 = if placement_count > 1 { placement_count } else { 1 };
+    let bodies: u64 = inv.components;
+    if inv.components > expected && !is_pure_text {
+        let cav: u64 = match mesh {
+            .Some(m) => count_sealed_cavities(m),
+            .None => 0,
+        };
+        bodies = if inv.components > cav { inv.components - cav } else { 0 };
+    }
+    if bodies > expected && !is_pure_text {
+        let msg: str = "";
+        std.text.push_u64(mut msg, bodies);
+        std.text.push(mut msg, " disconnected shells in one part (overlap/union or split into named parts)");
+        out.push(LintFinding {
+            severity: LintSeverity.Warn,
+            code: "FLOATING_SHELL",
+            part: name.clone(),
+            message: msg,
+        });
+    }
+    let fmax: u64 = if inv.faces > 1 { inv.faces } else { 1 };
+    let degen_ratio: f64 = inv.degenerate_faces.to_f64() / fmax.to_f64();
+    if degen_ratio > opts.degen_ratio_max {
+        let msg: str = "";
+        std.text.push_u64(mut msg, inv.degenerate_faces);
+        std.text.push(mut msg, "/");
+        std.text.push_u64(mut msg, inv.faces);
+        std.text.push(mut msg, " micro-sliver faces (");
+        std.text.push_f64_ties_even(mut msg, degen_ratio * 100.0, 2);
+        std.text.push(mut msg, "% > ");
+        std.text.push_f64_ties_even(mut msg, opts.degen_ratio_max * 100.0, 2);
+        std.text.push(mut msg, "%)");
+        out.push(LintFinding {
+            severity: LintSeverity.Warn,
+            code: "DEGENERATE_FACES",
+            part: name.clone(),
+            message: msg,
+        });
+    }
+    let dims: Vec<f64> = Vec.new();
+    dims.push(inv.size[0]);
+    dims.push(inv.size[1]);
+    dims.push(inv.size[2]);
+    dims.sort_by(|a: f64, b: f64| -> std.Ordering {
+        return std.Ord.cmp(f64_ord_u64(a), f64_ord_u64(b));
+    });
+    let diag: f64 = (dims[0] * dims[0] + dims[1] * dims[1] + dims[2] * dims[2]).sqrt();
+    if diag > 1e-12 && inv.surface_area > 1e-18 {
+        let wall_proxy: f64 = (2.0 * inv.volume / inv.surface_area) / diag;
+        if wall_proxy < opts.wall_proxy_min {
+            let thin_intent: Option<str> = if lint_intents_contains(intents, "display") {
+                .Some("display")
+            } else {
+                if lint_intents_contains(intents, "sheet") {
+                    .Some("sheet")
+                } else {
+                    .None
+                }
+            };
+            let msg: str = "paper-thin geometry (wall_proxy=";
+            std.text.push_f64_ties_even(mut msg, wall_proxy, 4);
+            std.text.push(mut msg, " < ");
+            std.text.push_f64_ties_even(mut msg, opts.wall_proxy_min, 4);
+            match thin_intent {
+                .Some(tag) => {
+                    std.text.push(mut msg, "; intended: ");
+                    std.text.push(mut msg, tag);
+                    out.push(LintFinding {
+                        severity: LintSeverity.Info,
+                        code: "THIN_WALL",
+                        part: name.clone(),
+                        message: msg,
+                    });
+                }
+                .None => {
+                    std.text.push(mut msg, ")");
+                    out.push(LintFinding {
+                        severity: LintSeverity.Warn,
+                        code: "THIN_WALL",
+                        part: name.clone(),
+                        message: msg,
+                    });
+                }
+            }
+        }
+    }
+    if dims[0] > 1e-12 {
+        let aspect: f64 = dims[2] / dims[0];
+        let is_flat_sheet: bool = dims[1] >= 3.0 * dims[0];
+        let limit: f64 = if is_flat_sheet { opts.sheet_aspect_max } else { opts.aspect_max };
+        if aspect > limit {
+            let msg: str = "extreme aspect ratio (";
+            std.text.push_f64_ties_even(mut msg, aspect, 1);
+            std.text.push(mut msg, ":1 > ");
+            std.text.push_f64_ties_even(mut msg, limit, 1);
+            std.text.push(mut msg, ":1");
+            if lint_intents_contains(intents, "display") {
+                std.text.push(mut msg, "; intended: display");
+                out.push(LintFinding {
+                    severity: LintSeverity.Info,
+                    code: "EXTREME_ASPECT",
+                    part: name.clone(),
+                    message: msg,
+                });
+            } else {
+                out.push(LintFinding {
+                    severity: LintSeverity.Warn,
+                    code: "EXTREME_ASPECT",
+                    part: name.clone(),
+                    message: msg,
+                });
+            }
+        }
+    }
+    if opts.include_raw_box && total_parts == 1 && inv.faces == 6 && inv.verts == 8 {
+        out.push(LintFinding {
+            severity: LintSeverity.Info,
+            code: "RAW_BOX",
+            part: name.clone(),
+            message: "un-beveled raw 6-face CAD box (consider bevel() or feature detail)",
+        });
+    }
+    return out;
 }
