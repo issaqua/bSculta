@@ -41,18 +41,51 @@ QA suite (t_11ce9bbc) runs red-from-birth in parallel from WP-00; gates every WP
 Phase 2 (ruled deferred, §12.2): print + cad — not scheduled here.
 ```
 
-**Card acceptance status — t_2af99c74 (domain logic), 2027-01-01, HEAD 516ebc5:**
-1. Compiles + tests in-container: `blood check . --all-errors` ok, native 585/585 at 516ebc5.
+**Card acceptance status — t_2af99c74 (domain logic), 2027-01-01, round-8 code HEAD 8ad857e:**
+1. Compiles + tests in-container: `blood check . --all-errors` ok, native 587/587 at 8ad857e
+   (round-8 contract fixes 7c1ed76 + 8ad857e; docs-only stamps follow, excluded from sync).
 2. Every plan module marked done: WP-01/02 DONE, WP-03 COMPLETE, WP-04 COMPLETE (decimate
    8b16e1b gate 568/568 + op_vcolor 5c208a0 gate 571/571), WP-05 COMPLETE (formats + step_brep
    + asset-loader integration slices A1 7a87b8f / A2 0d2de3a / B 516ebc5), WP-06 COMPLETE,
-   WP-07 COMPLETE (30dc073), WP-12 COMPLETE phase-1 (8862437). WP-08/10/11 ruled out of card
-   scope per analysis §12 key_rulings (flagged to orchestrator, comment 1); WP-09 CLI is card
-   t_0b594766.
-3. Remaining loud stubs all carry gap ids: WP-03 overlap_check/self_ix_check (scene.blood:872/885),
-   WP-05 scene export wrappers (:3692-3724, xml_formats slice note) + convert writer arms
-   (convert.blood:1076), WP-08 render (:4312-4379), G-13 Blender-bridge blend/fbx paths
-   (convert.blood:1036/1291/1293, D1/D8), D21 decal_anchor (:8474).
+   WP-07 COMPLETE (30dc073), WP-12 COMPLETE phase-1 (8862437). WP-08/10/11 (render/mcp/server)
+   are out of THIS card's scope: the card covers the domain/business-logic layer only, and
+   render/mcp/server are not domain logic — they route to the CLI end-to-end card t_0b594766
+   (WP-09) and the overall-parity effort. (Round-8 correction: analysis §12 ruling 1 places
+   mcp/server/render in overall-parity Phase 1, so §12 is NOT the basis for excluding them from
+   this card; card scope + t_0b594766 routing is. Flagged to orchestrator, comment 1.)
+3. Remaining loud stubs / dead code all classified with gap ids (round-8 refresh, line
+   numbers at 8ad857e):
+   - WIRED round-8 (no longer stubs): resolve_instance_mesh + features_owned / observe_part /
+     get_invariants_or_instance / mesh_view_with_invariants instance fallbacks (#809; scene.rs
+     :2181-2186 / :1214-1233 / :4229-4252 / :2241-2252 / :3722-3780 parity); overlap_check /
+     self_ix_check -> boolean.blood:2105 check_overlapping_components / :2166
+     check_self_intersections (budget 40000000 = boolean.rs:11494); observe_warnings diag
+     suffix (scene.rs:3895-3965 single-space); add_box family -> primitives (scene.rs:3275-3470
+     exact error texts).
+   - COMPACT-ONLY loud deviations (D2, compact.blood:12): Scene.extrude/inset/bevel/subsurf/
+     shell/mirror/array_linear/array_radial (:3824-3852) + boolean_parts (:3683, pinned
+     compact_tests:113) + set_reported_part nudges (:3676/:3680). Engine ported (ops.blood:
+     154-6047) + parser.blood dispatches directly (:6660-7001, real FaceSelector.parse_simple);
+     compact passes placeholder selectors -> fails loudly. Round-8 corrected the false
+     "ops::X not ported" texts to honest D2 references (8ad857e).
+   - DORMANT (strict_manifold never true in any ported path — zero "= true" sites; parser read
+     :8578 never sets it): strict_manifold gate (:3574) + validate_strict_solid (:3627); honest
+     text, scene.rs:2500-2610 strict chain unported.
+   - D18 loud-wrap (parser identity-Trs placement composition unported): add_instances (:3863,
+     pinned parser_tests:544). Round-8 corrected the false "MeshInvariants::compute not ported"
+     text — compute IS ported (invariants.blood:637).
+   - EXPORT-ONLY / no domain callers: group_transforms (:2602, scene.rs:3085+ frame composition,
+     honest text); scene_mesh_view (:2845, wired round-8, zero external callers); export wrappers
+     (:3869-3909) — convert.blood:1069 calls export.blood write_scene_glb_bytes_with_options
+     directly (bypasses the Scene stub); Scene.export_scene_bytes routes loud (D8) at
+     convert.blood:1188/1228 for AMF/scene writers.
+   - OUT-OF-CARD-SCOPE: render_preview* / blueprint_pdf / blueprint_svg (:4482-4569, WP-08
+     render -> t_0b594766 / overall-parity effort, not domain logic).
+   - RECORDED GAPS: map_world_vertices/meshes (:4429/:4433, G-03 closure param); op_cache family
+     (:4439-4476, WP-02-opcache perf — lint layer uses live overlap/self_ix verdicts, values
+     identical); G-13 Blender-bridge blend/fbx (convert.blood:1036/1291/1293, D1/D8); D21
+     decal_anchor (parser.blood:8474); move|translate inner (parser.blood:7744) + mat inner
+     (:7855) covered by certified fast paths.
 4. No host-only build steps: round-3 ruling — docs/tools generators are evidence-only, zero
    build-time refs from src/*.blood to docs/tools (grep-proven).
 
@@ -141,7 +174,7 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
      no panics, certificates consistent. G-05 mitigation.
   5. Repair/remesh fixtures produce sculta-equivalent invariant summaries.
 
-## WP-04 — Primitives, ops, curves, sketch2d, ttf, deform, bevel, topology — PARTIAL (ported: primitives, ops extrude/inset/mirror/array/subsurf/shell/scatter/hull/imprint/offset/conform/grid, curves COMPLETE, sketch2d COMPLETE, ttf, topology modules, print_facets, deform COMPLETE (solidify + D1 subdivide/shear/simple/curve/lattice/taper/wave + D2 noise3/fbm3/deform_noise + map_surface project/wrap/radial), bevel COMPLETE (entry+specialized+general+bevel_pro A/B1/B2a/B2b/B3 profiled engine wired into dispatch) — commits 7c6d0cf..3b53242; container gate at 3b53242: blood check green, native 302/302; ops decimate COMPLETE at 8b16e1b (engine ops.rs:4583-5118 + CollapseIndex/FaceTree/SiFrame boolean.rs:11569-11960 clone-threaded (boolean header D30) + parser decimate|lod arm kw ratio|faces|target_faces; gate 8b16e1b: check ok, native 568/568). op_vcolor COMPLETE at 5c208a0 (engine ops.rs:5068-5356 -> ops.blood VColorParams + op_vcolor full bake chain; ops header D30/D31 record the f64-intermediate-chain deviation vs rust f32 chain, std.f64.pow per parser D11 idiom; parser bare path captures kw into VColorParams + calls op_vcolor with "${ctx}: ${e}" wrap per pipeline.rs:8628 map_err + usage-suffix wrapper lib.rs:226-268; parser D30 RESOLVED; pins: ops_tests 3 exact-text+behaviour tests + parser_tests 2 stub pins -> real bake success + 2 op-level validation pins; gate at 5c208a0: check ok --all-errors, native 571/571). Remaining: loud arms with gap ids (decal_anchor D21; move|translate inner :7744 + mat inner :7855 covered by certified fast paths))
+## WP-04 — Primitives, ops, curves, sketch2d, ttf, deform, bevel, topology — COMPLETE (ported: primitives, ops extrude/inset/mirror/array/subsurf/shell/scatter/hull/imprint/offset/conform/grid, curves COMPLETE, sketch2d COMPLETE, ttf, topology modules, print_facets, deform COMPLETE (solidify + D1 subdivide/shear/simple/curve/lattice/taper/wave + D2 noise3/fbm3/deform_noise + map_surface project/wrap/radial), bevel COMPLETE (entry+specialized+general+bevel_pro A/B1/B2a/B2b/B3 profiled engine wired into dispatch) — commits 7c6d0cf..3b53242; container gate at 3b53242: blood check green, native 302/302; ops decimate COMPLETE at 8b16e1b (engine ops.rs:4583-5118 + CollapseIndex/FaceTree/SiFrame boolean.rs:11569-11960 clone-threaded (boolean header D30) + parser decimate|lod arm kw ratio|faces|target_faces; gate 8b16e1b: check ok, native 568/568). op_vcolor COMPLETE at 5c208a0 (engine ops.rs:5068-5356 -> ops.blood VColorParams + op_vcolor full bake chain; ops header D30/D31 record the f64-intermediate-chain deviation vs rust f32 chain, std.f64.pow per parser D11 idiom; parser bare path captures kw into VColorParams + calls op_vcolor with "${ctx}: ${e}" wrap per pipeline.rs:8628 map_err + usage-suffix wrapper lib.rs:226-268; parser D30 RESOLVED; pins: ops_tests 3 exact-text+behaviour tests + parser_tests 2 stub pins -> real bake success + 2 op-level validation pins; gate at 5c208a0: check ok --all-errors, native 571/571). Recorded loud deviations (gap ids — not incomplete work; reconciles with acceptance-block "WP-04 COMPLETE"): decal_anchor D21 (parser.blood:8474); move|translate inner :7744 + mat inner :7855 covered by certified fast paths; compact ops stubs scene.blood:3824-3852 = D2 placeholder-selector deviation (engine ported ops.blood:154-6047, parser.blood:6660-7001 dispatches directly — round-8 honest texts at 8ad857e))
 
 - **Ports**: `primitives.rs` → `src/geom/primitives.blood` (all generators, Z-up tagged
   watertight, chord-tol sizing, analytic refs), `ops.rs` → `ops.blood` (extrude/inset/bevel/
