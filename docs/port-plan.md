@@ -272,11 +272,19 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   (prim_f64_disp at torus/revolve/extrude_2d/pipe/loft messages —
   found by the E3a torus error-text test) + 2 slice-E3a tests (pinned
   mesh counts + error texts). Commits 445ff69 + b3d9294; container
-  gate: check ok, native 494/494. The plan's
+  gate: check ok, native 494/494. Parser slice E3b
+  landed — eval_call_inner loft-family arms (pipeline.rs :5481-5650:
+  revolve, arc_tube, tube (scales/cap/scale_end-taper dispatch,
+  parse_opt_scales/parse_sweep_cap inlined from :8806-8832),
+  pipe|hollow_cyl (orient_along_axis), loft (sections parse, exact,
+  interp/steps clamps)) + loud tail narrowed to :5566-6357 + 2
+  slice-E3b tests (pinned counts 66/96, 16/10, 128/128, 8/6, 108/98 +
+  6 error texts). Commit 60a1483; container gate: check ok,
+  native 496/496. The plan's
   `expr.blood` is satisfied by val.blood (pipe_expr+bare_expr live there with the Val
-  foundation). Remaining: pipeline.rs eval_call_inner E3b+ arms
-  (:5481-6357 minus ellipsoid/capsule — revolve/arc_tube/tube/pipe/loft/
-  sheet/facets/thread/sweep/text3d/gear/… loud tail) +
+  foundation). Remaining: pipeline.rs eval_call_inner E3c+ arms
+  (:5566-6357 minus ellipsoid/capsule/revolve/arc_tube/tube/pipe/loft —
+  extrude2d/sheet/facets/thread/sweep/text3d/gear/… loud tail) +
   apply_pipe_op*/apply_sketch_pipe_op/mesh_or_union family (:6690-9459 op dispatch),
   compact.rs (609), lib.rs spec (663).
 - **Acceptance criteria**:
