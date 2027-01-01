@@ -189,6 +189,13 @@
 //   D28c (slice E4b-2h) shear slope: rust `angle_deg.to_radians().tan()` uses the
 //       blood identity angle * (std.f64.PI / 180) then .tan() (math.blood:25-27);
 //       sub-ulp tan divergence is geometry-only, parity-harness class, not pinned.
+//   D29 (slice E4b-2i) unwrap bare path: rust parses angle/margin before
+//       unwrap_lscm fails; the blood loud stub fires first, so degenerate
+//       bad-angle + bare-unwrap input orders differently (unreachable in
+//       parity scope — the bare path has no real implementation blood-side).
+//       Also perf-only: face_normal takes PolyMesh by value -> mesh.clone()
+//       per face, and LambdaDef has no Clone -> owned field rebuild per
+//       corner (:1358 idiom); no observable divergence.
 //   E4b-2 arm ledger (pipeline.rs:7533-8805). LANDED real: head guards
 //       (:7542-7551), hull (:7553), merge (:7555), offset (:7589), bevel (:7599,
 //       #859 positional shift + current_target warning loc), shell (:7641,
@@ -227,7 +234,9 @@
 //       table :8208-8219 hoisted before the branch match so bend/twist/taper
 //       share the too-many/kw-collision texts — pin caught the pre-hoist
 //       divergence; curve/lattice/shear/noise branches + fallback verbatim,
-//       D28b/D28c documented above). STAY
+//       D28b/D28c documented above), map_surface (:8356 + eval_map_surface_
+//       pipe_op :9025-9092, E4b-2i verbatim), unwrap|uv fn= path (:8357-8427,
+//       E4b-2i verbatim; D29 perf-only clones + bare-path stub ordering). STAY
 //       LOUD (deferred, deps missing or out of slice): box_uv (:7556, uv::
 //       box_uv_project_ex verified ABSENT blood-side), move|translate inner arm
 //       (:7744 — the certified fast path :5250 covers the pipe route), align
@@ -235,8 +244,8 @@
 //       not ported), mat inner arm (:7855 — certified fast path covers),
 //       decal_anchor|anchor (:8474 — parse_decal_anchor_val unported, D21),
 //       decimate|lod (:8094 —
-//       WP-07 deferral per port-plan WP-04), map_surface
-//       (:8356), unwrap|uv (:8357), vcolor|bake_color (:8479),
+//       WP-07 deferral per port-plan WP-04), unwrap|uv bare path (:8357 —
+//       uv::unwrap_lscm ABSENT blood-side, D29), vcolor|bake_color (:8479),
 //       imprint (:8708-8740 — parse_imprint_curves/parse_single_imprint_polyline
 //       unported; core deps ported ops.blood:3425/3688/4279).
 //       Loud-fallback text is the pinned stub text, so unported-op pins keep

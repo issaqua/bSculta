@@ -430,14 +430,32 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   exact (slope via angle*(PI/180).tan(), D28c sub-ulp geometry-only), noise
   amount-required + scale 1.0/octaves 4.0/seed rand_arg, fallback axis/angle 45/
   factor 0.5/subdivs/deform_simple raw-mode; 15 pins exact after hoist fix.
-  Commit 7095d10; container gate: check ok, native 517/517. Remaining:
+  Commit 7095d10; container gate: check ok, native 517/517. Parser
+  slice E4b-2i landed — map_surface (:8356 + eval_map_surface_pipe_op
+  :9025-9092 verbatim): target kw target|onto|surface/pos[0] required
+  ("missing target surface mesh" / "target must be a mesh"), mode kw/pos[1]
+  def Project via dfrm_map_mode_parse (double 'map_surface:' prefix matches
+  rust map_err), dir kw dir|normal|side def V3_Z via parse_dir_vec, axis
+  axis_letter (D25 idiom, def z), offset kw offset|depth def 0.0, anchor kw
+  def Base via dfrm_map_anchor_parse, angle/span def 0.0, subdivs whole_count
+  def 0.0, map_surface deform.blood:2622 single-catch ctx wrap; unwrap|uv
+  (:8357-8427) fn= path verbatim (resolve_callable/eval_lambda,
+  compute_corner_normals_flat mesh.blood:2025, face_normal :1115, FaceSelector
+  parse_simple/select, as_vec2 val.blood:367, MAX_LAMBDA_EVALS lex.blood:29;
+  LambdaDef owned-field rebuild per corner :1358 idiom; work-clone mutation
+  for the read-borrow mesh param; face_normal per-face clone perf-only);
+  bare unwrap loud stub TODO(WP-06) — uv::unwrap_lscm ABSENT blood-side (no uv
+  module; stub fires before rust's angle/margin parse, degenerate ordering
+  diff documented in arm); 10 pins exact incl. lib.rs:230/234 usage suffixes;
+  brace-chain fix during landing (deform inner-else close dedup + chain
+  closer). Commit 8953b23; container gate: check ok, native 518/518. Remaining:
   apply_pipe_op_inner arms not yet ported — box_uv (:7556, uv::
   box_uv_project_ex confirmed ABSENT blood-side), move|translate inner arm (:7744 —
   certified fast path already live at parser :5250), align (:7825) +
   on|place_on (:7844) — sculta_core::spatial align_mesh/place_on_mesh not
   ported, decimate|lod (:8094 —
-  WP-07 deferral per WP-04 ruling), map_surface
-  (:8356), unwrap|uv (:8357), decal_anchor|anchor
+  WP-07 deferral per WP-04 ruling), unwrap|uv bare path (:8357 — fn= landed
+  E4b-2i; bare loud stub, uv module absent), decal_anchor|anchor
   (:8474 — parse_decal_anchor_val unported, D21), vcolor|bake_color (:8479),
   bisect/imprint/grid_on/group (:8662-8805; remesh landed E4b-2f, bisect+grid_on+group
   landed E4b-2g; imprint :8708-8740 remains — parse_imprint_curves/
