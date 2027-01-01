@@ -51,7 +51,7 @@ test "parser: enter depth-limit message parity (pipeline.rs:2194-2207)" {
     assert p.depth == bsculpta.MAX_PARSE_DEPTH
 }
 
-// ---- slice B: statement layer (stubbed expression parser pins the loud TODO) ----
+// ---- slice B: statement layer (expression parser landed in slice C) ----
 
 test "parser: def stmt error texts (pipeline.rs:2555-2697)" {
     let cases: Vec<(str, str)> = [
@@ -106,7 +106,7 @@ test "parser: reserved/for/if statement guards (pipeline.rs:2358-2390)" {
     assert e3 == bsculpta.pipe_statement_if_error(1)
 }
 
-test "parser: arg_expr leaf fast path + loud stub fallback (pipeline.rs:2697-2726)" {
+test "parser: arg_expr leaf fast path + expression fallthrough (pipeline.rs:2697-2726)" {
     let p = bsculpta.Parser.new([(bsculpta.Tok.Num(2.0), 1), (bsculpta.Tok.Comma, 1), (bsculpta.Tok.Eof, 1)], bsculpta.Scene.new())
     let v = bsculpta.Parser.parse_arg_expr(mut p)?
     let n: f64 = bsculpta.Val.as_num(v, "t")?
@@ -121,15 +121,71 @@ test "parser: arg_expr leaf fast path + loud stub fallback (pipeline.rs:2697-272
     let v3 = bsculpta.Parser.parse_arg_expr(mut p3)?
     let n3: f64 = bsculpta.Val.as_num(v3, "t")?
     assert n3 == 7.0
-    // non-leaf falls through to the D10 stub — loud, never silent
+    // non-leaf falls through to the full expression parser (slice C): `n = 1`
+    // parses the ident `n` (local hit) and leaves `= 1` unconsumed.
     let p4 = bsculpta.Parser.new([(bsculpta.Tok.Ident("n"), 1), (bsculpta.Tok.Eq, 1), (bsculpta.Tok.Num(1.0), 1), (bsculpta.Tok.Eof, 1)], bsculpta.Scene.new())
-    let e: str = try { let _x = bsculpta.Parser.parse_arg_expr(mut p4)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
-    assert e == "parse_pipe: TODO(WP-06) expression parser (pipeline.rs :2762+) not ported"
+    p4.locals = [("n", bsculpta.Val.Num(7.0))]
+    let v4 = bsculpta.Parser.parse_arg_expr(mut p4)?
+    let n4: f64 = bsculpta.Val.as_num(v4, "t")?
+    assert n4 == 7.0
+    assert p4.pos == 1
 }
 
-test "parser: assert stmt reaches the loud expression stub (pipeline.rs:2726-2762)" {
+test "parser: assert stmt evaluates comparisons (pipeline.rs:2726-2762)" {
     let toks = bsculpta.tokenize("assert 1 == 1")?
     let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
-    let e: str = try { bsculpta.Parser.parse_stmt(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
-    assert e == "parse_pipe_impl: TODO(WP-06) expression parser (pipeline.rs :2966+) not ported"
+    bsculpta.Parser.parse_stmt(mut p)? // slice C: the expression parser no longer stubs
+    let toks2 = bsculpta.tokenize("assert 1 == 2")?
+    let p2 = bsculpta.Parser.new(toks2, bsculpta.Scene.new())
+    let e: str = try { bsculpta.Parser.parse_stmt(mut p2)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e.contains("invariant violation on 'assert'")
+    assert p2.invariant_err is .Some(_)
+}
+
+// ---- slice C: expression parser (pipeline.rs :2762-3551, :4001-4194) ----
+
+test "parser: arithmetic folds numbers (pipeline.rs:3162-3241)" {
+    let toks = bsculpta.tokenize("2 + 3 * 4")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let v = bsculpta.Parser.parse_pipe(mut p)?
+    let n: f64 = bsculpta.Val.as_num(v, "t")?
+    assert n == 14.0
+}
+
+test "parser: string join #445 + byte budget (pipeline.rs:3183-3196)" {
+    let toks = bsculpta.tokenize("\"ab\" + \"cd\"")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let v = bsculpta.Parser.parse_pipe(mut p)?
+    let s: str = bsculpta.Val.as_str(v, "t")?
+    assert s == "abcd"
+    assert p.join_bytes_left == bsculpta.MAX_JOIN_BYTES - 4
+}
+
+test "parser: unknown identifier edit-distance hint (pipeline.rs:3517-3541)" {
+    let toks = bsculpta.tokenize("abc")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    std.Map.insert(mut p.vars, "abd", bsculpta.Val.Num(1.0))
+    let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "line 1: unknown identifier 'abc' (did you mean 'abd'?)"
+}
+
+test "parser: duplicate keyword argument (pipeline.rs:4141-4194)" {
+    let toks = bsculpta.tokenize("f(x=1, x=2)")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "line 1: duplicate keyword argument 'x'"
+}
+
+test "parser: list index out of range (pipeline.rs:3282-3365)" {
+    let toks = bsculpta.tokenize("[1, 2, 3][5]")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "line 1: index 5 out of range for list of length 3"
+}
+
+test "parser: op name after pipe must be identifier (pipeline.rs:2985-2991)" {
+    let toks = bsculpta.tokenize("1 | 5")?
+    let p = bsculpta.Parser.new(toks, bsculpta.Scene.new())
+    let e: str = try { let _x = bsculpta.Parser.parse_pipe(mut p)?; "" } catch { bsculpta.LangErr { msg: mm } => mm }
+    assert e == "line 1: expected op name after '|', got number '5'"
 }

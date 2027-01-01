@@ -17,11 +17,22 @@
 //   pipeline.rs:2555-2697   parse_def_stmt
 //   pipeline.rs:2697-2726   parse_arg_expr (leaf fast path)
 //   pipeline.rs:2726-2762   parse_assert_stmt
-// Deferred (need the expression parser, later WP-06 slice — loud TODO(WP-06)
-// stubs land here and are replaced when the parser ports):
-//   pipeline.rs:2762+       parse_pipe / parse_pipe_impl / parse_pipe_certified_tracked
-//                           + ternary/bool chain, add/mul/unary/power/postfix/atom,
-//                           list comps, lambdas, call args (parse_call_args*)
+// Port map (slice C — expression parser):
+//   pipeline.rs:2762-2777   parse_pipe / parse_pipe_certified_tracked
+//   pipeline.rs:2779-2831   find_ternary_if / skip_expr_tokens
+//   pipeline.rs:2833-2964   parse_ternary/eval_ternary/or/and/skip_bool_rhs/not
+//   pipeline.rs:2966-3145   parse_pipe_impl (pipe loop, certs/checks tracking)
+//   pipeline.rs:3148-3160   finish_comparison
+//   pipeline.rs:3162-3365   parse_add / parse_mul / parse_unary / parse_power / parse_postfix
+//   pipeline.rs:3367-3548   parse_atom (literals, tuples/Num3, lists, lambdas,
+//                           ident resolution + edit-distance hint)
+//   pipeline.rs:3551-3574   find_list_comp_for
+//   pipeline.rs:4001-4051   try_peek_paren_lambda / scan_lambda_body_end
+//   pipeline.rs:4111-4194   pos/kw buffer pools + parse_call_args(_impl)
+// Deferred (eval side — loud TODO(WP-06) stubs land here and are replaced when
+// the eval slice ports): eval_call/eval_call_inner (:4196-6357), eval_macro_call
+// (:3897-4001), parse_list_comp/scan_comp_filter_end (:3576-3897),
+// apply_pipe_op(_certified)/apply_sketch_pipe_op/mesh_or_union (:6690-7034+).
 //
 // Deviations:
 //   D1  Rust `Parser<'a>` holds `&'a mut Scene` + `Arc<[(Tok, usize)]>`; blood Parser
@@ -55,7 +66,23 @@
 //   D10 (slice B) parse_pipe / parse_pipe_impl / parse_pipe_certified_tracked are
 //       loud TODO(WP-06) stubs until the expression-parser slice lands; every
 //       statement path that needs them fails loudly with the stub message (no
-//       silent wrong results).
+//       silent wrong results). Superseded by slice C (parse side landed).
+//   D11 (slice C) Rust `a.powf(b)` -> `std.f64.pow(a, b)` (blood std has no f64
+//       powf method; std.f64.pow is the same libm entry point — bevel_pro precedent).
+//   D12 (slice C) `items.swap_remove(i)` -> direct element read (the reordered vec
+//       is dropped in Rust, so the move is unobservable); pool capacity checks
+//       (`capacity() <= 32/16`) dropped — blood Vec has no capacity introspection,
+//       the pools stay bounded at 16 entries (pure perf detail, D6 reasoning).
+//   D13 (slice C) Rust decrements `bool_read_depth` before propagating a
+//       parse_call_args error; blood propagates directly (unobservable: a failed
+//       parse discards parser state). Scene opcache stubs
+//       (part_certificates_for_arc / part_checks_for_arc, scene.blood
+//       TODO(WP-02-opcache)) are caught -> None/(None, None), mirroring Rust's
+//       None/Err `unwrap_or` arms.
+//   D14 (slice C) the eval-side family (eval_call, eval_macro_call,
+//       parse_list_comp, apply_pipe_op_certified, apply_sketch_pipe_op,
+//       mesh_or_union) stays loud TODO(WP-06) stubs — the parse family lands
+//       first; statements needing them fail loudly at the stub boundary.
 
 namespace bsculpta
 
@@ -295,19 +322,1171 @@ priv fn wm_conflict_ord(a: (u64, str, str), b: (u64, str, str)) -> std.Ordering 
 
 // ---- slice B: statement layer (pipeline.rs :2245-2762) ----
 
-// D10 stubs — replaced by the expression-parser slice (pipeline.rs :2762+).
-// Loud runtime errors, no silent wrong results (card approach 3).
+// ---- slice C: expression parser (pipeline.rs :2762-3551, :4001-4194) ----
 
+// pipeline.rs:2762-2772 — parse_pipe: stamp fresh certificates on the result mesh
+// when the expression was not already stamped (Rust's Arc::get_mut uniqueness
+// guard is unconditional here: blood Val::Mesh is owned, D1).
 pub fn Parser.parse_pipe(mut p: Parser) -> Val fails { LangErr } {
-    fail LangErr { msg: "parse_pipe: TODO(WP-06) expression parser (pipeline.rs :2762+) not ported" };
+    let tracked: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = Parser.parse_pipe_certified_tracked(mut p)?;
+    let val: Val = tracked.0;
+    let certs: Option<(bool, bool)> = tracked.1;
+    let stamped: bool = tracked.3;
+    if !stamped && val is .Mesh(m) && certs is .Some(t) {
+        return Val.Mesh(PolyMesh.add_certificates(m, t.0, t.1));
+    }
+    return val;
 }
 
-pub fn Parser.parse_pipe_impl(mut p: Parser, allow_cmp: bool) -> (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) fails { LangErr } {
-    fail LangErr { msg: "parse_pipe_impl: TODO(WP-06) expression parser (pipeline.rs :2966+) not ported" };
-}
-
+// pipeline.rs:2775-2777 — delegates to the ternary parser.
 pub fn Parser.parse_pipe_certified_tracked(mut p: Parser) -> (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) fails { LangErr } {
-    fail LangErr { msg: "parse_pipe_certified_tracked: TODO(WP-06) expression parser (pipeline.rs :2775+) not ported" };
+    return Parser.parse_ternary_certified(mut p)?;
+}
+
+// pipeline.rs:2779-2812 — look ahead for a top-level `if`/`else` pair.
+pub fn Parser.find_ternary_if(p: Parser) -> Option<(u64, Option<u64>)> {
+    let depth: u64 = 0;
+    let i: u64 = p.pos;
+    let if_pos: Option<u64> = .None;
+    while i < p.toks.len() {
+        let tk: Tok = p.toks[i].0.clone();
+        if tk == Tok.LParen || tk == Tok.LBracket {
+            depth = depth + 1;
+        } else if tk == Tok.RParen || tk == Tok.RBracket {
+            if depth == 0 {
+                break;
+            }
+            depth = depth - 1;
+        } else if depth == 0 && (tk == Tok.Comma || tk == Tok.Colon || tk == Tok.Newline || tk == Tok.Eof) {
+            break;
+        } else if tk is .Ident(s) && depth == 0 && s == "for" {
+            break;
+        } else if tk is .Ident(s) && depth == 0 && s == "if" && if_pos is .None {
+            if i > p.pos {
+                if_pos = .Some(i);
+            } else {
+                break;
+            }
+        } else if tk is .Ident(s) && depth == 0 && s == "else" {
+            if if_pos is .Some(ip) {
+                return .Some((ip, .Some(i)));
+            }
+            break;
+        }
+        i = i + 1;
+    }
+    if if_pos is .Some(ip) {
+        return .Some((ip, .None));
+    }
+    return .None;
+}
+
+// pipeline.rs:2814-2831 — skip tokens up to the enclosing delimiter / `for`.
+pub fn Parser.skip_expr_tokens(mut p: Parser) {
+    let depth: u64 = 0;
+    while p.pos < p.toks.len() {
+        let tk: Tok = p.toks[p.pos].0.clone();
+        if tk == Tok.LParen || tk == Tok.LBracket {
+            depth = depth + 1;
+        } else if tk == Tok.RParen || tk == Tok.RBracket {
+            if depth == 0 {
+                break;
+            }
+            depth = depth - 1;
+        } else if depth == 0 && (tk == Tok.Comma || tk == Tok.Colon || tk == Tok.Newline || tk == Tok.Eof) {
+            break;
+        } else if tk is .Ident(s) && depth == 0 && s == "for" {
+            break;
+        }
+        p.pos = p.pos + 1;
+    }
+}
+
+// pipeline.rs:2833-2838.
+pub fn Parser.parse_ternary_certified(mut p: Parser) -> (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) fails { LangErr } {
+    if Parser.find_ternary_if(p) is .Some(t) {
+        return Parser.eval_ternary_certified(mut p, t.0, t.1)?;
+    }
+    return Parser.parse_or_certified(mut p)?;
+}
+
+// pipeline.rs:2841-2894 — ternary evaluation; leave() runs on both paths (the
+// Rust closure runs leave() unconditionally; the blood try/catch mirrors that).
+pub fn Parser.eval_ternary_certified(mut p: Parser, if_pos: u64, else_opt: Option<u64>) -> (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) fails { LangErr } {
+    let if_line: u64 = p.toks[if_pos].1;
+    if else_opt is .None {
+        fail LangErr { msg: "line ${if_line}: conditional expression 'a if cond else b' is missing 'else'" };
+    }
+    let else_pos: u64 = else_opt.unwrap_or(0);
+    Parser.enter(mut p)?;
+    let r: (Option<(Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool)>, Option<LangErr>) = try {
+        let a_start: u64 = p.pos;
+        p.pos = if_pos + 1;
+        let cond_t: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = Parser.parse_or_certified(mut p)?;
+        let cond_val: Val = cond_t.0;
+        if p.pos != else_pos {
+            let line: u64 = Parser.line(p);
+            fail LangErr { msg: "line ${line}: expected 'else' after conditional expression" };
+        }
+        let else_line: u64 = p.toks[else_pos].1;
+        let res: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = (Val.Num(0.0), .None, (.None, .None), false);
+        if val_is_truthy(cond_val) {
+            p.pos = a_start;
+            let then_t: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = Parser.parse_or_certified(mut p)?;
+            if p.pos != if_pos {
+                let line: u64 = Parser.line(p);
+                fail LangErr { msg: "line ${line}: unexpected token before 'if'" };
+            }
+            p.pos = else_pos + 1;
+            let else_start: u64 = p.pos;
+            Parser.skip_expr_tokens(mut p);
+            if p.pos == else_start {
+                fail LangErr { msg: "line ${else_line}: missing expression after 'else'" };
+            }
+            res = then_t;
+        } else {
+            p.pos = else_pos + 1;
+            let epk: Tok = Parser.peek(p);
+            let ep_is_for: bool = epk is .Ident(es) && es == "for";
+            if epk == Tok.Eof || epk == Tok.Newline || epk == Tok.Comma || epk == Tok.Colon || epk == Tok.RParen || epk == Tok.RBracket || ep_is_for {
+                fail LangErr { msg: "line ${else_line}: missing expression after 'else'" };
+            }
+            res = Parser.parse_ternary_certified(mut p)?;
+        }
+        (.Some(res), .None)
+    } catch { e => (.None, .Some(e)) };
+    Parser.leave(mut p);
+    if r.1 is .Some(e) {
+        fail LangErr { msg: e.msg };
+    }
+    let empty: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = (Val.Num(0.0), .None, (.None, .None), false);
+    return r.0.unwrap_or(empty);
+}
+
+// pipeline.rs:2896-2909.
+pub fn Parser.parse_or_certified(mut p: Parser) -> (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) fails { LangErr } {
+    let lhs: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = Parser.parse_and_certified(mut p)?;
+    loop {
+        let pk: Tok = Parser.peek(p);
+        let is_or: bool = pk is .Ident(s) && s == "or";
+        if !is_or {
+            break;
+        }
+        Parser.advance(mut p);
+        if val_is_truthy(lhs.0) {
+            Parser.skip_bool_rhs(mut p, false);
+            lhs = (Val.Bool(true), .None, (.None, .None), false);
+        } else {
+            let rhs_t: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = Parser.parse_and_certified(mut p)?;
+            lhs = (Val.Bool(val_is_truthy(rhs_t.0)), .None, (.None, .None), false);
+        }
+    }
+    return lhs;
+}
+
+// pipeline.rs:2911-2924.
+pub fn Parser.parse_and_certified(mut p: Parser) -> (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) fails { LangErr } {
+    let lhs: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = Parser.parse_not_certified(mut p)?;
+    loop {
+        let pk: Tok = Parser.peek(p);
+        let is_and: bool = pk is .Ident(s) && s == "and";
+        if !is_and {
+            break;
+        }
+        Parser.advance(mut p);
+        if !val_is_truthy(lhs.0) {
+            Parser.skip_bool_rhs(mut p, true);
+            lhs = (Val.Bool(false), .None, (.None, .None), false);
+        } else {
+            let rhs_t: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = Parser.parse_not_certified(mut p)?;
+            lhs = (Val.Bool(val_is_truthy(rhs_t.0)), .None, (.None, .None), false);
+        }
+    }
+    return lhs;
+}
+
+// pipeline.rs:2926-2949.
+pub fn Parser.skip_bool_rhs(mut p: Parser, stop_on_or: bool) {
+    let depth: u64 = 0;
+    while p.pos < p.toks.len() {
+        let tk: Tok = p.toks[p.pos].0.clone();
+        if tk == Tok.LParen || tk == Tok.LBracket {
+            depth = depth + 1;
+        } else if tk == Tok.RParen || tk == Tok.RBracket {
+            if depth == 0 {
+                break;
+            }
+            depth = depth - 1;
+        } else if depth == 0 && (tk == Tok.Comma || tk == Tok.Colon || tk == Tok.Newline || tk == Tok.Eof) {
+            break;
+        } else if tk is .Ident(s) && depth == 0 && (s == "if" || s == "else" || s == "for" || (stop_on_or && s == "or")) {
+            break;
+        }
+        p.pos = p.pos + 1;
+    }
+}
+
+// pipeline.rs:2951-2964 — `not` only when it is not `==`, a local, a var, a macro
+// or a part name (Rust get_part("not").is_err() ≡ the has_part check).
+pub fn Parser.parse_not_certified(mut p: Parser) -> (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) fails { LangErr } {
+    let pk: Tok = Parser.peek(p);
+    let is_not: bool = pk is .Ident(s) && s == "not";
+    let next_is_eq: bool = p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].0 == Tok.Eq;
+    if is_not && !next_is_eq {
+        let in_locals: bool = false;
+        for e in p.locals {
+            if e.0 == "not" {
+                in_locals = true;
+            }
+        }
+        let in_vars: bool = std.Map.contains(p.vars, "not");
+        let in_macros: bool = false;
+        for e in p.macros {
+            if e.0 == "not" {
+                in_macros = true;
+            }
+        }
+        let is_part: bool = Scene.has_part(p.scene, "not");
+        if !in_locals && !in_vars && !in_macros && !is_part {
+            Parser.advance(mut p);
+            let v_t: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = Parser.parse_not_certified(mut p)?;
+            return (Val.Bool(!val_is_truthy(v_t.0)), .None, (.None, .None), false);
+        }
+    }
+    return Parser.parse_pipe_impl(mut p, true)?;
+}
+
+// pipeline.rs:2966-3145 — pipe expression parser with certificate/check tracking.
+// The Rust closure runs leave() on both paths; the blood try/catch mirrors that
+// (D13: bool_read_depth decrements happen before error propagation in Rust —
+// unobservable here because a failed parse discards parser state).
+pub fn Parser.parse_pipe_impl(mut p: Parser, allow_cmp: bool) -> (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) fails { LangErr } {
+    Parser.enter(mut p)?;
+    let r: (Option<(Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool)>, Option<LangErr>) = try {
+        let head_start: u64 = p.pos;
+        p.last_fresh_certs = .None;
+        let cur: Val = Parser.parse_add(mut p)?;
+        let head_certs: Option<(bool, bool, bool)> = .None;
+        if cur is .Mesh(_) {
+            head_certs = p.last_fresh_certs;
+            p.last_fresh_certs = .None;
+        } else {
+            p.last_fresh_certs = .None;
+        }
+        let head_ident: Option<str> = .None;
+        if p.pos == head_start + 1 {
+            let ht: Tok = p.toks[head_start].0.clone();
+            if ht is .Ident(id) {
+                head_ident = .Some(id.clone());
+            }
+        }
+        let used_bool_op: bool = false;
+        let used_refine_op: bool = false;
+        let pipe_certs: Option<(bool, bool)> = .None;
+        if head_certs is .Some(t) {
+            pipe_certs = .Some((t.0, t.1));
+        }
+        let certs_stamped: bool = head_certs is .Some(t) && t.2;
+        let pipe_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>) = (.None, .None);
+        if head_ident is .Some(id) && cur is .Mesh(m) {
+            let pc: Option<(Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)> = try {
+                Scene.part_checks_for_arc(p.scene, id.clone(), m.clone())?
+            } catch { _ => .None };
+            if pc is .Some(c) {
+                pipe_checks = c;
+            }
+        }
+        let first_pipe: bool = true;
+        while Parser.peek(p) == Tok.Pipe {
+            Parser.advance(mut p);
+            let line: u64 = Parser.line(p);
+            let ot: Tok = Parser.bump(mut p);
+            let op_name: str = "";
+            if ot is .Ident(s) {
+                op_name = s.clone();
+            } else {
+                let d: str = Tok.describe(ot);
+                fail LangErr { msg: "line ${line}: expected op name after '|', got ${d}" };
+            }
+            let is_bool: bool = is_boolean_op(op_name) || is_smooth_boolean_op(op_name);
+            if is_inplace_refinement_op(op_name) {
+                used_refine_op = true;
+            }
+            if is_bool {
+                p.bool_read_depth = p.bool_read_depth + 1;
+            }
+            let arg_tok_start: u64 = p.pos;
+            let args: (Vec<Val>, KwArgs) = Parser.parse_call_args(mut p)?;
+            let arg_tok_end: u64 = p.pos;
+            if is_bool {
+                if p.bool_read_depth > 0 {
+                    p.bool_read_depth = p.bool_read_depth - 1;
+                }
+                used_bool_op = true;
+            }
+            let pos_args: Vec<Val> = args.0;
+            let kw_args: KwArgs = args.1;
+            let mdef_o: Option<MacroDef> = .None;
+            let macro_found: bool = false;
+            for e in p.macros {
+                if e.0 == op_name && !macro_found {
+                    macro_found = true;
+                    // Owned field rebuild — MacroDef has no Clone derive.
+                    mdef_o = .Some(MacroDef { toks: e.1.toks.clone(), params: e.1.params.clone(), body_start: e.1.body_start, body_end: e.1.body_end });
+                }
+            }
+            let was_list: bool = cur is .List(_);
+            if macro_found && mdef_o is .Some(mdef) {
+                first_pipe = false;
+                pipe_certs = .None;
+                certs_stamped = false;
+                pipe_checks = (.None, .None);
+                let call_pos: Vec<Val> = Vec.with_capacity(pos_args.len() + 1);
+                call_pos.push(cur.clone());
+                for a in pos_args {
+                    call_pos.push(a.clone());
+                }
+                cur = Parser.eval_macro_call(mut p, op_name, mdef, call_pos, kw_args, line)?;
+            } else if is_sketch_pipe_op(op_name) {
+                first_pipe = false;
+                pipe_certs = .None;
+                certs_stamped = false;
+                pipe_checks = (.None, .None);
+                cur = Parser.apply_sketch_pipe_op(mut p, cur, op_name, pos_args, kw_args, line)?;
+            } else if was_list && op_name == "hull" && pos_args.len() == 0 && KwArgs.is_empty(kw_args) {
+                let hctx: str = "line ${line}: | hull()";
+                let pts: Vec<Vec3> = collect_hull_points(cur, hctx)?;
+                let op_id: u32 = Scene.next_op(mut p.scene).to_u32();
+                let hull_r: (Option<PolyMesh>, Option<str>) = try {
+                    (.Some(convex_hull_points(pts, op_id)?), .None)
+                } catch { e => (.None, .Some(e.msg)) };
+                if hull_r.1 is .Some(em) {
+                    fail LangErr { msg: "line ${line}: | hull(): ${em}" };
+                }
+                first_pipe = false;
+                pipe_certs = .Some((true, true));
+                certs_stamped = false;
+                pipe_checks = (.None, .None);
+                if hull_r.0 is .Some(h) {
+                    cur = Val.Mesh(h);
+                }
+            } else if was_list && op_name == "merge" && pos_args.len() == 0 && KwArgs.is_empty(kw_args) {
+                let mctx: str = "line ${line}: | merge()";
+                let meshes: Vec<PolyMesh> = collect_merge_meshes(cur, mctx)?;
+                let merged: PolyMesh = merge_mesh_list(meshes, mctx)?;
+                first_pipe = false;
+                pipe_certs = .None;
+                certs_stamped = false;
+                pipe_checks = (.None, .None);
+                cur = Val.Mesh(merged);
+            } else {
+                let base: PolyMesh = PolyMesh.new();
+                if cur is .Mesh(m) {
+                    base = m.clone();
+                } else {
+                    let bctx: str = "line ${line}: pipe into '${op_name}'";
+                    base = Parser.mesh_or_union(mut p, cur, bctx)?;
+                }
+                // `[a, b] | union()`: joining the list was the whole operation.
+                if was_list && (op_name == "add" || op_name == "union") && pos_args.len() == 0 && KwArgs.is_empty(kw_args) {
+                    first_pipe = false;
+                    pipe_certs = .None;
+                    certs_stamped = false;
+                    pipe_checks = (.None, .None);
+                    cur = Val.Mesh(base.clone());
+                } else {
+                    let in_certs: Option<(bool, bool)> = pipe_certs;
+                    if first_pipe && pipe_certs is .None && head_ident is .Some(id) {
+                        let pc: Option<(bool, bool)> = try {
+                            Scene.part_certificates_for_arc(p.scene, id.clone(), base)?
+                        } catch { _ => .None };
+                        if pc is .Some(c) {
+                            in_certs = .Some(c);
+                        }
+                    }
+                    let in_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>) = pipe_checks;
+                    if first_pipe && head_ident is .Some(id) {
+                        let ck: Option<(Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)> = try {
+                            Scene.part_checks_for_arc(p.scene, id.clone(), base)?
+                        } catch { _ => .None };
+                        if ck is .Some(c) {
+                            in_checks = c;
+                        }
+                    }
+                    first_pipe = false;
+                    let mutates_geom: bool = !(op_name == "mat" || op_name == "material" || op_name == "color" || op_name == "smooth" || op_name == "flat" || op_name == "pivot" || op_name == "decal_anchor" || op_name == "anchor" || op_name == "group");
+                    let opr: (PolyMesh, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) = Parser.apply_pipe_op_certified(mut p, base, in_certs, in_checks, op_name, pos_args, kw_args, line, head_ident, .Some((arg_tok_start, arg_tok_end)))?;
+                    pipe_certs = opr.1;
+                    if mutates_geom {
+                        certs_stamped = false;
+                    }
+                    pipe_checks = opr.2;
+                    cur = Val.Mesh(opr.0);
+                }
+            }
+        }
+        if used_bool_op || used_refine_op {
+            if head_ident is .Some(id) {
+                if Scene.has_part(p.scene, id) {
+                    if used_bool_op {
+                        p.consumed_reads.push(id.clone());
+                    } else {
+                        p.refined_reads.push(id.clone());
+                    }
+                }
+            }
+        }
+        let ft_o: Option<(Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool)> = .None;
+        if allow_cmp && is_cmp_tok(Parser.peek(p)) {
+            ft_o = .Some(Parser.finish_comparison(mut p, cur)?);
+        } else {
+            ft_o = .Some((cur, pipe_certs, pipe_checks, certs_stamped));
+        }
+        (ft_o, .None)
+    } catch { e => (.None, .Some(e)) };
+    Parser.leave(mut p);
+    if r.1 is .Some(e) {
+        fail LangErr { msg: e.msg };
+    }
+    let empty: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = (Val.Num(0.0), .None, (.None, .None), false);
+    return r.0.unwrap_or(empty);
+}
+
+// pipeline.rs:3148-3160 — comparison chain after a pipe expression.
+pub fn Parser.finish_comparison(mut p: Parser, cur: Val) -> (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) fails { LangErr } {
+    let all_true: bool = true;
+    let cur2: Val = cur.clone();
+    while is_cmp_tok(Parser.peek(p)) {
+        let cmp_line: u64 = Parser.line(p);
+        let op: Tok = Parser.bump(mut p);
+        let rhs_t: (Val, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), bool) = Parser.parse_pipe_impl(mut p, false)?;
+        let rhs: Val = rhs_t.0;
+        let cr: (bool, str) = eval_comparison(op, cur2, rhs, "line ${cmp_line}: comparison")?;
+        if !cr.0 {
+            all_true = false;
+        }
+        cur2 = rhs;
+    }
+    return (Val.Bool(all_true), .None, (.None, .None), false);
+}
+
+// pipeline.rs:814-822 (D6: ProductOp tag instead of fn values) — what `*`-binding
+// operators compute; None for a zero divisor.
+priv fn product_apply(op: ProductOp, a: f64, b: f64) -> Option<f64> {
+    if op is .Mul {
+        return .Some(a * b);
+    }
+    if op is .Div {
+        return .Some(a / b);
+    }
+    if op is .FlooredDiv {
+        let r: Option<(f64, f64)> = pipe_floored_div_rem(a, b);
+        if r is .Some(t) {
+            return .Some(t.0);
+        }
+        return .None;
+    }
+    if op is .Mod {
+        let r: Option<(f64, f64)> = pipe_floored_div_rem(a, b);
+        if r is .Some(t) {
+            return .Some(t.1);
+        }
+        return .None;
+    }
+    return .None;
+}
+
+// pipeline.rs:3162-3215 — `+`/`-` with number folding, string joins (#445) and
+// list/Num3 concatenation.
+pub fn Parser.parse_add(mut p: Parser) -> Val fails { LangErr } {
+    let lhs: Val = Parser.parse_mul(mut p)?;
+    loop {
+        let pk: Tok = Parser.peek(p);
+        if pk != Tok.Plus && pk != Tok.Minus {
+            break;
+        }
+        p.last_fresh_certs = .None;
+        let line: u64 = Parser.line(p);
+        let op: Tok = Parser.bump(mut p);
+        let rhs: Val = Parser.parse_mul(mut p)?;
+        let folded: bool = false;
+        if lhs is .Num(a) && rhs is .Num(b) {
+            let v: f64 = if op == Tok.Plus { a + b } else { a - b };
+            if v.is_finite() {
+                lhs = Val.Num(v);
+                folded = true;
+            }
+        }
+        if folded {
+            continue;
+        }
+        let ctx: str = "line ${line}: arithmetic";
+        // `"book_" + n` joins strings (and numbers) so a palette macro can mint a
+        // distinct material name per colour (#445). `-` never joins.
+        let lhs_is_str: bool = lhs is .Str(_);
+        let rhs_is_str: bool = rhs is .Str(_);
+        if op == Tok.Plus && (lhs_is_str || rhs_is_str) {
+            let text: str = Val.into_concat_text(lhs, ctx)?;
+            let suffix: str = Val.into_concat_text(rhs, ctx)?;
+            let used: u64 = text.len() + suffix.len();
+            if used > p.join_bytes_left {
+                fail LangErr { msg: "${ctx}: string joins exceed ${MAX_JOIN_BYTES} bytes per evaluation" };
+            }
+            p.join_bytes_left = p.join_bytes_left - used;
+            lhs = Val.Str("${text}${suffix}");
+            continue;
+        }
+        let joined: Option<Val> = .None;
+        if op == Tok.Plus {
+            if lhs is .List(xs) && rhs is .List(ys) {
+                let xs_owned: Vec<Val> = xs.clone();
+                joined = .Some(pipe_join_lists(mut xs_owned, ys.clone(), MAX_BATCH_POINTS, ctx)?);
+            } else if lhs is .Num3(ca) && rhs is .List(ys) {
+                let xs3: Vec<Val> = [Val.Num(ca[0]), Val.Num(ca[1]), Val.Num(ca[2])];
+                joined = .Some(pipe_join_lists(mut xs3, ys.clone(), MAX_BATCH_POINTS, ctx)?);
+            } else if lhs is .List(xs) && rhs is .Num3(cb) {
+                let ys3: Vec<Val> = [Val.Num(cb[0]), Val.Num(cb[1]), Val.Num(cb[2])];
+                let xs_owned2: Vec<Val> = xs.clone();
+                joined = .Some(pipe_join_lists(mut xs_owned2, ys3, MAX_BATCH_POINTS, ctx)?);
+            } else if lhs is .Num3(ca) && rhs is .Num3(cb) {
+                joined = .Some(Val.List([Val.Num(ca[0]), Val.Num(ca[1]), Val.Num(ca[2]), Val.Num(cb[0]), Val.Num(cb[1]), Val.Num(cb[2])]));
+            } else {
+                let lhs_nested: bool = lhs is .List(_) || lhs is .Num3(_);
+                let rhs_nested: bool = rhs is .List(_) || rhs is .Num3(_);
+                if lhs_nested || rhs_nested {
+                    fail LangErr { msg: "${ctx}: '+' requires two numbers or two lists" };
+                }
+            }
+        }
+        if joined is .Some(j) {
+            lhs = j;
+            continue;
+        }
+        let a: f64 = Val.as_num(lhs, ctx)?;
+        let b: f64 = Val.as_num(rhs, ctx)?;
+        let v: f64 = if op == Tok.Plus { a + b } else { a - b };
+        lhs = Val.Num(check_finite(v, ctx)?);
+    }
+    return lhs;
+}
+
+// pipeline.rs:3217-3241 — `*`-binding operators (D6: product_apply).
+pub fn Parser.parse_mul(mut p: Parser) -> Val fails { LangErr } {
+    let lhs: Val = Parser.parse_unary(mut p)?;
+    loop {
+        let po: Option<(ProductOp, str)> = product_operator(Parser.peek(p));
+        if po is .None {
+            break;
+        }
+        let pr: (ProductOp, str) = po.unwrap_or((.Mul, "*"));
+        p.last_fresh_certs = .None;
+        let line: u64 = Parser.line(p);
+        Parser.bump(mut p);
+        let rhs: Val = Parser.parse_unary(mut p)?;
+        let product: Option<f64> = .None;
+        if lhs is .Num(a) && rhs is .Num(b) {
+            let av: Option<f64> = product_apply(pr.0, a, b);
+            if av is .Some(v) && v.is_finite() {
+                product = .Some(v);
+            }
+        }
+        let final_v: f64 = 0.0;
+        if product is .Some(v) {
+            final_v = v;
+        } else {
+            // Anything else is an error; only then is the text worth building.
+            let ctx: str = "line ${line}: arithmetic";
+            let a: f64 = Val.as_num(lhs, ctx)?;
+            let b: f64 = Val.as_num(rhs, ctx)?;
+            let av: Option<f64> = product_apply(pr.0, a, b);
+            if av is .None {
+                fail LangErr { msg: "${ctx}: '${pr.1}' by zero" };
+            }
+            final_v = check_finite(av.unwrap_or(0.0), ctx)?;
+        }
+        lhs = Val.Num(final_v);
+    }
+    return lhs;
+}
+
+// pipeline.rs:3243-3266 — unary `-`/`+`. Rust's early return skips leave() too,
+// so direct `?` propagation (no wrapper) mirrors it exactly.
+pub fn Parser.parse_unary(mut p: Parser) -> Val fails { LangErr } {
+    Parser.enter(mut p)?;
+    let res: Val = Val.Num(0.0);
+    let pk: Tok = Parser.peek(p);
+    if pk == Tok.Minus {
+        p.last_fresh_certs = .None;
+        let line: u64 = Parser.line(p);
+        Parser.bump(mut p);
+        let v: Val = Parser.parse_unary(mut p)?;
+        if v is .Num(n) {
+            res = Val.Num(-n);
+        } else {
+            let s_o: Option<str> = .None;
+            if v is .Str(s) {
+                s_o = .Some(s.clone());
+            } else if v is .BareAxis(s) {
+                s_o = .Some(s.clone());
+            }
+            if s_o is .Some(s) && (s == "x" || s == "y" || s == "z") {
+                res = Val.Str("-${s}");
+            } else {
+                res = Val.Num(-Val.as_num(v, "line ${line}: unary '-'")?);
+            }
+        }
+    } else if pk == Tok.Plus {
+        p.last_fresh_certs = .None;
+        Parser.bump(mut p);
+        res = Parser.parse_unary(mut p)?;
+    } else {
+        res = Parser.parse_power(mut p)?;
+    }
+    Parser.leave(mut p);
+    return res;
+}
+
+// pipeline.rs:3268-3280 (D11: std.f64.pow for powf).
+pub fn Parser.parse_power(mut p: Parser) -> Val fails { LangErr } {
+    let lhs: Val = Parser.parse_postfix(mut p)?;
+    if Parser.peek(p) == Tok.StarStar {
+        let line: u64 = Parser.line(p);
+        Parser.bump(mut p);
+        let rhs: Val = Parser.parse_unary(mut p)?;
+        let ctx: str = "line ${line}: '**'";
+        let a: f64 = Val.as_num(lhs, ctx)?;
+        let b: f64 = Val.as_num(rhs, ctx)?;
+        return Val.Num(check_finite(std.f64.pow(a, b), ctx)?);
+    }
+    return lhs;
+}
+
+// pipeline.rs:3287-3297 (closure -> module fn; D5 f64 Display parity; D12 f as i64).
+priv fn pf_opt_int(mut p: Parser, line: u64) -> Option<i64> fails { LangErr } {
+    let pk: Tok = Parser.peek(p);
+    if pk == Tok.Colon || pk == Tok.RBracket {
+        return .None;
+    }
+    let v: Val = Parser.parse_pipe(mut p)?;
+    let ctx: str = "line ${line}: list index";
+    let f: f64 = Val.as_num(v, ctx)?;
+    // Rust's `f.fract() != 0.0` integer test via the to_i64/to_f64 round-trip
+    // (blood f64 has no fract/trunc); every failure path shares the same text.
+    if !f.is_finite() || f.to_i64().to_f64() != f || f.abs() > 1e12 {
+        let fs: str = "";
+        std.text.push_f64_shortest_compact(mut fs, f);
+        fail LangErr { msg: "line ${line}: list index must be an integer, got ${fs}" };
+    }
+    return .Some(f.to_i64());
+}
+
+// pipeline.rs:3282-3365 — indexing and slicing (D12: swap_remove -> direct read).
+pub fn Parser.parse_postfix(mut p: Parser) -> Val fails { LangErr } {
+    let val: Val = Parser.parse_atom(mut p)?;
+    loop {
+        if Parser.peek(p) != Tok.LBracket {
+            break;
+        }
+        let line: u64 = Parser.line(p);
+        Parser.bump(mut p); // '['
+        let first: Option<i64> = pf_opt_int(mut p, line)?;
+        if Parser.peek(p) == Tok.Colon {
+            Parser.bump(mut p); // first ':'
+            let stop: Option<i64> = pf_opt_int(mut p, line)?;
+            let step: i64 = 1;
+            if Parser.peek(p) == Tok.Colon {
+                Parser.bump(mut p); // second ':'
+                let s_o: Option<i64> = pf_opt_int(mut p, line)?;
+                if s_o is .Some(s) {
+                    step = s;
+                }
+            }
+            Parser.expect(mut p, Tok.RBracket)?;
+            if step == 0 {
+                fail LangErr { msg: "line ${line}: slice step cannot be zero" };
+            }
+            val = apply_slice(val, first, stop, step, line)?;
+            continue;
+        }
+        Parser.expect(mut p, Tok.RBracket)?;
+        let idx_i: i64 = 0;
+        if first is .Some(f) {
+            idx_i = f;
+        } else {
+            fail LangErr { msg: "line ${line}: missing list index" };
+        }
+        if val is .List(items) {
+            let len: i64 = items.len().to_i64();
+            let resolved: i64 = if idx_i < 0 { len + idx_i } else { idx_i };
+            if resolved < 0 || resolved >= len {
+                fail LangErr { msg: "line ${line}: index ${idx_i} out of range for list of length ${len}" };
+            }
+            val = items[resolved.to_u64()].clone();
+        } else if val is .Num3(arr) {
+            let resolved: i64 = if idx_i < 0 { 3 + idx_i } else { idx_i };
+            if resolved < 0 || resolved >= 3 {
+                fail LangErr { msg: "line ${line}: index ${idx_i} out of range for list of length 3" };
+            }
+            val = Val.Num(arr[resolved.to_u64()]);
+        } else if val is .Str(s) {
+            let chars: Vec<std.text.Char> = Vec.new();
+            let at: u64 = 0;
+            while at < s.len() {
+                let d: std.text.Decoded = std.text.decode_char(s, at);
+                chars.push(d.c);
+                at += d.len;
+            }
+            let len: i64 = chars.len().to_i64();
+            let resolved: i64 = if idx_i < 0 { len + idx_i } else { idx_i };
+            if resolved < 0 || resolved >= len {
+                fail LangErr { msg: "line ${line}: index ${idx_i} out of range for string of length ${len}" };
+            }
+            let ch: std.text.Char = chars[resolved.to_u64()].clone();
+            let b: std.text.Builder = std.text.Builder.with_capacity(1);
+            std.text.Builder.push_char(mut b, ch);
+            val = Val.Str(std.text.Builder.to_str(b));
+        } else {
+            let kind: str = "number";
+            if val is .Bool(_) {
+                kind = "boolean";
+            } else if val is .BareAxis(_) {
+                kind = "axis";
+            } else if val is .Mesh(_) {
+                kind = "mesh";
+            } else if val is .Lambda(_) {
+                kind = "function";
+            }
+            fail LangErr { msg: "line ${line}: cannot index into ${kind} with [...] (only lists, tuples and strings are indexable)" };
+        }
+    }
+    return val;
+}
+
+// pipeline.rs:3367-3548 — atom: literals, paren tuples/Num3, lists, inline lambdas
+// (#167), identifier resolution (locals → vars → parts → macros → axes → bare
+// selector keywords → edit-distance hint) and call dispatch. Call dispatch ends
+// in the loud eval_call stub (D14); the comprehension branch in parse_list_comp.
+pub fn Parser.parse_atom(mut p: Parser) -> Val fails { LangErr } {
+    let line: u64 = Parser.line(p);
+    let tb: Tok = Parser.bump(mut p).clone();
+    if tb is .Num(n) {
+        return Val.Num(n);
+    }
+    if tb is .Str(s) {
+        return Val.Str(s.clone());
+    }
+    if tb == Tok.LParen {
+        // Inline lambda `(p, n) -> expr` or `(p) -> expr` (#167).
+        let pl_o: Option<(Vec<str>, u64)> = Parser.try_peek_paren_lambda(p);
+        if pl_o is .Some(pl) {
+            p.pos = pl.1;
+            let body_start: u64 = p.pos;
+            let body_end: u64 = Parser.scan_lambda_body_end(p);
+            p.pos = body_end;
+            return Val.Lambda(LambdaDef { params: pl.0.clone(), toks: p.toks.clone(), body_start: body_start, body_end: body_end });
+        }
+        if Parser.peek(p) == Tok.RParen {
+            Parser.advance(mut p);
+            return Val.List(Vec.new());
+        }
+        let first: Val = Parser.parse_arg_expr(mut p)?;
+        if Parser.peek(p) == Tok.Comma {
+            Parser.advance(mut p);
+            if Parser.peek(p) == Tok.RParen {
+                Parser.advance(mut p);
+                return Val.List([first.clone()]);
+            }
+            let second: Val = Parser.parse_arg_expr(mut p)?;
+            if Parser.peek(p) == Tok.Comma {
+                Parser.advance(mut p);
+                if Parser.peek(p) == Tok.RParen {
+                    Parser.advance(mut p);
+                    return Val.List([first.clone(), second.clone()]);
+                }
+                let third: Val = Parser.parse_arg_expr(mut p)?;
+                if Parser.peek(p) == Tok.RParen {
+                    Parser.advance(mut p);
+                    if first is .Num(a) && second is .Num(b) && third is .Num(c) {
+                        return Val.Num3([a, b, c]);
+                    }
+                    return Val.List([first.clone(), second.clone(), third.clone()]);
+                }
+                let items: Vec<Val> = Vec.with_capacity(4);
+                items.push(first.clone());
+                items.push(second.clone());
+                items.push(third.clone());
+                while Parser.peek(p) == Tok.Comma {
+                    Parser.advance(mut p);
+                    if Parser.peek(p) == Tok.RParen {
+                        break;
+                    }
+                    items.push(Parser.parse_arg_expr(mut p)?);
+                }
+                Parser.expect(mut p, Tok.RParen)?;
+                return Val.List(items);
+            }
+            Parser.expect(mut p, Tok.RParen)?;
+            return Val.List([first.clone(), second.clone()]);
+        }
+        Parser.expect(mut p, Tok.RParen)?;
+        return first;
+    }
+    if tb == Tok.LBracket {
+        let fo: Option<u64> = Parser.find_list_comp_for(p);
+        if fo is .Some(fp) {
+            return Parser.parse_list_comp(mut p, p.pos, fp, line)?;
+        }
+        let items: Vec<Val> = Vec.new();
+        while Parser.peek(p) != Tok.RBracket && Parser.peek(p) != Tok.Eof {
+            items.push(Parser.parse_pipe(mut p)?);
+            if Parser.peek(p) == Tok.Comma {
+                Parser.advance(mut p);
+            } else {
+                break;
+            }
+        }
+        Parser.expect(mut p, Tok.RBracket)?;
+        return Val.List(items);
+    }
+    if tb is .Ident(id) {
+        // Single-parameter inline lambda `p -> expr` (#167).
+        if Parser.peek(p) == Tok.Arrow {
+            Parser.bump(mut p); // '->'
+            let body_start: u64 = p.pos;
+            let body_end: u64 = Parser.scan_lambda_body_end(p);
+            p.pos = body_end;
+            return Val.Lambda(LambdaDef { params: [id.clone()], toks: p.toks.clone(), body_start: body_start, body_end: body_end });
+        }
+        if Parser.peek(p) == Tok.LParen {
+            let is_bool: bool = is_boolean_op(id) || is_smooth_boolean_op(id);
+            if is_bool {
+                p.bool_read_depth = p.bool_read_depth + 1;
+            }
+            let collect_names: bool = is_inplace_refinement_op(id) || id == "clearance" || id == "section" || id == "features" || id == "facts" || id == "inst" || id == "instance";
+            let args: (Vec<Val>, KwArgs, ArgNames) = Parser.parse_call_args_impl(mut p, collect_names)?;
+            if is_bool && p.bool_read_depth > 0 {
+                p.bool_read_depth = p.bool_read_depth - 1;
+            }
+            if is_inplace_refinement_op(id) && args.2.pos.len() > 0 && args.2.pos[0] is .Some(sn) {
+                if Scene.has_part(p.scene, sn.clone()) {
+                    p.refined_reads.push(sn.clone());
+                }
+            }
+            return Parser.eval_call(mut p, id, args.0, args.1, args.2, line)?;
+        }
+        if id == "true" || id == "True" {
+            return Val.Bool(true);
+        }
+        if id == "false" || id == "False" {
+            return Val.Bool(false);
+        }
+        if id == "pi" || id == "PI" {
+            return Val.Num(std.f64.PI);
+        }
+        // Locals: last binding wins (Rust rev().find()).
+        let local_val: Option<Val> = .None;
+        for e in p.locals {
+            if e.0 == id {
+                local_val = .Some(e.1.clone());
+            }
+        }
+        if local_val is .Some(lv) {
+            return lv;
+        }
+        let var_val: Option<Val> = std.Map.lookup(p.vars, id.clone());
+        if var_val is .Some(vv) {
+            if p.bool_read_depth > 0 && Scene.has_part(p.scene, id) {
+                p.consumed_reads.push(id.clone());
+            }
+            return vv;
+        }
+        let part_o: Option<PolyMesh> = Scene.try_get_part(p.scene, id.clone());
+        if part_o is .Some(pm) {
+            if p.bool_read_depth > 0 {
+                p.consumed_reads.push(id.clone());
+            }
+            return Val.Mesh(pm.clone());
+        }
+        // Macro lambda materialisation (#167) — owned field rebuild (MacroDef
+        // has no Clone derive; blood has no std.Clone).
+        let param_names: Vec<str> = Vec.new();
+        let macro_toks: Vec<(Tok, u64)> = Vec.new();
+        let mbs: u64 = 0;
+        let mbe: u64 = 0;
+        let mdef_found: bool = false;
+        for e in p.macros {
+            if e.0 == id && !mdef_found {
+                mdef_found = true;
+                for pr in e.1.params {
+                    param_names.push(pr.name.clone());
+                }
+                macro_toks = e.1.toks.clone();
+                mbs = e.1.body_start;
+                mbe = e.1.body_end;
+            }
+        }
+        if mdef_found {
+            return Val.Lambda(LambdaDef { params: param_names, toks: macro_toks, body_start: mbs, body_end: mbe });
+        }
+        if id == "x" || id == "y" || id == "z" {
+            return Val.BareAxis(id.clone());
+        }
+        if is_bare_selector_kw(id) {
+            return Val.Str(id.clone());
+        }
+        // Edit-distance hint over vars + locals + part names (pipeline.rs:3517-3541).
+        let candidates: Vec<str> = std.Map.keys(p.vars);
+        for e in p.locals {
+            let dup: bool = false;
+            for c in candidates {
+                if c == e.0 {
+                    dup = true;
+                }
+            }
+            if !dup {
+                candidates.push(e.0.clone());
+            }
+        }
+        for pn in Scene.part_names(p.scene) {
+            if !std.Map.contains(p.vars, pn.clone()) {
+                candidates.push(pn.clone());
+            }
+        }
+        let lower: str = std.text.ascii_lower_str(id.clone());
+        let best_d: u64 = 0;
+        let best_k: str = "";
+        let best_found: bool = false;
+        let ci: u64 = 0;
+        let clen: u64 = candidates.len();
+        while ci < clen {
+            let k: str = candidates[ci].clone();
+            let kl: str = std.text.ascii_lower_str(k.clone());
+            let d: u64 = edit_distance(lower.clone(), kl.clone());
+            if !best_found || d < best_d || (d == best_d && k < best_k) {
+                best_d = d;
+                best_k = k.clone();
+                best_found = true;
+            }
+            ci = ci + 1;
+        }
+        let hint: str = "";
+        let third: u64 = id.len() / 3;
+        let thresh: u64 = if 2 > third { 2 } else { third };
+        if best_found && best_d <= thresh {
+            hint = " (did you mean '${best_k}'?)";
+        } else if id.starts_with("_") {
+            hint = " (`_`-prefixed names are local to a single eval and are not saved to the scene)";
+        }
+        fail LangErr { msg: "line ${line}: unknown identifier '${id}'${hint}" };
+    }
+    let d: str = Tok.describe(tb);
+    fail LangErr { msg: "line ${line}: unexpected ${d}" };
+}
+
+// pipeline.rs:3551-3574 — look ahead from just after `[` for a top-level `for`.
+pub fn Parser.find_list_comp_for(p: Parser) -> Option<u64> {
+    let k: u64 = p.pos;
+    let p_depth: u64 = 0;
+    let b_depth: u64 = 0;
+    while k < p.toks.len() {
+        let tk: Tok = p.toks[k].0.clone();
+        if tk == Tok.Eof {
+            return .None;
+        }
+        if tk == Tok.LParen {
+            p_depth = p_depth + 1;
+        } else if tk == Tok.RParen {
+            if p_depth > 0 {
+                p_depth = p_depth - 1;
+            }
+        } else if tk == Tok.LBracket {
+            b_depth = b_depth + 1;
+        } else if tk == Tok.RBracket {
+            if b_depth == 0 && p_depth == 0 {
+                return .None;
+            }
+            if b_depth > 0 {
+                b_depth = b_depth - 1;
+            }
+        } else if tk == Tok.Comma && p_depth == 0 && b_depth == 0 {
+            return .None;
+        } else if tk is .Ident(s) && p_depth == 0 && b_depth == 0 && s == "for" {
+            return .Some(k);
+        }
+        k = k + 1;
+    }
+    return .None;
+}
+
+// pipeline.rs:3615 — loud stub (D14): replaced by the comprehension slice.
+pub fn Parser.parse_list_comp(mut p: Parser, start: u64, for_pos: u64, line: u64) -> Val fails { LangErr } {
+    fail LangErr { msg: "parse_list_comp: TODO(WP-06) list comprehension (pipeline.rs :3615+) not ported" };
+}
+
+// pipeline.rs:3897 — loud stub (D14): replaced by the macro-call slice.
+pub fn Parser.eval_macro_call(mut p: Parser, op_name: str, mdef: MacroDef, call_pos: Vec<Val>, kw_args: KwArgs, line: u64) -> Val fails { LangErr } {
+    fail LangErr { msg: "eval_macro_call: TODO(WP-06) macro call evaluation (pipeline.rs :3897+) not ported" };
+}
+
+// pipeline.rs:4001-4025 — peek an inline lambda `(p, n) -> ...` (#167).
+pub fn Parser.try_peek_paren_lambda(p: Parser) -> Option<(Vec<str>, u64)> {
+    let pp: u64 = p.pos;
+    let params: Vec<str> = Vec.new();
+    while pp < p.toks.len() {
+        let tk: Tok = p.toks[pp].0.clone();
+        if tk == Tok.RParen {
+            if pp + 1 < p.toks.len() && p.toks[pp + 1].0 == Tok.Arrow {
+                return .Some((params, pp + 2));
+            }
+            return .None;
+        }
+        if tk is .Ident(name) {
+            params.push(name.clone());
+            pp = pp + 1;
+            if pp < p.toks.len() && p.toks[pp].0 == Tok.Comma {
+                pp = pp + 1;
+            } else if !(pp < p.toks.len() && p.toks[pp].0 == Tok.RParen) {
+                return .None;
+            }
+        } else {
+            return .None;
+        }
+    }
+    return .None;
+}
+
+// pipeline.rs:4028-4051 — scan a lambda body to the enclosing delimiter at depth 0.
+pub fn Parser.scan_lambda_body_end(p: Parser) -> u64 {
+    let pp: u64 = p.pos;
+    let depth: u64 = 0;
+    while pp < p.toks.len() {
+        let tk: Tok = p.toks[pp].0.clone();
+        if tk == Tok.LParen || tk == Tok.LBracket {
+            depth = depth + 1;
+            pp = pp + 1;
+        } else if tk == Tok.RParen || tk == Tok.RBracket {
+            if depth == 0 {
+                break;
+            }
+            depth = depth - 1;
+            pp = pp + 1;
+        } else if depth == 0 && (tk == Tok.Comma || tk == Tok.Pipe || tk == Tok.Newline || tk == Tok.Eof) {
+            break;
+        } else {
+            pp = pp + 1;
+        }
+    }
+    return pp;
+}
+
+// pipeline.rs:4111-4134 (D12: capacity checks dropped; pools bounded at 16).
+pub fn Parser.take_pos_buf(mut p: Parser) -> Vec<Val> {
+    if p.pos_pool.len() > 0 {
+        return p.pos_pool.pop() ?? Vec.new();
+    }
+    return Vec.new();
+}
+
+pub fn Parser.recycle_pos_buf(mut p: Parser, move buf: Vec<Val>) {
+    if p.pos_pool.len() < 16 {
+        buf.clear();
+        p.pos_pool.push(buf);
+    }
+}
+
+pub fn Parser.take_kw_buf(mut p: Parser) -> KwArgs {
+    if p.kw_pool.len() > 0 {
+        return p.kw_pool.pop() ?? KwArgs.new();
+    }
+    return KwArgs.new();
+}
+
+pub fn Parser.recycle_kw_buf(mut p: Parser, move buf: KwArgs) {
+    if p.kw_pool.len() < 16 {
+        buf.pairs.clear();
+        p.kw_pool.push(buf);
+    }
+}
+
+// pipeline.rs:4136-4139.
+pub fn Parser.parse_call_args(mut p: Parser) -> (Vec<Val>, KwArgs) fails { LangErr } {
+    let t: (Vec<Val>, KwArgs, ArgNames) = Parser.parse_call_args_impl(mut p, false)?;
+    return (t.0, t.1);
+}
+
+// pipeline.rs:4141-4194 — call argument list; duplicate keyword error parity.
+pub fn Parser.parse_call_args_impl(mut p: Parser, collect_names: bool) -> (Vec<Val>, KwArgs, ArgNames) fails { LangErr } {
+    Parser.expect(mut p, Tok.LParen)?;
+    let pos_args: Vec<Val> = Parser.take_pos_buf(mut p);
+    let kw_args: KwArgs = Parser.take_kw_buf(mut p);
+    let names: ArgNames = ArgNames.new();
+    while Parser.peek(p) != Tok.RParen && Parser.peek(p) != Tok.Eof {
+        let is_kw: bool = p.pos + 1 < p.toks.len() && p.toks[p.pos + 1].0 == Tok.Eq && Parser.peek(p) is .Ident(_);
+        if is_kw {
+            let kb: Tok = Parser.bump(mut p);
+            let k_str: str = "";
+            if kb is .Ident(s) {
+                k_str = s.clone();
+            } else {
+                fail LangErr { msg: "parse_call_args_impl: unreachable — peek was Ident but bump did not return Ident" };
+            }
+            if KwArgs.contains_key(kw_args, k_str) {
+                let line: u64 = Parser.line(p);
+                fail LangErr { msg: "line ${line}: duplicate keyword argument '${k_str}'" };
+            }
+            Parser.advance(mut p); // '='
+            let arg_start: u64 = p.pos;
+            let v: Val = Parser.parse_arg_expr(mut p)?;
+            if collect_names && p.pos == arg_start + 1 {
+                let at: Tok = p.toks[arg_start].0.clone();
+                if at is .Ident(id) {
+                    std.Map.insert(mut names.kw, k_str.clone(), id.clone());
+                }
+            }
+            KwArgs.insert(mut kw_args, k_str, v);
+        } else {
+            let arg_start: u64 = p.pos;
+            let v: Val = Parser.parse_arg_expr(mut p)?;
+            if collect_names {
+                let arg_name: Option<str> = .None;
+                if p.pos == arg_start + 1 {
+                    let at: Tok = p.toks[arg_start].0.clone();
+                    if at is .Ident(id) {
+                        arg_name = .Some(id.clone());
+                    }
+                }
+                names.pos.push(arg_name);
+            }
+            pos_args.push(v);
+        }
+        if Parser.peek(p) == Tok.Comma {
+            Parser.advance(mut p);
+        } else {
+            break;
+        }
+    }
+    Parser.expect(mut p, Tok.RParen)?;
+    return (pos_args, kw_args, names);
+}
+
+// pipeline.rs:4196 — loud stub (D14): replaced by the call-eval slice.
+pub fn Parser.eval_call(mut p: Parser, name: str, pos: Vec<Val>, kw: KwArgs, arg_names: ArgNames, line: u64) -> Val fails { LangErr } {
+    fail LangErr { msg: "eval_call: TODO(WP-06) call evaluation (pipeline.rs :4196+) not ported" };
+}
+
+// pipeline.rs:6690 — loud stub (D14): replaced by the sketch-op slice.
+pub fn Parser.apply_sketch_pipe_op(mut p: Parser, cur: Val, op_name: str, pos_args: Vec<Val>, kw_args: KwArgs, line: u64) -> Val fails { LangErr } {
+    fail LangErr { msg: "apply_sketch_pipe_op: TODO(WP-06) sketch pipe op (pipeline.rs :6690+) not ported" };
+}
+
+// pipeline.rs:6834 — loud stub (D14): replaced by the mesh-union slice.
+pub fn Parser.mesh_or_union(mut p: Parser, v: Val, ctx: str) -> PolyMesh fails { LangErr } {
+    fail LangErr { msg: "mesh_or_union: TODO(WP-06) (pipeline.rs :6834+) not ported" };
+}
+
+// pipeline.rs:6881 — loud stub (D14): replaced by the pipe-op slice.
+pub fn Parser.apply_pipe_op_certified(mut p: Parser, base: PolyMesh, in_certs: Option<(bool, bool)>, in_checks: (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>), op_name: str, pos_args: Vec<Val>, kw_args: KwArgs, line: u64, head_ident: Option<str>, arg_span: Option<(u64, u64)>) -> (PolyMesh, Option<(bool, bool)>, (Option<SceneOverlapCheck>, Option<SceneOverlapCheck>)) fails { LangErr } {
+    fail LangErr { msg: "apply_pipe_op_certified: TODO(WP-06) pipe op application (pipeline.rs :6881+) not ported" };
 }
 
 // pipeline.rs:2245-2274 — run_stmts: statement loop with the max-statement limit
