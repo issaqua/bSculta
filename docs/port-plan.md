@@ -126,7 +126,7 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
      no panics, certificates consistent. G-05 mitigation.
   5. Repair/remesh fixtures produce sculta-equivalent invariant summaries.
 
-## WP-04 — Primitives, ops, curves, sketch2d, ttf, deform, bevel, topology — PARTIAL (ported: primitives, ops extrude/inset/mirror/array/subsurf/shell/scatter/hull/imprint/offset/conform/grid, curves COMPLETE, sketch2d COMPLETE, ttf, topology modules, print_facets, deform COMPLETE (solidify + D1 subdivide/shear/simple/curve/lattice/taper/wave + D2 noise3/fbm3/deform_noise + map_surface project/wrap/radial), bevel COMPLETE (entry+specialized+general+bevel_pro A/B1/B2a/B2b/B3 profiled engine wired into dispatch) — commits 7c6d0cf..3b53242; container gate at 3b53242: blood check green, native 302/302; ops decimate COMPLETE at 8b16e1b (engine ops.rs:4583-5118 + CollapseIndex/FaceTree/SiFrame boolean.rs:11569-11960 clone-threaded D30 + parser decimate|lod arm kw ratio|faces|target_faces; gate 8b16e1b: check ok, native 568/568). Remaining: loud arms with gap ids (decal_anchor D21, op_vcolor D30 — op_vcolor slice landing this run))
+## WP-04 — Primitives, ops, curves, sketch2d, ttf, deform, bevel, topology — PARTIAL (ported: primitives, ops extrude/inset/mirror/array/subsurf/shell/scatter/hull/imprint/offset/conform/grid, curves COMPLETE, sketch2d COMPLETE, ttf, topology modules, print_facets, deform COMPLETE (solidify + D1 subdivide/shear/simple/curve/lattice/taper/wave + D2 noise3/fbm3/deform_noise + map_surface project/wrap/radial), bevel COMPLETE (entry+specialized+general+bevel_pro A/B1/B2a/B2b/B3 profiled engine wired into dispatch) — commits 7c6d0cf..3b53242; container gate at 3b53242: blood check green, native 302/302; ops decimate COMPLETE at 8b16e1b (engine ops.rs:4583-5118 + CollapseIndex/FaceTree/SiFrame boolean.rs:11569-11960 clone-threaded (boolean header D30) + parser decimate|lod arm kw ratio|faces|target_faces; gate 8b16e1b: check ok, native 568/568). op_vcolor COMPLETE at 5c208a0 (engine ops.rs:5068-5356 -> ops.blood VColorParams + op_vcolor full bake chain; ops header D30/D31 record the f64-intermediate-chain deviation vs rust f32 chain, std.f64.pow per parser D11 idiom; parser bare path captures kw into VColorParams + calls op_vcolor with "${ctx}: ${e}" wrap per pipeline.rs:8628 map_err + usage-suffix wrapper lib.rs:226-268; parser D30 RESOLVED; pins: ops_tests 3 exact-text+behaviour tests + parser_tests 2 stub pins -> real bake success + 2 op-level validation pins; gate at 5c208a0: check ok --all-errors, native 571/571). Remaining: loud arms with gap ids (decal_anchor D21; move|translate inner :7744 + mat inner :7855 covered by certified fast paths))
 
 - **Ports**: `primitives.rs` → `src/geom/primitives.blood` (all generators, Z-up tagged
   watertight, chord-tol sizing, analytic refs), `ops.rs` → `ops.blood` (extrude/inset/bevel/
@@ -533,8 +533,10 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   gate 568/568), unwrap|uv bare path (:8357 — fn= landed E4b-2i; bare loud
   stub, uv module absent — D29), decal_anchor|anchor (:8474 — parse_decal_
   anchor_val unported, D21), vcolor|bake_color bare op_vcolor (:8479+ —
-  fn= path + full kw validation landed E4b-2j; ops.rs:5118 absent
-  blood-side, D30 loud stub), json_to_val (:9245 — D20 asset-loader
+  fn= path + full kw validation landed E4b-2j; op_vcolor call WIRED at the
+  WP-04 follow-up slice 5c208a0 — ops.rs:5118 ported to ops.blood (ops
+  header D30/D31 f64-chain deviations), parser D30 resolved, "${ctx}: ${e}"
+  wrap per pipeline.rs:8628), json_to_val (:9245 — D20 asset-loader
   deferral; load_csv/load_json stub fails first, unreachable at runtime),
   load_texture_asset (:9276 — D20 family gated at the mat arm, E4b-2l;
   ImageData/ImageFormat + Texture schema unification owned by the
