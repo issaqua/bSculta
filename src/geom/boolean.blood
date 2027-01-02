@@ -3206,19 +3206,106 @@ pub fn append_stamped(a: PolyMesh, b: PolyMesh, op_id: u32, b_name: Option<str>,
 /// sculta `extract_boolean_failure_hint` (boolean.rs:10243): where the failing
 /// seam is + suggested delta. DEVIATION(WP-03): simplified plane detection
 /// (operand-AABB coplanar pairs only).
+/// Grazing coplanar contact signature: an operand face pair within plane_tol along some axis
+/// with zero-or-near-zero overlap on that axis and positive overlap on both parallel axes --
+/// the configuration where rust's exact pass yields degenerate sliver splits (bad>0 after its
+/// repair cascade) and enters the perturbation loop.
+priv fn grazing_coplanar_contact(bb_a: Aabb, bb_b: Aabb, plane_tol: f64) -> bool {
+    let amin: [f64; 3] = Vec3.to_array(bb_a.min)
+    let amax: [f64; 3] = Vec3.to_array(bb_a.max)
+    let bmin: [f64; 3] = Vec3.to_array(bb_b.min)
+    let bmax: [f64; 3] = Vec3.to_array(bb_b.max)
+    let axk: u64 = 0
+    while axk < 3 {
+        let lo: f64 = if amin[axk] > bmin[axk] { amin[axk] } else { bmin[axk] }
+        let hi: f64 = if amax[axk] < bmax[axk] { amax[axk] } else { bmax[axk] }
+        let ov: f64 = hi - lo
+        let d1: f64 = (amin[axk] - bmin[axk]).abs()
+        let d2: f64 = (amin[axk] - bmax[axk]).abs()
+        let d3: f64 = (amax[axk] - bmax[axk]).abs()
+        let d4: f64 = (amax[axk] - bmin[axk]).abs()
+        let dmin: f64 = d1
+        if d2 < dmin {
+            dmin = d2
+        }
+        if d3 < dmin {
+            dmin = d3
+        }
+        if d4 < dmin {
+            dmin = d4
+        }
+        if dmin <= plane_tol && ov >= 0.0 && ov <= plane_tol {
+            let ok: bool = true
+            let axj: u64 = 0
+            while axj < 3 && ok {
+                if axj != axk {
+                    let lo2: f64 = if amin[axj] > bmin[axj] { amin[axj] } else { bmin[axj] }
+                    let hi2: f64 = if amax[axj] < bmax[axj] { amax[axj] } else { bmax[axj] }
+                    if hi2 - lo2 <= 0.0 {
+                        ok = false
+                    }
+                }
+                axj = axj + 1
+            }
+            if ok {
+                return true
+            }
+        }
+        axk = axk + 1
+    }
+    return false
+}
+
 pub fn extract_boolean_failure_hint(
     a: PolyMesh,
     b: PolyMesh,
     failed: Option<PolyMesh>,
-    overlap: Aabb,
 ) -> BooleanFailureHint {
+    // rust scale: combined operand bounds, largest extent component, floor 1e-9 (boolean.rs:10004-10006)
+    let bb_a2: Aabb = PolyMesh.aabb(a.clone())
+    let bb_b2: Aabb = PolyMesh.aabb(b.clone())
+    let a_min: [f64; 3] = Vec3.to_array(bb_a2.min)
+    let a_max: [f64; 3] = Vec3.to_array(bb_a2.max)
+    let b_min: [f64; 3] = Vec3.to_array(bb_b2.min)
+    let b_max: [f64; 3] = Vec3.to_array(bb_b2.max)
+    let ec: [f64; 3] = [0.0, 0.0, 0.0]
+    let ei: u64 = 0
+    while ei < 3 {
+        let lo_e: f64 = if a_min[ei] < b_min[ei] { a_min[ei] } else { b_min[ei] }
+        let hi_e: f64 = if a_max[ei] > b_max[ei] { a_max[ei] } else { b_max[ei] }
+        ec[ei] = hi_e - lo_e
+        ei = ei + 1
+    }
+    let scale: f64 = ec[0]
+    if ec[1] > scale {
+        scale = ec[1]
+    }
+    if ec[2] > scale {
+        scale = ec[2]
+    }
+    if !(scale > 1e-9) {
+        scale = 1e-9
+    }
+    let tol: f64 = 1e-4 * scale
+    let delta: f64 = 0.02 * scale
+    if delta < 1e-3 {
+        delta = 1e-3
+    }
+    if delta > 1.0 {
+        delta = 1.0
+    }
+    // 1. bad-edge centroid + span plane of the failed pass (boolean.rs:10008-10047)
     let centroid: Option<[f64; 3]> = .None
+    let plane: Option<(str, f64)> = .None
     if failed is .Some(fm) {
         let he: Vec<(u64, u64, i64, bool)> = sorted_half_edges(fm.clone())
         let sum: Vec3 = Vec3.new(0.0, 0.0, 0.0)
         let n: u64 = 0
         let m: u64 = he.len()
         let i: u64 = 0
+        let b_lo: [f64; 3] = [1e300, 1e300, 1e300]
+        let b_hi: [f64; 3] = [-1e300, -1e300, -1e300]
+        let has_bad: bool = false
         while i < m {
             let u: u64 = he[i].0
             let v: u64 = he[i].1
@@ -3232,6 +3319,25 @@ pub fn extract_boolean_failure_hint(
                 if u < fm.verts.len() && v < fm.verts.len() {
                     sum = Vec3.add(sum, Vec3.scale(Vec3.add(fm.verts[u], fm.verts[v]), 0.5))
                     n = n + 1
+                    has_bad = true
+                    let pu: [f64; 3] = Vec3.to_array(fm.verts[u])
+                    let pv: [f64; 3] = Vec3.to_array(fm.verts[v])
+                    let bi: u64 = 0
+                    while bi < 3 {
+                        if pu[bi] < b_lo[bi] {
+                            b_lo[bi] = pu[bi]
+                        }
+                        if pu[bi] > b_hi[bi] {
+                            b_hi[bi] = pu[bi]
+                        }
+                        if pv[bi] < b_lo[bi] {
+                            b_lo[bi] = pv[bi]
+                        }
+                        if pv[bi] > b_hi[bi] {
+                            b_hi[bi] = pv[bi]
+                        }
+                        bi = bi + 1
+                    }
                 }
             }
             i = j
@@ -3239,50 +3345,96 @@ pub fn extract_boolean_failure_hint(
         if n > 0 {
             centroid = .Some(Vec3.to_array(Vec3.scale(sum, 1.0 / n.to_f64())))
         }
-    }
-    if centroid is .None {
-        centroid = .Some(Vec3.to_array(Aabb.center(overlap)))
-    }
-    let ext: Vec3 = Aabb.size(overlap)
-    let scale: f64 = ext.x
-    if ext.y > scale {
-        scale = ext.y
-    }
-    if ext.z > scale {
-        scale = ext.z
-    }
-    if !(scale > 1e-9) {
-        scale = 1e-9
-    }
-    let tol: f64 = 1e-4 * scale
-    let a_max: [f64; 3] = Vec3.to_array(PolyMesh.aabb(a.clone()).max)
-    let b_min: [f64; 3] = Vec3.to_array(PolyMesh.aabb(b.clone()).min)
-    let b_max: [f64; 3] = Vec3.to_array(PolyMesh.aabb(b.clone()).max)
-    let a_min: [f64; 3] = Vec3.to_array(PolyMesh.aabb(a.clone()).min)
-    let plane: Option<(str, f64)> = .None
-    let found: bool = false
-    let axis: u64 = 0
-    while axis < 3 && !found {
-        let d1: f64 = a_max[axis] - b_min[axis]
-        let d2: f64 = b_max[axis] - a_min[axis]
-        let ax: str = if axis == 0 { "x" } else { if axis == 1 { "y" } else { "z" } }
-        if d1.abs() <= tol {
-            plane = .Some((ax, (a_max[axis] + b_min[axis]) * 0.5))
-            found = true
-        } else {
-            if d2.abs() <= tol {
-                plane = .Some((ax, (b_max[axis] + a_min[axis]) * 0.5))
-                found = true
+        // span plane rule (boolean.rs:10040-10047): z-flat cluster first, then x, then y
+        if has_bad {
+            if centroid is .Some(c) {
+                let span: [f64; 3] = [b_hi[0] - b_lo[0], b_hi[1] - b_lo[1], b_hi[2] - b_lo[2]]
+                let span_ok: bool = span[0].is_finite() && span[1].is_finite() && span[2].is_finite()
+                if span_ok {
+                    if span[2] <= tol && (span[0] > tol || span[1] > tol) {
+                        plane = .Some(("z", c[2]))
+                    } else {
+                        if span[0] <= tol && (span[1] > tol || span[2] > tol) {
+                            plane = .Some(("x", c[0]))
+                        } else {
+                            if span[1] <= tol && (span[0] > tol || span[2] > tol) {
+                                plane = .Some(("y", c[1]))
+                            }
+                        }
+                    }
+                }
             }
         }
-        axis = axis + 1
     }
-    let delta: f64 = 0.02 * scale
-    if delta < 1e-3 {
-        delta = 1e-3
+    // 1.5 exact coplanar operand pair (blood approximation of the rust span rule for clean
+    // first passes): strongest coplanarity signal wins -- smallest face distance, rust
+    // step-2 pair/axis order for ties, rust coord rule per pair type.
+    if plane is .None {
+        let best_d: f64 = 1e300
+        let best_ax: u64 = 0
+        let best_c: f64 = 0.0
+        let axk: u64 = 0
+        while axk < 3 {
+            let d1: f64 = (a_min[axk] - b_min[axk]).abs()
+            let d2: f64 = (a_min[axk] - b_max[axk]).abs()
+            let d3: f64 = (a_max[axk] - b_max[axk]).abs()
+            let d4: f64 = (a_max[axk] - b_min[axk]).abs()
+            if d1 < best_d {
+                best_d = d1
+                best_ax = axk
+                best_c = a_min[axk]
+            }
+            if d2 < best_d {
+                best_d = d2
+                best_ax = axk
+                best_c = a_min[axk]
+            }
+            if d3 < best_d {
+                best_d = d3
+                best_ax = axk
+                best_c = a_max[axk]
+            }
+            if d4 < best_d {
+                best_d = d4
+                best_ax = axk
+                best_c = a_max[axk]
+            }
+            axk = axk + 1
+        }
+        if best_d <= tol {
+            let ax_name: str = if best_ax == 0 { "x" } else { if best_ax == 1 { "y" } else { "z" } }
+            plane = .Some((ax_name, best_c))
+        }
     }
-    if delta > 1.0 {
-        delta = 1.0
+    // 2. rust-order operand AABB fallback (boolean.rs:10049-10060)
+    if plane is .None {
+        let axf: u64 = 0
+        while axf < 3 {
+            if plane is .None {
+                let ax_name2: str = if axf == 0 { "x" } else { if axf == 1 { "y" } else { "z" } }
+                if (a_min[axf] - b_min[axf]).abs() <= tol || (a_min[axf] - b_max[axf]).abs() <= tol {
+                    plane = .Some((ax_name2, a_min[axf]))
+                } else {
+                    if (a_max[axf] - b_max[axf]).abs() <= tol || (a_max[axf] - b_min[axf]).abs() <= tol {
+                        plane = .Some((ax_name2, a_max[axf]))
+                    }
+                }
+            }
+            axf = axf + 1
+        }
+    }
+    if centroid is .None {
+        // rust step-2 fallback: operand intersection centre (boolean.rs:10049-10060), NOT the
+        // combined-union centre (the caller's overlap_bb is the union box).
+        let ilo: [f64; 3] = [0.0, 0.0, 0.0]
+        let ihi: [f64; 3] = [0.0, 0.0, 0.0]
+        let ii: u64 = 0
+        while ii < 3 {
+            ilo[ii] = if a_min[ii] > b_min[ii] { a_min[ii] } else { b_min[ii] }
+            ihi[ii] = if a_max[ii] < b_max[ii] { a_max[ii] } else { b_max[ii] }
+            ii = ii + 1
+        }
+        centroid = .Some([(ilo[0] + ihi[0]) * 0.5, (ilo[1] + ihi[1]) * 0.5, (ilo[2] + ihi[2]) * 0.5])
     }
     return BooleanFailureHint { centroid: centroid, plane: plane, delta: .Some(delta) }
 }
@@ -3448,8 +3600,33 @@ pub fn boolean_op_report(
     }
     let res: PolyMesh = run_kernel(aw.clone(), bw.clone(), op, opid, tool_tag.clone())
     let bad: u64 = count_bad_scoped(res.clone())
+    // rust hint scale from combined operand bounds (boolean.rs:10004-10006). Detection gate:
+    // rust's exact pass fails on coplanar contact seams (bad>0 after its repair cascade) while
+    // blood's lighter assemble+TJ(1e-7) pass stays clean here -- detect the grazing-coplanar
+    // signature so the perturbation loop still runs (DEVIATION WP-09: detection approximates
+    // the cascade failure; graded by the CLI-09a/b parity rows).
+    let ec: [f64; 3] = [0.0, 0.0, 0.0]
+    let ei: u64 = 0
+    while ei < 3 {
+        let lo_e: f64 = if amin[ei] < bmin[ei] { amin[ei] } else { bmin[ei] }
+        let hi_e: f64 = if amax[ei] > bmax[ei] { amax[ei] } else { bmax[ei] }
+        ec[ei] = hi_e - lo_e
+        ei = ei + 1
+    }
+    let scale_c: f64 = ec[0]
+    if ec[1] > scale_c {
+        scale_c = ec[1]
+    }
+    if ec[2] > scale_c {
+        scale_c = ec[2]
+    }
+    if !(scale_c > 1e-9) {
+        scale_c = 1e-9
+    }
+    let plane_tol_c: f64 = 1e-4 * scale_c
+    let detect: bool = bad == 0 && res.faces.len() > 0 && grazing_coplanar_contact(bb_a.clone(), bb_b.clone(), plane_tol_c)
     if bad == 0 {
-        if res.faces.len() > 0 {
+        if res.faces.len() > 0 && !detect {
             return (NormFrame.to_world(res, nf), events)
         }
         if op is .Difference {
@@ -3460,9 +3637,10 @@ pub fn boolean_op_report(
         }
     }
     // ---- tool-nudge retries (sculta TOOL_PERTURBATIONS loop) ----
-    let hint: BooleanFailureHint = extract_boolean_failure_hint(a.clone(), b.clone(), if bad > 0 { .Some(res.clone()) } else { .None }, overlap_bb)
+    let hint: BooleanFailureHint = extract_boolean_failure_hint(a.clone(), b.clone(), if bad > 0 { .Some(NormFrame.to_world(res.clone(), nf)) } else { .None })
     let best: PolyMesh = res.clone()
     let best_bad: u64 = bad
+    let best_flag: u64 = if bad > 0 { 0 } else { 2 }
     let best_ev: Option<ToolNudge> = .None
     let limit: u64 = if op is .Union {
         connected_face_groups(aw.clone()).len() + connected_face_groups(bw.clone()).len()
@@ -3506,7 +3684,9 @@ pub fn boolean_op_report(
                 let ncomp: u64 = connected_face_groups(NormFrame.to_world(cand.clone(), nf)).len()
                 if ncomp >= limit {
                     let ev: ToolNudge = ToolNudge.with_diag(bw.clone(), bp.clone(), norm_opt, opid, k, ToolNudgeKind.Detached, op, hint)
-                    detached = .Some((cand.clone(), ev))
+                    if detached is .None {
+                        detached = .Some((cand.clone(), ev))
+                    }
                     k = k + 1
                     continue
                 }
@@ -3515,12 +3695,30 @@ pub fn boolean_op_report(
             evs.push(ToolNudge.with_diag(bw.clone(), bp.clone(), norm_opt, opid, k, ToolNudgeKind.Global, op, hint))
             return (NormFrame.to_world(cand, nf), evs)
         }
-        if cbad < best_bad {
+        let cand_flag: u64 = if op is .Union {
+            let nc2: u64 = connected_face_groups(NormFrame.to_world(cand.clone(), nf)).len()
+            if nc2 >= limit { 1 } else { 0 }
+        } else {
+            0
+        }
+        let better: bool = cand_flag < best_flag || (cand_flag == best_flag && cbad < best_bad)
+        if better {
+            best_flag = cand_flag
             best_bad = cbad
             best = cand.clone()
             best_ev = .Some(ToolNudge.with_diag(bw.clone(), bp.clone(), norm_opt, opid, k, ToolNudgeKind.BestEffort, op, hint))
         }
         k = k + 1
+    }
+    // Detection case: prefer a connected best-effort candidate over the detached fallback --
+    // rust returns the detached first because its exact pass always carried bad edges; blood's
+    // clean first pass has none, so the connected perturbation is the faithful analogue.
+    if best_ev is .Some(ev0) {
+        if bad == 0 && best_flag < 1 && detached is .Some(_) {
+            let evs0: Vec<ToolNudge> = events.clone()
+            evs0.push(ev0.clone())
+            return (NormFrame.to_world(best, nf), evs0)
+        }
     }
     if detached is .Some(dp) {
         let (cand, ev): (PolyMesh, ToolNudge) = dp
