@@ -2854,6 +2854,275 @@ pub fn export_mesh_with_unit(mesh: bsculpta.PolyMesh, path: str, unit: bsculpta.
     fail bsculpta.MeshErr { msg: "export format not ported for '.${ext}' (slice pending; loud per port-plan rule 3)" }
 }
 
+// ---- 3MF scene writer (IO-02 arm) ----
+// scene.rs:2004 export_scene_bytes "3mf" parity: export.rs:4039
+// write_scene_3mf_bytes_with_unit + export.rs:3726 package_3mf_zip_with +
+// export.rs:3893 push_3mf_mesh (+ export.rs:3689/3705 zip header helpers).
+// Golden pinned v0.6.0 — NEVER re-capture.
+// Stamp: developer@task/t_76b28389
+
+priv fn ex_push_bytes_vec(v: Vec<u8>, b: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = v.clone()
+    let i: u64 = 0
+    while i < b.len() {
+        out.push(b[i])
+        i += 1
+    }
+    return out
+}
+
+priv fn ex_push_str_bytes(v: Vec<u8>, s: str) -> Vec<u8> {
+    return ex_push_bytes_vec(v, std.text.into_bytes(s.clone()).into_vec())
+}
+
+// export.rs:3674 push_xml_escaped_attr parity, byte-wise: escaped charset is
+// ASCII; control bytes 0x00-0x1F/0x7F map 1:1 to Rust char::is_control();
+// UTF-8 continuation bytes >= 0x80 pass through untouched, so byte iteration
+// reproduces the char-wise match exactly.
+priv fn ex_xml_escaped_attr_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let b: Vec<u8> = std.text.into_bytes(s.clone()).into_vec()
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 38 {
+            out = ex_push_str_bytes(out, "&amp;")
+        } else if c == 60 {
+            out = ex_push_str_bytes(out, "&lt;")
+        } else if c == 62 {
+            out = ex_push_str_bytes(out, "&gt;")
+        } else if c == 34 {
+            out = ex_push_str_bytes(out, "&quot;")
+        } else if c == 39 {
+            out = ex_push_str_bytes(out, "&apos;")
+        } else if c < 32 || c == 127 {
+            out.push(32)
+        } else {
+            out.push(c)
+        }
+        i += 1
+    }
+    return out
+}
+
+// export.rs:3877 write_3mf_tri_into parity: decimal indices via ${} == Rust
+// usize Display; ex_fmt6 ties-even 6-decimal verified byte-exact at OBJ goldens.
+priv fn ex_push_3mf_tri(out: Vec<u8>, a: u64, b: u64, c: u64) -> Vec<u8> {
+    return ex_push_str_bytes(out, "<triangle v1=\"${a}\" v2=\"${b}\" v3=\"${c}\"/>")
+}
+
+// export.rs:3893 push_3mf_mesh parity. The 4096-byte chunk buffer is a
+// formatting optimization only — byte output identical via direct assembly.
+priv fn ex_3mf_mesh_bytes(mesh: bsculpta.PolyMesh) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let vi: u64 = 0
+    while vi < mesh.verts.len() {
+        let v: bsculpta.Vec3 = mesh.verts[vi]
+        out = ex_push_str_bytes(out, "<vertex x=\"${ex_fmt6(v.x)}\" y=\"${ex_fmt6(v.y)}\" z=\"${ex_fmt6(v.z)}\"/>")
+        vi += 1
+    }
+    out = ex_push_str_bytes(out, "</vertices><triangles>")
+    let fi: u64 = 0
+    while fi < mesh.faces.len() {
+        let fv: Vec<u64> = mesh.faces[fi].verts
+        let len: u64 = fv.len()
+        if len == 3 {
+            out = ex_push_3mf_tri(out, fv[0], fv[1], fv[2])
+        } else if len == 4 {
+            // export.rs:3952-4000 quad split parity: cross-dot eps 1e-12*n_sq
+            // with face-normal fallback (rust computes the normal lazily; blood
+            // hoists the call — face_normal is pure), diagonal tie-break
+            // (v0-v2).len_sq() <= (v1-v3).len_sq().
+            let v0: bsculpta.Vec3 = mesh.verts[fv[0]]
+            let v1: bsculpta.Vec3 = mesh.verts[fv[1]]
+            let v2: bsculpta.Vec3 = mesh.verts[fv[2]]
+            let v3: bsculpta.Vec3 = mesh.verts[fv[3]]
+            let c012: bsculpta.Vec3 = bsculpta.Vec3.cross(bsculpta.Vec3.sub(v1, v0), bsculpta.Vec3.sub(v2, v0))
+            let c023: bsculpta.Vec3 = bsculpta.Vec3.cross(bsculpta.Vec3.sub(v2, v0), bsculpta.Vec3.sub(v3, v0))
+            let c123: bsculpta.Vec3 = bsculpta.Vec3.cross(bsculpta.Vec3.sub(v2, v1), bsculpta.Vec3.sub(v3, v1))
+            let c130: bsculpta.Vec3 = bsculpta.Vec3.cross(bsculpta.Vec3.sub(v3, v1), bsculpta.Vec3.sub(v0, v1))
+            let n_approx: bsculpta.Vec3 = bsculpta.Vec3.add(c012, c023)
+            let n_sq: f64 = bsculpta.Vec3.len_sq(n_approx)
+            let d0: f64 = bsculpta.Vec3.dot(c012, n_approx)
+            let d1: f64 = bsculpta.Vec3.dot(c023, n_approx)
+            let d2: f64 = bsculpta.Vec3.dot(c123, n_approx)
+            let d3: f64 = bsculpta.Vec3.dot(c130, n_approx)
+            let eps: f64 = 1e-12 * n_sq
+            let normal: bsculpta.Vec3 = bsculpta.PolyMesh.face_normal(mesh, fi)
+            let strong: bool = n_sq > 1e-24 && d0.abs() > eps && d1.abs() > eps && d2.abs() > eps && d3.abs() > eps
+            let split02_ok: bool = if strong {
+                d0 >= 0.0 && d1 >= 0.0
+            } else {
+                bsculpta.Vec3.dot(c012, normal) >= 0.0 && bsculpta.Vec3.dot(c023, normal) >= 0.0
+            }
+            let split13_ok: bool = if strong {
+                d2 >= 0.0 && d3 >= 0.0
+            } else {
+                bsculpta.Vec3.dot(c123, normal) >= 0.0 && bsculpta.Vec3.dot(c130, normal) >= 0.0
+            }
+            let use_02: bool = if split02_ok && !split13_ok {
+                true
+            } else if !split02_ok && split13_ok {
+                false
+            } else {
+                bsculpta.Vec3.len_sq(bsculpta.Vec3.sub(v0, v2)) <= bsculpta.Vec3.len_sq(bsculpta.Vec3.sub(v1, v3))
+            }
+            if use_02 {
+                out = ex_push_3mf_tri(out, fv[0], fv[1], fv[2])
+                out = ex_push_3mf_tri(out, fv[0], fv[2], fv[3])
+            } else {
+                out = ex_push_3mf_tri(out, fv[1], fv[2], fv[3])
+                out = ex_push_3mf_tri(out, fv[1], fv[3], fv[0])
+            }
+        } else if len > 4 {
+            let tris: Vec<[u64; 3]> = bsculpta.PolyMesh.triangulate_face(mesh, fi)
+            let ti: u64 = 0
+            while ti < tris.len() {
+                out = ex_push_3mf_tri(out, tris[ti][0], tris[ti][1], tris[ti][2])
+                ti += 1
+            }
+        }
+        fi += 1
+    }
+    return out
+}
+
+// export.rs:3689 push_zip_local_header parity: 30-byte LE header + raw name.
+priv fn ex_push_zip_local_header(v: Vec<u8>, name: Vec<u8>, crc: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = v.clone()
+    out = ex_push_u32_le(out, 0x04034B50)
+    out = ex_push_u16_le(out, 20)
+    out = ex_push_u16_le(out, 0)
+    out = ex_push_u16_le(out, 0)
+    out = ex_push_u16_le(out, 0)
+    out = ex_push_u16_le(out, 0)
+    out = ex_push_u32_le(out, crc)
+    out = ex_push_u32_le(out, len)
+    out = ex_push_u32_le(out, len)
+    out = ex_push_u16_le(out, name.len())
+    out = ex_push_u16_le(out, 0)
+    out = ex_push_bytes_vec(out, name)
+    return out
+}
+
+// export.rs:3705 push_zip_central_entry parity: 46-byte LE record + name.
+// Rust writes internal+external attrs as one 0u32 — reproduced byte-exact.
+priv fn ex_push_zip_central_entry(v: Vec<u8>, name: Vec<u8>, crc: u64, len: u64, off: u64) -> Vec<u8> {
+    let out: Vec<u8> = v.clone()
+    out = ex_push_u32_le(out, 0x02014B50)
+    out = ex_push_u16_le(out, 20)
+    out = ex_push_u16_le(out, 20)
+    out = ex_push_u16_le(out, 0)
+    out = ex_push_u16_le(out, 0)
+    out = ex_push_u16_le(out, 0)
+    out = ex_push_u16_le(out, 0)
+    out = ex_push_u32_le(out, crc)
+    out = ex_push_u32_le(out, len)
+    out = ex_push_u32_le(out, len)
+    out = ex_push_u16_le(out, name.len())
+    out = ex_push_u16_le(out, 0)
+    out = ex_push_u16_le(out, 0)
+    out = ex_push_u16_le(out, 0)
+    out = ex_push_u32_le(out, 0)
+    out = ex_push_u32_le(out, off)
+    out = ex_push_bytes_vec(out, name)
+    return out
+}
+
+// export.rs:3726 package_3mf_zip_with parity: stored entries [Content_Types].xml
+// + _rels/.rels (IEEE crc32, method 0), then 3D/3dmodel.model, central
+// directory, EOCD. Deviation: rust patches crc/len into the model local header
+// post-hoc; bytes identical because the model is materialised first and the
+// header carries final values.
+priv fn ex_package_3mf_zip(model: Vec<u8>) -> Vec<u8> {
+    let ct: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/></Types>"
+    let rels: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/></Relationships>"
+    let zip: Vec<u8> = Vec.new()
+    let central: Vec<u8> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    names.push("[Content_Types].xml")
+    names.push("_rels/.rels")
+    let datas: Vec<str> = Vec.new()
+    datas.push(ct)
+    datas.push(rels)
+    let ei: u64 = 0
+    while ei < names.len() {
+        let nb: Vec<u8> = std.text.into_bytes(names[ei].clone()).into_vec()
+        let db: Vec<u8> = std.text.into_bytes(datas[ei].clone()).into_vec()
+        let off: u64 = zip.len()
+        let crc: u64 = crc32(db.clone())
+        let len: u64 = db.len()
+        zip = ex_push_zip_local_header(zip, nb, crc, len)
+        zip = ex_push_bytes_vec(zip, db)
+        central = ex_push_zip_central_entry(central, nb, crc, len, off)
+        ei += 1
+    }
+    let mname: Vec<u8> = std.text.into_bytes("3D/3dmodel.model").into_vec()
+    let mcrc: u64 = crc32(model.clone())
+    let mlen: u64 = model.len()
+    let hdr_off: u64 = zip.len()
+    zip = ex_push_zip_local_header(zip, mname, mcrc, mlen)
+    zip = ex_push_bytes_vec(zip, model)
+    central = ex_push_zip_central_entry(central, mname, mcrc, mlen, hdr_off)
+    // central directory + EOCD (export.rs:3770-3781)
+    let cd_off: u64 = zip.len()
+    let cd_len: u64 = central.len()
+    zip = ex_push_bytes_vec(zip, central)
+    zip = ex_push_u32_le(zip, 0x06054B50)
+    zip = ex_push_u16_le(zip, 0)
+    zip = ex_push_u16_le(zip, 0)
+    zip = ex_push_u16_le(zip, 3)
+    zip = ex_push_u16_le(zip, 3)
+    zip = ex_push_u32_le(zip, cd_len)
+    zip = ex_push_u32_le(zip, cd_off)
+    zip = ex_push_u16_le(zip, 0)
+    return zip
+}
+
+// export.rs:4039 write_scene_3mf_bytes_with_unit parity: non-empty parts only
+// (filter then refine per part at unit.meters_per_unit()*1000, rust order),
+// named <object> entries + <build> items. scene.rs:2004 passes the scene unit.
+pub fn write_scene_3mf_bytes(parts: Vec<(str, bsculpta.PolyMesh)>, unit: bsculpta.Unit) -> Vec<u8> fails { bsculpta.MeshErr } {
+    let mm: f64 = bsculpta.Unit.meters_per_unit(unit) * 1000.0
+    let names: Vec<str> = Vec.new()
+    let meshes: Vec<bsculpta.PolyMesh> = Vec.new()
+    let pi: u64 = 0
+    while pi < parts.len() {
+        let m: bsculpta.PolyMesh = parts[pi].1
+        if m.verts.len() > 0 && m.faces.len() > 0 {
+            names.push(parts[pi].0.clone())
+            meshes.push(bsculpta.refine_curved_facets(m.clone(), mm))
+        }
+        pi += 1
+    }
+    if names.len() == 0 {
+        fail bsculpta.MeshErr { msg: "cannot export empty scene to 3MF" }
+    }
+    let model: Vec<u8> = Vec.new()
+    model = ex_push_str_bytes(model, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><model unit=\"")
+    model = ex_push_str_bytes(model, bsculpta.Unit.threemf_name(unit))
+    model = ex_push_str_bytes(model, "\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\"><resources>")
+    let oi: u64 = 0
+    while oi < meshes.len() {
+        let oid: u64 = oi + 1
+        model = ex_push_str_bytes(model, "<object id=\"${oid}\" name=\"")
+        model = ex_push_bytes_vec(model, ex_xml_escaped_attr_bytes(names[oi]))
+        model = ex_push_str_bytes(model, "\" type=\"model\"><mesh><vertices>")
+        model = ex_3mf_mesh_bytes(meshes[oi])
+        model = ex_push_str_bytes(model, "</triangles></mesh></object>")
+        oi += 1
+    }
+    model = ex_push_str_bytes(model, "</resources><build>")
+    let bi: u64 = 0
+    while bi < meshes.len() {
+        let bid: u64 = bi + 1
+        model = ex_push_str_bytes(model, "<item objectid=\"${bid}\"/>")
+        bi += 1
+    }
+    model = ex_push_str_bytes(model, "</build></model>")
+    return ex_package_3mf_zip(model)
+}
+
 /// scene.rs export_scene_path parity: ext dispatch over placed world meshes,
 /// file write, fail-fast errors verbatim where rust names them.
 pub fn ex_export_scene_path(s: bsculpta.Scene, path: str) -> () needs { std.sys.Fs } fails { bsculpta.MeshErr } {
@@ -2880,7 +3149,7 @@ pub fn ex_export_scene_path(s: bsculpta.Scene, path: str) -> () needs { std.sys.
         }
         write_scene_glb_bytes(triples, true)?
     } else if ext == "3mf" {
-        fail bsculpta.MeshErr { msg: "3mf scene export not ported (slice-2c; export.rs:3667 write_3mf_bytes + zip container)" }
+        write_scene_3mf_bytes(ex_scene_world_parts(nodes), s.unit)?
     } else {
         fail bsculpta.MeshErr { msg: "scene export format not ported for '.${ext}' (slice pending; loud per port-plan rule 3)" }
     }

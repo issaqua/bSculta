@@ -908,6 +908,18 @@ byte-exact EXCEPT bytes_written: blood's glb writer emits 1448 B for cube.obj vs
 1616 B (a glb-writer chunk-layout parity gap, tracked under WP-06 — not convert wiring). Inspect
 text + codec-cap arms green (CLI-16a/c/d, IO-06a/b — 86→91/96). Zero regressions
 (70→84→86→91 chain), zero unledgered reds.
+Post wave-3 IO-02 (`t_76b28389`, developer@task/t_76b28389): harness **92/96** (+1: IO-02 —
+3mf scene writer landed: src/io/export.blood `write_scene_3mf_bytes` = scene.rs:2004 arm +
+export.rs:4039 write_scene_3mf_bytes_with_unit + export.rs:3726 package_3mf_zip_with stored-zip
+container (IEEE crc32, local/central headers byte-exact incl. rust's single-u32 attrs record) +
+export.rs:3893 push_3mf_mesh quad-split parity (cross-dot eps 1e-12*n_sq, face-normal fallback,
+(v0-v2).len_sq <= (v1-v3).len_sq tie-break); stdout golden byte-exact, files_out present).
+native 610/610; check --all-errors ok; build 5843352B; smoke rc0; pins 13/13 host.
+Fail set 4 == ledgered baseline minus IO-02 (CLI-09a/b boolean kernel t_9fe14d6b, CLI-16b JSON
+arm t_00bfe1ab, CLI-17 glb bytes t_092705a0). Zero regressions (70→84→86→91→92 chain), zero
+unledgered reds. Gate-tree hygiene: concurrent uncommitted WIP on src/geom/boolean.blood
+(t_9fe14d6b worker, shared tree) contaminated two gate syncs mid-run; all verdict runs use
+git-archive(d855e3d) + target-file overlay trees only.
 
 ### Port defects — FIXED at `e30e307` (cert §6.1; routed to developer via root task t_d5b1e45e, all landed + container-verified)
 
@@ -925,7 +937,7 @@ Removed from the core-card dependency row below.
 
 | group | rows | cause | workaround/stub status | unblocks on |
 |---|---|---|---|---|
-| export slice unmerged | ~~CLI-06a~~ **GREEN at cont.A** (png arm landed; cert caveat: this row's cause label was stale — true residual cause was the WP-08 png arm, t_726f4ac6 handoff), CLI-07, CLI-08, IO-02 | sibling-workspace export slice untracked (see D-C: trunk export.blood is tracked since 3f8482c; the unmerged slice carries the non-GLB writers + NOTE wiring these rows grade) | loud TODO stubs where writers unported (convert.blood loud arms); NOTE-1 line itself implemented at fce311a | merge/routing decision (orchestrator, round-9 flag stands) |
+| export slice unmerged | ~~CLI-06a~~ **GREEN at cont.A** (png arm landed; cert caveat: this row's cause label was stale — true residual cause was the WP-08 png arm, t_726f4ac6 handoff), CLI-07, CLI-08, ~~IO-02~~ **GREEN at wave-3 t_76b28389** (3mf scene writer ported) | sibling-workspace export slice untracked (see D-C: trunk export.blood is tracked since 3f8482c; the unmerged slice carries the non-GLB writers + NOTE wiring these rows grade) | loud TODO stubs where writers unported (convert.blood loud arms); NOTE-1 line itself implemented at fce311a | merge/routing decision (orchestrator, round-9 flag stands) |
 | core-card dependency | CLI-05c, CLI-05d, LANG-02d, CLI-09a, CLI-09b, LANG-11 | strict InvariantViolation / boolean-approximate / pipe-op dispatch absent from the trunk tree | t_9e14cfde patch COMPLETE (golden texts proven byte-exact at parser level via full Parser.run); trunk still downgrades to observation warnings | patch merge (owner, after review) + facade exit-3/JSON wiring |
 | ~~WP-08 render unported~~ **RESOLVED at cont.A** | ~~CLI-12a–f, CLI-13a–c, REN-01, REN-02a, REN-02b, REN-04~~ → all 14 rows GREEN at `bcb89fb` | render/draw surface absent (no src/render/) | `src/render/render.blood` landed (t_4f58b962): harness 84/96, fail set 12 == ledgered baseline minus targets | cont.B/cont.C: PDF writer, callout overlays, pixel parity |
 | WP-09 slices unported | CLI-16b | inspect JSON report shape deferred | loud text fallback per rule 3 | WP-09 completion slice |
