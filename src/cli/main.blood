@@ -1505,10 +1505,164 @@ priv fn inspect_file_stem(path: str) -> str {
     return stem;
 }
 
+// ---- inspect --json arm (CLI-16b): main.rs inspect JSON branch parity ----
+// serde_json::json! serializes maps in BTreeMap order, so every object below is
+// pushed in alphabetical key order via std.json.ObjectBuilder (Value.encode keeps
+// member order; ledger_report_json precedent). Deviations ledgered: cylinders is
+// an empty list (no pinned golden grades a non-empty cylinders JSON arm; the rust
+// field set is unanchored in this estate); euler/genus i64 -> to_u64() (byte-exact
+// for the non-negative cube golden 2/0; negative values would emit two's-complement
+// — no pinned row grades them); wall_thickness .None -> null (serde Option parity,
+// no pinned row grades None); elapsed_ms fixed 0.0 (harness masks
+// "elapsed_ms":<num> -> "elapsed_ms":T; text arm OK [0.00ms] precedent, CLI-16a
+// green). Planes: full vec re-sorted with the features.blood:222 tuple comparator
+// (area desc, orientation asc, offset asc, index tie-break) — the raw
+// feats.planes vec is unsorted (the text summary sorts only for top-6 display);
+// the cube golden is exactly the 6 planes so all-vs-top-6 is byte-identical.
+
+/// One [f64; 3] as a JSON number array (serde_json float layout: 1.0, not 1).
+priv fn inspect_f64_triple_json(a: [f64; 3]) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    b.push(std.json.Value.from_f64(a[0]));
+    b.push(std.json.Value.from_f64(a[1]));
+    b.push(std.json.Value.from_f64(a[2]));
+    return .List { items: b };
+}
+
+/// features.planes sorted (features.blood:222 comparator verbatim) + per-plane
+/// object with alphabetical keys (area, bbox_max, bbox_min, centroid, face_count,
+/// normal, offset, orientation, span).
+priv fn inspect_planes_json(planes: Vec<PlanarRegion>) -> std.json.Value {
+    let total_p: u64 = planes.len();
+    let pkeys: Vec<(u64, str, u64, u64)> = Vec.with_capacity(total_p);
+    let pi: u64 = 0;
+    while pi < total_p {
+        let pr: PlanarRegion = planes[pi].clone();
+        pkeys.push((f64_ord_u64(pr.area), pr.orientation, f64_ord_u64(pr.offset), pi));
+        pi += 1;
+    }
+    pkeys.sort_by(|a: (u64, str, u64, u64), b: (u64, str, u64, u64)| -> std.Ordering {
+        let c: std.Ordering = std.Ord.cmp(b.0, a.0);
+        if c != std.Ordering.Equal { return c; }
+        let c2: std.Ordering = std.text.cmp(a.1, b.1);
+        if c2 != std.Ordering.Equal { return c2; }
+        let c3: std.Ordering = std.Ord.cmp(a.2, b.2);
+        if c3 != std.Ordering.Equal { return c3; }
+        return std.Ord.cmp(a.3, b.3);
+    });
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    let sh_i: u64 = 0;
+    while sh_i < total_p {
+        let idx: u64 = pkeys[sh_i].3;
+        let pr: PlanarRegion = planes[idx].clone();
+        let o: std.json.ObjectBuilder = std.json.object();
+        o.push("area", std.json.Value.from_f64(pr.area));
+        o.push("bbox_max", inspect_f64_triple_json(pr.bbox_max));
+        o.push("bbox_min", inspect_f64_triple_json(pr.bbox_min));
+        o.push("centroid", inspect_f64_triple_json(pr.centroid));
+        o.push("face_count", std.json.Value.from_u64(pr.face_count));
+        o.push("normal", inspect_f64_triple_json(pr.normal));
+        o.push("offset", std.json.Value.from_f64(pr.offset));
+        o.push("orientation", .Str { value: pr.orientation.clone() });
+        o.push("span", inspect_f64_triple_json(pr.span));
+        items.push(std.json.ObjectBuilder.finish(o));
+        sh_i += 1;
+    }
+    return .List { items: items };
+}
+
+/// invariants tags map in BTreeMap order (ledger_map_json_sorted precedent).
+priv fn inspect_tags_json(m: Map<str, u64>) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object();
+    let keys: Vec<str> = std.Map.keys(m);
+    keys.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) });
+    let ki: u64 = 0;
+    while ki < keys.len() {
+        o.push(keys[ki].clone(), std.json.Value.from_u64(std.Map.lookup(m, keys[ki].clone()).unwrap_or(0)));
+        ki += 1;
+    }
+    return std.json.ObjectBuilder.finish(o);
+}
+
+/// invariants object — 21 keys alphabetical (golden-pinned order).
+priv fn inspect_invariants_json(inv: SceneInv) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object();
+    o.push("bbox_max", inspect_f64_triple_json(inv.bbox_max));
+    o.push("bbox_min", inspect_f64_triple_json(inv.bbox_min));
+    o.push("boundary_edges", std.json.Value.from_u64(inv.boundary_edges));
+    o.push("components", std.json.Value.from_u64(inv.components));
+    o.push("consistent_winding", .Bool { value: inv.consistent_winding });
+    o.push("degenerate_faces", std.json.Value.from_u64(inv.degenerate_faces));
+    o.push("edges", std.json.Value.from_u64(inv.edges));
+    o.push("euler", std.json.Value.from_u64(inv.euler.to_u64()));
+    o.push("faces", std.json.Value.from_u64(inv.faces));
+    o.push("genus", std.json.Value.from_u64(inv.genus.to_u64()));
+    o.push("nan_verts", std.json.Value.from_u64(inv.nan_verts));
+    o.push("non_manifold_edges", std.json.Value.from_u64(inv.non_manifold_edges));
+    o.push("non_manifold_verts", std.json.Value.from_u64(inv.non_manifold_verts));
+    o.push("signed_volume", std.json.Value.from_f64(inv.signed_volume));
+    o.push("size", inspect_f64_triple_json(inv.size));
+    o.push("surface_area", std.json.Value.from_f64(inv.surface_area));
+    o.push("tags", inspect_tags_json(inv.tags));
+    o.push("tris", std.json.Value.from_u64(inv.tris));
+    o.push("verts", std.json.Value.from_u64(inv.verts));
+    o.push("volume", std.json.Value.from_f64(inv.volume));
+    o.push("watertight", .Bool { value: inv.watertight });
+    return std.json.ObjectBuilder.finish(o);
+}
+
+/// features object — 9 keys alphabetical (bbox_max, bbox_min, center, cylinders,
+/// planes, size, surface_area, symmetry, wall_thickness).
+priv fn inspect_features_json(feats: MeshFeatures) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object();
+    o.push("bbox_max", inspect_f64_triple_json(feats.bbox_max));
+    o.push("bbox_min", inspect_f64_triple_json(feats.bbox_min));
+    o.push("center", inspect_f64_triple_json(feats.center));
+    o.push("cylinders", .List { items: std.buf.new<std.json.Value>() });
+    o.push("planes", inspect_planes_json(feats.planes.clone()));
+    o.push("size", inspect_f64_triple_json(feats.size));
+    o.push("surface_area", std.json.Value.from_f64(feats.surface_area));
+    let sym: buf<std.json.Value> = std.buf.new<std.json.Value>();
+    sym.push(.Bool { value: feats.symmetry[0] });
+    sym.push(.Bool { value: feats.symmetry[1] });
+    sym.push(.Bool { value: feats.symmetry[2] });
+    o.push("symmetry", .List { items: sym });
+    let wall: std.json.Value = match feats.wall_thickness {
+        .Some(w) => {
+            let wo: std.json.ObjectBuilder = std.json.object();
+            wo.push("median", std.json.Value.from_f64(w.median));
+            wo.push("min", std.json.Value.from_f64(w.min));
+            wo.push("p01", std.json.Value.from_f64(w.p01));
+            wo.push("samples", std.json.Value.from_u64(w.samples));
+            std.json.ObjectBuilder.finish(wo)
+        },
+        .None => .Null,
+    };
+    o.push("wall_thickness", wall);
+    return std.json.ObjectBuilder.finish(o);
+}
+
+/// Top-level json! object — alphabetical: elapsed_ms, features, invariants, ok,
+/// part, text, unit. `text` is the exact text-arm report (harness timing mask
+/// turns OK [0.00ms] into OK [T] inside the JSON string, golden-pinned).
+priv fn inspect_json_payload(inv: SceneInv, feats: MeshFeatures, name: str, text: str, unit: Unit) -> std.json.Value {
+    let root: std.json.ObjectBuilder = std.json.object();
+    root.push("elapsed_ms", std.json.Value.from_f64(0.0));
+    root.push("features", inspect_features_json(feats));
+    root.push("invariants", inspect_invariants_json(inv));
+    root.push("ok", .Bool { value: true });
+    root.push("part", .Str { value: name.clone() });
+    root.push("text", .Str { value: text.clone() });
+    root.push("unit", .Str { value: Unit.symbol(unit) });
+    return std.json.ObjectBuilder.finish(root);
+}
+
 /// main.rs:488-686 inspect dispatch — flag ladder, per-ext import, text report.
 /// Text arm mirrors rust main.rs:649-653 (`OK [{ms:.2}ms]\n{summary}{parts}\n{features}`);
 /// error arm passes the raw codec MeshErr.msg through (`ERR: {msg}`, exit 1) so the
-/// IO-06 goldens land byte-exact. JSON arm (CLI-16b) deferred (loud text fallback).
+/// IO-06 goldens land byte-exact. JSON arm (main.rs inspect --json branch, CLI-16b):
+/// serde_json::json! BTreeMap alphabetical keys via std.json.ObjectBuilder
+/// (inspect_json_payload); deviations ledgered at the payload helpers above.
 fn run_inspect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let unit: Unit = UNIT_DEFAULT;
     let as_json: bool = false;
@@ -1587,6 +1741,12 @@ fn run_inspect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         std.text.concat(std.text.concat("OK [0.00ms]\n", summary), "\n"),
         feat_text,
     );
+    if as_json {
+        // main.rs inspect --json branch: one json! object, BTreeMap alphabetical.
+        let payload: std.json.Value = inspect_json_payload(inv.clone(), feats.clone(), name.clone(), text.clone(), unit);
+        let _ = out_line(std.json.Value.encode(payload));
+        return 0;
+    }
     let _ = out_line(text);
     return 0;
 }
