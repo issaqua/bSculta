@@ -76,3 +76,29 @@ test "convert: EmptyScene from empty scene and Step export-only hint" {
     };
     assert(em2.starts_with("format '.step' is export-only (supported inputs: .glb,"));
 }
+
+// CLI-17 byte-parity guard (t_092705a0): cube.obj -> glb must match the pinned
+// refbin v0.6.0 layout exactly — 1616 B total, provenance-patched JSON chunk
+// (asset generator/unit/version extras + per-node sculta stats extras).
+// load_scene_from_bytes names the part "mesh" (default_part_name), so the json
+// chunk is byte-comparable to cert/refbin output (tests/parity/expected stays pinned).
+test "convert: cube.obj -> glb byte parity vs pinned refbin layout (CLI-17): 1616 B + provenance extras" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.os.Libc } {
+        let obj_text: str = "v -1 -1 -1\nv 1 -1 -1\nv 1 1 -1\nv -1 1 -1\nv -1 -1 1\nv 1 -1 1\nv 1 1 1\nv -1 1 1\nf 1 2 3 4\nf 5 8 7 6\nf 1 5 6 2\nf 2 6 7 3\nf 3 7 8 4\nf 4 8 5 1\n"
+        let obj_bytes: Vec<u8> = std.text.into_bytes(obj_text).into_vec()
+        let opts: ConvertOptions = ConvertOptions.new()
+        let loaded: LoadedConversion = load_scene_from_bytes(obj_bytes, .Obj, opts)?
+        let bytes: Vec<u8> = cv_export_loaded_bytes(loaded.scene, .Glb, opts)?
+        assert(bytes.len() == 1616)
+        let jlen: u64 = bytes[12].to_u64() | (bytes[13].to_u64() << 8) | (bytes[14].to_u64() << 16) | (bytes[15].to_u64() << 24)
+        let js: Vec<u8> = Vec.new()
+        let i: u64 = 20
+        while i < 20 + jlen {
+            js.push(bytes[i])
+            i += 1
+        }
+        let jtext: str = try { std.text.from_utf8(js)? } catch { _ => "" }
+        let want_json: str = "{\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":24,\"max\":[1.0,1.0,1.0],\"min\":[-1.0,-1.0,-1.0],\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":24,\"type\":\"VEC3\"},{\"bufferView\":2,\"componentType\":5123,\"count\":36,\"type\":\"SCALAR\"}],\"asset\":{\"extras\":{\"sculta_unit\":\"m\",\"sculta_version\":\"0.6.0\",\"sculta_yup\":true},\"generator\":\"sculta-core 0.6.0\",\"version\":\"2.0\"},\"bufferViews\":[{\"buffer\":0,\"byteLength\":288,\"byteOffset\":0,\"target\":34962},{\"buffer\":0,\"byteLength\":288,\"byteOffset\":288,\"target\":34962},{\"buffer\":0,\"byteLength\":72,\"byteOffset\":576,\"target\":34963}],\"buffers\":[{\"byteLength\":648}],\"meshes\":[{\"name\":\"mesh\",\"primitives\":[{\"attributes\":{\"NORMAL\":1,\"POSITION\":0},\"extras\":{\"quad_tris\":[[0,6]]},\"indices\":2,\"mode\":4}]}],\"nodes\":[{\"extras\":{\"sculta\":{\"components\":1,\"non_manifold_edges\":0,\"pivot\":\"origin\",\"size\":[2.0,2.0,2.0],\"tris\":12,\"watertight\":true}},\"mesh\":0,\"name\":\"mesh\"}],\"scene\":0,\"scenes\":[{\"nodes\":[0]}]}"
+        assert(jtext == want_json)
+    }
+}

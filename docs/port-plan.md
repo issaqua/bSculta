@@ -920,6 +920,28 @@ arm t_00bfe1ab, CLI-17 glb bytes t_092705a0). Zero regressions (70→84→86→9
 unledgered reds. Gate-tree hygiene: concurrent uncommitted WIP on src/geom/boolean.blood
 (t_9fe14d6b worker, shared tree) contaminated two gate syncs mid-run; all verdict runs use
 git-archive(d855e3d) + target-file overlay trees only.
+Post wave-3 CLI-17 (`t_092705a0`, developer@task/t_092705a0): harness **95/96** (+1: CLI-17 —
+glb writer provenance parity). Root cause was NOT chunk layout (original WP-06 hypothesis): the
+BIN chunk was already byte-identical to refbin (648 B); the whole 168 B delta lived in the JSON
+chunk — rust injects provenance AFTER serialization (export_opts.rs:150-172 add_glb_provenance:
+asset.extras sculta_unit/sculta_version + generator "sculta-core <version>"; scene.rs:1722-1747
+node_extras: per-node sculta stats block components/non_manifold_edges/pivot/size/tris/watertight +
+decal anchors; scene.rs:1839-1869 chain order) and blood emitted none of it. Fix: cv_scene_glb_bytes
+provenance chain (scene.rs:1839-1869 mirror: prepared-mesh anchors/pivot label, original-mesh inv,
+asset decals part-named, add_glb_provenance_with_decals, mark_approximate_glb loud TODO guard) +
+add_glb_provenance_with_decals sorted-key rebuilds (serde_json maps are BTreeMap → byte-sorted;
+base writer template order preserved, each patched object rebuilt via ex_jobj_sorted). New native
+guard: convert_tests.blood full-json-chunk equality vs pinned refbin layout (1616 B, generator
+0.6.0, node extras block). Deviations registered: D-CLI17-2 ex_jobj_sorted selection sort is not
+stable → generator value replaced in place (duplicate-key dedupe would pick arbitrarily); Point-pivot
+label float rendering uses blood interpolation not rust f64 Display (ungraded path); convert obj
+part name keeps default_part_name stem per the rust SOURCE tree (convert.rs:840) — refbin binary
+emits literal "mesh" (older build), length-neutral for all pinned rows; mark_approximate_glb stays
+loud TODO (no pinned row grades approximate scenes). native 611/611 (+1 new guard); check
+--all-errors ok; build 5872024B; smoke rc0; pins 13/13 host. Fail set 1 == ledgered baseline minus
+CLI-17 (CLI-09b only; CLI-09a landed 57cfbc2, CLI-16b landed 373b4a6 concurrently). Zero
+regressions (70→84→86→91→92→93→94→95 chain), zero unledgered reds. Verdict tree: git-archive
+(373b4a6) + 3-file overlay (concurrent WIP excluded).
 
 ### Port defects — FIXED at `e30e307` (cert §6.1; routed to developer via root task t_d5b1e45e, all landed + container-verified)
 
@@ -941,7 +963,7 @@ Removed from the core-card dependency row below.
 | core-card dependency | CLI-05c, CLI-05d, LANG-02d, CLI-09a, CLI-09b, LANG-11 | strict InvariantViolation / boolean-approximate / pipe-op dispatch absent from the trunk tree | t_9e14cfde patch COMPLETE (golden texts proven byte-exact at parser level via full Parser.run); trunk still downgrades to observation warnings | patch merge (owner, after review) + facade exit-3/JSON wiring |
 | ~~WP-08 render unported~~ **RESOLVED at cont.A** | ~~CLI-12a–f, CLI-13a–c, REN-01, REN-02a, REN-02b, REN-04~~ → all 14 rows GREEN at `bcb89fb` | render/draw surface absent (no src/render/) | `src/render/render.blood` landed (t_4f58b962): harness 84/96, fail set 12 == ledgered baseline minus targets | cont.B/cont.C: PDF writer, callout overlays, pixel parity |
 | WP-09 slices unported | CLI-16b | inspect JSON report shape deferred | loud text fallback per rule 3 | WP-09 completion slice |
-| WP-09 convert wired, red on glb bytes | CLI-17 | convert ladder + report format ported byte-exact; bytes_written diverges (blood glb 1448 B vs rust golden 1616 B for cube.obj — probe-verified) | `run_convert` landed (convert.blood pipeline: cv_load_scene_internal + cv_export_loaded_bytes + cv_build_report + scene_push_fixed2 size); glb-writer chunk-layout parity gap under WP-06 | glb writer byte-parity card |
+| WP-09 convert wired, red on glb bytes | CLI-17 | ~~convert ladder + report format ported byte-exact; bytes_written diverges~~ **DISCHARGED** wave-3: provenance patch was the gap (BIN byte-identical; JSON chunk missing rust's post-serialization extras) | cv_scene_glb_bytes provenance chain + add_glb_provenance_with_decals sorted rebuild; harness 95/96, full-json guard test landed | t_092705a0 @ post-373b4a6 |
 | ~~WP-09 inspect unported~~ **LANDED cont.B** | ~~CLI-16a, CLI-16c, CLI-16d, IO-06a, IO-06b~~ → all 5 GREEN byte-exact vs pinned goldens | inspect subcommand absent from dispatch (loud stub) | `run_inspect` in src/cli/main.blood (flag ladder + generic per-ext import via imp_import_mesh_with_opts + MeshErr.msg passthrough for codec caps + text report via scene_inv_summary_line/MeshFeatures.summary); `scene_inv_of` made pub in scene.blood. Harness 86→91/96. OBJ does not rescale by --unit (CLI-16d proof). Deviations: JSON arm (CLI-16b) deferred to loud text fallback; glb multi-part uses single-mesh import (no valid multi-part glb inspect golden). | inspect JSON arm + convert slice remain |
 | ~~WP-09 ledger unported~~ **LANDED cont.B** | ~~CLI-18, CLI-18b~~ → both GREEN byte-exact vs pinned goldens | ledger subcommand absent from dispatch; src/core/ledger.blood unported | `src/core/ledger.blood` (ledger.rs full port: buckets, analyze arms, split helpers, text+JSON report) + `run_ledger` dispatch in src/cli/main.blood (exit-2 flag texts, stdin/positional read, analyze+format arms). Harness 84→86/96; fail set 10 == ledgered baseline minus 2 targets; zero regressions. In-pod golden diff: CLI-18.stdout + CLI-18b.stdout both byte-exact (DIFF_CLEAN). Deviations: skill-file token estimate uses byte-length `(n_bytes+3)/4` (D3); JSON keys built alphabetically to match serde_json::json! BTreeMap order. | inspect/convert/3mf/doctor/boolean slices remain (cont.B/C) |
 

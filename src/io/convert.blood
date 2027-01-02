@@ -1062,13 +1062,65 @@ pub fn cv_collect_refs(scene: bsculpta.Scene) -> Vec<(str, bsculpta.PolyMesh)> f
 
 /// Scene GLB export through the ported writer (scene_export.blood:150), since
 /// scene.blood's Scene.export_scene_glb_bytes_with_options is still a stub.
+/// Provenance chain mirrors scene.rs:1839-1869: per-node `sculta` stats extras
+/// (inv + pivot label + local decal anchors on the prepared mesh), asset-level
+/// decal anchors (original mesh, part-named), then add_glb_provenance_with_decals
+/// (export_opts.rs:150), then mark_approximate_glb (scene.rs:1557) — the last is
+/// an unported loud TODO (no pinned row grades approximate scenes).
 priv fn cv_scene_glb_bytes(scene: bsculpta.Scene, export_yup: bool) -> Vec<u8> fails { ConvertError } {
     let nodes: Vec<SceneExportNode> = bsculpta.Scene.placed_nodes(scene);
     let opts: GlbSceneOptions = GlbSceneOptions.default();
     opts.yup = export_yup;
-    return try { write_scene_glb_bytes_with_options(nodes, scene.unit, opts)? } catch {
+    let glb0: Vec<u8> = try { write_scene_glb_bytes_with_options(nodes, scene.unit, opts)? } catch {
         bsculpta.MeshErr { msg: m } => fail ConvertError.Export { msg: m },
     };
+    // D5: SceneExportSettings -> ExportSettings is field-identical (pivot + smooth_deg).
+    let settings: ExportSettings = ExportSettings {
+        pivot: scene.export_settings.pivot,
+        smooth_deg: scene.export_settings.smooth_deg,
+    };
+    let mpu: f64 = bsculpta.Unit.meters_per_unit(scene.unit);
+    let names: Vec<str> = bsculpta.Scene.part_names(scene);
+    let node_extras: Vec<(str, std.json.Value)> = Vec.new();
+    let asset_decals: Vec<std.json.Value> = Vec.new();
+    for name in names {
+        let mesh: bsculpta.PolyMesh = try { bsculpta.Scene.get_part(scene, name)? } catch {
+            e => fail ConvertError.Export { msg: bsculpta.SceneError.message(e) },
+        };
+        let inv: bsculpta.MeshInvariants = bsculpta.MeshInvariants.compute(mesh.clone());
+        let (prep, _pivot): (bsculpta.PolyMesh, bsculpta.Vec3) = prepare_part(mesh.clone(), settings);
+        let piv: bsculpta.Pivot = prep.pivot.clone().unwrap_or(scene.export_settings.pivot);
+        let sculta_pairs: Vec<(str, std.json.Value)> = Vec.new();
+        let anchors: Vec<bsculpta.DecalAnchor> = bsculpta.PolyMesh.decal_anchors(prep);
+        if anchors.len() > 0 {
+            let list: Vec<std.json.Value> = Vec.new();
+            for a in anchors {
+                list.push(ex_decal_to_gltf_json(a, export_yup, mpu, .None));
+            }
+            sculta_pairs.push(("decal_anchors", ex_jlist(list)));
+        }
+        sculta_pairs.push(("components", ex_jnum(inv.components)));
+        sculta_pairs.push(("non_manifold_edges", ex_jnum(inv.non_manifold_edges)));
+        sculta_pairs.push(("pivot", ex_jstr(bsculpta.Pivot.label(piv))));
+        sculta_pairs.push(("size", ex_arr3d(inv.size)));
+        sculta_pairs.push(("tris", ex_jnum(inv.tris)));
+        sculta_pairs.push(("watertight", .Bool { value: inv.watertight }));
+        let sculta_obj: std.json.Value = ex_jobj_sorted(sculta_pairs);
+        let one_pair: Vec<(str, std.json.Value)> = Vec.new();
+        one_pair.push(("sculta", sculta_obj));
+        let node_extra: std.json.Value = ex_jobj_sorted(one_pair);
+        node_extras.push((name.clone(), node_extra));
+        for a in bsculpta.PolyMesh.decal_anchors(mesh) {
+            asset_decals.push(ex_decal_to_gltf_json(a, export_yup, mpu, .Some(name.clone())));
+        }
+    }
+    let glb1: Vec<u8> = try { add_glb_provenance_with_decals(glb0, scene.unit, node_extras, asset_decals)? } catch {
+        bsculpta.MeshErr { msg: m } => fail ConvertError.Export { msg: m },
+    };
+    if scene.boolean_approximate || scene.meta.cameras.len() > 0 || scene.meta.lights.len() > 0 {
+        fail ConvertError.Export { msg: "TODO(WP-05) mark_approximate_glb glb patch not ported (scene.rs:1557)" };
+    }
+    return glb1;
 }
 
 /// Loud TODO for unported scene writers (D1/D8), mirroring the Rust anchor.

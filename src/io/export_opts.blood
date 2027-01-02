@@ -233,6 +233,26 @@ priv fn s_empty_obj() -> std.json.Value {
     return std.json.ObjectBuilder.finish(o)
 }
 
+/// Key/value pairs of a JSON object in document order (empty when not an
+/// object). Feeds the ex_jobj_sorted rebuilds below: serde_json maps are
+/// BTreeMaps, so every map serde re-serializes comes out byte-sorted; the
+/// base writer emits template order, so each patched object is rebuilt sorted
+/// (ex_jobj_sorted's last-wins dedupe replaces a duplicated base key).
+priv fn s_obj_pairs(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    return match v {
+        .Object { keys, values } => {
+            let out: Vec<(str, std.json.Value)> = Vec.new()
+            let i: u64 = 0
+            while i < keys.len() {
+                out.push((keys[i].clone(), values[i].clone()))
+                i += 1
+            }
+            out
+        }
+        _ => Vec.new()
+    }
+}
+
 priv fn s_items(v: std.json.Value) -> Vec<std.json.Value> {
     return match v {
         .List { items } => {
@@ -272,19 +292,39 @@ pub fn add_glb_provenance_with_decals(
         .Some(a) => a,
         .None => s_empty_obj(),
     }
-    let asset2: std.json.Value = ex_obj_set(asset, "generator", .Str { value: "sculta-core ${PROVENANCE_VERSION}" })
-    let extras: std.json.Value = match ex_obj_get(asset2, "extras") {
+    let extras: std.json.Value = match ex_obj_get(asset, "extras") {
         .Some(e) => if e is .Object { e } else { s_empty_obj() },
         .None => s_empty_obj(),
     }
-    let extras2: std.json.Value = ex_obj_set(extras, "sculta_unit", .Str { value: bsculpta.Unit.symbol(unit) })
-    let extras3: std.json.Value = ex_obj_set(extras2, "sculta_version", .Str { value: PROVENANCE_VERSION })
-    let extras4: std.json.Value = if asset_decals.len() > 0 {
-        ex_obj_set(extras3, "sculta_decals", ex_jlist(asset_decals))
-    } else {
-        extras3
+    let ex_pairs: Vec<(str, std.json.Value)> = s_obj_pairs(extras)
+    ex_pairs.push(("sculta_unit", .Str { value: bsculpta.Unit.symbol(unit) }))
+    ex_pairs.push(("sculta_version", .Str { value: PROVENANCE_VERSION }))
+    if asset_decals.len() > 0 {
+        ex_pairs.push(("sculta_decals", ex_jlist(asset_decals)))
     }
-    let asset3: std.json.Value = ex_obj_set(asset2, "extras", extras4)
+    let extras4: std.json.Value = ex_jobj_sorted(ex_pairs)
+    let asset_pairs: Vec<(str, std.json.Value)> = s_obj_pairs(asset)
+    // Deviation D-CLI17-2: ex_jobj_sorted's selection sort is not stable, so the
+    // last-wins dedupe would pick an arbitrary duplicate key — replace the base
+    // `generator` value in place instead of pushing a duplicate pair.
+    let gen_new: std.json.Value = .Str { value: "sculta-core ${PROVENANCE_VERSION}" }
+    let gi: u64 = 0
+    let gfound: bool = false
+    let gk: u64 = 0
+    while gk < asset_pairs.len() && !gfound {
+        if asset_pairs[gk].0 == "generator" {
+            gi = gk
+            gfound = true
+        }
+        gk += 1
+    }
+    if gfound {
+        asset_pairs[gi] = ("generator", gen_new)
+    } else {
+        asset_pairs.push(("generator", gen_new))
+    }
+    asset_pairs.push(("extras", extras4))
+    let asset3: std.json.Value = ex_jobj_sorted(asset_pairs)
     let root1: std.json.Value = ex_obj_set(root0, "asset", asset3)
     if node_extras.len() > 0 {
         let nodes_v: Option<std.json.Value> = ex_obj_get(root1, "nodes")
@@ -311,7 +351,9 @@ pub fn add_glb_provenance_with_decals(
                     i += 1
                 }
                 if found {
-                    mut_nodes[idx] = ex_obj_set(mut_nodes[idx], "extras", ne.1.clone())
+                    let npairs: Vec<(str, std.json.Value)> = s_obj_pairs(mut_nodes[idx])
+                    npairs.push(("extras", ne.1.clone()))
+                    mut_nodes[idx] = ex_jobj_sorted(npairs)
                 }
             }
             let root2: std.json.Value = ex_obj_set(root1, "nodes", .List { items: s_to_buf(mut_nodes) })
