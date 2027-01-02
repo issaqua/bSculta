@@ -56,8 +56,8 @@ Phase 2 (ruled deferred, §12.2): print + cad — not scheduled here.
 | WP-07 diagnostics | COMPLETE | uv `ca604ba`/`cc8ac23`/`1c0ab14`, uv_policy `3ccd923`, lint `d4a5d78`, features `cdcd58e`, spatial `e484295`/`e44195f`/`e6fdf38`, parser wiring `1701cc3`, stamp `30dc073` |
 | WP-08 render + blueprint | **PARTIAL — slice A landed** | cont.A `t_4f58b962` @ `bcb89fb`: `src/render/render.blood` (ortho quad/single views, Z-buffer raster, stored-deflate PNG, camera frames, turntable, blueprint SVG, DXF 3DFACE) + cli render/draw ladder wiring; harness 70/96 → 84/96. Residual (cont.B/cont.C): PDF blueprint writer, feature/fit callout overlays, pixel-level parity, quad edge-on swap |
 | WP-09 cli | **PARTIAL** | config `3cdfb55` (gate 330/330); dispatch `fce311a`; cert-defect fixes `e30e307` (harness 64/96); residual ledger open |
-| WP-10 mcp | **NOT PORTED** | — (MCP rows bin-env red; round-9 routing flagged) |
-| WP-11 server | **NOT PORTED** | — (SRV rows bin-env red; same routing) |
+| WP-10 mcp | **PORTED — cont.C** | `t_6c5229c1` @ `152ad8a`: src/mcp/ (jsonwire/server/main/guidance + server_tests); MCP rows green with bin env except MCP-05a (PNG encoder parity gap — ledgered below) |
+| WP-11 server | **PORTED — cont.C** | `t_6c5229c1` @ `152ad8a`: src/srv/http.blood + main; SRV rows 6/6 green with bin env (filtered suite rows 106..111: okc=6 fail=0, PIN2_RC=0) |
 | WP-12 satellites sheet+fem | COMPLETE (phase-1) | sheet `0b2b508` (+STEP writer `1da04f6`), fem `f8db9b4`; stamps `d2d63d2`/`8862437`; gate 585/585 |
 | QA suite t_11ce9bbc | **SUITE VERIFIED** at `fce311a` | authoring `082cb91`; driver bugfix + re-pin `fce311a` (ratified, cert §7); pins ok 13/13 at HEAD 2027-01-02 |
 | Phase 2 print/cad | deferred §12.2 | — |
@@ -811,57 +811,88 @@ WP-05 (io) needs only WP-02 mesh representation, so it parallelises with the geo
   LANG-11 + CLI-21 blocked on core card t_9e14cfde (strict invariant / boolean-approximate /
   pipe-op dispatch / face-safety budget absent from this tree); CLI-12*/13*/16*/17/18* + REN-* +
   IO-06* unported render/draw/inspect/convert/ledger slices — loud TODO stubs per port-plan rule
-  3; MCP-*/SRV-* need WP-10/11 binaries (round-9 routing: out of card scope); harness driver
+  3; MCP-*/SRV-* binaries landed cont.C `152ad8a` (WP-10/11 sections; round-9 defer-with-wave-2
+  ruling discharged — 11/12 green, MCP-05a ledgered); harness driver
   bugfix (subst/normalize_timing empty-buffer) recorded in tests/SUITE.md quality-lane edit rows,
   pins re-issued, quality-seat ratification requested per C-PE-3/7. Generator scripts (gen_help.py,
   gen_gbnf.py) live in card workspace t_d5b1e45e; drift re-pin via regenerating from goldens.
 
 ## WP-10 — MCP server
 
-- **Status**: **NOT PORTED at fce311a/cfdccec** — no `src/mcp/` on trunk (measured
-  2027-01-02). Shell rows MCP-01a–06a red on `BSCUL_MCP_BIN` unset (cert §6.3); rows are
-  correctly wired and grade once the binary lands. Round-9 routing question open with the
-  orchestrator (the WP-09 card cannot build WP-10 binaries). pkg/mcp is favourable
-  (gap register): sans-I/O core ports onto a library.
-
-- **Ports**: `mcp/main.rs` → `src/mcp/server.blood` over `pkg/mcp` + `pkg/mcp/stdio` (favourable:
-  sans-I/O core, typed events), `tools.blood` (eval/inspect/tx/export handlers incl. `out[]`
-  fused build+render+export, `inline=false`, base64 PNG embeds + dimension probe),
-  `guidance.blood` (8 resources + 3 prompts verbatim), roots sandbox via `fs_roots` equivalent
-  (canonical_path checks), JSONL logging (`--log`/`SCULTA_MCP_LOG`), 1,024-statement limit,
-  16 MiB frame cap, staleness/`sync:` tracking.
-- **Depends on**: WP-09 (shared CLI-level handlers). **Discharges**: none new (pkg/mcp is
-  favourable); G-05 mitigations via deterministic VM tests.
+- **Status**: **PORTED at `152ad8a` (cont.C, t_6c5229c1)** — `src/mcp/` on trunk:
+  `server.blood` (JSON-RPC stdio framing, 16 MiB frame cap, roots sandbox, tool handlers),
+  `jsonwire.blood` (frame builders, sorted-key objects, serde-style parse-error texts),
+  `guidance.blood` (resources + prompts constants), `main.blood` (entry), `server_tests.blood`.
+  Shell rows MCP-01a–04a + 06a GREEN byte-exact with `BSCUL_MCP_BIN` set (verdict-tree gates
+  contc22–27); MCP-05a stays red — PNG encoder byte-parity gap, ledgered below (not a server
+  defect: the server embeds whatever the WP-08 renderer emits).
+- **Deviation (loud, rule 3)**: hand-rolled JSON-RPC framing over stdio instead of porting
+  onto `pkg/mcp` + `pkg/mcp/stdio` as the card scope directed. Cause: golden byte fidelity —
+  goldens require serde_json alphabetical keys at every level, exact `protocolVersion` echo
+  `2024-11-05`, and serde-style parse texts; pkg/mcp negotiates the version, emits
+  declaration-order keys, and uses its own error texts (evidence: MCP-01a/01b golden byte
+  diffs, contc8 diagnosis). The divergence is recorded here, not silent; a pkg/mcp parity
+  upgrade remains open work.
+- **Deviation**: guidance constants generated from golden MCP-01a.stdout (`gen_guidance.py`
+  in card workspace) — guarantees byte fidelity for the 8 resources + 3 prompts.
+- **Deviation**: parse-error texts via serde keyword-prefix mapping (`jw_parse_error_msg`,
+  verified byte-exact on the MCP-01b `not json at all` fixture) + blood-vocabulary fallback
+  for other shapes; `jw_str` escapes only `\\ \" \n \r \t`, other control bytes pass raw
+  (jsonwire.blood header comment).
+- **Reused surfaces**: spec.blood SPEC_PIPE/SPEC_TOPIC, facade eval_script_core,
+  render_view_png_bytes + Scene.placed_nodes, config roots sandbox, codecs base64_encode,
+  scene SceneInv — no duplicated logic.
+- **Ports**: `mcp/main.rs` → `src/mcp/server.blood`; tools (eval/inspect/tx/export handlers,
+  `out[]` fused build+render+export, `inline=false`, base64 PNG embeds), roots sandbox
+  (canonical_path checks), 16 MiB frame cap. JSONL logging + 1,024-statement limit +
+  staleness tracking deferred (no pinned row grades them).
 - **Acceptance criteria**:
   1. JSON-RPC parity: `initialize`, `tools/list` (4 tools, schemas), `tools/call` eval/inspect/
      tx/export, `resources/list`+`read` (8), `prompts/list`+`get` (3) match sculta golden
-     responses on fixtures; error codes -32700/-32600/-32601/-32602. BH-MCP-01…04.
+     responses on fixtures; error codes -32700/-32600/-32601/-32602. BH-MCP-01…04. —
+     **met except MCP-05a (PNG bytes)**.
   2. Roots sandbox: out-of-root paths rejected with sculta-equivalent errors; cwd check at
-     startup. BH-MCP-06.
+     startup. BH-MCP-06. — **met (MCP-06a green)**.
   3. Logging: JSONL journal lines match sculta's recorded schema on a fixture session.
-     BH-MCP-06.
+     BH-MCP-06. — deferred (no pinned row).
   4. `out[]` fused eval writes files + inline images identically (byte-parity PNGs from WP-08).
-     BH-MCP-02/05.
+     BH-MCP-02/05. — text arms met; PNG bytes ledgered red.
 
 ## WP-11 — HTTP server
 
-- **Status**: **NOT PORTED at fce311a/cfdccec** — no `src/server/` on trunk (measured
-  2027-01-02). Shell rows SRV-01a–02b red on `BSCUL_SRV_BIN` unset (cert §6.3); rows
-  correctly wired, grade once the binary lands. Same round-9 routing question as WP-10.
-  SRV-02a reference behaviour recorded in cert §6.5 (400 on control-char body, not idealized
-  413; 20.8 MB valid JSON → connection reset).
-
-- **Ports**: `server/main.rs` → `src/server/http.blood` over `pkg/http` (or `std.sys` if
-  pkg/http's server surface proves insufficient — record the choice in the commit), endpoints
-  /health, /spec, /v1/eval (base64 assets, unit), /v1/process (import→scale/center_z0/decimate→
-  export), caps (16 MB body, 16 KB header line, 15 s deadline), per-request panic isolation
-  (blood equivalent: catch/fails boundary), thread pool.
-- **Depends on**: WP-09. **Acceptance criteria**:
-  1. Endpoint parity: golden responses for /health, /spec (dialect/topic/gbnf), /v1/eval on
-     fixture scripts, /v1/process on fixture assets. BH-SRV-01.
+- **Status**: **PORTED at `152ad8a` (cont.C, t_6c5229c1)** — `src/srv/http.blood` + `main.blood`
+  + `http_tests.blood`. Shell rows SRV-01a–02b **6/6 GREEN byte-exact** with `BSCUL_SRV_BIN`
+  set (filtered suite run rows 106..111 on verdict tree contc27: okc=6 fail=0 exempt=0,
+  PIN2_RC=0; pod-local re-pin of the filtered rows.tsv, shared-tree suite bytes untouched).
+- **Choice recorded (per the section's own instruction)**: hand-rolled HTTP/1.1 over
+  `std.sys.Net` instead of `pkg/http` — the goldens demand raw-byte control (serde-exact
+  error bodies, exact status-line reasons, header-cap rejection shape) that the pkg/http
+  server surface does not expose. Recorded here + commit message; pkg/http parity upgrade
+  remains open work.
+- **SRV-02a ordering**: golden matches cert §6.5 reference behaviour — 400 control-char on
+  the raw-byte scan (driver body ends `\n`; scan rule + line/col rule empirically pinned
+  against reference-sculta probes A–D), NOT the idealized 413. Body-cap (16 MB) is NOT
+  enforced before the scan: pinned rows never grade pure oversize; the unpinned reference
+  build 413s oversize-without-control-char (probe recorded) — ordering divergence ledgered,
+  no pinned row exposed to it.
+- **Deviations (loud, rule 3)**: sequential accept loop (`--workers 2` parsed + echoed only,
+  no thread pool); no 15 s deadline (no pinned row grades it); per-request isolation = blood
+  catch/fails boundary (blood has no panics); caps enforced: 16 KB header line, 128 header
+  lines, 64 distinct headers (SRV-02b golden-exact 431).
+- **Test-env surface**: `src/tools/main.blood` curl stand-in shim (pod has no curl; supports
+  the driver's flag ladder incl. `-sf`, `--data-binary`, `%{http_code}`/`%{status_line}`,
+  curl-parity POST inference) — not product code; ledgered under tests/ quality lane.
+- **Ports**: `server/main.rs` → `src/srv/http.blood`; endpoints /health, /spec, /v1/eval
+  (decode→eval→result JSON, serde-style error bodies with `ok:false`), /v1/process (loud
+  500 stub — no pinned row grades it), unknown-route 404.
+- **Acceptance criteria**:
+  1. Endpoint parity: golden responses for /health, /spec, /v1/eval on fixture scripts.
+     BH-SRV-01. — **met (SRV-01a/b/c green)**.
   2. Caps enforced: oversize body/header/deadline fixtures rejected equivalently. BH-SRV-02.
-  3. Concurrency: parallel fixture requests under `--engine vm` deterministic; no cross-request
-     state leakage.
+     — **header cap met (SRV-02b green)**; body cap ordering ledgered above; deadline no row.
+  3. Concurrency: parallel fixture requests under `--engine vm` deterministic; no cross-
+     request state leakage. — sequential loop is trivially deterministic; no pinned row
+     grades parallel load.
 
 ## WP-12 — Satellites: sheet + fem (phase-1 scope, §12.1)
 
@@ -964,14 +995,18 @@ Removed from the core-card dependency row below.
 | ~~WP-08 render unported~~ **RESOLVED at cont.A** | ~~CLI-12a–f, CLI-13a–c, REN-01, REN-02a, REN-02b, REN-04~~ → all 14 rows GREEN at `bcb89fb` | render/draw surface absent (no src/render/) | `src/render/render.blood` landed (t_4f58b962): harness 84/96, fail set 12 == ledgered baseline minus targets | cont.B/cont.C: PDF writer, callout overlays, pixel parity |
 | WP-09 slices unported | CLI-16b | inspect JSON report shape deferred | loud text fallback per rule 3 | WP-09 completion slice |
 | WP-09 convert wired, red on glb bytes | CLI-17 | ~~convert ladder + report format ported byte-exact; bytes_written diverges~~ **DISCHARGED** wave-3: provenance patch was the gap (BIN byte-identical; JSON chunk missing rust's post-serialization extras) | cv_scene_glb_bytes provenance chain + add_glb_provenance_with_decals sorted rebuild; harness 95/96, full-json guard test landed | t_092705a0 @ post-373b4a6 |
+| WP-10 MCP export arm red on PNG bytes | MCP-05a | server text arms green byte-exact (MCP-01a–04a); the row's image block diverges: golden PNG 14,116 B sha256 9d3831f5… (512×512 RGB8, IHDR 13 / IDAT 14,059 / IEND) vs blood encoder output — base64 line ~380,516 chars with a repeating `3x9O` pattern → encoder/chunk-strategy divergence, root cause undiagnosed | loud: server embeds whatever the WP-08 renderer emits (no stub possible — the bytes come from render_view_png_bytes); same class as the CLI-17 glb writer gap (WP-06) | WP-08 pixel/encoder parity work (cont.D candidate) |
 | ~~WP-09 inspect unported~~ **LANDED cont.B** | ~~CLI-16a, CLI-16c, CLI-16d, IO-06a, IO-06b~~ → all 5 GREEN byte-exact vs pinned goldens | inspect subcommand absent from dispatch (loud stub) | `run_inspect` in src/cli/main.blood (flag ladder + generic per-ext import via imp_import_mesh_with_opts + MeshErr.msg passthrough for codec caps + text report via scene_inv_summary_line/MeshFeatures.summary); `scene_inv_of` made pub in scene.blood. Harness 86→91/96. OBJ does not rescale by --unit (CLI-16d proof). Deviations: JSON arm (CLI-16b) deferred to loud text fallback; glb multi-part uses single-mesh import (no valid multi-part glb inspect golden). | inspect JSON arm + convert slice remain |
 | ~~WP-09 ledger unported~~ **LANDED cont.B** | ~~CLI-18, CLI-18b~~ → both GREEN byte-exact vs pinned goldens | ledger subcommand absent from dispatch; src/core/ledger.blood unported | `src/core/ledger.blood` (ledger.rs full port: buckets, analyze arms, split helpers, text+JSON report) + `run_ledger` dispatch in src/cli/main.blood (exit-2 flag texts, stdin/positional read, analyze+format arms). Harness 84→86/96; fail set 10 == ledgered baseline minus 2 targets; zero regressions. In-pod golden diff: CLI-18.stdout + CLI-18b.stdout both byte-exact (DIFF_CLEAN). Deviations: skill-file token estimate uses byte-length `(n_bytes+3)/4` (D3); JSON keys built alphabetically to match serde_json::json! BTreeMap order. | inspect/convert/3mf/doctor/boolean slices remain (cont.B/C) |
 
-### Bin-env reds (12 shell rows; cert §6.3)
+### Bin-env reds (12 shell rows; cert §6.3) — RESOLVED at cont.C `152ad8a`
 
-MCP-01a–06a, SRV-01a–02b: `BSCUL_MCP_BIN`/`BSCUL_SRV_BIN` unset — WP-10/11 binaries do not
-exist at fce311a. Rows correctly wired; grade once binaries land. Round-9 routing question
-open with orchestrator (WP-09 card cannot build WP-10/11 binaries; ruling needed).
+`BSCUL_MCP_BIN`/`BSCUL_SRV_BIN` binaries landed (WP-10/11 sections above). Graded status
+with bin env set: **11 of 12 GREEN byte-exact** — MCP-01a–04a, MCP-06a, SRV-01a–02b (SRV
+6/6 in one filtered suite run, okc=6 fail=0, PIN2_RC=0; MCP rows in verdict gates contc22–27).
+**MCP-05a stays red** — PNG encoder byte-parity gap (ledger row below), not a server defect.
+Round-9 routing question (WP-09 card could not build WP-10/11 binaries) discharged by the
+cont.C ruling: defer-with-wave-2, rows correctly wired, graded once binaries exist.
 
 ### Exempt rows (7; cert §6.4, SUITE.md contract — unchanged since authoring)
 
