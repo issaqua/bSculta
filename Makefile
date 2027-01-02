@@ -10,7 +10,13 @@ ENTRY         ?= bsculpta.main
 ARGS          ?=
 
 .DEFAULT_GOAL := help
-.PHONY: help image build run test check shell clean smoke
+.PHONY: help image build run test check shell clean smoke build-mcp build-srv
+
+build-mcp: ## compile the WP-10 MCP stdio binary (t_6c5229c1; BSCUL_MCP_BIN)
+	$(BLOOD) build bsculpta.mcp.main -o /tmp/bsculpta-mcp
+
+build-srv: ## compile the WP-11 HTTP server binary (t_6c5229c1; BSCUL_SRV_BIN)
+	$(BLOOD) build bsculpta.srv.main -o /tmp/bsculpta-srv
 
 help: ## list targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "%-8s %s\n", $$1, $$2}'

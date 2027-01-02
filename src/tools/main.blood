@@ -1,0 +1,217 @@
+/// Stamp: developer@task/t_6c5229c1
+/// WP-11 test-harness tooling: minimal curl stand-in for the pinned
+/// tests/run_acceptance.sh shell-srv rows (the pod image carries no curl).
+/// Supports exactly the flag surface the pinned driver uses: -s -f -o -w
+/// -X -H -d --data-binary and a positional http://127.0.0.1:PORT/path URL.
+/// -w tokens: %{http_code}, %{status_line}; literal backslash-n expands.
+/// Not pinned suite bytes (SUITE.md pins harness/*.blood only).
+namespace bsculpta.tools
+
+fn sh_find_byte(hay: [u8], needle: u8, from: u64) -> u64 {
+    let i: u64 = from
+    while i < hay.len() {
+        if hay[i] == needle { return i }
+        i += 1
+    }
+    return hay.len()
+}
+
+fn sh_find_seq(hay: [u8], a: u8, b: u8, c: u8, d: u8) -> u64 {
+    let i: u64 = 0
+    while i + 3 < hay.len() {
+        if hay[i] == a && hay[i + 1] == b && hay[i + 2] == c && hay[i + 3] == d { return i }
+        i += 1
+    }
+    return hay.len()
+}
+
+/// u64 -> decimal str by repeated subtraction (no division operator needed).
+fn sh_u64_str(x: u64) -> str {
+    if x == 0 { return "0" }
+    let places: Vec<u64> = Vec.new()
+    let pl: u64 = 1
+    while pl <= x {
+        places.push(pl)
+        let nxt: u64 = pl * 10
+        if nxt < pl { break }
+        pl = nxt
+    }
+    // places holds 1,10,...,highest<=x; drop the last (==x range check): keep all <= x
+    let ds: Vec<u8> = Vec.new()
+    let rem: u64 = x
+    let pi: u64 = places.len()
+    let mut_j: u64 = pi
+    while mut_j > 0 {
+        let pl2: u64 = places[mut_j - 1]
+        if pl2 > rem && mut_j == pi { mut_j -= 1; continue }
+        let d: u64 = 0
+        let mut_r: u64 = rem
+        while mut_r >= pl2 { mut_r -= pl2; d += 1 }
+        ds.push((48 + d).to_u8())
+        rem = mut_r
+        mut_j -= 1
+    }
+    let res_str: str = try { std.text.from_utf8_slice(ds)? } catch { std.Malformed { .. } => "" }
+    return res_str
+}
+
+fn sh_expand_fmt(fmt: str, code_str: str, status_line: str) -> str {
+    let out: str = ""
+    let bs: [u8] = std.bytes.of_str(fmt)
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i + 1 < bs.len() {
+        let token: str = ""
+        let next_run: u64 = i + 1
+        if bs[i] == 92 && bs[i + 1] == 110 {
+            token = "\n"
+            next_run = i + 2
+        } else if bs[i] == 37 {
+            if i + 12 <= bs.len() && fmt[i..i + 12] == "%{http_code}" {
+                token = code_str
+                next_run = i + 12
+            } else if i + 14 <= bs.len() && fmt[i..i + 14] == "%{status_line}" {
+                token = status_line
+                next_run = i + 14
+            }
+        }
+        if token.len() > 0 {
+            out = std.text.concat(out, fmt[run_start..i])
+            out = std.text.concat(out, token)
+            run_start = next_run
+            i = next_run - 1
+        }
+        i += 1
+    }
+    out = std.text.concat(out, fmt[run_start..bs.len()])
+    return out
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    let fail_on_err: bool = false
+    let discard_body: bool = false
+    let fmt: str = ""
+    let method: str = "GET"
+    let saw_x: bool = false
+    let headers: Vec<str> = Vec.new()
+    let data: str = ""
+    let data_file: str = ""
+    let url: str = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "-f" { fail_on_err = true }
+        else if a == "-sf" { fail_on_err = true }
+        else if a == "-o" {
+            i += 1
+            if i < args.len() && args[i] == "/dev/null" { discard_body = true }
+        }
+        else if a == "-w" { i += 1; if i < args.len() { fmt = args[i].clone() } }
+        else if a == "-X" { i += 1; if i < args.len() { method = args[i].clone(); saw_x = true } }
+        else if a == "-H" { i += 1; if i < args.len() { headers.push(args[i].clone()) } }
+        else if a == "-d" { i += 1; if i < args.len() { data = args[i].clone() } }
+        else if a == "--data-binary" {
+            i += 1
+            if i < args.len() {
+                let v: str = args[i]
+                if v.starts_with("@") { data_file = v[1..v.len()].clone() } else { data = v.clone() }
+            }
+        }
+        else if !a.starts_with("-") { url = a.clone() }
+        i += 1
+    }
+    // curl parity: a payload implies POST unless -X said otherwise
+    let final_method: str = if saw_x { method } else if data_file.len() > 0 || data.len() > 0 { "POST" } else { method }
+    let prefix: str = "http://127.0.0.1:"
+    if !url.starts_with(prefix) { return 64 }
+    let rest: str = url[prefix.len()..url.len()]
+    let slash: u64 = sh_find_byte(std.bytes.of_str(rest), 47, 0)
+    let hostport: str = if slash < rest.len() { rest[0..slash] } else { rest }
+    let path: str = if slash < rest.len() { rest[slash..rest.len()] } else { "/" }
+    let port: u64 = try { std.num.parse_u64(hostport)? } catch { std.Malformed { .. } => 0, _ => 0 }
+    if port == 0 { return 64 }
+    // body bytes
+    let body: Vec<u8> = if data_file.len() > 0 {
+        try { std.sys.Fs.read(data_file)? } catch { std.sys.IoError { .. } => Vec.new() }
+    } else { std.bytes.of_str(data) }
+    let blen: u64 = std.slice.len(body)
+    let cl: str = sh_u64_str(blen)
+    let mut_req: str = std.text.concat(final_method, std.text.concat(" ", std.text.concat(path, std.text.concat(" HTTP/1.1\r\nHost: 127.0.0.1:", std.text.concat(hostport, "\r\n")))))
+    let hi: u64 = 0
+    while hi < headers.len() {
+        mut_req = std.text.concat(mut_req, std.text.concat(headers[hi], "\r\n"))
+        hi += 1
+    }
+    mut_req = std.text.concat(mut_req, std.text.concat("Content-Length: ", std.text.concat(cl, "\r\nConnection: close\r\n\r\n")))
+    let ip: std.sys.Ipv4Addr = try { std.sys.Ipv4Addr.parse("127.0.0.1")? } catch { std.Malformed { .. } => std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]) }
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(ip, port.to_u16())
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, path: "" }) }
+    match fd_res {
+        .Err(_) => return 7,
+        .Ok(fd) => {
+            let req_bytes: [u8] = std.bytes.of_str(mut_req)
+            let send_ok: bool = try { std.sys.Net.send(fd, req_bytes)?; true } catch { std.sys.IoError { .. } => false }
+            if !send_ok { std.sys.Net.close_quiet(fd); return 7 }
+            if blen > 0 {
+                let bb: [u8] = body
+                let bsend_ok: bool = try { std.sys.Net.send(fd, bb)?; true } catch { std.sys.IoError { .. } => false }
+                if !bsend_ok { }
+            }
+            // read to EOF (server sends Connection: close)
+            let acc: Vec<u8> = Vec.new()
+            let total: u64 = 0
+            let cap: u64 = 8388608
+            let done: bool = false
+            while !done && total < cap {
+                let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+                let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { std.sys.IoError { .. } => 0 }
+                if n == 0 { done = true }
+                else {
+                    let j: u64 = 0
+                    while j < n {
+                        acc.push(std.bytes.Bytes.byte(chunk, j))
+                        j += 1
+                    }
+                    total += n
+                }
+            }
+            std.sys.Net.close_quiet(fd)
+            let sep: u64 = sh_find_seq(acc, 13, 10, 13, 10)
+            let head: Vec<u8> = Vec.new()
+            let hlim: u64 = if sep < acc.len() { sep } else { acc.len() }
+            let hk: u64 = 0
+            while hk < hlim { head.push(acc[hk]); hk += 1 }
+            let body_acc: Vec<u8> = Vec.new()
+            let bk: u64 = if sep + 4 < acc.len() { sep + 4 } else { acc.len() }
+            while bk < acc.len() { body_acc.push(acc[bk]); bk += 1 }
+            // status code after first space past byte 8
+            let sp: u64 = sh_find_byte(head, 32, 8)
+            let code: u64 = 0
+            let ci: u64 = sp + 1
+            while ci < head.len() {
+                let c: u8 = head[ci]
+                if c < 48 || c > 57 { break }
+                code = code * 10 + (c - 48).to_u64()
+                ci += 1
+            }
+            // status line = head up to first CR
+            let cr: u64 = sh_find_byte(head, 13, 0)
+            let sl_vec: Vec<u8> = Vec.new()
+            let sk: u64 = 0
+            let sl_lim: u64 = if cr < head.len() { cr } else { head.len() }
+            while sk < sl_lim { sl_vec.push(head[sk]); sk += 1 }
+            let sl_str: str = try { std.text.from_utf8_slice(sl_vec)? } catch { std.Malformed { .. } => "HTTP/1.1" }
+            let body_str: str = try { std.text.from_utf8_slice(body_acc)? } catch { std.Malformed { .. } => "" }
+            if !discard_body && std.slice.len(body_acc) > 0 {
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(body_str))? } catch { std.sys.IoError { .. } => {} }
+            }
+            if fmt.len() > 0 {
+                let exp: str = sh_expand_fmt(fmt, sh_u64_str(code), sl_str)
+                let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(exp))? } catch { std.sys.IoError { .. } => {} }
+            }
+            let out_rc: u8 = if fail_on_err && code >= 400 { 22 } else { 0 }
+            return out_rc
+        }
+    }
+}

@@ -1,0 +1,182 @@
+/// Stamp: developer@task/t_6c5229c1
+/// WP-10 JSON-RPC wire layer — byte-exact frame construction for the pinned
+/// golden dialect (serde_json::Value alphabetical keys, compact layout).
+/// The reference is sculta-mcp/src/main.rs rpc_reply (:268-275) + envelope
+/// shapes decoded from tests/parity/expected/MCP-01a.stdout / MCP-01b.stdout.
+/// Frames are string-concatenated (not std.json.encode round-trips) so key
+/// order and number layout are under our control; guidance strings are
+/// spliced raw from guidance.blood constants.
+namespace bsculpta.mcp
+
+/// Byte-wise str ordering (str_lt in obs_json.blood is priv; mirror it).
+pub fn jw_lt(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = std.bytes.of_str(a)
+    let bb: [u8] = std.bytes.of_str(b)
+    let n: u64 = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0
+    while i < n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+        i += 1
+    }
+    if ab.len() < bb.len() { return .Less }
+    if ab.len() > bb.len() { return .Greater }
+    return .Equal
+}
+
+/// serde_json string escaping: \" \\ plus the \n \r \t shorthands. Control
+/// bytes other than those three pass raw (never occur in pinned guidance
+/// texts; deviation ledgered in docs/port-plan.md WP-10).
+pub fn jw_str(s: str) -> str {
+    let i: u64 = 0
+    let bs: [u8] = std.bytes.of_str(s)
+    let run_start: u64 = 0
+    let acc: str = ""
+    while i < bs.len() {
+        let c: u8 = bs[i]
+        let esc: Option<str> = if c == 92 { .Some("\\\\") }
+        else if c == 34 { .Some("\\\"") }
+        else if c == 10 { .Some("\\n") }
+        else if c == 13 { .Some("\\r") }
+        else if c == 9 { .Some("\\t") }
+        else { .None }
+        match esc {
+            .Some(e) => {
+                acc = std.text.concat(acc, s[run_start..i])
+                acc = std.text.concat(acc, e)
+                run_start = i + 1
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    acc = std.text.concat(acc, s[run_start..bs.len()])
+    return std.text.concat("\"", std.text.concat(acc, "\""))
+}
+
+/// serde_json number layout: integral f64 values carry ".0" (ryu).
+pub fn jw_f64(x: f64) -> str {
+    let enc: str = std.json.Value.encode(std.json.Value.from_f64(x))
+    let has_dot: bool = false
+    let i: u64 = 0
+    let bs: [u8] = std.bytes.of_str(enc)
+    while i < bs.len() {
+        if bs[i] == 46 { has_dot = true }
+        if bs[i] == 101 || bs[i] == 69 { has_dot = true }
+        i += 1
+    }
+    if has_dot { return enc }
+    return std.text.concat(enc, ".0")
+}
+
+/// Sorted-key compact object from pre-serialized (key, json) pairs —
+/// mirrors serde_json::Value BTreeMap alphabetical emission.
+pub fn jw_obj(pairs: Vec<(str, str)>) -> str {
+    let sorted: Vec<(str, str)> = pairs.clone()
+    let sn: u64 = sorted.len()
+    let si: u64 = 1
+    while si < sn {
+        let sj: u64 = si
+        while sj > 0 {
+            let a0: str = sorted[sj - 1].0.clone()
+            let b0: str = sorted[sj].0.clone()
+            if jw_lt(a0, b0) != std.Ordering.Greater { break }
+            let tmp: (str, str) = sorted[sj - 1].clone()
+            sorted[sj - 1] = sorted[sj].clone()
+            sorted[sj] = tmp
+            sj -= 1
+        }
+        si += 1
+    }
+    let acc: str = "{"
+    let i: u64 = 0
+    while i < sorted.len() {
+        if i > 0 { acc = std.text.concat(acc, ",") }
+        acc = std.text.concat(acc, std.text.concat(jw_str(sorted[i].0), std.text.concat(":", sorted[i].1)))
+        i += 1
+    }
+    return std.text.concat(acc, "}")
+}
+
+/// JSON-RPC 2.0 result frame: {"id":ID,"jsonrpc":"2.0","result":RESULT}
+/// (alphabetical id < jsonrpc < result; golden MCP-01a line 1).
+pub fn jw_result(id_json: str, result_json: str) -> str {
+    return std.text.concat("{\"id\":", std.text.concat(id_json, std.text.concat(",\"jsonrpc\":\"2.0\",\"result\":", std.text.concat(result_json, "}"))))
+}
+
+/// JSON-RPC 2.0 error frame: {"error":{"code":C,"message":M},"id":ID,"jsonrpc":"2.0"}
+/// (alphabetical error < id < jsonrpc; golden MCP-01b lines 2-3).
+pub fn jw_error(code_json: str, msg: str, id_json: str) -> str {
+    let err_obj: str = std.text.concat("{\"code\":", std.text.concat(code_json, std.text.concat(",\"message\":", std.text.concat(jw_str(msg), "}"))))
+    return std.text.concat("{\"error\":", std.text.concat(err_obj, std.text.concat(",\"id\":", std.text.concat(id_json, ",\"jsonrpc\":\"2.0\"}"))))
+}
+
+/// serde_json-style parse-error message from a blood std.json.Bad:
+/// "parse error: expected X at line L column C" (golden MCP-01b line 2:
+/// "parse error: expected ident at line 1 column 2"). Position mirrors
+/// std.json.Bad.location (json.blood:122) inlined over the line bytes.
+/// serde keyword-prefix column: mismatch offset of b[start..] vs literal kw,
+/// 0 when kw fully matches or input truncates (fall through to blood text).
+fn jw_kw_col(b: [u8], start: u64, kw: [u8]) -> u64 {
+    let k: u64 = 0
+    while k < kw.len() {
+        if start + k >= b.len() { return 0 }
+        if b[start + k] != kw[k] { return start + k }
+        k += 1
+    }
+    return 0
+}
+
+pub fn jw_parse_error_msg(line_bytes: [u8]) -> str {
+    // serde keyword-prefix mapping first (golden MCP-01b byte-exact:
+    // `not json at all` -> serde "expected ident at line 1 column 2").
+    // Best effort: non-keyword-prefix inputs keep blood vocabulary text.
+    let off: u64 = 0
+    if line_bytes.len() > 0 {
+        let ws: u64 = 0
+        while ws < line_bytes.len() {
+            let c0: u8 = line_bytes[ws]
+            if c0 == 32 || c0 == 9 || c0 == 13 || c0 == 10 { ws += 1 } else { break }
+        }
+        if ws < line_bytes.len() {
+            let fb: u8 = line_bytes[ws]
+            if fb == 110 { off = jw_kw_col(line_bytes, ws, std.bytes.of_str("null")) }
+            else if fb == 116 { off = jw_kw_col(line_bytes, ws, std.bytes.of_str("true")) }
+            else if fb == 102 { off = jw_kw_col(line_bytes, ws, std.bytes.of_str("false")) }
+        }
+    }
+    if off > 0 {
+        // resolve line/column at the mismatch offset (serde counts per line)
+        let lim: u64 = if off < line_bytes.len() { off } else { line_bytes.len() }
+        let line_no: u64 = 1
+        let col: u64 = 1
+        let i: u64 = 0
+        while i < lim {
+            if line_bytes[i] == '\n' { line_no += 1; col = 1 } else { col += 1 }
+            i += 1
+        }
+        if off > 0 {
+            return "parse error: expected ident at line ${line_no} column ${col}"
+        }
+    }
+    let probe: std.json.Value = try { std.json.decode_value_bytes(line_bytes, 64)? } catch {
+        std.json.Bad { at: b_at, expected: b_exp, .. } => {
+            let limit: u64 = if b_at < line_bytes.len() { b_at } else { line_bytes.len() }
+            let line_no: u64 = 1
+            let col: u64 = 1
+            let i: u64 = 0
+            while i < limit {
+                if line_bytes[i] == '\n' {
+                    line_no += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                i += 1
+            }
+            return "parse error: expected ${b_exp} at line ${line_no} column ${col}"
+        }
+    }
+    let _ = probe
+    return "parse error: expected value"
+}

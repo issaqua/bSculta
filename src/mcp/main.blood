@@ -1,0 +1,18 @@
+/// Stamp: developer@task/t_6c5229c1
+/// WP-10 MCP server program entry (blood-ref docs/guide/packages.md:26 —
+/// each pub fn main() is a program). Built as bsculpta.mcp.main ->
+/// /tmp/bsculpta-mcp; graded by tests/run_acceptance.sh shell-mcp rows via
+/// BSCUL_MCP_BIN. Exit codes mirror sculta-mcp main.rs: startup failure
+/// prints "ERR: {e}" exit 2; EOF exit 0; runtime tool errors surface as
+/// isError frames, never process failures.
+namespace bsculpta.mcp
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env } {
+    // std.sys.Host bundles every machine layer (src/main.blood precedent —
+    // listing members alongside it trips ambiguous_provider).
+    provide { std.sys.Host } {
+        // run_server_main is fail-free by construction (roots errors handled
+        // inline as isError frames); a top-level catch would be unreachable.
+        return bsculpta.mcp.run_server_main()
+    }
+}

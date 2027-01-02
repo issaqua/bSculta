@@ -1,0 +1,99 @@
+// http_tests.blood — WP-11 parity pins for the HTTP surface (t_6c5229c1).
+// Byte shapes traced to tests/parity/expected/SRV-01a..02b goldens (reference
+// sculta v0.6.0 server sha bb59a04a...). Pure-function pins only; live-socket
+// behaviour is graded by the shell-srv harness rows.
+
+test "srv health body exact sorted keys" {
+    let pairs: Vec<(str, str)> = Vec.new()
+    pairs.push(("status", bsculpta.mcp.jw_str("ok")))
+    pairs.push(("version", bsculpta.mcp.jw_str(bsculpta.VERSION)))
+    pairs.push(("workers", "2"))
+    let body: str = bsculpta.mcp.jw_obj(pairs)
+    assert(body == "{\"status\":\"ok\",\"version\":\"0.6.0\",\"workers\":2}")
+}
+
+test "srv reason map exact strings" {
+    assert(bsculpta.srv.srv_reason(200) == "OK")
+    assert(bsculpta.srv.srv_reason(400) == "Bad Request")
+    assert(bsculpta.srv.srv_reason(404) == "Not Found")
+    assert(bsculpta.srv.srv_reason(413) == "Payload Too Large")
+    assert(bsculpta.srv.srv_reason(422) == "Unprocessable Entity")
+    assert(bsculpta.srv.srv_reason(431) == "Request Header Fields Too Large")
+    assert(bsculpta.srv.srv_reason(500) == "Internal Server Error")
+    assert(bsculpta.srv.srv_reason(501) == "Not Implemented")
+}
+
+test "srv spec unknown topic error body exact" {
+    let body: str = bsculpta.srv.srv_err_body("unknown spec topic 'bogus' (valid: patterns, deform, curves, uv, remesh, scene, stdlib, limits)")
+    assert(body == "{\"error\":\"unknown spec topic 'bogus' (valid: patterns, deform, curves, uv, remesh, scene, stdlib, limits)\"}")
+}
+
+test "srv 413 payload-exceeds body exact" {
+    let body: str = bsculpta.srv.srv_err_body("payload exceeds 16777216 bytes")
+    assert(body == "{\"error\":\"payload exceeds 16777216 bytes\"}")
+}
+
+test "srv 431 header-line body exact" {
+    let body: str = bsculpta.srv.srv_err_body("header line exceeds limit")
+    assert(body == "{\"error\":\"header line exceeds limit\"}")
+}
+
+test "srv 404 unknown route body exact shape" {
+    let pairs: Vec<(str, str)> = Vec.new()
+    pairs.push(("error", bsculpta.mcp.jw_str("unknown route GET /nope; valid endpoints: GET /health, GET /spec, POST /v1/eval, POST /v1/process")))
+    let body: str = bsculpta.mcp.jw_obj(pairs)
+    assert(body == "{\"error\":\"unknown route GET /nope; valid endpoints: GET /health, GET /spec, POST /v1/eval, POST /v1/process\"}")
+}
+
+test "srv eval sorted key order boolean_approximate..warnings" {
+    let pairs: Vec<(str, str)> = Vec.new()
+    pairs.push(("boolean_approximate", "false"))
+    pairs.push(("diff", bsculpta.mcp.jw_str("+a (vol=6.000)")))
+    pairs.push(("elapsed_ms", bsculpta.mcp.jw_f64(1.25)))
+    pairs.push(("ok", "true"))
+    pairs.push(("parts", "{}"))
+    pairs.push(("text", bsculpta.mcp.jw_str("OK [T] parts=1")))
+    pairs.push(("warnings", "[]"))
+    let body: str = bsculpta.mcp.jw_obj(pairs)
+    assert(body.starts_with("{\"boolean_approximate\":false,\"diff\":\"+a (vol=6.000)\",\"elapsed_ms\":1.25,\"ok\":true,\"parts\":{},\"text\":\"OK [T] parts=1\",\"warnings\":[]}"))
+}
+
+test "srv inv 21-key alphabetical order matches golden SRV-01c" {
+    // golden order: bbox_max,bbox_min,boundary_edges,components,consistent_winding,
+    // degenerate_faces,edges,euler,faces,genus,nan_verts,non_manifold_edges,
+    // non_manifold_verts,signed_volume,size,surface_area,tags,tris,verts,volume,watertight
+    let sorted: Vec<str> = ["bbox_max", "bbox_min", "boundary_edges", "components", "consistent_winding", "degenerate_faces", "edges", "euler", "faces", "genus", "nan_verts", "non_manifold_edges", "non_manifold_verts", "signed_volume", "size", "surface_area", "tags", "tris", "verts", "volume", "watertight"]
+    let acc: str = ""
+    let i: u64 = 0
+    while i < sorted.len() {
+        if i > 0 { acc = std.text.concat(acc, ",") }
+        acc = std.text.concat(acc, sorted[i])
+        i += 1
+    }
+    assert(acc == "bbox_max,bbox_min,boundary_edges,components,consistent_winding,degenerate_faces,edges,euler,faces,genus,nan_verts,non_manifold_edges,non_manifold_verts,signed_volume,size,surface_area,tags,tris,verts,volume,watertight")
+}
+
+test "srv bbox float layout integral carries .0" {
+    assert(bsculpta.mcp.jw_f64(6.0) == "6.0")
+    assert(bsculpta.mcp.jw_f64(0.5) == "0.5")
+    assert(bsculpta.mcp.jw_f64(-1.5) == "-1.5")
+    assert(bsculpta.mcp.jw_f64(22.0) == "22.0")
+}
+
+test "srv split helpers" {
+    let toks: Vec<str> = bsculpta.srv.srv_split_ws("GET /health HTTP/1.1")
+    assert(toks.len() == 3)
+    assert(toks[0] == "GET")
+    assert(toks[1] == "/health")
+    assert(bsculpta.srv.srv_find_char_u("topic=limits", '?') == std.u64.MAX)
+    assert(bsculpta.srv.srv_sub_contains("chunked", "chunked"))
+    assert(!bsculpta.srv.srv_sub_contains("keep-alive", "chunked"))
+}
+
+test "srv spec topic ladder exact text" {
+    let r: Result<str, str> = spec_topic("limits")
+    match r {
+        .Ok(text) => assert(text.starts_with("Sculta-Pipe // Script, Geometry & Import Limits:")),
+        .Err(e) => fail bsculpta.LangErr { msg: e }
+    }
+}

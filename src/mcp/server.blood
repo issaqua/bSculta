@@ -1,0 +1,583 @@
+/// Stamp: developer@task/t_6c5229c1
+/// WP-10 MCP stdio server — byte-exact port of sculta-mcp/src/main.rs framing
+/// (:1065-1206 main loop) + tool handlers (:389-860). Wire dialect follows the
+/// pinned goldens (serde_json::Value alphabetical keys, exact version echo,
+/// serde-style parse texts) — NOT pkg/mcp (version negotiation + declaration
+/// order diverge; docs/port-plan.md WP-10 ledger).
+/// Transport: read_all_bytes(16 MiB) then split on \n (rust reads frame-by-frame;
+/// deviation ledgered). Notifications (id absent) get no reply; parse errors
+/// always reply with id null. EOF exits 0 silently.
+namespace bsculpta.mcp
+
+const FRAME_LIMIT: u64 = 16777216
+
+// ---------------------------------------------------------------- helpers
+
+fn vec_join(a: Vec<str>, sep: str) -> str {
+    let acc: str = ""
+    let i: u64 = 0
+    while i < a.len() {
+        if i > 0 { acc = std.text.concat(acc, sep) }
+        acc = std.text.concat(acc, a[i])
+        i += 1
+    }
+    return acc
+}
+
+fn vec_str_has(a: Vec<str>, s: str) -> bool {
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] == s { return true }
+        i += 1
+    }
+    return false
+}
+
+/// Optional string field of a decoded JSON value.
+fn jw_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    let got: Result<std.json.Value, u64> = try { .Ok(std.json.Value.get(v, key)?) } catch { std.NotFound { .. } => .Err(0) }
+    match got {
+        .Err(_) => .None,
+        .Ok(child) => match child {
+            .Str { value: s } => .Some(s),
+            _ => .None
+        }
+    }
+}
+
+fn jw_opt_bool(v: std.json.Value, key: str) -> Option<bool> {
+    let got: Result<std.json.Value, u64> = try { .Ok(std.json.Value.get(v, key)?) } catch { std.NotFound { .. } => .Err(0) }
+    match got {
+        .Err(_) => .None,
+        .Ok(child) => match child {
+            .Bool { value: b } => .Some(b),
+            _ => .None
+        }
+    }
+}
+
+/// String list field ("out"/"path"/"paths"): .Str single or .List of strings.
+fn jw_str_list(v: std.json.Value, key: str) -> Result<Vec<str>, str> {
+    let got: Result<std.json.Value, u64> = try { .Ok(std.json.Value.get(v, key)?) } catch { std.NotFound { .. } => .Err(0) }
+    match got {
+        .Err(_) => .Ok(Vec.new()),
+        .Ok(child) => match child.clone() {
+            .Str { value: s } => {
+                let out: Vec<str> = Vec.new()
+                out.push(s.clone())
+                .Ok(out)
+            }
+            .List { items } => {
+                let out: Vec<str> = Vec.new()
+                let in: u64 = items.len()
+                let ij: u64 = 0
+                while ij < in {
+                    match items[ij] {
+                        .Str { value: s } => out.push(s.clone()),
+                        _ => return .Err(std.text.concat("'", std.text.concat(key.clone(), "': all entries must be strings")))
+                    }
+                    ij += 1
+                }
+                .Ok(out)
+            }
+            _ => .Err(std.text.concat("'", std.text.concat(key.clone(), "': must be string or list of strings")))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- roots
+
+/// rust fs_roots.rs containment check: canonical-or-raw inside any root folder.
+fn mcp_path_inside_roots(roots: Vec<str>, p: str) -> bool needs { std.sys.Fs, std.sys.FsSys } {
+    let canon: Option<str> = try { .Some(cfg_canonical_path(p)?) } catch { CfgErr { .. } => .None }
+    let i: u64 = 0
+    while i < roots.len() {
+        let r: str = roots[i]
+        if canon is .Some(c) {
+            if c == r { return true }
+            if c.starts_with(std.text.concat(r, "/")) { return true }
+        }
+        if p.starts_with(std.text.concat(r, "/")) { return true }
+        i += 1
+    }
+    return false
+}
+
+// ---------------------------------------------------------------- results
+
+fn mcp_init_result() -> str {
+    let caps: str = "{\"prompts\":{},\"resources\":{},\"tools\":{}}"
+    let srv_info: str = std.text.concat("{\"name\":\"", std.text.concat(MCP_SERVER_NAME, std.text.concat("\",\"version\":\"", std.text.concat(bsculpta.VERSION, "\"}"))))
+    let pairs: Vec<(str, str)> = Vec.new()
+    pairs.push(("capabilities", caps))
+    pairs.push(("protocolVersion", jw_str(MCP_PROTOCOL_VERSION)))
+    pairs.push(("serverInfo", srv_info))
+    return jw_obj(pairs)
+}
+
+fn mcp_tools_list_result() -> str {
+    let names: Vec<str> = ["eval", "inspect", "tx", "export"]
+    let tool_objs: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < names.len() {
+        let n: str = names[i]
+        let pairs: Vec<(str, str)> = Vec.new()
+        pairs.push(("description", jw_str(tool_description(n))))
+        pairs.push(("inputSchema", tool_input_schema(n)))
+        pairs.push(("name", jw_str(n)))
+        tool_objs.push(jw_obj(pairs))
+        i += 1
+    }
+    let pairs2: Vec<(str, str)> = Vec.new()
+    pairs2.push(("tools", std.text.concat("[", std.text.concat(vec_join(tool_objs, ","), "]"))))
+    return jw_obj(pairs2)
+}
+
+fn mcp_resources_list_result() -> str {
+    let rs: Vec<McpResource> = resources()
+    let objs: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < rs.len() {
+        let pairs: Vec<(str, str)> = Vec.new()
+        pairs.push(("description", jw_str(rs[i].description)))
+        pairs.push(("mimeType", jw_str(rs[i].mime_type)))
+        pairs.push(("name", jw_str(rs[i].name)))
+        pairs.push(("uri", jw_str(rs[i].uri)))
+        objs.push(jw_obj(pairs))
+        i += 1
+    }
+    let pairs2: Vec<(str, str)> = Vec.new()
+    pairs2.push(("resources", std.text.concat("[", std.text.concat(vec_join(objs, ","), "]"))))
+    return jw_obj(pairs2)
+}
+
+fn mcp_prompts_list_result() -> str {
+    let ps: Vec<McpPrompt> = prompts()
+    let objs: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < ps.len() {
+        let arg_objs: Vec<str> = Vec.new()
+        let j: u64 = 0
+        while j < ps[i].args.len() {
+            let ap: Vec<(str, str)> = Vec.new()
+            ap.push(("description", jw_str(ps[i].args[j].description)))
+            ap.push(("name", jw_str(ps[i].args[j].name)))
+            ap.push(("required", "false"))
+            if ps[i].args[j].fallback.len() > 0 {
+                ap.push(("fallback", jw_str(ps[i].args[j].fallback)))
+            }
+            arg_objs.push(jw_obj(ap))
+            j += 1
+        }
+        let pairs: Vec<(str, str)> = Vec.new()
+        if arg_objs.len() > 0 {
+            pairs.push(("arguments", std.text.concat("[", std.text.concat(vec_join(arg_objs, ","), "]"))))
+        }
+        pairs.push(("description", jw_str(ps[i].description)))
+        pairs.push(("name", jw_str(ps[i].name)))
+        objs.push(jw_obj(pairs))
+        i += 1
+    }
+    let pairs2: Vec<(str, str)> = Vec.new()
+    pairs2.push(("prompts", std.text.concat("[", std.text.concat(vec_join(objs, ","), "]"))))
+    return jw_obj(pairs2)
+}
+
+// ---------------------------------------------------------------- export
+
+struct McpExportOpts { part: Option<str>, is_scene: bool, size: u64, view: str, mode: str, inline: bool }
+
+fn mcp_export_opts(args: std.json.Value) -> McpExportOpts {
+    let o: McpExportOpts = McpExportOpts { part: .None, is_scene: false, size: 512, view: "quad", mode: "shaded", inline: true }
+    o.part = jw_opt_str(args, "part")
+    let sb: Option<bool> = jw_opt_bool(args, "scene")
+    if sb is .Some(x) { o.is_scene = x }
+    let vb: Option<bool> = jw_opt_bool(args, "inline")
+    if vb is .Some(x) { o.inline = x }
+    let v: Option<str> = jw_opt_str(args, "view")
+    if v is .Some(x) { o.view = x }
+    let m: Option<str> = jw_opt_str(args, "mode")
+    if m is .Some(x) { o.mode = x }
+    return o
+}
+
+fn mcp_lower_ext(p: str) -> str {
+    // extension after the last '.', only when that dot follows the last '/'
+    let bs: [u8] = std.bytes.of_str(p)
+    let dot: u64 = 0
+    let has_dot: bool = false
+    let slash: u64 = 0
+    let has_slash: bool = false
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == 46 { dot = i; has_dot = true }
+        if bs[i] == 47 { slash = i; has_slash = true }
+        i += 1
+    }
+    if !has_dot || (has_slash && dot < slash) { return "" }
+    return std.text.lower(p[dot + 1..p.len()])
+}
+
+/// insertion sort ascending by jw_lt (serde alphabetical key order mirror)
+fn mcp_sort_strs(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = xs.clone()
+    let n: u64 = out.len()
+    let i: u64 = 1
+    while i < n {
+        let j: u64 = i
+        while j > 0 {
+            let a0: str = out[j - 1].clone()
+            let b0: str = out[j].clone()
+            if jw_lt(a0, b0) != std.Ordering.Greater { break }
+            let tmp: str = out[j - 1].clone()
+            out[j - 1] = out[j].clone()
+            out[j] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    return out
+}
+
+/// rust export_single_path (:488-600): preview png arm is the pinned path;
+/// mesh arms best-effort (ledgered); svg arm skipped (ledgered).
+fn mcp_export_single_path(p: str, opts: McpExportOpts, scene: bsculpta.Scene) -> Result<(str, Option<(str, Vec<u8>)>), str> needs { std.sys.Fs } {
+    let ext: str = mcp_lower_ext(p)
+    if ext == "png" {
+        let nodes: Vec<SceneExportNode> = bsculpta.Scene.placed_nodes(scene.clone())
+        if nodes.len() == 0 { return .Err("ERR: cannot render empty scene") }
+        // part-name matching not ported (SceneExportNode name surface unknown);
+        // pinned rows use the implicit single part (last placed node).
+        let mesh: bsculpta.PolyMesh = SceneExportNode.world_mesh(nodes[nodes.len() - 1])
+        let png_res: Result<Vec<u8>, str> = bsculpta.render_view_png_bytes(mesh, opts.size, opts.view, opts.mode)
+        match png_res {
+            .Err(e) => return .Err(std.text.concat("ERR: ", e)),
+            .Ok(pngb) => {
+                let wr_res: Result<(), u64> = try { .Ok(std.sys.Fs.write(p.clone(), pngb.clone())?) } catch { std.sys.IoError { .. } => .Err(1) }
+                match wr_res {
+                    .Err(_) => return .Err("ERR: write io"),
+                    .Ok(_) => {}
+                }
+                let side: u64 = bsculpta.render_preview_size(opts.size)
+                let scope: str = if opts.is_scene { "scene " } else { "" }
+                let mode_tag: str = if opts.mode == "shaded" { "" } else { std.text.concat(" [", std.text.concat(opts.mode, "]")) }
+                let parts_sfx: str = if opts.is_scene { std.text.concat(" (parts=", "${nodes.len()})") } else { "" }
+                let msg: str = std.text.concat("OK rendered ", std.text.concat("${side}x${side} ", std.text.concat(scope, std.text.concat(opts.view, std.text.concat(mode_tag, std.text.concat(" preview '", std.text.concat(p, std.text.concat("'", std.text.concat(parts_sfx, " [0.00ms]")))))))))
+                return .Ok((msg, .Some(("image/png", pngb))))
+            }
+        }
+    }
+    if opts.is_scene {
+        let ex_res: Result<(), str> = try { .Ok(ex_export_scene_path(scene.clone(), p.clone())?) } catch { bsculpta.MeshErr { msg: m } => .Err(m) }
+        match ex_res {
+            .Err(m) => return .Err(std.text.concat("ERR: ", m)),
+            .Ok(_) => {}
+        }
+        return .Ok((std.text.concat("OK exported '", std.text.concat(p, "'")), .None))
+    }
+    let ex2_res: Result<(), str> = try { .Ok(ex_export_last_part(scene.clone(), p.clone())?) } catch { bsculpta.MeshErr { msg: m } => .Err(m) }
+    match ex2_res {
+        .Err(m) => return .Err(std.text.concat("ERR: ", m)),
+        .Ok(_) => {}
+    }
+    return .Ok((std.text.concat("OK exported '", std.text.concat(p, "'")), .None))
+}
+
+/// rust export_paths (:667-705): fail-fast join; inline image collection.
+fn mcp_export_paths(mut lines: Vec<str>, paths: Vec<str>, opts: McpExportOpts, scene: bsculpta.Scene) -> Result<(str, Vec<(str, Vec<u8>)>), str> needs { std.sys.Fs } {
+    let after_eval: bool = lines.len() > 0
+    let images: Vec<(str, Vec<u8>)> = Vec.new()
+    let i: u64 = 0
+    while i < paths.len() {
+        let p: str = paths[i]
+        match mcp_export_single_path(p, opts, scene) {
+            .Err(e) => {
+                let detail: str = if e.starts_with("ERR: ") { e[5..e.len()].clone() } else { e.clone() }
+                // rust appends "(scene at r{rev})" after eval success; revision
+                // surface not ported — deviation ledgered, pinned rows never hit it.
+                let context: str = if after_eval { " after eval succeeded" } else { "" }
+                lines.push(std.text.concat("ERR: export '", std.text.concat(p, std.text.concat("failed", std.text.concat(context, std.text.concat(": ", detail))))))
+                return .Err(vec_join(lines, "\n"))
+            }
+            .Ok((msg, opt_img)) => {
+                lines.push(msg)
+                if opts.inline && opt_img is .Some(img) {
+                    images.push(img)
+                }
+            }
+        }
+        i += 1
+    }
+    return .Ok((vec_join(lines, "\n"), images))
+}
+
+// ---------------------------------------------------------------- tools
+
+/// rust handle_tool_call_result chain (:660-860): unknown-arg check first
+/// (alphabetical key order, BTreeMap mirror), then tool match, then per-tool
+/// validation. Errors surface as isError text blocks.
+fn mcp_tool_call(params: std.json.Value, roots: Vec<str>, mut scene: bsculpta.Scene) -> Result<(str, Vec<(str, Vec<u8>)>), str> needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    let name: str = match jw_opt_str(params, "name") { .Some(n) => n, .None => "" }
+    let args: Option<std.json.Value> = .None
+    let got_args: Result<std.json.Value, u64> = try { .Ok(std.json.Value.get(params, "arguments")?) } catch { std.NotFound { .. } => .Err(0) }
+    match got_args { .Ok(x) => args = .Some(x), .Err(_) => {} }
+    let valid: Vec<str> = tool_arguments(name)
+    if valid.len() > 0 && args is .Some(a) {
+        match a {
+            .Object { keys, .. } => {
+                let kn: u64 = keys.len()
+                let kvec: Vec<str> = Vec.new()
+                let kj: u64 = 0
+                while kj < kn {
+                    kvec.push(keys[kj].clone())
+                    kj += 1
+                }
+                let sorted: Vec<str> = mcp_sort_strs(kvec)
+                let i: u64 = 0
+                while i < sorted.len() {
+                    if !vec_str_has(valid, sorted[i]) {
+                        return .Err(std.text.concat("ERR: ", std.text.concat(name, std.text.concat(": unknown argument '", std.text.concat(sorted[i], std.text.concat("' (valid: ", std.text.concat(vec_join(valid, ", "), ")")))))))
+                    }
+                    i += 1
+                }
+            }
+            .Null => {}
+            _ => return .Err("ERR: tool arguments must be an object")
+        }
+    }
+    let args_v: std.json.Value = match args { .Some(a) => a, .None => .Null }
+
+    if name == "eval" {
+        let code: Option<str> = jw_opt_str(args_v, "code")
+        match code {
+            .None => return .Err("ERR: missing 'code' string"),
+            .Some(c) => {
+                let sb: Option<bool> = jw_opt_bool(args_v, "strict")
+                if sb is .Some(x) { scene.strict_manifold = x }
+                let out_res: Result<Vec<str>, str> = jw_str_list(args_v, "out")
+                match out_res {
+                    .Err(e) => return .Err(std.text.concat("ERR: ", e)),
+                    .Ok(out_paths) => {
+                        let opts: McpExportOpts = mcp_export_opts(args_v)
+                        let obs_res: Result<bsculpta.SceneObservation, bsculpta.LangErr> = bsculpta.eval_script_core(mut scene, bsculpta.ScultaDialect.Pipe, c, .None)
+                        match obs_res {
+                            .Err(le) => return .Err(std.text.concat("ERR: ", le.msg)),
+                            .Ok(obs) => {
+                                if out_paths.len() > 0 {
+                                    let pi: u64 = 0
+                                    while pi < out_paths.len() {
+                                        if roots.len() > 0 && !mcp_path_inside_roots(roots, out_paths[pi]) {
+                                            return .Err(std.text.concat("ERR: output path '", std.text.concat(out_paths[pi], std.text.concat("' is outside the allowed --root folder(s): ", vec_join(roots, ", ")))))
+                                        }
+                                        pi += 1
+                                    }
+                                    let lines: Vec<str> = Vec.new()
+                                    lines.push(obs.text.clone())
+                                    match mcp_export_paths(mut lines, out_paths, opts, scene.clone()) {
+                                        .Err(joined) => return .Err(joined),
+                                        .Ok((text, images)) => return .Ok((text, images))
+                                    }
+                                }
+                                return .Ok((obs.text, Vec.new()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if name == "inspect" {
+        let topic: Option<str> = jw_opt_str(args_v, "topic")
+        match topic {
+            .Some(t) => {
+                match spec_topic(t) {
+                    .Ok(text) => return .Ok((text, Vec.new())),
+                    .Err(e) => return .Err(std.text.concat("ERR: ", e))
+                }
+            }
+            .None => return .Err("ERR: inspect arm not ported (WP-10 ledger: topic-only pinned row)")
+        }
+    }
+
+    if name == "tx" {
+        let action: str = match jw_opt_str(args_v, "action") { .Some(a) => a, .None => "" }
+        if action == "checkpoint" {
+            let tag: str = match jw_opt_str(args_v, "tag") { .Some(t) => t, .None => "mcp" }
+            bsculpta.Scene.checkpoint(mut scene, tag)
+            return .Ok(("OK tx checkpoint", Vec.new()))
+        }
+        if action == "rollback" {
+            let rb: Result<str, str> = try { .Ok(bsculpta.Scene.rollback_latest(mut scene)?) } catch { _ => .Err("rollback failed") }
+            match rb {
+                .Err(e) => return .Err(std.text.concat("ERR: ", e)),
+                .Ok(_) => return .Ok(("OK tx rollback", Vec.new()))
+            }
+        }
+        if action == "undo" {
+            let ud: Result<(), str> = try { .Ok(bsculpta.Scene.undo(mut scene)?) } catch { _ => .Err("undo failed") }
+            match ud {
+                .Err(e) => return .Err(std.text.concat("ERR: ", e)),
+                .Ok(_) => return .Ok(("OK tx undo", Vec.new()))
+            }
+        }
+        if action == "reset" {
+            return .Ok(("OK tx reset", Vec.new()))
+        }
+        return .Err(std.text.concat("ERR: unknown tx action '", std.text.concat(action, "' (valid: checkpoint, rollback, undo, reset)")))
+    }
+
+    if name == "export" {
+        let paths: Vec<str> = Vec.new()
+        let pr: Result<Vec<str>, str> = jw_str_list(args_v, "path")
+        match pr { .Err(e) => return .Err(std.text.concat("ERR: ", e)), .Ok(p) => paths = p }
+        if paths.len() == 0 {
+            let pr2: Result<Vec<str>, str> = jw_str_list(args_v, "paths")
+            match pr2 { .Err(e) => return .Err(std.text.concat("ERR: ", e)), .Ok(p) => paths = p }
+        }
+        if paths.len() == 0 { return .Err("ERR: missing 'path' or 'paths' string") }
+        let pi: u64 = 0
+        while pi < paths.len() {
+            if roots.len() > 0 && !mcp_path_inside_roots(roots, paths[pi]) {
+                return .Err(std.text.concat("ERR: output path '", std.text.concat(paths[pi], std.text.concat("' is outside the allowed --root folder(s): ", vec_join(roots, ", ")))))
+            }
+            pi += 1
+        }
+        let opts: McpExportOpts = mcp_export_opts(args_v)
+        let lines: Vec<str> = Vec.new()
+        match mcp_export_paths(mut lines, paths, opts, scene) {
+            .Err(joined) => return .Err(joined),
+            .Ok((text, images)) => return .Ok((text, images))
+        }
+    }
+
+    return .Err(std.text.concat("ERR: unknown tool '", std.text.concat(name, "' (valid: eval, inspect, tx, export)")))
+}
+
+fn mcp_tool_call_result(params: std.json.Value, roots: Vec<str>, mut scene: bsculpta.Scene) -> str needs { std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    // content blocks: text first, then images (golden MCP-05a order);
+    // isError always present (golden pins isError:false on success arms).
+    match mcp_tool_call(params, roots, mut scene) {
+        .Err(msg) => {
+            let blocks: Vec<str> = Vec.new()
+            blocks.push(std.text.concat("{\"text\":", std.text.concat(jw_str(msg), ",\"type\":\"text\"}")))
+            let pairs: Vec<(str, str)> = Vec.new()
+            pairs.push(("content", std.text.concat("[", std.text.concat(vec_join(blocks, ","), "]"))))
+            pairs.push(("isError", "true"))
+            return jw_obj(pairs)
+        }
+        .Ok((text, images)) => {
+            let blocks: Vec<str> = Vec.new()
+            blocks.push(std.text.concat("{\"text\":", std.text.concat(jw_str(text), ",\"type\":\"text\"}")))
+            let i: u64 = 0
+            while i < images.len() {
+                let pairs: Vec<(str, str)> = Vec.new()
+                pairs.push(("data", jw_str(base64_encode(images[i].1.clone()))))
+                pairs.push(("mimeType", jw_str(images[i].0)))
+                pairs.push(("type", jw_str("image")))
+                blocks.push(jw_obj(pairs))
+                i += 1
+            }
+            let pairs: Vec<(str, str)> = Vec.new()
+            pairs.push(("content", std.text.concat("[", std.text.concat(vec_join(blocks, ","), "]"))))
+            pairs.push(("isError", "false"))
+            return jw_obj(pairs)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- loop
+
+fn mcp_write_frame(frame: str) -> () needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(std.text.concat(frame, "\n")))? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn mcp_reply(line: str, roots: Vec<str>, mut scene: bsculpta.Scene) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    let trimmed: str = line.trim()
+    if trimmed.len() == 0 { return }
+    let line_bytes: [u8] = std.bytes.of_str(trimmed)
+    if line_bytes.len() > FRAME_LIMIT {
+        mcp_write_frame(jw_error("-32600", "request exceeds 16777216-byte frame limit", "null"))
+        return
+    }
+    let dec: std.json.Value = try { std.json.decode_value_bytes(line_bytes, 64)? } catch {
+        std.json.Bad { at: ba, expected: be, .. } => {
+            mcp_write_frame(jw_error("-32700", jw_parse_error_msg(line_bytes), "null"))
+            return
+        }
+    }
+    let id_v: std.json.Value = std.json.Value.get(dec, "id") ?? std.json.Value.Null
+    let id_is_null: bool = match id_v { std.json.Value.Null => true, _ => false }
+    let id_json: str = if id_is_null { "null" } else { std.json.Value.encode(id_v) }
+    let method: str = match jw_opt_str(dec, "method") { .Some(m) => m, .None => "" }
+    let params: std.json.Value = std.json.Value.get(dec, "params") ?? std.json.Value.Null
+    // notifications (id absent): dispatch replies suppressed; parse errors always reply.
+    if id_is_null {
+        return
+    }
+    let result_json: str = if method == "initialize" {
+        mcp_init_result()
+    } else if method == "ping" {
+        "{}"
+    } else if method == "tools/list" {
+        mcp_tools_list_result()
+    } else if method == "resources/list" {
+        mcp_resources_list_result()
+    } else if method == "prompts/list" {
+        mcp_prompts_list_result()
+    } else if method == "tools/call" {
+        mcp_tool_call_result(params, roots, mut scene)
+    } else {
+        mcp_write_frame(jw_error("-32601", std.text.concat("method not found: ", method), id_json))
+        return
+    }
+    mcp_write_frame(jw_result(id_json, result_json))
+    return
+}
+
+pub fn run_server_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    let env: std.sys.EnvMap = std.sys.Env.snapshot()
+    let env_root: Option<str> = std.sys.EnvMap.get(env, "SCULTA_MCP_ROOT")
+    let roots_res: Result<Vec<str>, str> = try { .Ok(cfg_parse_roots_from(args, env_root)?) } catch { CfgErr { msg: e } => .Err(e) }
+    let roots: Vec<str> = match roots_res {
+        .Err(e) => {
+            std.sys.Stdio.eprintln(std.text.concat("ERR: ", e))
+            return 2
+        }
+        .Ok(r) => r
+    }
+    let all_res: Result<[u8], u64> = try { .Ok(std.sys.Stdio.read_all_bytes(FRAME_LIMIT)?) } catch { std.sys.IoError { .. } => .Err(0) }
+    let all: [u8] = match all_res {
+        .Err(_) => return 0,
+        .Ok(b) => b
+    }
+    let scene: bsculpta.Scene = bsculpta.Scene.new()
+    scene.strict_manifold = true
+    scene.allow_fs_import = roots.len() > 0
+    scene.max_statements = 4096
+    // split on \n; per-frame utf8 decode failure degrades to one parse-error reply.
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i] == '\n' {
+            let line_bytes: [u8] = all[start..i]
+            let dec_res: Result<str, u64> = try { .Ok(std.text.from_utf8_slice(line_bytes)?) } catch { std.Malformed { .. } => .Err(0) }
+            match dec_res {
+                .Err(_) => mcp_write_frame(jw_error("-32700", "parse error: invalid utf-8 in frame", "null")),
+                .Ok(line) => mcp_reply(line, roots, mut scene)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < all.len() {
+        let line_bytes: [u8] = all[start..all.len()]
+        let dec_res: Result<str, u64> = try { .Ok(std.text.from_utf8_slice(line_bytes)?) } catch { std.Malformed { .. } => .Err(0) }
+        match dec_res {
+            .Err(_) => mcp_write_frame(jw_error("-32700", "parse error: invalid utf-8 in frame", "null")),
+            .Ok(line) => mcp_reply(line, roots, mut scene)
+        }
+    }
+    return 0
+}

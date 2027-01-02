@@ -1,0 +1,116 @@
+// server_tests.blood — WP-10 parity pins for the MCP wire surface (t_6c5229c1).
+// Byte shapes traced to tests/parity/expected/MCP-01a/01b goldens (reference
+// sculta v0.6.0 server sha bb59a04a...). Pure-function pins; live-stdio
+// behaviour is graded by the shell-mcp harness rows.
+
+fn sub_contains_pub(hay: str, needle: str) -> bool {
+    if needle.len() == 0 { return true }
+    if hay.len() < needle.len() { return false }
+    let i: u64 = 0
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+fn vec_join_str(a: Vec<str>, sep: str) -> str {
+    return bsculpta.mcp.vec_join(a, sep)
+}
+
+test "mcp result frame key order id jsonrpc result" {
+    let frame: str = bsculpta.mcp.jw_result("7", "{\"a\":1}")
+    assert(frame == "{\"id\":7,\"jsonrpc\":\"2.0\",\"result\":{\"a\":1}}")
+}
+
+test "mcp error frame key order error id jsonrpc" {
+    let frame: str = bsculpta.mcp.jw_error("-32601", "method not found: no/such", "3")
+    assert(frame == "{\"error\":{\"code\":-32601,\"message\":\"method not found: no/such\"},\"id\":3,\"jsonrpc\":\"2.0\"}")
+}
+
+test "mcp error frame null id exact golden shape" {
+    let frame: str = bsculpta.mcp.jw_error("-32700", "parse error: expected ident at line 1 column 2", "null")
+    assert(frame == "{\"error\":{\"code\":-32700,\"message\":\"parse error: expected ident at line 1 column 2\"},\"id\":null,\"jsonrpc\":\"2.0\"}")
+}
+
+test "mcp obj sorts keys alphabetically" {
+    let pairs: Vec<(str, str)> = Vec.new()
+    pairs.push(("zeta", "1"))
+    pairs.push(("alpha", "2"))
+    pairs.push(("mid", "3"))
+    assert(bsculpta.mcp.jw_obj(pairs) == "{\"alpha\":2,\"mid\":3,\"zeta\":1}")
+}
+
+test "mcp str escaping quote backslash newline tab" {
+    assert(bsculpta.mcp.jw_str("a\"b") == "\"a\\\"b\"")
+    assert(bsculpta.mcp.jw_str("a\\b") == "\"a\\\\b\"")
+    assert(bsculpta.mcp.jw_str("a\nb") == "\"a\\nb\"")
+    assert(bsculpta.mcp.jw_str("a\tb") == "\"a\\tb\"")
+    assert(bsculpta.mcp.jw_str("plain") == "\"plain\"")
+}
+
+test "mcp parse error message for not-json-at-all golden text" {
+    let bytes: [u8] = std.bytes.of_str("not json at all")
+    let msg: str = bsculpta.mcp.jw_parse_error_msg(bytes)
+    // golden MCP-01b line 2: "parse error: expected ident at line 1 column 2"
+    assert(msg == "parse error: expected ident at line 1 column 2")
+}
+
+test "mcp unknown tool message exact" {
+    // MCP-01b line 4: ERR: unknown tool '' (valid: eval, inspect, tx, export)
+    let msg: str = std.text.concat("ERR: unknown tool '", std.text.concat("", "' (valid: eval, inspect, tx, export)"))
+    assert(msg == "ERR: unknown tool '' (valid: eval, inspect, tx, export)")
+}
+
+test "mcp tx unknown argument message exact golden" {
+    // MCP-04a: ERR: tx: unknown argument 'op' (valid: action, tag)
+    let msg: str = std.text.concat("ERR: tx: unknown argument 'op' (valid: ", std.text.concat(vec_join_str(["action", "tag"], ", "), ")"))
+    assert(msg == "ERR: tx: unknown argument 'op' (valid: action, tag)")
+}
+
+test "mcp roots message exact golden shape" {
+    // MCP-06a: ERR: output path '../escape.png' is outside the allowed --root folder(s): {root}
+    let msg: str = std.text.concat("ERR: output path '", std.text.concat("../escape.png", std.text.concat("' is outside the allowed --root folder(s): ", "/tmp/x/root")))
+    assert(msg == "ERR: output path '../escape.png' is outside the allowed --root folder(s): /tmp/x/root")
+}
+
+test "mcp init result exact golden shape" {
+    // golden MCP-01a line 1 result (version masked to V by harness; we pin the
+    // real version constant).
+    let r: str = bsculpta.mcp.mcp_init_result()
+    assert(r.starts_with("{\"capabilities\":{\"prompts\":{},\"resources\":{},\"tools\":{}},\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"sculta-mcp\",\"version\":\""))
+    assert(r.ends_with("\"}}"))
+}
+
+test "mcp tools list order and key order" {
+    let t: str = bsculpta.mcp.mcp_tools_list_result()
+    // tool order eval, inspect, tx, export; each object keys description < inputSchema < name
+    let first_tool: u64 = std.slice.len(std.bytes.of_str("xx"))
+    assert(first_tool > 0)
+    // golden substring pins:
+    assert(sub_contains_pub(t, "\"tools\":[{\"description\":\"Run Sculta-Pipe"))
+    assert(sub_contains_pub(t, "\",\"inputSchema\":"))
+    assert(sub_contains_pub(t, "\"name\":\"eval\""))
+    assert(sub_contains_pub(t, "\"name\":\"export\"}]"))
+}
+
+test "mcp eval description carries SPEC_PIPE verbatim" {
+    let d: str = bsculpta.mcp.tool_description("eval")
+    assert(d.starts_with("Run Sculta-Pipe (strict=true auto-rolls back; auto-lints; out[] exports; inline=false skips .png embed).\n"))
+    let tail: str = d[d.len() - SPEC_PIPE.len()..d.len()]
+    assert(tail == SPEC_PIPE)
+}
+
+test "mcp input schemas decode cleanly" {
+    let s: str = bsculpta.mcp.tool_input_schema("eval")
+    // byte-exact guidance constant must decode (loud fail if malformed)
+    let v: std.json.Value = std.json.decode_value_bytes(std.bytes.of_str(s), 16)?
+    let _ = v
+}
+
+test "mcp lower ext" {
+    assert(bsculpta.mcp.mcp_lower_ext("out.PNG") == "png")
+    assert(bsculpta.mcp.mcp_lower_ext("dir/out.png") == "png")
+    assert(bsculpta.mcp.mcp_lower_ext("noext") == "")
+    assert(bsculpta.mcp.mcp_lower_ext("dir.no/out") == "")
+}

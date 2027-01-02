@@ -1,0 +1,14 @@
+/// Stamp: developer@task/t_6c5229c1
+/// WP-11 HTTP server program entry. Built as bsculpta.srv.main ->
+/// /tmp/bsculpta-srv; graded by tests/run_acceptance.sh shell-srv rows via
+/// BSCUL_SRV_BIN (harness spawns `"$bin" --bind 127.0.0.1:$SRV_PORT --workers 2`,
+/// health-polls /health, then curls the pinned routes).
+namespace bsculpta.srv
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Fs } {
+    provide { std.sys.Host } {
+        // run_srv_server is fail-free by construction (bind errors print and
+        // return 1 inline); a top-level catch would be unreachable.
+        return bsculpta.srv.run_srv_server()
+    }
+}

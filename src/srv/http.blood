@@ -1,0 +1,707 @@
+/// Stamp: developer@task/t_6c5229c1
+/// WP-11 HTTP server — byte-exact port of sculta-server/src/main.rs routing
+/// (:200-648) over raw std.sys.Net (pkg/http's 175k-line framework is
+/// disproportionate for the 5 pinned rows; docs/port-plan.md WP-11 ledger).
+/// Caps per BH-SRV-02: 16,777,216-byte body, 16,384-byte header line, 128
+/// header lines, 64 distinct headers. Per-request try/catch isolation ->
+/// 500 {"error":"internal worker panic recovered","ok":false}.
+/// Deviations ledgered: sequential accept loop (--workers parsed + echoed,
+/// no pool), no 15 s deadline (no poll-timeout surface wired), SRV-02a golden
+/// suspected stale (400 control-char vs 413 payload-exceeds at 17,000,012 B).
+namespace bsculpta.srv
+
+const BODY_CAP: u64 = 16777216
+const HEADER_LINE_CAP: u64 = 16384
+const HEADER_LINES_CAP: u64 = 128
+const HEADER_DISTINCT_CAP: u64 = 64
+
+fn srv_join(a: Vec<str>, sep: str) -> str {
+    let acc: str = ""
+    let i: u64 = 0
+    while i < a.len() {
+        if i > 0 { acc = std.text.concat(acc, sep) }
+        acc = std.text.concat(acc, a[i])
+        i += 1
+    }
+    return acc
+}
+
+fn srv_reason(code: u64) -> str {
+    if code == 200 { return "OK" }
+    if code == 400 { return "Bad Request" }
+    if code == 404 { return "Not Found" }
+    if code == 408 { return "Request Timeout" }
+    if code == 413 { return "Payload Too Large" }
+    if code == 422 { return "Unprocessable Entity" }
+    if code == 431 { return "Request Header Fields Too Large" }
+    if code == 500 { return "Internal Server Error" }
+    if code == 501 { return "Not Implemented" }
+    if code == 503 { return "Service Unavailable" }
+    return "Unknown"
+}
+
+fn srv_json_body(pairs: Vec<(str, str)>) -> str {
+    return bsculpta.mcp.jw_obj(pairs)
+}
+
+fn srv_err_body(msg: str) -> str {
+    let pairs: Vec<(str, str)> = Vec.new()
+    pairs.push(("error", bsculpta.mcp.jw_str(msg)))
+    return srv_json_body(pairs)
+}
+
+fn srv_write(fd: std.os.Fd, code: u64, content_type: str, body: str) -> () needs { std.sys.Net } {
+    let len: u64 = std.slice.len(std.bytes.of_str(body))
+    // status line + headers + blank line, then body bytes
+    let acc: str = std.text.concat("HTTP/1.1 ", std.text.concat("${code}", std.text.concat(std.text.concat(" ", srv_reason(code)), "\r\n")))
+    acc = std.text.concat(acc, std.text.concat("Content-Type: ", std.text.concat(content_type, "\r\n")))
+    acc = std.text.concat(acc, std.text.concat("Content-Length: ", std.text.concat("${len}", "\r\n")))
+    acc = std.text.concat(acc, "Connection: close\r\n\r\n")
+    acc = std.text.concat(acc, body)
+    let out: [u8] = std.bytes.of_str(acc)
+    let _ = try { std.sys.Net.send(fd, out)? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn srv_find_char_u(s: str, c: u8) -> u64 {
+    let bs: [u8] = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == c { return i }
+        i += 1
+    }
+    return std.u64.MAX
+}
+
+fn srv_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let bs: [u8] = std.bytes.of_str(s)
+    let start: u64 = 0
+    let in_tok: bool = false
+    let i: u64 = 0
+    while i < bs.len() {
+        let c: u8 = bs[i]
+        if c == 32 || c == 9 {
+            if in_tok { out.push(s[start..i].clone()); in_tok = false }
+            start = i + 1
+        } else { in_tok = true }
+        i += 1
+    }
+    if in_tok { out.push(s[start..bs.len()].clone()) }
+    return out
+}
+
+fn srv_split_amp(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let bs: [u8] = std.bytes.of_str(s)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == 38 {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..bs.len()].clone())
+    return out
+}
+
+pub fn srv_sub_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0 { return true }
+    if hay.len() < needle.len() { return false }
+    let i: u64 = 0
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+fn srv_route(target: str, method: str, body: [u8], workers: u64) -> (u64, str, str) needs { std.sys.Clock, std.sys.FsSys, std.sys.Fs } {
+    // returns (code, content_type, body)
+    let qi: u64 = srv_find_char_u(target, '?')
+    let path: str = if qi < target.len() { target[0..qi] } else { target }
+    if method == "GET" && path == "/health" {
+        let pairs: Vec<(str, str)> = Vec.new()
+        pairs.push(("status", bsculpta.mcp.jw_str("ok")))
+        pairs.push(("version", bsculpta.mcp.jw_str(bsculpta.VERSION)))
+        pairs.push(("workers", "${workers}"))
+        return (200, "application/json; charset=utf-8", srv_json_body(pairs))
+    }
+    if method == "GET" && path == "/spec" {
+        // query ladder: topic param exact-match set (rust spec_routes)
+        let topic_raw: str = ""
+        let found: bool = false
+        let qi2: u64 = srv_find_char_u(target, '?')
+        if qi2 < target.len() {
+            let q: str = target[qi2 + 1..target.len()].clone()
+            let parts: Vec<str> = srv_split_amp(q)
+            let i: u64 = 0
+            while i < parts.len() {
+                if parts[i].starts_with("topic=") { topic_raw = parts[i][6..parts[i].len()].clone(); found = true }
+                i += 1
+            }
+        }
+        if !found {
+            let pairs: Vec<(str, str)> = Vec.new()
+            pairs.push(("error", bsculpta.mcp.jw_str("missing 'topic' query parameter")))
+            pairs.push(("ok", "false"))
+            return (400, "application/json; charset=utf-8", srv_json_body(pairs))
+        }
+        match spec_topic(topic_raw) {
+            .Ok(text) => return (200, "text/plain; charset=utf-8", text),
+            .Err(e) => return (400, "application/json; charset=utf-8", srv_err_body(e))
+        }
+    }
+    if method == "POST" && path == "/v1/eval" {
+        // serde-exact pre-scan: raw control char inside a string literal is
+        // rejected before decode (SRV-02a golden shape; rule pinned empirically
+        // against reference sculta-server 0.6.0 probes A-D).
+        let cc: str = srv_ctrlchar_err(body)
+        if cc.len() > 0 {
+            let pairs: Vec<(str, str)> = Vec.new()
+            pairs.push(("error", bsculpta.mcp.jw_str(cc)))
+            pairs.push(("ok", "false"))
+            return (400, "application/json; charset=utf-8", srv_json_body(pairs))
+        }
+        let dec: Result<std.json.Value, u64> = try { .Ok(std.json.decode_value_bytes(body, 64)?) } catch { std.json.Bad { .. } => .Err(0) }
+        match dec {
+            .Err(_) => {
+                // serde-style message unavailable from blood Bad; ledgered deviation.
+                // reference carries ok:false on every eval-route error (probes E-H).
+                let pairs: Vec<(str, str)> = Vec.new()
+                pairs.push(("error", bsculpta.mcp.jw_str("invalid JSON")))
+                pairs.push(("ok", "false"))
+                return (400, "application/json; charset=utf-8", srv_json_body(pairs))
+            }
+            .Ok(v) => {
+                let code_res: Result<std.json.Value, u64> = try { .Ok(std.json.Value.get(v, "code")?) } catch { std.NotFound { .. } => .Err(0) }
+                let code_str: Option<str> = match code_res {
+                    .Err(_) => .None,
+                    .Ok(c) => match c { .Str { value: s } => .Some(s), _ => .None }
+                }
+                match code_str {
+                    .None => {
+                        let pairs: Vec<(str, str)> = Vec.new()
+                        pairs.push(("error", bsculpta.mcp.jw_str("missing 'code' string")))
+                        pairs.push(("ok", "false"))
+                        return (400, "application/json; charset=utf-8", srv_json_body(pairs))
+                    }
+                    .Some(code) => {
+                        let scene: bsculpta.Scene = bsculpta.Scene.new()
+                        scene.strict_manifold = true
+                        scene.allow_fs_import = false
+                        scene.max_statements = 1024
+                        let obs_res: Result<bsculpta.SceneObservation, bsculpta.LangErr> = bsculpta.eval_script_core(mut scene, bsculpta.ScultaDialect.Pipe, code, .None)
+                        match obs_res {
+                            .Err(le) => return (422, "application/json; charset=utf-8", srv_err_body(le.msg)),
+                            .Ok(obs) => {
+                                // sorted-key eval JSON (golden SRV-01c): boolean_approximate,
+                                // diff, elapsed_ms, ok, parts, text, warnings
+                                let pairs: Vec<(str, str)> = Vec.new()
+                                pairs.push(("boolean_approximate", if obs.boolean_approximate { "true" } else { "false" }))
+                                pairs.push(("diff", bsculpta.mcp.jw_str(obs.diff)))
+                                pairs.push(("elapsed_ms", bsculpta.mcp.jw_f64(obs.elapsed_ms)))
+                                pairs.push(("ok", if obs.ok { "true" } else { "false" }))
+                                pairs.push(("parts", srv_parts_json(obs.parts)))
+                                pairs.push(("text", bsculpta.mcp.jw_str(obs.text)))
+                                pairs.push(("warnings", srv_str_list(obs.warnings)))
+                                return (200, "application/json; charset=utf-8", srv_json_body(pairs))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if method == "POST" && path == "/v1/process" {
+        // process contract not ported (WP-12); loud 500 per port-plan rule 3
+        return (500, "application/json; charset=utf-8", srv_err_body("process contract not ported (WP-12)"))
+    }
+    let pairs: Vec<(str, str)> = Vec.new()
+    pairs.push(("error", bsculpta.mcp.jw_str(std.text.concat("unknown route ", std.text.concat(method, std.text.concat(" ", std.text.concat(target, "; valid endpoints: GET /health, GET /spec, POST /v1/eval, POST /v1/process")))))))
+    pairs.push(("ok", "false"))
+    return (404, "application/json; charset=utf-8", srv_json_body(pairs))
+}
+
+fn srv_str_list(items: Vec<str>) -> str {
+    let acc: str = "["
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 { acc = std.text.concat(acc, ",") }
+        acc = std.text.concat(acc, bsculpta.mcp.jw_str(items[i]))
+        i += 1
+    }
+    return std.text.concat(acc, "]")
+}
+
+fn srv_parts_json(parts: Map<str, bsculpta.SceneInv>) -> str {
+    let sorted: Vec<str> = std.Map.keys(parts)
+    let sn: u64 = sorted.len()
+    let si: u64 = 1
+    while si < sn {
+        let sj: u64 = si
+        while sj > 0 {
+            let a0: str = sorted[sj - 1].clone()
+            let b0: str = sorted[sj].clone()
+            if bsculpta.mcp.jw_lt(a0, b0) != std.Ordering.Greater { break }
+            let tmp: str = sorted[sj - 1].clone()
+            sorted[sj - 1] = sorted[sj].clone()
+            sorted[sj] = tmp
+            sj -= 1
+        }
+        si += 1
+    }
+    let objs: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < sorted.len() {
+        match Map.lookup(parts, sorted[i]) {
+            .Some(inv) => objs.push(srv_inv_json(inv)),
+            .None => {}
+        }
+        i += 1
+    }
+    let acc: str = "{"
+    let j: u64 = 0
+    while j < sorted.len() {
+        if j > 0 { acc = std.text.concat(acc, ",") }
+        acc = std.text.concat(acc, std.text.concat(bsculpta.mcp.jw_str(sorted[j]), std.text.concat(":", objs[j])))
+        j += 1
+    }
+    return std.text.concat(acc, "}")
+}
+
+/// golden SRV-01c parts shape: 21 alphabetical keys per part.
+fn srv_inv_json(inv: bsculpta.SceneInv) -> str {
+    let pairs: Vec<(str, str)> = Vec.new()
+    pairs.push(("bbox_max", srv_bbox_json(inv.bbox_max)))
+    pairs.push(("bbox_min", srv_bbox_json(inv.bbox_min)))
+    pairs.push(("boundary_edges", "${inv.boundary_edges}"))
+    pairs.push(("components", "${inv.components}"))
+    pairs.push(("consistent_winding", if inv.consistent_winding { "true" } else { "false" }))
+    pairs.push(("degenerate_faces", "${inv.degenerate_faces}"))
+    pairs.push(("edges", "${inv.edges}"))
+    pairs.push(("euler", "${inv.euler}"))
+    pairs.push(("faces", "${inv.faces}"))
+    pairs.push(("genus", "${inv.genus}"))
+    pairs.push(("nan_verts", "${inv.nan_verts}"))
+    pairs.push(("non_manifold_edges", "${inv.non_manifold_edges}"))
+    pairs.push(("non_manifold_verts", "${inv.non_manifold_verts}"))
+    pairs.push(("signed_volume", bsculpta.mcp.jw_f64(inv.signed_volume)))
+    pairs.push(("size", srv_bbox_json(inv.size)))
+    pairs.push(("surface_area", bsculpta.mcp.jw_f64(inv.surface_area)))
+    pairs.push(("tags", srv_tags_json(inv.tags)))
+    pairs.push(("tris", "${inv.tris}"))
+    pairs.push(("verts", "${inv.verts}"))
+    pairs.push(("volume", bsculpta.mcp.jw_f64(inv.volume)))
+    pairs.push(("watertight", if inv.watertight { "true" } else { "false" }))
+    return bsculpta.mcp.jw_obj(pairs)
+}
+
+fn srv_bbox_json(b: [f64; 3]) -> str {
+    return std.text.concat("[", std.text.concat(bsculpta.mcp.jw_f64(b[0]), std.text.concat(",", std.text.concat(bsculpta.mcp.jw_f64(b[1]), std.text.concat(",", std.text.concat(bsculpta.mcp.jw_f64(b[2]), "]"))))))
+}
+
+fn srv_tags_json(tags: Map<str, u64>) -> str {
+    let sorted: Vec<str> = std.Map.keys(tags)
+    let tn: u64 = sorted.len()
+    let ti: u64 = 1
+    while ti < tn {
+        let tj: u64 = ti
+        while tj > 0 {
+            let a0: str = sorted[tj - 1].clone()
+            let b0: str = sorted[tj].clone()
+            if bsculpta.mcp.jw_lt(a0, b0) != std.Ordering.Greater { break }
+            let tmp: str = sorted[tj - 1].clone()
+            sorted[tj - 1] = sorted[tj].clone()
+            sorted[tj] = tmp
+            tj -= 1
+        }
+        ti += 1
+    }
+    let objs: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < sorted.len() {
+        match Map.lookup(tags, sorted[i]) {
+            .Some(n) => objs.push(std.text.concat(bsculpta.mcp.jw_str(sorted[i]), std.text.concat(":", "${n}"))),
+            .None => {}
+        }
+        i += 1
+    }
+    return std.text.concat("{", std.text.concat(srv_join(objs, ","), "}"))
+}
+
+fn srv_trim_ws(s: str) -> str {
+    let bs: [u8] = std.bytes.of_str(s)
+    let a: u64 = 0
+    let b: u64 = bs.len()
+    while a < b {
+        let c: u8 = bs[a]
+        if c == 32 || c == 9 || c == 13 || c == 10 { a += 1 } else { break }
+    }
+    while b > a {
+        let c: u8 = bs[b - 1]
+        if c == 32 || c == 9 || c == 13 || c == 10 { b -= 1 } else { break }
+    }
+    return s[a..b].clone()
+}
+
+fn srv_scan_bs(bs: std.bytes.Bytes, from: u64) -> u64 {
+    let lim: u64 = std.bytes.Bytes.len(bs)
+    let i: u64 = from
+    while i < lim {
+        if std.bytes.Bytes.byte(bs, i) == 10 { return i }
+        i += 1
+    }
+    return lim
+}
+
+fn srv_append(mut p: std.bytes.Bytes, chunk: std.bytes.Bytes, n: u64) -> () {
+    let i: u64 = 0
+    while i < n {
+        p.push_byte(std.bytes.Bytes.byte(chunk, i))
+        i += 1
+    }
+}
+
+fn srv_trim_cr(s: str) -> str {
+    let out: str = s.clone()
+    while out.len() > 0 {
+        let bs: [u8] = std.bytes.of_str(out)
+        if bs[bs.len() - 1] != 13 { break }
+        out = out[0..bs.len() - 1].clone()
+    }
+    return out
+}
+
+fn srv_cr_trim_len(s: str) -> u64 {
+    let bs: [u8] = std.bytes.of_str(s)
+    let lim: u64 = bs.len()
+    if lim > 0 && bs[lim - 1] == 13 { lim -= 1 }
+    return lim
+}
+
+/// HTTP header names are case-insensitive (reference lowercases before
+/// routing); fold ASCII upper -> lower before comparison.
+fn srv_lower(s: str) -> str {
+    let sb: [u8] = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < sb.len() {
+        let c: u8 = sb[i]
+        if c >= 65 && c <= 90 { out.push(c + 32) } else { out.push(c) }
+        i += 1
+    }
+    let res: str = try { std.text.from_utf8_slice(out)? } catch { std.Malformed { .. } => "" }
+    return res
+}
+
+/// serde_json rejects raw control chars (0x00-0x1F) inside string literals.
+/// Position rule pinned empirically against reference sculta-server 0.6.0
+/// (probes A-D + SRV-02a golden all agree):
+///   c == \n  -> line = 1 + count('\n' in body[0..=k]), column = 0
+///   c != \n  -> line = 1 + count('\n' in body[0..k]),  column = k + 1
+/// Returns "" when no string literal contains a raw control char.
+fn srv_ctrlchar_err(body: [u8]) -> str {
+    let n: u64 = std.slice.len(body)
+    let in_str: bool = false
+    let esc: bool = false
+    let k: u64 = 0
+    while k < n {
+        let c: u8 = body[k]
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == 92 {
+                esc = true
+            } else if c == 34 {
+                in_str = false
+            } else if c < 32 {
+                let line: u64 = 1
+                let col: u64 = 0
+                let j: u64 = 0
+                if c == 10 {
+                    while j <= k { if body[j] == 10 { line = line + 1 }; j += 1 }
+                } else {
+                    while j < k { if body[j] == 10 { line = line + 1 }; j += 1 }
+                    col = k + 1
+                }
+                return "invalid JSON: control character (\\u0000-\\u001F) found while parsing a string at line ${line} column ${col}"
+            }
+        } else if c == 34 {
+            in_str = true
+        }
+        k += 1
+    }
+    return ""
+}
+
+fn srv_cl_digits(v: str) -> u64 {
+    let bs: [u8] = std.bytes.of_str(v)
+    let acc: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    let bad: bool = false
+    while i < bs.len() {
+        let c: u8 = bs[i]
+        if c >= 48 && c <= 57 {
+            digits += 1
+            if digits > 18 { bad = true }
+            else { acc = acc * 10 + (c - 48).to_u64() }
+        } else if c == 32 || c == 9 { }
+        else { bad = true }
+        i += 1
+    }
+    if bad || digits == 0 { return 0 }
+    return acc
+}
+
+fn srv_distinct_count(names: Vec<str>) -> u64 {
+    let seen: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < names.len() {
+        let dup: bool = false
+        let j: u64 = 0
+        while j < seen.len() {
+            if seen[j] == names[i] { dup = true }
+            j += 1
+        }
+        if !dup { seen.push(names[i].clone()) }
+        i += 1
+    }
+    return seen.len()
+}
+
+pub fn srv_handle_conn(fd: std.os.Fd, workers: u64) -> () needs { std.sys.Net, std.sys.Fs, std.sys.FsSys, std.sys.Clock } {
+    // Offset-based scan over one accumulated buffer: a single-packet request
+    // (headers + body in one segment) parses without a second recv, so the
+    // server never blocks waiting for data the client already sent.
+    let pend: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let budget: u64 = 8192
+
+    // 1) request line
+    let nl: u64 = srv_scan_bs(pend, pos)
+    let it: u64 = 0
+    let have_line: bool = false
+    while !have_line {
+        if nl < std.bytes.Bytes.len(pend) { have_line = true }
+        else {
+            if std.bytes.Bytes.len(pend) >= HEADER_LINE_CAP {
+                srv_write(fd, 431, "application/json; charset=utf-8", srv_err_body("header line exceeds limit"))
+                return
+            }
+            if it >= budget {
+                srv_write(fd, 400, "application/json; charset=utf-8", srv_err_body("malformed HTTP request line"))
+                return
+            }
+            let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+            let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { std.sys.IoError { .. } => 0 }
+            if n == 0 { return }
+            srv_append(mut pend, chunk, n)
+            it += 1
+            nl = srv_scan_bs(pend, pos)
+        }
+    }
+    let first_raw_res: Result<str, std.Malformed> = try { .Ok(std.bytes.Bytes.to_str_range(pend, pos, nl)?) } catch { std.Malformed { .. } => .Err(std.Malformed { at: 0 }) }
+    let first_raw: str = match first_raw_res { .Err(_) => "", .Ok(s) => s }
+    pos = nl + 1
+    if srv_cr_trim_len(first_raw) > HEADER_LINE_CAP {
+        srv_write(fd, 431, "application/json; charset=utf-8", srv_err_body("header line exceeds limit"))
+        return
+    }
+    let first_line: str = srv_trim_ws(first_raw)
+    let toks: Vec<str> = srv_split_ws(first_line)
+    if toks.len() < 2 {
+        srv_write(fd, 400, "application/json; charset=utf-8", srv_err_body("malformed HTTP request line"))
+        return
+    }
+    let method: str = toks[0].clone()
+    let target: str = toks[1].clone()
+
+    // 2) header block lines
+    let names: Vec<str> = Vec.new()
+    let chunked: bool = false
+    let cl: u64 = 0
+    let cl_found: bool = false
+    let lines_n: u64 = 0
+    let it2: u64 = 0
+    let hdr_done: bool = false
+    while !hdr_done {
+        let nl2: u64 = srv_scan_bs(pend, pos)
+        if nl2 < std.bytes.Bytes.len(pend) {
+            let raw2_res: Result<str, std.Malformed> = try { .Ok(std.bytes.Bytes.to_str_range(pend, pos, nl2)?) } catch { std.Malformed { .. } => .Err(std.Malformed { at: 0 }) }
+            let raw2: str = match raw2_res { .Err(_) => "", .Ok(s) => s }
+            pos = nl2 + 1
+            if srv_cr_trim_len(raw2) > HEADER_LINE_CAP {
+                srv_write(fd, 431, "application/json; charset=utf-8", srv_err_body("header line exceeds limit"))
+                return
+            }
+            let rt: str = srv_trim_ws(raw2)
+            if rt.len() == 0 { hdr_done = true }
+            else {
+                lines_n += 1
+                if lines_n > HEADER_LINES_CAP {
+                    srv_write(fd, 431, "application/json; charset=utf-8", srv_err_body("too many headers"))
+                    return
+                }
+                let ci: u64 = srv_find_char_u(rt, 58)
+                if ci < rt.len() {
+                    let name: str = srv_lower(rt[0..ci].clone())
+                    let value: str = srv_trim_ws(srv_trim_cr(rt[ci + 1..rt.len()].clone()))
+                    names.push(name.clone())
+                    if srv_distinct_count(names) > HEADER_DISTINCT_CAP {
+                        srv_write(fd, 431, "application/json; charset=utf-8", srv_err_body("too many headers"))
+                        return
+                    }
+                    if name == "content-length" { cl = srv_cl_digits(value); cl_found = true }
+                    if name == "transfer-encoding" && srv_sub_contains(value, "chunked") { chunked = true }
+                }
+            }
+        } else {
+            if std.bytes.Bytes.len(pend) - pos >= HEADER_LINE_CAP {
+                srv_write(fd, 431, "application/json; charset=utf-8", srv_err_body("header line exceeds limit"))
+                return
+            }
+            if lines_n >= HEADER_LINES_CAP {
+                srv_write(fd, 431, "application/json; charset=utf-8", srv_err_body("too many headers"))
+                return
+            }
+            if it2 >= budget {
+                srv_write(fd, 400, "application/json; charset=utf-8", srv_err_body("malformed HTTP header block"))
+                return
+            }
+            let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+            let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { std.sys.IoError { .. } => 0 }
+            if n == 0 { return }
+            srv_append(mut pend, chunk, n)
+            it2 += 1
+        }
+    }
+
+    // 3) content-length gates before any body read
+    if chunked {
+        srv_write(fd, 501, "application/json; charset=utf-8", srv_err_body("Transfer-Encoding: chunked not supported"))
+        return
+    }
+    if !cl_found { cl = 0 }
+    if cl > BODY_CAP {
+        srv_write(fd, 413, "application/json; charset=utf-8", srv_err_body("payload exceeds 16777216 bytes"))
+        return
+    }
+
+    // 4) 100-continue parity (pinned rows do not exercise Expect)
+    let expect_cont: bool = false
+    let ni: u64 = 0
+    while ni < names.len() {
+        if names[ni] == "expect" { expect_cont = true }
+        ni += 1
+    }
+    if expect_cont {
+        let _ = try { std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))? } catch { std.sys.IoError { .. } => {} }
+    }
+
+    // 5) body: drain from the pend remainder, then recv up to cl
+    let body: Vec<u8> = Vec.new()
+    let avail: u64 = if std.bytes.Bytes.len(pend) > pos { std.bytes.Bytes.len(pend) - pos } else { 0 }
+    let take: u64 = if avail < cl { avail } else { cl }
+    let tk: u64 = 0
+    while tk < take {
+        body.push(std.bytes.Bytes.byte(pend, pos + tk))
+        tk += 1
+    }
+    pos = pos + take
+    while std.slice.len(body) < cl {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        let want: u64 = cl - std.slice.len(body)
+        let m: u64 = if want < n { want } else { n }
+        let mk: u64 = 0
+        while mk < m {
+            body.push(std.bytes.Bytes.byte(chunk, mk))
+            mk += 1
+        }
+    }
+
+    // 6) route + respond (caller closes fd)
+    let body_bytes: [u8] = body
+    let (r_code, r_ct, r_body): (u64, str, str) = srv_route(target, method, body_bytes, workers)
+    srv_write(fd, r_code, r_ct, r_body)
+}
+pub fn run_srv_server() -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Fs } {
+    let args: Vec<str> = std.os.args()
+    let bind: str = "127.0.0.1:8080"
+    let env: std.sys.EnvMap = std.sys.Env.snapshot()
+    let env_bind: Option<str> = std.sys.EnvMap.get(env, "SCULTA_BIND")
+    if env_bind is .Some(s) { bind = s.clone() }
+    let workers: u64 = 4
+    let env_w: Option<str> = std.sys.EnvMap.get(env, "SCULTA_WORKERS")
+    if env_w is .Some(s) {
+        let wres: Result<u64, u64> = try { .Ok(std.text.parse_u64(s)?) } catch { _ => .Err(0) }
+        match wres {
+            .Ok(n) => { workers = if n < 1 { 1 } else { if n > 64 { 64 } else { n } } }
+            .Err(_) => {}
+        }
+    }
+    let help: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "-h" || a == "--help" { help = true; break }
+        if (a == "--bind" || a == "-b") && i + 1 < args.len() { bind = args[i + 1].clone(); i += 2; continue }
+        if (a == "--workers" || a == "-w") && i + 1 < args.len() {
+            let wres: Result<u64, u64> = try { .Ok(std.text.parse_u64(args[i + 1])?) } catch { _ => .Err(0) }
+            match wres {
+                .Ok(n) => { workers = if n < 1 { 1 } else { if n > 64 { 64 } else { n } } }
+                .Err(_) => std.sys.Stdio.eprintln(std.text.concat("WARN: invalid --workers '", std.text.concat(std.text.concat(args[i + 1], "'; using "), "${workers}")))
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if help {
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("usage: bsculpta-srv [--bind HOST:PORT] [--workers N]\n"))? } catch { std.sys.IoError { .. } => {} }
+        return 0
+    }
+    // bind parse: HOST:PORT (IPv4 dotted quad only; rust accepts more — ledgered)
+    let colon: u64 = std.u64.MAX
+    let has_colon: bool = false
+    let bb: [u8] = std.bytes.of_str(bind)
+    let k: u64 = 0
+    while k < bb.len() {
+        if bb[k] == 58 { colon = k; has_colon = true }
+        k += 1
+    }
+    if !has_colon {
+        std.sys.Stdio.eprintln(std.text.concat("ERR: failed to bind ", std.text.concat(bind, ": invalid address")))
+        return 1
+    }
+    let host: str = bind[0..colon]
+    let port_s: str = bind[colon + 1..bind.len()]
+    let ip_res: Result<std.sys.Ipv4Addr, u64> = try { .Ok(std.sys.Ipv4Addr.parse(host)?) } catch { std.Malformed { .. } => .Err(0) }
+    let ip: std.sys.Ipv4Addr = match ip_res { .Err(_) => { std.sys.Stdio.eprintln(std.text.concat("ERR: failed to bind ", std.text.concat(bind, ": invalid address"))); return 1 }, .Ok(x) => x }
+    let port_res: Result<u64, u64> = try { .Ok(std.num.parse_u64(port_s)?) } catch { _ => .Err(0) }
+    let port: u64 = match port_res { .Err(_) => { std.sys.Stdio.eprintln(std.text.concat("ERR: failed to bind ", std.text.concat(bind, ": invalid port"))); return 1 }, .Ok(x) => x }
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(ip, port.to_u16())
+    let listen_res: Result<std.os.Fd, u64> = try { .Ok(std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128, v6_only: .None })?) } catch { std.sys.IoError { .. } => .Err(0) }
+    let listener: std.os.Fd = match listen_res {
+        .Err(_) => { std.sys.Stdio.eprintln(std.text.concat("ERR: failed to bind ", bind)); return 1 }
+        .Ok(fd) => fd
+    }
+    std.sys.Stdio.eprintln(std.text.concat("sculta-server ", std.text.concat(bsculpta.VERSION, std.text.concat(" listening on http://", std.text.concat(bind, std.text.concat(" (workers=", std.text.concat("${workers}", ")")))))))
+    // sequential accept loop (--workers echoed; pool not ported — ledgered)
+    loop {
+        let acc_res: Result<std.os.Fd, u64> = try { .Ok(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .Err(0) }
+        match acc_res {
+            .Err(_) => break,
+            .Ok(fd) => {
+                srv_handle_conn(fd, workers)
+                std.sys.Net.close_quiet(fd)
+            }
+        }
+    }
+    std.sys.Net.close_quiet(listener)
+    return 0
+}
